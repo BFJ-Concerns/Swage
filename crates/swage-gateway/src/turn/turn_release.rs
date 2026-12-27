@@ -330,6 +330,40 @@ pub(crate) async fn record_failed_state(
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
 
+/// Tell the session's views that a plugin refused messages they were shown
+/// as sent: each view drops the rows, and the one that sent a message, which
+/// keeps its own copy until the agent has the message, gives it back.
+async fn tell_messages_vetoed(
+    state: &AppState,
+    session_id: Uuid,
+    vetoed: &[swage_storage::VetoedMessage],
+) {
+    if vetoed.is_empty() {
+        return;
+    }
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::MessagesRemoved {
+                session_id,
+                message_ids: vetoed.iter().map(|message| message.id).collect(),
+            },
+        )
+        .await;
+    for client_id in vetoed.iter().filter_map(|message| message.client_id) {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::MessageRefused {
+                    client_id: Some(client_id),
+                    code: crate::websocket::error_codes::REQUEST_FAILED.to_string(),
+                    message: "A plugin refused your message, so it did not reach the agent. The conversation says why. You can change it and send it again.".to_string(),
+                },
+            )
+            .await;
+    }
+}
+
 /// Write the ending a turn was concluded with: a failure together with
 /// `reason`, any other ending as it is.
 async fn write_ending(
@@ -348,21 +382,11 @@ async fn write_ending(
                 .await;
             match failure {
                 Some(failure) if failure.inbound_veto => {
-                    let message_ids = state
+                    let vetoed = state
                         .storage
                         .fail_inbound_veto(turn_id, &failure.reason)
                         .await?;
-                    if !message_ids.is_empty() {
-                        state
-                            .send_to_session(
-                                session_id,
-                                &ServerEvent::MessagesRemoved {
-                                    session_id,
-                                    message_ids,
-                                },
-                            )
-                            .await;
-                    }
+                    tell_messages_vetoed(state, session_id, &vetoed).await;
                     Ok(())
                 }
                 failure => {
@@ -503,13 +527,13 @@ pub(super) async fn record_inbound_refusal(
 /// drained it goes on with the rest. It takes the failed turn of its own a
 /// direct message refused the same way would have had, carrying `refusal` as
 /// its explanation: a refused message stays in the transcript and its view is
-/// told what it became; a vetoed one is removed from the views, with the
-/// account a vetoed direct message leaves in its place. Answers the turn the
-/// message took, where it took one.
+/// told what it became; a vetoed one is removed from the views and given back
+/// to the one that sent it, with the account a vetoed direct message leaves in
+/// its place. Answers the turn the message took, where it took one.
 pub(super) async fn refuse_queued_message(
     state: &AppState,
     session_id: Uuid,
-    message_id: Uuid,
+    message: &swage_storage::Message,
     refusal: &super::InboundRefusal,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<Uuid>, GatewayError> {
@@ -523,7 +547,7 @@ pub(super) async fn refuse_queued_message(
         stop,
         state
             .storage
-            .refuse_queued_message(message_id, disposition, &explanation.to_string()),
+            .refuse_queued_message(message.id, disposition, &explanation.to_string()),
     )
     .await?
     else {
@@ -531,20 +555,16 @@ pub(super) async fn refuse_queued_message(
     };
     match disposition {
         swage_storage::QueuedMessageRefusal::Kept => {
-            if let Some(message) = state.storage.get_message(message_id).await? {
+            if let Some(message) = state.storage.get_message(message.id).await? {
                 announce_recorded_message(state, session_id, message).await?;
             }
         }
         swage_storage::QueuedMessageRefusal::Discarded => {
-            state
-                .send_to_session(
-                    session_id,
-                    &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
-                        session_id,
-                        message_ids: vec![message_id],
-                    },
-                )
-                .await;
+            let vetoed = swage_storage::VetoedMessage {
+                id: message.id,
+                client_id: message.client_id,
+            };
+            tell_messages_vetoed(state, session_id, &[vetoed]).await;
             announce_ending_rows(state, session_id, turn_id, false).await?;
         }
     }

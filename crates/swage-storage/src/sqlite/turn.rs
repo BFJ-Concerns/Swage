@@ -227,6 +227,24 @@ fn append_notice(conn: &rusqlite::Connection, id: Uuid, message: &str) -> rusqli
     Ok(())
 }
 
+pub(super) fn thread_turns(
+    conn: &rusqlite::Connection,
+    thread_id: Uuid,
+) -> rusqlite::Result<Vec<Turn>> {
+    let mut stmt = conn.prepare(
+                "SELECT id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
+                        input_tokens, output_tokens, state, created_at, completed_at, cost_microcents,
+                        structured_output, parent_turn_id,
+                        delegated_input_tokens, delegated_output_tokens,
+                        isolation_kind, isolation_detail, failure_message,
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
+                 FROM turns WHERE thread_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+    let rows = stmt.query_map(params![thread_id.to_string()], row_to_turn)?;
+    rows.collect()
+}
+
 #[async_trait]
 impl TurnStore for SqliteStorage {
     async fn create_attributed_turn(
@@ -352,21 +370,7 @@ impl TurnStore for SqliteStorage {
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
-                        input_tokens, output_tokens, state, created_at, completed_at, cost_microcents,
-                        structured_output, parent_turn_id,
-                        delegated_input_tokens, delegated_output_tokens,
-                        isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
-                 FROM turns WHERE thread_id = ?1
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map(params![thread_id.to_string()], row_to_turn)?;
-            rows.collect()
-        })
-        .await
+        self.with_conn(|conn| thread_turns(conn, thread_id)).await
     }
 
     async fn list_turn_ids_in_written_order(

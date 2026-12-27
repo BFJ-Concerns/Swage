@@ -2566,7 +2566,11 @@ describe("restarts and interruptions", () => {
       .find((b) => b.textContent?.trim() === "Send again");
     expect(sendAgain).toBeDefined();
     flushSync(() => sendAgain!.click());
-    expect(startTurn).toHaveBeenCalledExactlyOnceWith({ content: "Retry my request", retry_of: "failed-turn-42" });
+    expect(startTurn).toHaveBeenCalledExactlyOnceWith(
+      { content: "Retry my request", retry_of: "failed-turn-42" },
+      undefined, undefined, undefined, undefined, { replaces: "unconfirmed-retry" },
+    );
+    expect(clearUnconfirmedSend).not.toHaveBeenCalled();
   });
 });
 

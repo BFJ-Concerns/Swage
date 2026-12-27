@@ -19,6 +19,7 @@ use crate::{
     subscription::SubscriptionState,
 };
 
+use super::arrivals::Arrival;
 use super::hold::HeldConversation;
 use super::{ServerEvent, dispatch_client_message_on_view, error_codes};
 
@@ -68,7 +69,7 @@ pub(crate) async fn check_upgrade_preconditions(
 ///
 /// Missing conversations fail the upgrade. The upgraded socket is given the
 /// conversation, or told that another view holds it and closed. The query
-/// names the channels in force from the socket's first frame.
+/// names the channels in force from the socket's first frame, and the view.
 pub async fn ws_handler(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
@@ -80,7 +81,8 @@ pub async fn ws_handler(
     }
 
     ws.on_upgrade(move |socket| async move {
-        let Some((socket, held, asked)) = hold_conversation(&state, socket, session_id).await
+        let Some((socket, held, asked)) =
+            hold_conversation(&state, socket, session_id, query.view).await
         else {
             return;
         };
@@ -112,9 +114,10 @@ async fn hold_conversation(
     state: &AppState,
     mut socket: WebSocket,
     session_id: Uuid,
+    view: Option<Uuid>,
 ) -> Option<(WebSocket, HeldConversation, mpsc::UnboundedReceiver<()>)> {
     loop {
-        let holder = match state.view_holds.take(session_id) {
+        let holder = match state.view_holds.take(session_id, view) {
             Ok((held, asked)) => return Some((socket, held, asked)),
             Err(holder) => holder,
         };
@@ -248,13 +251,15 @@ async fn handle_connection(
     // Dispatch incoming client frames sequentially in a dedicated task so a
     // slow request (e.g. model selection or skill activation) never stalls
     // heartbeat sending or silence detection, and disconnecting does not cancel
-    // a dispatch already in flight.
-    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<String>();
+    // a dispatch already in flight. A message is listed as arriving from the
+    // moment it is read, so that the conversation's record never leaves it
+    // out unsaid, whatever becomes of the socket.
+    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<(String, Option<Arrival>)>();
     {
         let state = state.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            while let Some(text) = dispatch_rx.recv().await {
+            while let Some((text, _arrival)) = dispatch_rx.recv().await {
                 crate::presence::record_client_seen(&state, session_id).await;
                 dispatch_client_message_on_view(text.as_str(), &state, session_id, tx.clone())
                     .await;
@@ -309,15 +314,22 @@ async fn handle_connection(
                         break false;
                     }
                     Some(Ok(Message::Close(_))) => break true,
-                    // The view's answer to a heartbeat is no act of the
-                    // person's: it leaves the idle timer and their presence
-                    // as they were.
-                    Some(Ok(Message::Text(text))) if is_heartbeat(text.as_str()) => {}
                     Some(Ok(Message::Text(text))) => {
+                        let arrival = match serde_json::from_str::<ClientEvent>(text.as_str()) {
+                            // The view's answer to a heartbeat is no act of
+                            // the person's: it leaves the idle timer and
+                            // their presence as they were.
+                            Ok(ClientEvent::Heartbeat) => continue,
+                            Ok(ClientEvent::SendMessage {
+                                client_id: Some(client_id),
+                                ..
+                            }) => Some(state.arrivals.take_in(session_id, client_id)),
+                            _ => None,
+                        };
                         // Only actual messages reset the idle timer —
                         // an open but silent connection does not count.
                         state.activity_tracker.record_activity();
-                        let _ = dispatch_tx.send(text.to_string());
+                        let _ = dispatch_tx.send((text.to_string(), arrival));
                     }
                     Some(Ok(_)) => {
                         // Ignore binary, ping, and pong frames.
@@ -340,13 +352,6 @@ async fn handle_connection(
         // to send a second close frame on the already-closing socket.
         let _ = socket.flush().await;
     }
-}
-
-fn is_heartbeat(frame: &str) -> bool {
-    matches!(
-        serde_json::from_str::<ClientEvent>(frame),
-        Ok(ClientEvent::Heartbeat)
-    )
 }
 
 /// Forward the connection's ordered session stream and unrelated broadcasts,

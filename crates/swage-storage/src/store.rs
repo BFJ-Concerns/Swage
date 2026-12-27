@@ -29,7 +29,7 @@ use crate::model::{
     SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
     SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
     TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord,
-    TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    TurnState, UpdateSchedule, VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord,
     WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
@@ -1094,11 +1094,12 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    /// Returns the messages it removed.
     async fn fail_inbound_veto(
         &self,
         _turn_id: Uuid,
         _reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<VetoedMessage>, StorageError> {
         Err(StorageError::QueryFailed(
             "atomic inbound veto is unsupported".into(),
         ))
@@ -1119,6 +1120,14 @@ pub trait MessageStore: Send + Sync {
         refusal: QueuedMessageRefusal,
         explanation: &str,
     ) -> Result<Option<Uuid>, StorageError>;
+
+    /// Read a thread and its session queue in one snapshot. A Stop can move
+    /// a message back to the queue just as a new turn can take it out.
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<crate::model::ThreadSnapshot, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -4033,6 +4042,14 @@ mod tests {
         ) -> Result<Message, StorageError> {
             unimplemented!()
         }
+        async fn thread_snapshot(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::ThreadSnapshot, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {
             unimplemented!()
         }

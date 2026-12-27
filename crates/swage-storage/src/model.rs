@@ -1906,8 +1906,24 @@ pub enum QueuedInputAdmission {
     Unreached,
 }
 
+/// The rows that account for a sent message, read at one instant. A turn
+/// may return its input to the queue or remove it on refusal as it ends.
+pub struct ThreadSnapshot {
+    pub messages: Vec<Message>,
+    pub turns: Vec<Turn>,
+    pub queued: Vec<QueuedTurnInput>,
+}
+
 /// Transcript account of an inbound veto.
 pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
+
+/// A message an inbound veto removed from its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VetoedMessage {
+    pub id: Uuid,
+    /// The id the client that sent it knows it by, where it gave one.
+    pub client_id: Option<Uuid>,
+}
 
 /// What becomes of one queued message refused at admission while others
 /// queued beside it go on to their turn (`refuse_queued_message`).

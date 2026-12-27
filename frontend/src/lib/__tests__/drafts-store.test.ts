@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Shelf } from "../kept-in-browser";
 import {
   addDraftPictures, appendToDraft, clearDraftRetry, discardDraft, draftOf, drafts, forgetDraftsForTest, keepDrafts,
-  moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
+  keepTogether, moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
 } from "../stores/drafts";
 
 /** A browser's kept records, held in memory, with a way to change one as another tab would. */
@@ -213,5 +213,52 @@ describe("drafts kept in the browser", () => {
     clearDraftRetry("conv-2");
     expect(draftOf(get(drafts), "conv-2").retry).toBeUndefined();
     expect(draftOf(get(drafts), "conv-2").text).toBe("Tab 2 retry");
+  });
+
+  it("move from one place to another in one write, with whatever else goes with them", async () => {
+    const { shelf: kept } = shelfHolding();
+    const writes: string[][] = [];
+    let gathering = 0;
+    const record = (change: string) => {
+      if (gathering === 0) writes.push([change]);
+      else writes.at(-1)!.push(change);
+    };
+    const shelf: Shelf = {
+      ...kept,
+      put: (key, value) => { record(`put ${key}`); kept.put(key, value); },
+      remove: (key) => { record(`remove ${key}`); kept.remove(key); },
+      together: (changes) => {
+        if (gathering === 0) writes.push([]);
+        gathering += 1;
+        changes();
+        gathering -= 1;
+      },
+    };
+    await keepDrafts(shelf);
+    writeDraftText("first", "half a thought");
+    addDraftPictures("first", [picture]);
+    writes.length = 0;
+
+    keepTogether(() => {
+      moveDraft("first", UNSTARTED_SESSION);
+      shelf.remove("sent:elsewhere");
+    });
+
+    expect(writes).toEqual([[
+      `put draft-text:${UNSTARTED_SESSION}`, `put draft-pictures:${UNSTARTED_SESSION}`,
+      "remove draft-text:first", "remove draft-pictures:first", "remove sent:elsewhere",
+    ]]);
+  });
+
+  it("follow a change made in another tab while they were being read", async () => {
+    const { shelf, kept, changeElsewhere } = shelfHolding({ "draft-text:first": "as it was" });
+    const reading = Promise.withResolvers<Map<string, unknown>>();
+    const taken = keepDrafts({ ...shelf, entries: () => reading.promise });
+    const asRead = new Map(kept);
+    changeElsewhere("draft-text:first", undefined);
+    reading.resolve(asRead);
+    await taken;
+
+    expect(get(drafts).has("first")).toBe(false);
   });
 });

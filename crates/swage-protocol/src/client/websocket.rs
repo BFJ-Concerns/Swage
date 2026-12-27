@@ -185,6 +185,10 @@ pub struct ConversationSocketQuery {
     /// recognise is ignored, as `subscribe` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<String>,
+    /// A name the view gives itself, the same on every socket it opens. The
+    /// conversation's record names the view that holds its socket by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Uuid>,
 }
 
 impl ConversationSocketQuery {
@@ -193,6 +197,7 @@ impl ConversationSocketQuery {
         let names: Vec<&str> = channels.into_iter().collect();
         Self {
             channels: (!names.is_empty()).then(|| names.join(",")),
+            view: None,
         }
     }
 
@@ -514,8 +519,10 @@ pub enum ServerEvent {
         session_id: Uuid,
         message: super::conversation::MessageView,
     },
-    /// Messages the conversation no longer holds — queued input an inbound
-    /// hook vetoed, which is not kept — so the views showing them drop them.
+    /// Messages the conversation no longer holds: queued input that a plugin
+    /// refused, which is not kept, or that a stop returned to the queue. The
+    /// views showing them drop them. `message_refused` follows for a refused
+    /// one, and `queue_restored` for those returned.
     MessagesRemoved {
         session_id: Uuid,
         message_ids: Vec<Uuid>,
@@ -671,10 +678,12 @@ pub enum ServerEvent {
     },
     /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
-    /// A message this client sent neither started a turn nor joined the
-    /// queue, and nothing of it was recorded: the view gives its text and
-    /// attachments back to the composer and shows why. Any running turn
-    /// carries on.
+    /// A message this client sent did not reach the agent, and the
+    /// conversation does not hold it: it neither started a turn nor joined
+    /// the queue, or it waited there and a plugin refused it as its turn
+    /// began. The view gives its text and attachments back to the composer
+    /// and shows why, so it keeps its copy of a queued message until its turn
+    /// answers. Any running turn carries on.
     MessageRefused {
         /// The client id the message was sent with, when it carried one.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -923,6 +932,7 @@ mod tests {
     fn the_upgrade_query_passes_over_empty_names() {
         let query = ConversationSocketQuery {
             channels: Some(" tools,, retry ,".into()),
+            view: None,
         };
 
         assert_eq!(query.channel_names(), ["tools", "retry"]);

@@ -856,6 +856,8 @@ describe("AppLayout shell navigation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     layout.$destroy();
   });
@@ -911,7 +913,7 @@ describe("AppLayout shell navigation", () => {
     typeMessage("Hello");
     buttonNamed("Send").click();
 
-    expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null);
+    expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null, undefined, expect.any(Function));
   });
 
   it.each([
@@ -969,14 +971,14 @@ describe("AppLayout shell navigation", () => {
         chooseOption(picker, selected);
         expect(send.disabled).toBe(false);
         send.click();
-        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null);
+        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null, undefined, expect.any(Function));
       }
     } else {
       expect(picker.value).toBe(shown);
       expect(document.querySelector(".model-guidance")).toBeNull();
       send.click();
       // The conversation's own model is not overwritten by the menu's.
-      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
     }
   });
 
@@ -1053,6 +1055,8 @@ describe("AppLayout shell navigation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     layout.$destroy();
   });
@@ -1356,6 +1360,8 @@ describe("surfaces beside the conversation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 

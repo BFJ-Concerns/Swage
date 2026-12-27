@@ -94,7 +94,7 @@
   import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
-  import type { StreamingStore } from "../stores/streaming";
+  import type { SendSource, StreamingStore } from "../stores/streaming";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
@@ -150,7 +150,7 @@
     onNavigate?: (path: string) => void;
     sendBlockedReason?: () => string | null | undefined;
     refreshSendModels?: () => Promise<void>;
-    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[]) => void | Promise<string | null>;
+    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) => void | Promise<string | null>;
     prepareSendRequest?: () => Props["sendRequest"];
   }
 
@@ -713,10 +713,14 @@
 
   // A retry names its failed attempt. Edits and Ask again already have a
   // branch ending before the request, so they send ordinary input.
-  function retry(request: Resubmission) {
+  function retry(request: Resubmission, source?: SendSource) {
     const prompt = request.retryOf
       ? { content: request.content, retry_of: request.retryOf }
       : request.content;
+    if (source) {
+      if (sendRequest) return sendRequest(prompt, request.attachments, source);
+      return streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments, source);
+    }
     if (sendRequest) return sendRequest(prompt, request.attachments);
     if (request.attachments?.length) {
       streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments);
@@ -1076,7 +1080,11 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
+          <span class="margin-note">{
+            send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent")
+              : send.checkingDelivery ? "checking delivery"
+              : notYetSent.has(send.client_id) ? "not sent yet" : "sending"
+          }</span>
         </header>
         <div class="body">
           {@render pendingMessage(send.content, send.attachments)}
@@ -1088,9 +1096,11 @@
             <div class="error-actions">
               {#if !threadAbandoned}
                 <button type="button" class="text-btn" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
-                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) {
-                    retry({ content: send.content, attachments: send.attachments, retryOf: send.retry_of });
-                  }
+                  if (sendBlockedReason?.()) return;
+                  retry(
+                    { content: send.content, attachments: send.attachments, retryOf: send.retry_of },
+                    { replaces: send.client_id },
+                  );
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"

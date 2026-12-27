@@ -8,7 +8,7 @@ use swage_core::{Role, StorageError};
 
 use crate::model::{
     AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, QueuedInputAdmission,
-    QueuedMessageRefusal,
+    QueuedMessageRefusal, VetoedMessage,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
@@ -188,6 +188,20 @@ fn append_veto_notice(
     Ok(())
 }
 
+pub(super) fn thread_messages(
+    conn: &rusqlite::Connection,
+    thread_id: Uuid,
+) -> rusqlite::Result<Vec<Message>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS}
+                 FROM messages
+                 WHERE thread_id = ?1
+                 ORDER BY position ASC"
+    ))?;
+    let rows = stmt.query_map(params![thread_id.to_string()], row_to_message)?;
+    rows.collect()
+}
+
 #[async_trait]
 impl MessageStore for SqliteStorage {
     async fn conversation_position(
@@ -365,7 +379,7 @@ impl MessageStore for SqliteStorage {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<VetoedMessage>, StorageError> {
         let mut reason = reason.to_owned();
         self.mask(&mut reason);
         let mut notice = crate::model::INBOUND_VETO_NOTICE.to_owned();
@@ -385,9 +399,15 @@ impl MessageStore for SqliteStorage {
                 {
                     let mut statement = tx.prepare(
                         "DELETE FROM messages WHERE turn_id = ?1 AND id IN
-                         (SELECT message_id FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'awaiting') RETURNING id",
+                         (SELECT message_id FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'awaiting') RETURNING id, client_id",
                     )?;
-                    removed = statement.query_map(params![id], |row| read_uuid(row.get(0)?))?
+                    removed = statement
+                        .query_map(params![id], |row| {
+                            Ok(VetoedMessage {
+                                id: read_uuid(row.get(0)?)?,
+                                client_id: row.get::<_, Option<String>>(1)?.map(read_uuid).transpose()?,
+                            })
+                        })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                 }
                 tx.execute(
@@ -521,18 +541,29 @@ impl MessageStore for SqliteStorage {
         .await
     }
 
-    async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<crate::model::ThreadSnapshot, StorageError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {MESSAGE_COLUMNS}
-                 FROM messages
-                 WHERE thread_id = ?1
-                 ORDER BY position ASC"
-            ))?;
-            let rows = stmt.query_map(params![thread_id.to_string()], row_to_message)?;
-            rows.collect()
+            let tx = conn.unchecked_transaction()?;
+            let messages = thread_messages(&tx, thread_id)?;
+            let turns = super::turn::thread_turns(&tx, thread_id)?;
+            let queued = super::turn_queue::session_queue(&tx, session_id)?;
+            tx.commit()?;
+            Ok(crate::model::ThreadSnapshot {
+                messages,
+                turns,
+                queued,
+            })
         })
         .await
+    }
+
+    async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
+        self.with_conn(|conn| thread_messages(conn, thread_id))
+            .await
     }
 
     async fn get_latest_for_session(

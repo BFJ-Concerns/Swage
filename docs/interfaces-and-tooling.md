@@ -675,8 +675,8 @@ kept before showing anything. A private window keeps a draft for as long
 as it stays open. The boxes that take a secret, such as a provider's API
 key, are never kept.
 
-A message you have sent is kept the same way until Swage has answered for
-it:
+A message you have sent is kept the same way, pictures included, until the
+agent has it:
 
 - **not sent yet** beside a message means it is waiting for the page's
   connection to the gateway. It goes as soon as it can. **Stop** takes a
@@ -690,6 +690,15 @@ it:
   stopped or failed before Swage had stored it, and Swage has no record of
   it. The text and pictures are all there: **Send again** sends them, and
   **Clear** removes them.
+- **delivery uncertain** means another tab did not answer. The browser may
+  have paused that tab. Check the conversation before sending the message
+  again, as it may already have arrived.
+- **held for the next turn** beside a message sent while a reply was running
+  means Swage has it and will hand it over when that turn ends. A plugin may
+  refuse it at that point. The message then comes back to the message box
+  with its pictures, and the conversation says why it was refused. If you
+  missed the refusal while away, look for **Send again** when the turn
+  finishes, even if another message in the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open the session** or **Open
   the branch** takes you to it. Each given-back message has its own notice,
@@ -698,12 +707,28 @@ it:
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
 
-After a reload, a message that had not gone is back in the message box
-with the reason, and is not sent for you. One that may have gone is looked
-for in the session's record, which says whether it arrived. A browser may
-not have finished keeping a picture of several megabytes if you reload in the
-moments after **Send**: the text is still given back, with a note that its
-pictures did not come back and need attaching again.
+After a reload or a lost connection, **checking delivery** means Swage is
+looking for your message in the session. This includes a message that was
+waiting for a connection when you closed the page. If Swage is unreachable
+or still taking the message in, the page keeps it and checks again. Once
+Swage confirms that the waiting message never arrived, it comes back to
+the message box with its pictures. Nothing is sent again for you.
+
+With Swage open in several tabs, a message on its way is followed by the tab
+that sent it, and the others do not offer it. Close that tab, and another
+takes it up within a few seconds. A message that has come back can be sent
+again from any tab, and goes from the others once you do.
+
+Where the browser has no room left to keep anything more, what it kept
+before is still shown, and what you write stays on the page until you close
+or reload it. If there is too little room to save a message when you
+press **Send** or **Queue**, the message stays in the box. Free some
+space and try again. Swage does not send it automatically.
+
+A saved picture goes with the message when you send it. You can start a
+new draft with other pictures while you wait for a reply. If the browser
+never had room to save a picture and you reload the page, you may need to
+attach it again.
 
 ## Commands and skills
 

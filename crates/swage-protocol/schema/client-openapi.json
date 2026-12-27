@@ -2595,6 +2595,14 @@
             "description": "The agent definition the session runs under.",
             "type": "string"
           },
+          "arriving": {
+            "description": "The client ids of messages sent on a socket that the gateway had read\nand not finished taking in as this was read: one that neither\n`messages` nor `queued` shows yet may still come to be there.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -2661,6 +2669,14 @@
           },
           "unmatched_model_choice": {
             "description": "A previous release's model choice that could not be matched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "view": {
+            "description": "The view that held the conversation's socket as this was read, by the\nname it gave itself. What it has sent may not have been read yet.",
+            "format": "uuid",
             "type": [
               "string",
               "null"
@@ -2836,6 +2852,14 @@
               "string",
               "null"
             ]
+          },
+          "view": {
+            "description": "A name the view gives itself, the same on every socket it opens. The\nconversation's record names the view that holds its socket by it.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -2929,6 +2953,13 @@
           "messages": {
             "items": {
               "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          },
+          "queued": {
+            "description": "The session queue at the same instant as this thread's messages.",
+            "items": {
+              "$ref": "#/components/schemas/QueuedMessageView"
             },
             "type": "array"
           },
@@ -12196,7 +12227,7 @@
             "type": "object"
           },
           {
-            "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+            "description": "Messages the conversation no longer holds: queued input that a plugin\nrefused, which is not kept, or that a stop returned to the queue. The\nviews showing them drop them. `message_refused` follows for a refused\none, and `queue_restored` for those returned.",
             "properties": {
               "message_ids": {
                 "items": {
@@ -12717,7 +12748,7 @@
             "type": "object"
           },
           {
-            "description": "A message this client sent neither started a turn nor joined the\nqueue, and nothing of it was recorded: the view gives its text and\nattachments back to the composer and shows why. Any running turn\ncarries on.",
+            "description": "A message this client sent did not reach the agent, and the\nconversation does not hold it: it neither started a turn nor joined\nthe queue, or it waited there and a plugin refused it as its turn\nbegan. The view gives its text and attachments back to the composer\nand shows why, so it keeps its copy of a queued message until its turn\nanswers. Any running turn carries on.",
             "properties": {
               "client_id": {
                 "description": "The client id the message was sent with, when it carried one.",
