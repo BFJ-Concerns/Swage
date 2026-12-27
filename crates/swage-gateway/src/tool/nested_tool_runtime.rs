@@ -68,6 +68,11 @@ impl NestedToolRuntime {
         }
     }
 
+    /// `text` with what the turn's leak detector finds in it redacted.
+    pub(crate) fn scan_output_text(&self, text: &str) -> String {
+        self.dispatcher.scan_output_text(text)
+    }
+
     /// Ask the nested calls' questions through the running call's gate.
     pub fn with_questions(mut self, questions: Option<Arc<dyn AskQuestion>>) -> Self {
         self.questions = questions;

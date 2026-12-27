@@ -382,10 +382,21 @@ impl PluginHost for GatewayPluginHost {
     }
 
     fn progress(&self, message: &str) -> Result<(), HostCallFailure> {
-        let message = message.trim();
-        if let Some(progress) = &self.progress
-            && !message.is_empty()
-        {
+        let Some(progress) = &self.progress else {
+            return Ok(());
+        };
+        // Masked and scanned whole, before it is cut: whatever reads the
+        // report masks it again, and could not know the front of a secret
+        // the cut had split.
+        let mut message = message.trim().to_owned();
+        self.state
+            .storage
+            .registered_secret_values()
+            .mask(&mut message);
+        if let Some(nested) = &self.nested {
+            message = nested.scan_output_text(&message);
+        }
+        if !message.is_empty() {
             progress.report(message.chars().take(MAX_PROGRESS_CHARS).collect::<String>());
         }
         Ok(())
@@ -596,6 +607,51 @@ mod tests {
             parent.cut_short_account().as_deref(),
             Some("browser_act clicked link \"Review destination\"")
         );
+    }
+
+    /// A stored secret where the message is cut leaves none of itself in
+    /// what is shown, whether a script or a process plugin sent the message:
+    /// both reach this host.
+    #[tokio::test]
+    async fn a_secret_the_cut_would_split_is_masked_out_of_a_progress_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let secret = "QWERTY-UIOP-ASDF-GHJK";
+        state
+            .storage
+            .registered_secret_values()
+            .replace(vec![secret.into()]);
+        let progress = swage_tool::context::CallProgress::default();
+        let host = GatewayPluginHost {
+            nested: None,
+            lifetime: Arc::new(state.plugin_invocations.begin("probe", 1, None).unwrap()),
+            state,
+            progress: Some(progress.clone()),
+            completion_config: None,
+            caller: CompletionCaller {
+                causes: Vec::new(),
+                kind: "tool",
+                name: "probe".into(),
+                turn_id: None,
+                parent_call_id: None,
+            },
+        };
+        for before in (MAX_PROGRESS_CHARS - secret.len())..=MAX_PROGRESS_CHARS {
+            host.progress(&format!("{}{secret} and on", ".".repeat(before)))
+                .unwrap();
+            let shown = progress.account().expect("the message is kept");
+            assert!(shown.chars().count() <= MAX_PROGRESS_CHARS);
+            assert!(!shown.contains(&secret[..1]), "{before}: {shown}");
+        }
     }
 
     /// The effect boundary end to end: a plugin's `callTool` runs through
