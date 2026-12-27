@@ -3748,6 +3748,26 @@ pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
 /// itself is marked incomplete, so the account says only why it stopped.
 const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
 
+/// Why a reply was cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutShort {
+    ByLength,
+    ByContentFilter,
+}
+
+impl CutShort {
+    /// Read back from the account the reply left on its thread; `None` for
+    /// any other message.
+    pub fn from_account(account: &str) -> Option<Self> {
+        let account = account.strip_prefix(STOPPED_EARLY_ACCOUNT_PREFIX)?;
+        Some(if account.contains("(content_filter)") {
+            Self::ByContentFilter
+        } else {
+            Self::ByLength
+        })
+    }
+}
+
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
         .lines()

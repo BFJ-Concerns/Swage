@@ -415,11 +415,20 @@ pub trait DeliveryStore: Send + Sync {
         &self,
         deliveries: NewScheduleDeliveries,
     ) -> Result<Vec<ScheduleDelivery>, StorageError>;
-    /// Record that the next part of `delivery` is about to be sent.
-    async fn record_schedule_send(&self, delivery: &ScheduleDelivery) -> Result<(), StorageError>;
+    /// Record how far `delivery` has got, before its next part is sent or as
+    /// its sending is stopped between two. Answers whether it was recorded:
+    /// not where the schedule was deleted nor, with `while_running`, once the
+    /// run has ended. A part whose record is refused must not be sent.
+    async fn record_schedule_progress(
+        &self,
+        delivery: &ScheduleDelivery,
+        while_running: bool,
+    ) -> Result<bool, StorageError>;
     /// Record how sending `delivery` ended, on the run and in the delivery
-    /// log. When retrying a run that failed only on delivery, `problem`
-    /// settles its state and explanation in the same transaction.
+    /// log, and with it that a schedule's trouble has been told of, where
+    /// that is what the run was sending. For a run's output, `problem`
+    /// settles the state and explanation of one that has already ended, as
+    /// one whose sending failed or was cut short has.
     async fn settle_schedule_delivery(
         &self,
         delivery: &ScheduleDelivery,
@@ -2119,15 +2128,14 @@ pub trait ScheduleStore: Send + Sync {
         trouble: ScheduleTrouble,
     ) -> Result<bool, StorageError>;
 
-    /// Associate a notice with its run before attempting delivery.
+    /// Associate a notice with its run before attempting delivery, and keep
+    /// why the run failed, `reason`, for a run cut off before it could end.
     async fn begin_schedule_notice(
         &self,
         run_id: Uuid,
         trouble: ScheduleTrouble,
+        reason: &str,
     ) -> Result<(), StorageError>;
-
-    /// Count delivery or retry only for a notice whose trouble persists.
-    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError>;
 
     /// Record that `trouble` is over, so that word is sent if it begins
     /// again. Another trouble told since is left.
@@ -3149,7 +3157,11 @@ mod tests {
         ) -> Result<Vec<ScheduleDelivery>, StorageError> {
             unimplemented!()
         }
-        async fn record_schedule_send(&self, _: &ScheduleDelivery) -> Result<(), StorageError> {
+        async fn record_schedule_progress(
+            &self,
+            _: &ScheduleDelivery,
+            _: bool,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn settle_schedule_delivery(
@@ -4614,13 +4626,11 @@ mod tests {
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn record_schedule_notice_sent(&self, _: Uuid) -> Result<(), StorageError> {
-            unimplemented!()
-        }
         async fn begin_schedule_notice(
             &self,
             _: Uuid,
             _: ScheduleTrouble,
+            _: &str,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

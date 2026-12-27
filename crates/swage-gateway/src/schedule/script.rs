@@ -266,19 +266,20 @@ pub(super) async fn run_script(
             output: record.output,
         },
         ScriptResult::Failed => {
+            let message = format!(
+                "The schedule's script failed. {}",
+                record.problem.as_deref().unwrap_or_default()
+            );
             let told = super::tell_of_trouble(
                 state,
                 schedule,
                 run_id,
                 ScheduleTrouble::ScriptFailed,
+                &message,
                 &failure_notice(schedule, &record),
             )
             .await?;
-            let problem = record.problem.unwrap_or_default();
-            ScriptOutcome::Failed {
-                message: format!("The schedule's script failed. {problem}"),
-                told,
-            }
+            ScriptOutcome::Failed { message, told }
         }
         // Nothing went wrong with the script, so nobody is sent word of it,
         // and a row of failures goes on past it.

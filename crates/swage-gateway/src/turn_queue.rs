@@ -22,8 +22,8 @@ use uuid::Uuid;
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::QueuedMessageView;
 use swage_protocol::client::websocket::ServerEvent;
-use swage_storage::TurnState;
 use swage_storage::model::{MessageOrigin, NewQueuedTurnInput, QueuedTurnInput};
+use swage_storage::{Turn, TurnState};
 
 use crate::service::{message_view, pending_turn_state};
 use crate::state::AppState;
@@ -451,6 +451,12 @@ async fn drain_claimed(
             }
         }
     };
+    // Held until the chats behind the messages have been told how it went.
+    let _sending = state.sends.token();
+    // Read while the conversation and its chats' links are sure to be here:
+    // one deleted under the turn takes both with it. A fault is raised only
+    // once the turn, which has taken its messages, has run and been settled.
+    let destinations = reply_destinations(state, drained.turn.id, &drained.inputs).await;
     let batch = Box::new(drained);
     let turn = batch.turn.clone();
     let attended = batch.attended;
@@ -534,29 +540,46 @@ async fn drain_claimed(
             )));
         }
     };
+    let mut delivery_error = None;
+    let destinations = destinations.unwrap_or_else(|error| {
+        delivery_error = Some(error);
+        Vec::new()
+    });
     let Some(settled) = settled else {
-        // An independent request stopped during admission keeps its ID in
-        // the queue. Its provisional turn has no deliveries to settle.
+        if state.storage.get_session(session_id).await?.is_some() {
+            // An independent request stopped during admission keeps its ID in
+            // the queue. Its provisional turn has no deliveries to settle.
+            return Ok(None);
+        }
+        let mut targets = Vec::new();
+        for (_, of_input) in destinations {
+            for target in of_input {
+                crate::channel_gateway::push_unique_target(&mut targets, target);
+            }
+        }
+        crate::channel_gateway::deliver_to_targets(
+            state,
+            None,
+            // The turn went with its conversation, so no record can name it.
+            crate::channel_gateway::DeliveryAttribution::default(),
+            &targets,
+            &crate::channel_gateway::reply::Reply::conversation_deleted().text,
+        )
+        .await?;
         return Ok(None);
     };
-    let mut delivery_error = None;
     // Each input is settled against the turn admission recorded for it: one
     // refused took a failed turn of its own — or, the last of a batch none of
     // which passed, the batch's — while the rest ran as this one. Its
     // schedule run ends on that turn, its inbox rows are attributed to it,
-    // and only admitted inputs' destinations are sent the batch's reply.
-    let mut answered_targets = Vec::new();
-    let mut answered_channel_messages = Vec::new();
+    // and its destinations are sent what came of that turn.
+    let mut to_tell: Vec<(Turn, Vec<crate::channel_gateway::DeliveryTarget>)> = Vec::new();
     for account in state.storage.turn_input_accounts(turn.id).await? {
         let input = account.source;
         if account.outcome == swage_storage::turn_input_account::InputOutcome::Requeued {
             continue;
         }
-        let admitted = account.outcome == swage_storage::turn_input_account::InputOutcome::Admitted;
-        if admitted {
-            answered_targets.extend(input.delivery_targets.iter().cloned());
-            answered_channel_messages.extend(input.channel_message_ids.iter().copied());
-        } else if account.turn_id != settled.id
+        if account.turn_id != settled.id
             && !input.channel_message_ids.is_empty()
             && let Err(error) = state
                 .storage
@@ -565,9 +588,6 @@ async fn drain_claimed(
         {
             delivery_error.get_or_insert(error.into());
         }
-        let Some(run_id) = input.schedule_run_id else {
-            continue;
-        };
         let ended_on = if account.turn_id == settled.id {
             settled.clone()
         } else {
@@ -575,6 +595,20 @@ async fn drain_claimed(
                 Some(turn) => turn,
                 None => settled.clone(),
             }
+        };
+        let targets = destinations
+            .iter()
+            .filter(|(queued_id, _)| *queued_id == input.queued_id)
+            .flat_map(|(_, targets)| targets.iter().cloned());
+        let told = match to_tell.iter().position(|(turn, _)| turn.id == ended_on.id) {
+            Some(index) => &mut to_tell[index].1,
+            None => &mut to_tell.push_mut((ended_on.clone(), Vec::new())).1,
+        };
+        for target in targets {
+            crate::channel_gateway::push_unique_target(told, target);
+        }
+        let Some(run_id) = input.schedule_run_id else {
+            continue;
         };
         if ended_on.id != settled.id
             && let Err(error) = state
@@ -594,45 +628,22 @@ async fn drain_claimed(
             delivery_error.get_or_insert(error);
         }
     }
-    if settled.state == TurnState::Completed {
-        let mut targets = answered_targets
-            .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<Vec<crate::channel_gateway::DeliveryTarget>, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
-        let mut origins: Vec<swage_storage::PendingChannelOrigin> = Vec::new();
-        for row in state
-            .storage
-            .list_channel_messages_by_turn(settled.id)
-            .await?
-            .into_iter()
-            .filter(|row| answered_channel_messages.contains(&row.id))
-        {
-            let origin = swage_storage::PendingChannelOrigin {
-                integration: row.integration,
-                account: row.account,
-                conversation: row.conversation,
-            };
-            if !origins.contains(&origin) {
-                origins.push(origin);
-            }
+    for (turn, targets) in to_tell {
+        if targets.is_empty() {
+            continue;
         }
-        for origin in origins {
-            targets.extend(crate::channel_gateway::queued_response_targets(state, origin).await?);
-        }
-        let mut unique = Vec::new();
-        for target in targets {
-            crate::channel_gateway::push_unique_target(&mut unique, target);
-        }
+        let Some(reply) = crate::channel_gateway::reply::Reply::of(state, &turn).await else {
+            continue;
+        };
         if let Err(error) = crate::channel_gateway::deliver_to_targets(
             state,
             session_id,
             crate::channel_gateway::DeliveryAttribution {
                 schedule_run: None,
-                turn_id: Some(settled.id),
+                turn_id: Some(turn.id),
             },
-            &unique,
-            settled.assistant_response.as_deref().unwrap_or_default(),
+            &targets,
+            &reply.text,
         )
         .await
         {
@@ -644,6 +655,49 @@ async fn drain_claimed(
         return Err(error);
     }
     Ok(Some(turn.id))
+}
+
+/// Where each queued input's reply goes: the destinations it named, and
+/// those of the chats whose messages it carries.
+async fn reply_destinations(
+    state: &AppState,
+    turn_id: Uuid,
+    inputs: &[QueuedTurnInput],
+) -> Result<Vec<(Uuid, Vec<crate::channel_gateway::DeliveryTarget>)>, GatewayError> {
+    let rows = if inputs
+        .iter()
+        .any(|input| !input.channel_message_ids.is_empty())
+    {
+        state.storage.list_channel_messages_by_turn(turn_id).await?
+    } else {
+        Vec::new()
+    };
+    let mut destinations = Vec::new();
+    for input in inputs {
+        let mut targets = Vec::new();
+        for target in &input.delivery_targets {
+            let target = serde_json::from_value(target.clone())
+                .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
+            crate::channel_gateway::push_unique_target(&mut targets, target);
+        }
+        for row in rows
+            .iter()
+            .filter(|row| input.channel_message_ids.contains(&row.id))
+        {
+            let origin = swage_storage::PendingChannelOrigin {
+                integration: row.integration.clone(),
+                account: row.account.clone(),
+                conversation: row.conversation.clone(),
+            };
+            for target in crate::channel_gateway::queued_response_targets(state, origin).await? {
+                crate::channel_gateway::push_unique_target(&mut targets, target);
+            }
+        }
+        if !targets.is_empty() {
+            destinations.push((input.id, targets));
+        }
+    }
+    Ok(destinations)
 }
 
 /// Tell the session's views that each recorded row has replaced the queued

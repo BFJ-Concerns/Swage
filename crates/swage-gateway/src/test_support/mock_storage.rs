@@ -674,7 +674,6 @@ pub(crate) struct InMemoryDb {
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
-    schedule_notices: HashMap<Uuid, swage_storage::ScheduleTrouble>,
     schedule_troubles_told: HashSet<(Uuid, swage_storage::ScheduleTrouble)>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
@@ -2391,23 +2390,17 @@ impl ScheduleStore for MockStorage {
             .contains(&(id, trouble)))
     }
 
-    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        if let Some(&trouble) = db.schedule_notices.get(&run_id)
-            && let Some(run) = db.schedule_runs.get(&run_id)
-        {
-            let id = run.schedule_id;
-            db.schedule_troubles_told.insert((id, trouble));
-        }
-        Ok(())
-    }
-
     async fn begin_schedule_notice(
         &self,
         id: Uuid,
         trouble: swage_storage::ScheduleTrouble,
+        _: &str,
     ) -> Result<(), StorageError> {
-        self.db.lock().await.schedule_notices.insert(id, trouble);
+        // This store keeps no deliveries, so word sent counts as told.
+        let mut db = self.db.lock().await;
+        if let Some(schedule_id) = db.schedule_runs.get(&id).map(|run| run.schedule_id) {
+            db.schedule_troubles_told.insert((schedule_id, trouble));
+        }
         Ok(())
     }
 
@@ -2416,16 +2409,11 @@ impl ScheduleStore for MockStorage {
         id: Uuid,
         trouble: swage_storage::ScheduleTrouble,
     ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        let db = &mut *db;
-        db.schedule_notices.retain(|run_id, kind| {
-            *kind != trouble
-                || db
-                    .schedule_runs
-                    .get(run_id)
-                    .is_some_and(|run| run.schedule_id != id)
-        });
-        db.schedule_troubles_told.remove(&(id, trouble));
+        self.db
+            .lock()
+            .await
+            .schedule_troubles_told
+            .remove(&(id, trouble));
         Ok(())
     }
 
@@ -4992,11 +4980,12 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         Ok(Vec::new())
     }
 
-    async fn record_schedule_send(
+    async fn record_schedule_progress(
         &self,
         _: &swage_storage::ScheduleDelivery,
-    ) -> Result<(), StorageError> {
-        Ok(())
+        _: bool,
+    ) -> Result<bool, StorageError> {
+        Ok(true)
     }
 
     async fn settle_schedule_delivery(

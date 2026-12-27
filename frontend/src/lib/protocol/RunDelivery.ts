@@ -6,7 +6,12 @@ import type { RunDeliveryStatus } from "./RunDeliveryStatus";
  * What became of a run's output, or of word that the run went wrong, at one
  * destination: the latest attempt to send it there.
  */
-export type RunDelivery = { target: DeliveryTarget, status: RunDeliveryStatus,
+export type RunDelivery = {
+/**
+ * The destination's place in the order the run sends in, which names it
+ * when the run is sent again to it alone.
+ */
+position: number, target: DeliveryTarget, status: RunDeliveryStatus,
 /**
  * Why it was not sent, or why nobody can know, where that is so.
  */
@@ -15,4 +20,10 @@ problem?: string | null,
  * Whether the first part of a long message arrived and the rest has
  * not. Sending it again goes on from there.
  */
-partly_received?: boolean, at: string, };
+partly_received?: boolean,
+/**
+ * Whether sending the run again, with no destination named, sends it
+ * here. A destination that may have the message is left until every
+ * other has it.
+ */
+next_to_send?: boolean, at: string, };

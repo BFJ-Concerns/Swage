@@ -1,0 +1,445 @@
+//! What a chat is sent for its message, however the turn it ran as ended.
+
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::test_support::MultiRoundMockProvider;
+use swage_core::{FinishReason, StreamChunk};
+use swage_storage::{Turn, TurnState};
+use tokio::net::TcpListener;
+
+/// A web address standing in for the person's chat, keeping what it is sent.
+struct Chat {
+    url: String,
+    received: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Chat {
+    async fn open() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post({
+                let received = Arc::clone(&received);
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    received
+                        .lock()
+                        .unwrap()
+                        .push(body["content"].as_str().unwrap().to_owned());
+                    "ok"
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            url,
+            received,
+            server,
+        }
+    }
+
+    fn target(&self) -> DeliveryTarget {
+        DeliveryTarget::Webhook {
+            url: self.url.clone(),
+        }
+    }
+
+    fn received(&self) -> Vec<String> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn says(text: &str) -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: text.into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]
+}
+
+fn gateway(rounds: Vec<Vec<StreamChunk>>) -> AppState {
+    gateway_on(Arc::new(MultiRoundMockProvider::new(rounds)))
+}
+
+fn gateway_on(provider: Arc<dyn swage_provider::LlmProvider>) -> AppState {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    AppState::for_test(
+        storage.clone(),
+        storage,
+        provider,
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    )
+}
+
+async fn send(
+    state: &AppState,
+    chat: &Chat,
+    text: &str,
+) -> Result<ChannelInboundResponse, GatewayError> {
+    handle_dev_dm_inbound(
+        state,
+        DevDmInboundRequest {
+            account: "account".into(),
+            user_id: "person".into(),
+            text: text.into(),
+            routing: DeliveryRoutingRequest {
+                explicit_targets: vec![chat.target()],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+}
+
+/// The conversation the chat's messages reach.
+async fn chats_session(state: &AppState) -> Uuid {
+    let origin = ChannelOrigin {
+        integration: ExternalChannelIntegration::DevDm,
+        account: "account".into(),
+        conversation: "person".into(),
+    };
+    ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
+        .await
+        .unwrap()
+}
+
+/// The turn's recorded end is the only word on what its chat is sent: an
+/// answer already given to an earlier message is not given again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_fails_without_a_reply_never_sends_an_earlier_one() {
+    let chat = Chat::open().await;
+    let state = gateway(vec![
+        says("The first answer"),
+        vec![StreamChunk::Error {
+            message: "connection reset by peer".into(),
+        }],
+    ]);
+    let first = send(&state, &chat, "First question").await.unwrap();
+    assert_eq!(chat.received(), ["The first answer"]);
+
+    let second = send(&state, &chat, "Second question").await.unwrap();
+    assert!(!second.answered);
+
+    let received = chat.received();
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert_eq!(received[1], second.response);
+    assert!(
+        received[1].starts_with("No answer came to your message."),
+        "{received:?}"
+    );
+    let thread = resolve_thread_for_session(state.storage.as_ref(), first.session_id, None)
+        .await
+        .unwrap();
+    let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+    let records = state
+        .storage
+        .list_delivery_records_by_session(first.session_id)
+        .await
+        .unwrap();
+    let failed = turns
+        .iter()
+        .find(|turn| turn.state == swage_storage::TurnState::Failed)
+        .expect("the second message's turn failed");
+    assert!(
+        records
+            .iter()
+            .filter(|record| record.content == received[1])
+            .all(|record| record.turn_id == Some(failed.id)),
+        "the notice is recorded under the turn it tells of"
+    );
+}
+
+async fn drain(state: &AppState, session_id: Uuid) {
+    state.vacate_session(session_id).await;
+    crate::turn_queue::drain_queue(state, session_id)
+        .await
+        .unwrap();
+}
+
+/// Queue `text` behind a turn that holds the chat's conversation.
+async fn send_behind_a_turn(state: &AppState, chat: &Chat, session_id: Uuid, text: &str) {
+    if !state.turn_ownership.session(session_id).is_held().await {
+        state
+            .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+            .await;
+    }
+    let queued = send(state, chat, text).await.unwrap();
+    assert!(queued.queued.is_some() && !queued.answered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_message_whose_turn_fails_is_told_that_no_answer_came() {
+    let chat = Chat::open().await;
+    let state = gateway(vec![
+        says("The first answer"),
+        vec![StreamChunk::Error {
+            message: "connection reset by peer".into(),
+        }],
+    ]);
+    let session_id = send(&state, &chat, "First").await.unwrap().session_id;
+    send_behind_a_turn(&state, &chat, session_id, "Second").await;
+    drain(&state, session_id).await;
+
+    assert_eq!(
+        chat.received(),
+        [
+            "The first answer",
+            "No answer came to your message. Something went wrong while the agent was working. \
+             The conversation in Swage says more."
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_message_whose_turn_ends_with_nothing_written_is_told_so() {
+    let chat = Chat::open().await;
+    let state = gateway(vec![says("The first answer"), says("  ")]);
+    let session_id = send(&state, &chat, "First").await.unwrap().session_id;
+    send_behind_a_turn(&state, &chat, session_id, "Second").await;
+    drain(&state, session_id).await;
+
+    let received = chat.received();
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert!(
+        received[1].starts_with("No answer came to your message."),
+        "{received:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_chats_turn_tells_the_chat_it_was_stopped() {
+    let chat = Chat::open().await;
+    let provider = crate::test_support::EmptyPendingProvider {
+        stream_polled: Arc::new(tokio::sync::Notify::new()),
+    };
+    let polled = Arc::clone(&provider.stream_polled);
+    let state = gateway_on(Arc::new(provider));
+    let target = chat.target();
+    let sending = tokio::spawn({
+        let state = state.clone();
+        async move {
+            handle_dev_dm_inbound(
+                &state,
+                DevDmInboundRequest {
+                    account: "account".into(),
+                    user_id: "person".into(),
+                    text: "Hello".into(),
+                    routing: DeliveryRoutingRequest {
+                        explicit_targets: vec![target],
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+        }
+    });
+    polled.notified().await;
+    let session_id = chats_session(&state).await;
+    crate::turn::cancel_turn(&state, session_id).await.unwrap();
+
+    sending.await.unwrap().unwrap();
+    assert_eq!(
+        chat.received(),
+        ["No answer came to your message. The agent was stopped before it finished."]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_the_conversation_under_a_queued_message_tells_its_chat() {
+    let chat = Chat::open().await;
+    let provider = crate::test_support::EmptyPendingProvider {
+        stream_polled: Arc::new(tokio::sync::Notify::new()),
+    };
+    let polled = Arc::clone(&provider.stream_polled);
+    let state = gateway_on(Arc::new(provider));
+    let session_id = chats_session(&state).await;
+    send_behind_a_turn(&state, &chat, session_id, "Hello").await;
+    let draining = tokio::spawn({
+        let state = state.clone();
+        async move { drain(&state, session_id).await }
+    });
+    polled.notified().await;
+    assert!(state.storage.delete_session(session_id).await.unwrap());
+    let _ = crate::turn::cancel_turn(&state, session_id).await;
+
+    draining.await.unwrap();
+    assert_eq!(
+        chat.received(),
+        [
+            "No answer came to your message. The conversation was deleted in Swage before the \
+             agent answered."
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_the_chat_to_be_told() {
+    let chat = Chat::open().await;
+    let provider = crate::test_support::EmptyPendingProvider {
+        stream_polled: Arc::new(tokio::sync::Notify::new()),
+    };
+    let polled = Arc::clone(&provider.stream_polled);
+    let state = gateway_on(Arc::new(provider));
+    let session_id = chats_session(&state).await;
+    send_behind_a_turn(&state, &chat, session_id, "Hello").await;
+    tokio::spawn({
+        let state = state.clone();
+        async move { drain(&state, session_id).await }
+    });
+    polled.notified().await;
+
+    crate::shutdown::shutdown_active_turns(&state).await;
+    state.drain_sends().await;
+
+    assert_eq!(
+        chat.received(),
+        [
+            "No answer came to your message. Swage was shut down before the agent finished. Send \
+             your message again once Swage is running."
+        ]
+    );
+}
+
+async fn recorded_turn(state: &AppState) -> Turn {
+    let session_id = chats_session(state).await;
+    let input = crate::turn::TurnInput::text("Hello");
+    crate::turn::create_person_turn(state, session_id, None, &input)
+        .await
+        .unwrap()
+}
+
+/// Every ending a turn can have, with what the chat is told of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_ending_is_told_in_words_for_the_person() {
+    let state = gateway(vec![]);
+    let recorded = recorded_turn(&state).await;
+    let unexplained =
+        "Something went wrong while the agent was working. The conversation in Swage says more.";
+    for (ending, failure, why) in [
+        (
+            TurnState::Completed,
+            None,
+            "The agent finished without writing one.",
+        ),
+        (TurnState::Incomplete, None, "It stopped early."),
+        (
+            TurnState::Cancelled,
+            Some(crate::permission_preset::STOPPED_BY_SWITCH),
+            "The agent was stopped because the conversation's permissions were changed in Swage.",
+        ),
+        (
+            TurnState::Interrupted,
+            Some("Turn interrupted because approval to run without the sandbox timed out."),
+            "The agent needed a decision made in Swage, and none came in time.",
+        ),
+        (
+            TurnState::Interrupted,
+            None,
+            "The agent was interrupted before it finished.",
+        ),
+        (
+            TurnState::Refused,
+            Some("The model refused this request."),
+            "The model refused this request.",
+        ),
+        (
+            TurnState::Failed,
+            Some("config error: a plugin hook vetoed the inbound message: no phone numbers"),
+            "It was not let through: no phone numbers",
+        ),
+        (
+            TurnState::Failed,
+            Some("config error: BeforeInbound hook blocked inbound content: too long"),
+            "It was not let through: too long",
+        ),
+        (
+            TurnState::Failed,
+            Some("validation error: No model is chosen for this agent."),
+            "No model is chosen for this agent.",
+        ),
+        (
+            TurnState::Failed,
+            Some("Model m: http://10.0.0.1/v1: connection refused"),
+            "The model could not be reached, or gave no usable answer. The conversation in Swage says more.",
+        ),
+        (
+            TurnState::Failed,
+            Some("runtime error: /srv/swage.db is locked"),
+            unexplained,
+        ),
+        (TurnState::Failed, None, unexplained),
+    ] {
+        let turn = Turn {
+            state: ending.clone(),
+            failure_message: failure.map(str::to_owned),
+            // What a turn wrote before it failed is no answer.
+            assistant_response: matches!(
+                ending,
+                TurnState::Failed | TurnState::Cancelled | TurnState::Interrupted
+            )
+            .then(|| "I will start by".to_owned()),
+            ..recorded.clone()
+        };
+        let reply = reply::Reply::of(&state, &turn).await.unwrap();
+        assert_eq!(
+            (reply.text.as_str(), reply.answered),
+            (
+                format!("No answer came to your message. {why}").as_str(),
+                false
+            ),
+            "{ending:?} {failure:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_cut_short_is_sent_with_why() {
+    let chat = Chat::open().await;
+    let state = gateway(vec![vec![
+        StreamChunk::Delta {
+            content: "The first half".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Length),
+        },
+    ]]);
+
+    let answered = send(&state, &chat, "Question").await.unwrap();
+
+    assert!(answered.answered);
+    assert_eq!(
+        chat.received(),
+        [
+            "The first half\n\n(This answer is unfinished. It reached the most the model may \
+             write at once.)"
+        ]
+    );
+}
+
+/// The agents a turn handed work to go on after a restart, and the turn that
+/// takes up their results answers the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_work_goes_on_after_a_restart_is_not_said_to_have_failed() {
+    let state = gateway(vec![]);
+    let turn = Turn {
+        state: TurnState::Interrupted,
+        failure_message: Some(crate::shutdown::TURN_SHUTDOWN_REASON.into()),
+        resume_delegation: true,
+        ..recorded_turn(&state).await
+    };
+    assert_eq!(reply::Reply::of(&state, &turn).await, None);
+}
