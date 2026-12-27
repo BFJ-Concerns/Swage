@@ -254,14 +254,14 @@ pub(crate) async fn record_install_settings_in_force(
 /// the label. Keep the previous reading until the rule or file is fixed.
 fn protect_approval_bundles(
     before: &Bundles,
-    after: &Bundles,
+    still_defined: impl Fn(&str) -> bool,
     previous: &[RequireApprovalEntry],
     approvals: &[RequireApprovalEntry],
 ) -> Result<(), ApiError> {
     for entry in approvals {
         let name = entry.tool_name();
         if before.contains_key(name)
-            && !after.contains_key(name)
+            && !still_defined(name)
             && previous.iter().any(|prior| prior.tool_name() == name)
         {
             return Err(ApiError::validation(format!(
@@ -378,7 +378,7 @@ fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
             reading.local_grants,
             reading.skip_override(),
             &reading.bundles,
-            &reading.inherited,
+            reading.recorded_distances(),
         ))
     }
     .map_err(snapshot_error)
@@ -387,9 +387,8 @@ fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
 /// A scope's reading beside what produced it: the tools a turn in it asks
 /// about, bundles expanded, each scope's own overrides from the install
 /// inward, ending with this scope's, and the bundles the scope defines or
-/// names in its own approval rules — the install's as they are in force — which a record
-/// keeps so that a later reading expands the earlier approval list as it
-/// was defined.
+/// names in its own approval rules. The record keeps the prompts and
+/// definitions in force at the time, even if grants change later.
 struct Reading {
     response: SecuritySettingsResponse,
     gated_tools: Vec<String>,
@@ -433,23 +432,30 @@ impl Reading {
         recorded: Option<&RecordedReading>,
         approvals: &[RequireApprovalEntry],
     ) -> Result<(), ApiError> {
-        // Use the actual earlier list here. The comparison for the audit
-        // summary rebases inherited settings on what the parent says now.
         let Some(prior) = recorded else { return Ok(()) };
-        // Losing a shadowing definition is a removal even if an outer
-        // file happens to define another bundle under the same name.
-        let mut remaining = self.bundles.clone();
-        for (name, distance) in &self.inherited {
-            if *distance > prior.inherited.get(name).copied().unwrap_or_default() {
-                remaining.remove(name);
-            }
-        }
+        // A reset can inherit both the same rule and its definition.
+        // Falling back to a more distant definition loses the nearer one.
         protect_approval_bundles(
             &prior.approval_bundles,
-            &remaining,
+            |name| match self.inherited.get(name) {
+                Some(distance) => {
+                    *distance <= prior.inherited.get(name).copied().unwrap_or_default()
+                }
+                None => self.bundles.contains_key(name),
+            },
             &prior.response.effective.require_approval,
             approvals,
         )
+    }
+
+    // A scope which inherits both the rule and its bundle leaves the
+    // record of that definition to the scope that supplied the rule.
+    fn recorded_distances(&self) -> BundleDistances {
+        self.inherited
+            .iter()
+            .filter(|(name, _)| self.bundles.contains_key(*name))
+            .map(|(name, distance)| (name.clone(), *distance))
+            .collect()
     }
 
     fn skip_override(&self) -> Option<bool> {
@@ -462,7 +468,7 @@ impl Reading {
             approval_bundles: self.bundles.clone(),
             gated_tools: Some(self.gated_tools.clone()),
             local_grants: self.local_grants,
-            inherited: self.inherited.clone(),
+            inherited: self.recorded_distances(),
             skip_questions: self.skip_override(),
         })
         .map_err(snapshot_error)
@@ -671,7 +677,7 @@ impl ResolvedScope {
         // Even a new rule must still find its definition at restart.
         protect_approval_bundles(
             &active.bundles,
-            &saved.bundles,
+            |name| saved.bundles.contains_key(name),
             &active.require_approval,
             &saved.require_approval,
         )
@@ -777,42 +783,29 @@ impl ResolvedScope {
                 }
             }
         }
+        let own = chain.last().and_then(|own| own.runtime.tools.as_ref());
+        let bundles = own
+            .and_then(|tools| tools.permissions.bundles.clone())
+            .unwrap_or_default();
+        let grants_overridden = chain.len() > 1
+            && own.is_some_and(|tools| {
+                tools.permissions.allow.is_some() || tools.permissions.deny.is_some()
+            });
+        // Keep every visible definition for the check before a save or
+        // turn, including rules the scope is about to inherit.
         let mut inherited = BundleDistances::new();
-        if let Some(entries) = layers
-            .last()
-            .and_then(|layer| layer.overrides.require_approval.as_ref())
-        {
-            for entry in entries {
-                let name = entry.tool_name();
-                if let Some(distance) = chain.iter().rev().position(|partial| {
-                    partial
-                        .runtime
-                        .tools
-                        .as_ref()
-                        .and_then(|tools| tools.permissions.bundles.as_ref())
-                        .is_some_and(|bundles| bundles.contains_key(name))
-                }) && distance > 0
-                {
-                    inherited.insert(name.to_owned(), distance);
+        for (distance, layer) in chain.iter().rev().enumerate().skip(1) {
+            if let Some(outer) = layer
+                .runtime
+                .tools
+                .as_ref()
+                .and_then(|tools| tools.permissions.bundles.as_ref())
+            {
+                for name in outer.keys().filter(|name| !bundles.contains_key(*name)) {
+                    inherited.entry(name.clone()).or_insert(distance);
                 }
             }
         }
-        let bundles = if chain.len() == 1 {
-            active.runtime.tools.permissions.bundles.clone()
-        } else {
-            chain
-                .last()
-                .and_then(|own| own.runtime.tools.as_ref())
-                .and_then(|tools| tools.permissions.bundles.clone())
-                .unwrap_or_default()
-        };
-        let grants_overridden = chain.len() > 1
-            && chain
-                .last()
-                .and_then(|own| own.runtime.tools.as_ref())
-                .is_some_and(|tools| {
-                    tools.permissions.allow.is_some() || tools.permissions.deny.is_some()
-                });
         let config = if chain.len() == 1 {
             active
         } else {
@@ -833,7 +826,8 @@ impl ResolvedScope {
     /// agent, the overrides of its last record (none before it has one) over
     /// the scope it lies within as that reads now: what the enclosing scope
     /// changed since is that scope's own move, recorded there, and is not
-    /// said again of this one.
+    /// said again of this one. For prompts this also accounts for the
+    /// scope's grants and the bundles an inherited rule uses here.
     async fn prior_reading(
         &self,
         state: &AppState,

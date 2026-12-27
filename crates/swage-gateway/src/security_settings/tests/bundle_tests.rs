@@ -175,21 +175,33 @@ async fn orchard(storage: &SqliteStorage) -> swage_storage::Topic {
     .unwrap()
 }
 
-async fn check_later_inherited_approval(agent: bool, grant: &str) {
+async fn file_edit_topic() -> (
+    AppState,
+    Arc<SqliteStorage>,
+    tempfile::TempDir,
+    swage_storage::Topic,
+) {
     let (state, storage, root) =
         fixture_with_tools(vec![Arc::new(crate::tool::file_edit::FileEditTool)]).await;
     let topic = orchard(&storage).await;
-    let location = topic.location();
+    (state, storage, root, topic)
+}
+
+fn scoped_file(topic: &swage_storage::Topic, root: &std::path::Path, agent: bool) -> PathBuf {
     let dir = if agent {
-        location.agent_dir(root.path(), AGENT)
+        topic.location().agent_dir(root, AGENT)
     } else {
-        location.data_dir(root.path())
+        topic.location().data_dir(root)
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
+    dir.join("config.toml")
+}
+
+async fn check_later_inherited_approval(agent: bool, grant: &str) {
+    let (state, storage, root, topic) = file_edit_topic().await;
+    let path = scoped_file(&topic, root.path(), agent);
     std::fs::write(&path, "[tools.bundles]\nreview=['file_edit']").unwrap();
     let mut config = state.active_config();
-    config.runtime.tools.permissions.require_approval.clear();
     config.runtime.tools.permissions.allow = vec![grant.to_owned()];
     *state.runtime_config.write().unwrap() = config;
     let turn = || record_relaxations_set_in_files(&state, Some(topic.id), AGENT);
@@ -252,20 +264,11 @@ async fn a_later_topic_rule_protects_an_agent_bundle() {
 }
 
 async fn check_scoped_prompt(agent: bool, save_reset: bool) {
-    let (state, storage, root) =
-        fixture_with_tools(vec![Arc::new(crate::tool::file_edit::FileEditTool)]).await;
-    let topic = orchard(&storage).await;
+    let (state, storage, root, topic) = file_edit_topic().await;
     let mut config = state.active_config();
     config.runtime.tools.permissions.allow = vec!["file_read".into()];
-    config.runtime.tools.permissions.require_approval.clear();
     *state.runtime_config.write().unwrap() = config;
-    let dir = if agent {
-        topic.location().agent_dir(root.path(), AGENT)
-    } else {
-        topic.location().data_dir(root.path())
-    };
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
+    let path = scoped_file(&topic, root.path(), agent);
     let grants = "allow=['file_edit']\n[tools.bundles]\nreview=['file_edit']";
     std::fs::write(
         &path,
@@ -314,21 +317,8 @@ async fn clearing_an_agent_rule_records_a_prompt_for_a_locally_allowed_tool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_denied_tool_did_not_prompt_even_if_the_parent_allowed_it() {
-    let (state, storage, root) =
-        fixture_with_tools(vec![Arc::new(crate::tool::file_edit::FileEditTool)]).await;
-    let topic = orchard(&storage).await;
-    let dir = topic.location().data_dir(root.path());
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    state
-        .runtime_config
-        .write()
-        .unwrap()
-        .runtime
-        .tools
-        .permissions
-        .require_approval
-        .clear();
+    let (state, storage, root, topic) = file_edit_topic().await;
+    let path = scoped_file(&topic, root.path(), false);
     let turn = || record_relaxations_set_in_files(&state, Some(topic.id), AGENT);
     // The second edit makes the tool reachable and removes its rule at once.
     std::fs::write(
@@ -351,21 +341,8 @@ async fn a_denied_tool_did_not_prompt_even_if_the_parent_allowed_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unchanged_approval_rule_can_start_prompting_after_a_grant_edit() {
-    let (state, storage, root) =
-        fixture_with_tools(vec![Arc::new(crate::tool::file_edit::FileEditTool)]).await;
-    let topic = orchard(&storage).await;
-    let dir = topic.location().agent_dir(root.path(), AGENT);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    state
-        .runtime_config
-        .write()
-        .unwrap()
-        .runtime
-        .tools
-        .permissions
-        .require_approval
-        .clear();
+    let (state, storage, root, topic) = file_edit_topic().await;
+    let path = scoped_file(&topic, root.path(), true);
     let turn = || record_relaxations_set_in_files(&state, Some(topic.id), AGENT);
     for tool in ["file_read", "file_edit"] {
         std::fs::write(
@@ -393,4 +370,46 @@ async fn an_unchanged_approval_rule_can_start_prompting_after_a_grant_edit() {
             .contains("approval prompts relaxed"),
         "{summaries:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_a_rule_by_hand_can_inherit_the_same_rule_and_definition() {
+    for agent in [false, true] {
+        let (state, storage, root) = fixture().await;
+        let topic = orchard(&storage).await;
+        let path = scoped_file(&topic, root.path(), agent);
+        let rule = "[tools]\nrequire_approval=['review']";
+        if agent {
+            std::fs::write(
+                scoped_file(&topic, root.path(), false),
+                format!("{rule}\n[tools.bundles]\nreview=['file_edit']"),
+            )
+            .unwrap();
+        } else {
+            let mut config = state.active_config();
+            let rules = &mut config.runtime.tools.permissions;
+            rules.require_approval = vec![approval("review")];
+            rules
+                .bundles
+                .insert("review".into(), vec!["file_edit".into()]);
+            *state.runtime_config.write().unwrap() = config;
+        }
+        let turn = || record_relaxations_set_in_files(&state, Some(topic.id), AGENT);
+        std::fs::write(&path, rule).unwrap();
+        turn().await.unwrap();
+        std::fs::write(&path, "").unwrap();
+        turn()
+            .await
+            .expect("the same bundle still supplies the inherited rule");
+        let summaries = security_summaries(&storage).await;
+        assert!(
+            summaries
+                .last()
+                .unwrap()
+                .ends_with("no check relaxed or restored"),
+            "{summaries:?}"
+        );
+        turn().await.unwrap();
+        assert_eq!(security_summaries(&storage).await, summaries);
+    }
 }
