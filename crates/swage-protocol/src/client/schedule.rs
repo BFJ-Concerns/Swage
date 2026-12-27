@@ -271,14 +271,17 @@ impl ScheduleRunState {
     }
 }
 
-/// How an attempt to send something to a destination went.
+/// How far sending something to a destination has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunDeliveryStatus {
+    /// Its turn has not come. A run that has ended sends it only when asked.
+    Waiting,
+    Sending,
     Sent,
-    /// The destination accepted the message, but its receipt is incomplete.
-    /// It must not be retried.
-    MissingReceipt,
+    /// The destination may have received it: no answer came, or Swage
+    /// stopped before one did. It is sent again only on request.
+    Uncertain,
     /// The destination takes deliveries and sends none, as the development
     /// channels do.
     NotSent,
@@ -292,13 +295,18 @@ pub enum RunDeliveryStatus {
 pub struct RunDelivery {
     pub target: DeliveryTarget,
     pub status: RunDeliveryStatus,
-    /// Why it was not sent, where it was not.
+    /// Why it was not sent, or why nobody can know, where that is so.
     pub problem: Option<String>,
+    /// Whether the first part of a long message arrived and the rest has
+    /// not. Sending it again goes on from there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub partly_received: bool,
     pub at: DateTime<Utc>,
 }
 
 /// The latest run of a schedule to have sent anything, where some of it did
-/// not arrive.
+/// not arrive or may not have.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct UndeliveredRun {
@@ -387,6 +395,15 @@ string_round_trip!(ScheduleRunState {
     Failed => "failed",
     Stopped => "stopped",
     Skipped => "skipped",
+});
+
+string_round_trip!(RunDeliveryStatus {
+    Waiting => "waiting",
+    Sending => "sending",
+    Sent => "sent",
+    Uncertain => "uncertain",
+    NotSent => "not_sent",
+    Failed => "failed",
 });
 
 string_round_trip!(SkipReason {

@@ -441,7 +441,7 @@ pub struct GatewayState {
     /// The scripts schedules are running, to stop one by its schedule.
     pub(crate) running_scripts: crate::schedule::RunningScripts,
     /// Runs whose output is being sent again, shared by the page and tools.
-    pub(crate) retrying_runs: Arc<Mutex<HashSet<Uuid>>>,
+    pub(crate) sending_runs: Arc<Mutex<HashSet<Uuid>>>,
     /// Makes each session's effort changes one at a time.
     pub(crate) effort_changes: Arc<crate::conversation_effort::EffortChanges>,
     /// Detached workflow runs addressable by run id for cancellation.
@@ -800,7 +800,7 @@ impl AppState {
             thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             running_scripts: Default::default(),
-            retrying_runs: Default::default(),
+            sending_runs: Default::default(),
             effort_changes: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),

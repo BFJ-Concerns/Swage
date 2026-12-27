@@ -97,7 +97,7 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
 
 /// Price the reply at each attempt's serving model, then include the
 /// other completions the turn asked for. An unknown charge anywhere
-/// leaves the whole turn unpriced.
+/// leaves the whole turn without a total.
 pub(super) fn compute_turn_cost(
     turn_id: Uuid,
     report_json: &serde_json::Value,
@@ -107,26 +107,11 @@ pub(super) fn compute_turn_cost(
     output_tokens: Option<u32>,
     cached_input: swage_protocol::client::runtime_settings::CachedInput,
 ) -> Option<i64> {
-    use serde::Deserialize;
-    use swage_protocol::client::context::ProviderAttemptOutcome;
-
-    // Read just the billing fields. An attempt also contains a copy of
-    // the entire request, which can be much larger than the reply.
-    let mut total = None;
-    if let Some(records) = report_json.get("provider_attempts") {
-        for record in records.as_array()? {
-            if ProviderAttemptOutcome::deserialize(record.get("outcome")?).ok()?
-                == ProviderAttemptOutcome::NotSent
-            {
-                continue;
-            }
-            // A partial sum would present an unreported attempt as free.
-            let usage = swage_core::TokenUsage::deserialize(record.get("usage")?).ok()?;
-            let cost = pricing_config.reported_cost(record.get("model_id")?.as_str()?, &usage)?;
-            total = Some(cost.checked_add(total.unwrap_or(0))?);
-        }
-    }
-    crate::completion_record::turn_cost::total(turn_id, pricing_config, total, || {
+    let attempts = report_json
+        .get("provider_attempts")
+        .and_then(serde_json::Value::as_array)
+        .filter(|attempts| !attempts.is_empty());
+    let unrecorded = || {
         // Legacy aggregate counts cannot distinguish an omitted cache
         // count from zero. Only rely on the counts we can establish.
         let reported = |count| (count != 0).then_some(count);
@@ -136,6 +121,31 @@ pub(super) fn compute_turn_cost(
             reported(cached_input.written_for_longer),
         );
         pricing_config.reported_cost(fallback_model?, &usage)
+    };
+    let (attempts, unrecorded) = match attempts {
+        Some(attempts) => (attempts_cost(attempts, pricing_config), None),
+        None => (None, unrecorded()),
+    };
+    crate::completion_record::turn_cost::completed(turn_id, pricing_config, attempts, unrecorded)
+}
+
+/// What the reply's recorded attempts cost together, where every one that
+/// may have been sent can be priced.
+fn attempts_cost(attempts: &[serde_json::Value], prices: &PricingConfig) -> Option<i64> {
+    use serde::Deserialize;
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    // Read just the billing fields. An attempt also contains a copy of
+    // the entire request, which can be much larger than the reply.
+    attempts.iter().try_fold(0_i64, |total, attempt| {
+        if ProviderAttemptOutcome::deserialize(attempt.get("outcome")?).ok()?
+            == ProviderAttemptOutcome::NotSent
+        {
+            return Some(total);
+        }
+        // A partial sum would present an unreported attempt as free.
+        let usage = swage_core::TokenUsage::deserialize(attempt.get("usage")?).ok()?;
+        total.checked_add(prices.reported_cost(attempt.get("model_id")?.as_str()?, &usage)?)
     })
 }
 
@@ -542,7 +552,10 @@ pub(super) async fn project_agent_events<T>(
                     cached_input,
                 );
                 if let Some(cost) = cost_microcents
-                    && let Err(error) = state.storage.update_cost(turn_id, cost).await
+                    && let Err(error) = state
+                        .storage
+                        .update_cost(turn_id, swage_storage::TurnCost::whole(cost))
+                        .await
                 {
                     tracing::warn!(%session_id, %turn_id, %error, "failed to persist turn cost");
                 }

@@ -10278,8 +10278,12 @@
           "format": "date-time",
           "type": "string"
         },
+        "partly_received": {
+          "description": "Whether the first part of a long message arrived and the rest has\nnot. Sending it again goes on from there.",
+          "type": "boolean"
+        },
         "problem": {
-          "description": "Why it was not sent, where it was not.",
+          "description": "Why it was not sent, or why nobody can know, where that is so.",
           "type": [
             "string",
             "null"
@@ -10300,18 +10304,24 @@
       "type": "object"
     },
     "RunDeliveryStatus": {
-      "description": "How an attempt to send something to a destination went.",
+      "description": "How far sending something to a destination has got.",
       "oneOf": [
         {
           "enum": [
+            "sending",
             "sent",
             "failed"
           ],
           "type": "string"
         },
         {
-          "const": "missing_receipt",
-          "description": "The destination accepted the message, but its receipt is incomplete.\nIt must not be retried.",
+          "const": "waiting",
+          "description": "Its turn has not come. A run that has ended sends it only when asked.",
+          "type": "string"
+        },
+        {
+          "const": "uncertain",
+          "description": "The destination may have received it: no answer came, or Swage\nstopped before one did. It is sent again only on request.",
           "type": "string"
         },
         {
@@ -15923,12 +15933,16 @@
     "TurnContextResponse": {
       "properties": {
         "cost_microcents": {
-          "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
+          "description": "What the turn cost in microcents, its hooks included; absent until\nthat has settled, and where any call of it has no known price.",
           "format": "int64",
           "type": [
             "integer",
             "null"
           ]
+        },
+        "cost_pending": {
+          "description": "More may yet be charged to the turn, so its cost is still to come. A\nturn that has ended can still be waiting for the calls of its hooks.",
+          "type": "boolean"
         },
         "execution_isolation": {
           "anyOf": [
@@ -15940,6 +15954,14 @@
             }
           ],
           "description": "Whether the turn's commands ran sandboxed, as the turn recorded when\nits tools were set up; absent until then."
+        },
+        "known_cost_microcents": {
+          "description": "What is known of the settled cost, which came to at least this; absent\nwhere nothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "report": {
           "$ref": "#/$defs/AssemblyReport"
@@ -15956,7 +15978,8 @@
       "required": [
         "turn_id",
         "report",
-        "running"
+        "running",
+        "cost_pending"
       ],
       "type": "object"
     },
@@ -16799,7 +16822,7 @@
       "type": "object"
     },
     "UndeliveredRun": {
-      "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive.",
+      "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive or may not have.",
       "properties": {
         "deliveries": {
           "description": "The destinations it did not reach.",

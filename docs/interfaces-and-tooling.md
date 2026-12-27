@@ -392,7 +392,11 @@ its model, its tokens, what the provider's prompt cache served and wrote,
 its cost and how it ended; **View record** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
-recorded**.
+recorded**. A request the provider refused and Swage corrected and sent
+again is two calls, since the provider may charge for each, and a call
+stopped before anything was sent says **Not sent**. A call that the work of
+several sessions asked for is listed for each of them, and names the one it
+is recorded under.
 
 A turn that runs in a program installed on Swage's computer (Codex,
 Antigravity or Claude Code) is the one kind whose
@@ -419,6 +423,12 @@ from the tokens and cache use the program reported for each call it made in the
 turn. Codex and
 Antigravity do not say how long a write to the cache is kept, so the price
 for the longer lifetime applies to none of theirs.
+
+A turn's cost, in its context, takes in every call made for the turn, the
+calls plugins make as it ends included, whether the turn finished, failed or
+was stopped. It says the cost is not final while such a call may still come.
+Where a call reported no usage or its model has no price, it says what the
+turn cost at least, or that the cost is unknown.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -2314,8 +2324,16 @@ each run where it was sent and whether it arrived.
 When something could not be sent, the card, the run and the **Activity** page say
 so, and the first two say why. Removing a destination clears its warning on
 the card and in **Activity**. Choose **Review destinations** on the card to
-see where that run tried to send the output. **Send again** retries all the failed destinations of that run, even
-ones you have since removed. The agent and the script do not run again.
+see where that run tried to send the output. **Send again** sends to the
+destinations of that run that have not had the output, even ones you have
+since removed. Of a long Telegram message that stopped part-way, only the rest
+is sent. The agent and the script do not run again.
+
+Sometimes nobody can tell whether a message arrived: the destination never
+answered, or Swage stopped while sending. The run then says that it may have
+arrived, and Swage never repeats it unasked. Look at the destination first.
+**Send again** goes to the other destinations before it repeats one of these,
+so choosing it once more, when nothing else is left, sends the message again.
 
 ### Scripts in schedules
 

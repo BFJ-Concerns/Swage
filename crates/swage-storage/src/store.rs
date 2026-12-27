@@ -15,24 +15,24 @@ use crate::model::{
     NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
     NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
     NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage,
-    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord,
-    NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule,
-    NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision,
-    NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold,
-    NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment, OrientationCard,
-    OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord,
-    PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
-    ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
-    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
-    ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
-    SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
-    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, VetoedMessage,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleDeliveries, NewScheduleRun,
+    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
+    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
+    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
+    OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
+    PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
+    PluginSettingsRecord, ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText,
+    QueuedInputAdmission, QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleDelivery,
+    ScheduleRun, ScheduleRunUpdate, ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord,
+    SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
+    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
+    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
+    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost,
+    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
+    VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -400,44 +400,52 @@ pub trait ChannelLinkStore: Send + Sync {
 }
 
 /// Explain what remains unsent, or return None if everything arrived.
-pub type DeliveryProblem = fn(Vec<DeliveryRecord>) -> Option<String>;
+pub type DeliveryProblem = fn(&[ScheduleDelivery]) -> Option<String>;
 
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,
-    ) -> Result<DeliveryRecord, StorageError> {
-        self.record_delivery_attempt(delivery, None).await
-    }
-    /// When retrying a run that failed only on delivery, settle its state
-    /// and explanation in the same transaction as each new attempt.
-    async fn record_delivery_attempt(
-        &self,
-        delivery: NewDeliveryRecord,
-        problem: Option<DeliveryProblem>,
     ) -> Result<DeliveryRecord, StorageError>;
+    /// Keep what a run is to send, and where, before any of it goes. Where
+    /// the run has already begun to send this very content, its deliveries
+    /// are answered as they stand, so nothing that arrived is sent anew.
+    async fn begin_schedule_deliveries(
+        &self,
+        deliveries: NewScheduleDeliveries,
+    ) -> Result<Vec<ScheduleDelivery>, StorageError>;
+    /// Record that the next part of `delivery` is about to be sent.
+    async fn record_schedule_send(&self, delivery: &ScheduleDelivery) -> Result<(), StorageError>;
+    /// Record how sending `delivery` ended, on the run and in the delivery
+    /// log. When retrying a run that failed only on delivery, `problem`
+    /// settles its state and explanation in the same transaction.
+    async fn settle_schedule_delivery(
+        &self,
+        delivery: &ScheduleDelivery,
+        problem: Option<DeliveryProblem>,
+    ) -> Result<(), StorageError>;
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError>;
     async fn list_delivery_records_by_session(
         &self,
         session_id: Uuid,
     ) -> Result<Vec<DeliveryRecord>, StorageError>;
-    /// The deliveries of one schedule run, oldest first.
-    async fn list_delivery_records_by_run(
+    /// What each destination of one schedule run has received.
+    async fn list_run_deliveries(
         &self,
         run_id: Uuid,
-    ) -> Result<Vec<DeliveryRecord>, StorageError>;
-    /// The deliveries of every run kept of a schedule, oldest first.
-    async fn list_delivery_records_by_schedule(
+    ) -> Result<Vec<ScheduleDelivery>, StorageError>;
+    /// The same for every run kept of a schedule.
+    async fn list_schedule_deliveries(
         &self,
         schedule_id: Uuid,
-    ) -> Result<Vec<DeliveryRecord>, StorageError>;
-    /// The deliveries of the schedule's latest run to have sent anything or
-    /// tried to, oldest first.
+    ) -> Result<Vec<ScheduleDelivery>, StorageError>;
+    /// The same for the schedule's latest ended run to have had anything to
+    /// send.
     async fn list_latest_schedule_deliveries(
         &self,
         schedule_id: Uuid,
-    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    ) -> Result<Vec<ScheduleDelivery>, StorageError>;
 }
 
 #[async_trait]
@@ -469,6 +477,10 @@ pub trait AuditStore: Send + Sync {
         call: NewModelCall,
         beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError>;
+    /// The recorded calls of each turn that has ended without its cost
+    /// settling, as one the gateway stopped under has. None of a turn with
+    /// no call on record.
+    async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError>;
     /// One page of the model calls the record holds under a filter, newest
     /// first, with the totals of every call the filter covers. It reads
     /// what was recorded beside each call's `completion` event and nothing
@@ -1059,11 +1071,8 @@ pub trait TurnStore: Send + Sync {
         input: i64,
         output: i64,
     ) -> Result<(), StorageError>;
-    /// Persist the computed cost after pricing is applied.
-    ///
-    /// `cost` is in microcents (see `PricingConfig::compute_cost`). Only called
-    /// when pricing was configured for the model; absent turns remain NULL.
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError>;
+    /// Settle what the turn cost: nothing more can be charged to it.
+    async fn update_cost(&self, id: Uuid, cost: TurnCost) -> Result<(), StorageError>;
     /// Record the execution boundary the turn's dispatcher settled at — the
     /// turn's own statement of where it ran, read back with the turn.
     async fn record_turn_isolation(
@@ -3094,11 +3103,26 @@ mod tests {
 
     #[async_trait]
     impl DeliveryStore for StubStorage {
-        async fn record_delivery_attempt(
+        async fn create_delivery_record(
             &self,
             _: NewDeliveryRecord,
-            _: Option<crate::store::DeliveryProblem>,
         ) -> Result<DeliveryRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn begin_schedule_deliveries(
+            &self,
+            _: NewScheduleDeliveries,
+        ) -> Result<Vec<ScheduleDelivery>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_schedule_send(&self, _: &ScheduleDelivery) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn settle_schedule_delivery(
+            &self,
+            _: &ScheduleDelivery,
+            _: Option<crate::store::DeliveryProblem>,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -3110,22 +3134,22 @@ mod tests {
         ) -> Result<Vec<DeliveryRecord>, StorageError> {
             unimplemented!()
         }
-        async fn list_delivery_records_by_run(
+        async fn list_run_deliveries(
             &self,
             _: Uuid,
-        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        ) -> Result<Vec<ScheduleDelivery>, StorageError> {
             unimplemented!()
         }
-        async fn list_delivery_records_by_schedule(
+        async fn list_schedule_deliveries(
             &self,
             _: Uuid,
-        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        ) -> Result<Vec<ScheduleDelivery>, StorageError> {
             unimplemented!()
         }
         async fn list_latest_schedule_deliveries(
             &self,
             _: Uuid,
-        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        ) -> Result<Vec<ScheduleDelivery>, StorageError> {
             unimplemented!()
         }
     }
@@ -3228,6 +3252,9 @@ mod tests {
             _: NewModelCall,
             _: Vec<NewAuditEvent>,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError> {
             unimplemented!()
         }
         async fn list_model_calls(
@@ -4006,7 +4033,7 @@ mod tests {
         async fn add_delegated_tokens(&self, _: Uuid, _: i64, _: i64) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn update_cost(&self, _id: Uuid, _cost: i64) -> Result<(), StorageError> {
+        async fn update_cost(&self, _id: Uuid, _cost: TurnCost) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn record_turn_failure_message(
@@ -5110,7 +5137,7 @@ mod tests {
     #[test]
     fn turn_store_update_cost_compile_check() {
         fn _assert<T: TurnStore>(t: &T) {
-            std::mem::drop(t.update_cost(Uuid::new_v4(), 42));
+            std::mem::drop(t.update_cost(Uuid::new_v4(), TurnCost::whole(42)));
         }
         let stub = StubStorage;
         _assert(&stub);
