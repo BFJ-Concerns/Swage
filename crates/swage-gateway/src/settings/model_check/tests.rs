@@ -1847,3 +1847,69 @@ async fn a_replacement_key_discovers_its_own_api_even_with_a_previous_turns_cata
     assert_eq!(model.checked.reads_images, None);
     assert_eq!(found(gateway.row().await.checked.reads_images), Some(false));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topics_first_completion_uses_its_own_discovered_api() {
+    const TOPIC_KEY: &str = "SWAGE_TEST_TOPIC_MODEL_KEY";
+    for change_address in [true, false] {
+        let local = running(CARRIES).await;
+        let gateway = Gateway::on(&local, "openai", json!({})).await;
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        env.set_var(TOPIC_KEY, "topic");
+        assert_eq!(gateway.check_again().await.failed, None);
+        gateway.state.model_checks.start();
+        let responses_only = Endpoint {
+            only: Some(OpenAiApi::Responses),
+            ..CARRIES
+        };
+        let (server, key) = if change_address {
+            (running(responses_only).await, String::new())
+        } else {
+            local.now(responses_only);
+            (local, format!("api_key_env = '{TOPIC_KEY}'\n"))
+        };
+        let topic = gateway.state.config_root.join("topics/orchard/config.toml");
+        std::fs::create_dir_all(topic.parent().unwrap()).unwrap();
+        std::fs::write(
+            topic,
+            format!(
+                "[providers.entries.local]\nprotocol = 'openai'\nbase_url = '{}'\n{key}",
+                server.base_url
+            ),
+        )
+        .unwrap();
+        let [layer] = &crate::settings::scope_files::scope_layers(&gateway.state.config_root)[..]
+        else {
+            panic!("one topic has settings of its own");
+        };
+        let mut config = swage_config::overlay_scope_configuration(
+            gateway.state.active_config(),
+            &gateway.state.config_root,
+            &layer.scope,
+            None,
+        )
+        .unwrap();
+        super::prepare_selected_model(&gateway.state, &mut config, None)
+            .await
+            .unwrap();
+        let provider = crate::startup::selected_model_provider(&gateway.state, &config).await;
+        let reply = provider
+            .complete(swage_core::CompletionRequest {
+                messages: vec![swage_core::ChatMessage::new(
+                    swage_core::Role::User,
+                    "hello",
+                )],
+                model: None,
+                effort: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await;
+        assert_eq!(server.paths().last().unwrap(), "/v1/responses", "{reply:?}");
+        assert_eq!(reply.unwrap().content, "OK");
+        gateway.state.model_checks.drained().await;
+    }
+}

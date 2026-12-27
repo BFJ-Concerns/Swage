@@ -1367,6 +1367,8 @@ says by asking the model. `asking.rs` sends the requests and reads the replies,
   across named upstreams. Each answer is a `Checked { answer, failed,
   checked_at }`. A failure at one upstream leaves a disagreement or
   missing answer unsettled.
+  `ProviderKeys::retain_current_findings` drops the answers of a key once
+  another is read in its place. A key that cannot be read keeps them.
 - **Sources** (`CapabilitySource`): `model`, `provider` (the provider's `api`,
   or `openai-responses`), `listing`, `check`, `protocol_default`, `not_known`.
 - **API.** `ProviderEndpointConfig::settled_api` gives the model's `served_api`

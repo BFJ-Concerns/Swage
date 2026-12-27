@@ -307,10 +307,7 @@ impl Target {
     /// The API the model is known to answer: `None` where it has yet to be
     /// asked, or did not answer.
     fn known_api(&self) -> Option<OpenAiApi> {
-        self.model
-            .served_api
-            .filter(|api| api.source == CapabilitySource::Check)
-            .map(|api| api.value)
+        known_api(&self.model)
     }
 
     fn with_api(mut self, api: OpenAiApi, config: &ResolvedConfig) -> Self {
@@ -399,6 +396,14 @@ fn findings(
     }
 }
 
+/// The API a check found `model` to answer.
+fn known_api(model: &ModelEndpointConfig) -> Option<OpenAiApi> {
+    model
+        .served_api
+        .filter(|api| api.source == CapabilitySource::Check)
+        .map(|api| api.value)
+}
+
 /// Whether Swage itself sends a model on `protocol` its requests.
 fn can_be_asked(protocol: &Protocol) -> bool {
     !protocol.runs_installed_program() && *protocol != Protocol::Plugin
@@ -420,10 +425,29 @@ pub(crate) async fn before_use(
         return Ok(None);
     }
     let keys = ProviderKeys::for_call(state);
-    let mut revised = keys.without_stale_findings(config, key).await?;
+    let mut revised = keys.without_stale_findings(config, key).await;
     let current = revised.as_deref().unwrap_or(config);
-    let Some(target) = Target::of(current, key, keys).await? else {
-        return Ok(None);
+    let target = match Target::of(current, key, keys).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return Ok(None),
+        // Without its key a model cannot be asked anything. Only a request
+        // that waits for the answer fails here: any other goes on to the
+        // adapter, which says why it sent nothing and has that recorded.
+        Err(error) => {
+            let waits_for_the_api = swage_config::resolve_provider_route(
+                &current.models,
+                &current.providers,
+                Some(key),
+            )
+            .is_some_and(|route| {
+                route.endpoint.asks_which_api() && known_api(route.model).is_none()
+            });
+            return if waits_for_the_api {
+                Err(error)
+            } else {
+                Ok(revised)
+            };
+        }
     };
     let sessions = match sessions {
         Some(sessions) => sessions,

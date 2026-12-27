@@ -209,25 +209,42 @@ impl ProviderKeys {
     /// Loading the catalogue can compare addresses and key references only.
     /// Once keys are available, keep answers only for the accounts that will
     /// send requests. Refresh the served rows too, including API discovery.
+    ///
+    /// A key that cannot be read says nothing of whose it is. Its answers
+    /// stay until it reads again, since nothing is sent without it and a
+    /// save meanwhile would lose them.
     pub(crate) async fn retain_current_findings(
         &self,
         config: &mut swage_config::ResolvedConfig,
     ) -> bool {
-        let checks = &mut config.models.listings.checks;
-        let mut stale = BTreeSet::new();
-        for (id, saved) in checks.iter() {
-            if let Some(provider) = config.providers.entries.get(id)
-                && saved.endpoint == swage_config::ListingEndpoint::of(provider)
-                && BuiltKey::of(&self.key(provider).await) == BuiltKey::Sent(saved.key.clone())
-            {
+        let mut elsewhere = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
+        for (id, saved) in &config.models.listings.checks {
+            let Some(provider) =
+                config.providers.entries.get(id).filter(|provider| {
+                    saved.endpoint == swage_config::ListingEndpoint::of(provider)
+                })
+            else {
+                elsewhere.insert(id.clone());
                 continue;
+            };
+            if let Ok(key) = self.key(provider).await
+                && key.as_deref().map(key_mark) != saved.key
+            {
+                replaced.insert(id.clone());
             }
-            stale.insert(id.clone());
         }
-        if stale.is_empty() {
+        if elsewhere.is_empty() && replaced.is_empty() {
             return false;
         }
-        Self::forget_findings(config, &stale);
+        // Answers from another address or key reference never reached the
+        // rows. What a row holds was found on the connection it names.
+        config
+            .models
+            .listings
+            .checks
+            .retain(|id, _| !elsewhere.contains(id));
+        Self::forget_findings(config, &replaced);
         true
     }
 
@@ -237,21 +254,23 @@ impl ProviderKeys {
         &self,
         config: &swage_config::ResolvedConfig,
         key: &str,
-    ) -> Result<Option<Box<swage_config::ResolvedConfig>>, ProviderError> {
-        if let Some(route) =
-            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))
-            && let Some(saved) = config.models.listings.checks.get(route.provider_id)
-            && saved.endpoint == swage_config::ListingEndpoint::of(route.endpoint)
-            && self.key(route.endpoint).await?.as_deref().map(key_mark) != saved.key
-        {
-            let mut current = config.clone();
-            Self::forget_findings(
-                &mut current,
-                &BTreeSet::from([route.provider_id.to_string()]),
-            );
-            return Ok(Some(Box::new(current)));
+    ) -> Option<Box<swage_config::ResolvedConfig>> {
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))?;
+        let saved = config.models.listings.checks.get(route.provider_id)?;
+        if saved.endpoint != swage_config::ListingEndpoint::of(route.endpoint) {
+            return None;
         }
-        Ok(None)
+        let read = self.key(route.endpoint).await.ok()?;
+        if read.as_deref().map(key_mark) == saved.key {
+            return None;
+        }
+        let mut current = Box::new(config.clone());
+        Self::forget_findings(
+            &mut current,
+            &BTreeSet::from([route.provider_id.to_string()]),
+        );
+        Some(current)
     }
 
     fn forget_findings(config: &mut swage_config::ResolvedConfig, stale: &BTreeSet<String>) {
@@ -1434,6 +1453,52 @@ mod tests {
             OpenAiApi::Responses
         );
         *state.runtime_config.write().unwrap() = config;
+
+        // A key that cannot be read for a while loses nothing found with it,
+        // on the running gateway or in what another model's check saves.
+        let sweep = async || {
+            let keys = ProviderKeys::new(&state.secret_manager);
+            follow_key_changes(&state, &keys, &CancellationToken::new()).await;
+        };
+        let served = || state.active_config().models.entries["local:m0"].served_api;
+        write_key(&path, None);
+        sweep().await;
+        assert_eq!(running_built(&state, "local"), BuiltKey::Unread);
+        let config = state.active_config();
+        let other = ProviderKeys::new(&state.secret_manager)
+            .connection(
+                &config.providers.entries["other"],
+                &config.models.entries["other:m1"],
+            )
+            .await
+            .unwrap();
+        let saved = crate::settings::model_check::keep_check_findings(
+            &state,
+            crate::settings::model_check::CheckFindings {
+                provider_id: "other",
+                connection: &other,
+                upstream: None,
+                found: CheckedCapabilities {
+                    supports_tools: Some(Checked {
+                        answer: Some(true),
+                        failed: false,
+                        checked_at: chrono::Utc::now(),
+                    }),
+                    asked_over: Some(OpenAiApi::Responses),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(saved);
+        let on_disk = swage_config::ModelListings::load(&state.config_root).unwrap();
+        assert!(on_disk.checks.contains_key("local"));
+        write_key(&path, Some("sk-first"));
+        sweep().await;
+        assert_eq!(served().unwrap().value, OpenAiApi::Responses);
+
+        let before = state.active_config().revision;
         write_key(&path, Some("sk-second"));
         follow_key_changes(
             &state,
@@ -1442,7 +1507,7 @@ mod tests {
         )
         .await;
         let current = state.active_config();
-        assert_eq!(current.revision, initial.revision + 1);
+        assert_eq!(current.revision, before + 1);
         assert!(current.models.entries["local:m0"].served_api.is_none());
         assert_eq!(
             current.models.entries["other:m1"].served_api.unwrap().value,
@@ -1452,13 +1517,13 @@ mod tests {
 
         // On restart the file still names the earlier account.
         let mut loaded = initial;
-        write_key(&path, None);
         assert!(
             ProviderKeys::new(&state.secret_manager)
                 .retain_current_findings(&mut loaded)
                 .await
         );
-        assert_eq!(loaded.models.listings, current.models.listings);
+        assert!(!loaded.models.listings.checks.contains_key("local"));
+        assert!(loaded.models.listings.checks.contains_key("other"));
     }
 
     /// Once shutdown has been asked for, the sweep builds nothing.
