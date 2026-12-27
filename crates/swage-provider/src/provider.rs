@@ -9,6 +9,7 @@ use swage_core::{
     NativeReasoningFormat, ProviderAttemptDestination, ProviderError, ReasoningReplay, StreamChunk,
     TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
 };
+use swage_protocol::client::settings::InstructionLayout;
 
 use crate::corrections::Corrections;
 
@@ -338,6 +339,8 @@ pub struct ProviderConfig {
     pub(crate) switches_reasoning_itself: bool,
     /// How a Chat Completions request asks its endpoint's prompt cache.
     pub(crate) chat_prompt_cache: ChatPromptCache,
+    /// How Chat Completions sends this model its instructions.
+    pub(crate) instruction_layout: InstructionLayout,
     /// What refusals over this connection have taught, shared with every
     /// adapter built for it.
     pub(crate) corrections: Corrections,
@@ -421,6 +424,7 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            instruction_layout: InstructionLayout::Auto,
             corrections: Corrections::default(),
             upstream: None,
             several_tool_calls: false,
@@ -441,6 +445,7 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            instruction_layout: InstructionLayout::Auto,
             corrections: Corrections::default(),
             upstream: None,
             several_tool_calls: false,
@@ -511,6 +516,13 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_chat_prompt_cache(mut self, cache: ChatPromptCache) -> Self {
         self.chat_prompt_cache = cache;
+        self
+    }
+
+    /// Choose how this model receives instructions over Chat Completions.
+    #[must_use]
+    pub fn with_instruction_layout(mut self, layout: InstructionLayout) -> Self {
+        self.instruction_layout = layout;
         self
     }
 
@@ -702,6 +714,7 @@ impl
                 &provider.protocol,
                 provider.request_base_url(),
             ),
+            instruction_layout: model.capabilities.instruction_layout,
             corrections: Corrections::default(),
             upstream: None,
             several_tool_calls: false,

@@ -1151,6 +1151,36 @@ adapter is the ceiling, so a model on a `codex`, `antigravity`,
 `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
 
+### When a server drops instructions
+
+Some local servers accept a request but show the model only the first system
+message. Compare the request in Swage's record with the prompt the server
+actually rendered. The same model can have a different chat template on
+another server.
+
+For a Chat Completions model, open **Settings → Providers**, open the model
+and choose **Instruction layout**.
+
+- **Automatic** keeps instructions separate. If the server refuses the
+  request, Swage can try one combined system message. It remembers that
+  change only after the model gives a usable reply.
+- **One system message** combines the instructions in order at the start
+  of every request. Choose this if the template silently drops later ones.
+- **In a user message** is for a template with no system role. Swage puts
+  each instruction in a separate labelled block before the conversation.
+  The template sees these blocks as user content, so the model has only
+  the wording to distinguish them from the sender's message.
+
+An agent allowed to use `model_provider` can set `instruction_layout` too.
+The values in order are `auto`, `single_system` and `in_user_message`.
+The same field goes under `[models.entries.<model>.capabilities]` in
+`config.toml`. Leaving it out selects **Automatic**.
+
+On the Responses API, a server can refuse to summarise its reasoning.
+If it refuses that option before starting the reply, Swage tries again
+without the option. Swage remembers successful adjustments for the same
+server, account, API and model until the gateway restarts.
+
 ### What Swage finds out by asking a model
 
 Some things about a model are in no listing and differ from one provider to
@@ -1175,6 +1205,10 @@ answers is not asked.
 A model's row in **Settings → Providers** says what was found and where each
 answer came from. **Check again** asks everything afresh, for example after a
 server was upgraded. Your own answer always wins over what a check found.
+Answers belong to the server and account that supplied them. Replacing
+the key starts fresh even if the name of the key stays the same. Each API
+keeps its own answers. If a check stops partway through, answers already
+obtained still count.
 
 A check never guesses. Where the requests failed, or the replies could not
 settle a question, the answer reads **Not known**, beside the one Swage goes by

@@ -5307,6 +5307,26 @@
       ],
       "type": "object"
     },
+    "InstructionLayout": {
+      "description": "How Chat Completions carries the instructions for a model on this provider.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Send separate system messages unless the server refuses them.",
+          "type": "string"
+        },
+        {
+          "const": "single_system",
+          "description": "Combine the instructions in one system message.",
+          "type": "string"
+        },
+        {
+          "const": "in_user_message",
+          "description": "Put the instructions before the conversation in a user message.",
+          "type": "string"
+        }
+      ]
+    },
     "InvokeOfferedReplyControlRequest": {
       "additionalProperties": false,
       "properties": {
@@ -6549,6 +6569,10 @@
             }
           ],
           "description": "Where a request puts the model's effort level and its on/off\nswitch; absent, what the provider's model listing declares applies,\nelse the adapter's own field. Only Chat Completions adapters (the\n`openai` and `openrouter` protocols) carry these."
+        },
+        "instruction_layout": {
+          "$ref": "#/$defs/InstructionLayout",
+          "description": "The layout chosen for Chat Completions. Omitted for automatic handling."
         },
         "output_limit": {
           "description": "The most output tokens one response may carry, when the catalogue\ndeclares it; absent, the provider adapter's account for the models it\nserves applies, and a model neither declares takes the adapter's\nfloor. A caller's own `max_tokens` is sent as it is either way.",

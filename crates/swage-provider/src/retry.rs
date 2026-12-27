@@ -27,16 +27,8 @@ use crate::provider::{
 // Configuration
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Correction {
-    /// The provider stated a restriction the adapter has already learnt.
-    Learned,
-    /// Try an alternative once, keeping the original failure if it fails.
-    Trial,
-}
-
 tokio::task_local! {
-    static CORRECTED: Arc<OnceLock<Correction>>;
+    static CORRECTED: Arc<OnceLock<()>>;
     // Only the trial attempt and its snapshot use the alternative. Other
     // calls to the same model continue to use the normal request.
     static TRYING: bool;
@@ -52,9 +44,9 @@ pub(crate) fn trial_request<T>(build: impl FnOnce() -> T) -> T {
 
 /// Captured before spawning the sender. A bare adapter makes the
 /// corrected request itself. Whole replies share the flag across retries.
-pub(crate) fn correction_reporter() -> Option<impl FnOnce(Correction) -> bool> {
+pub(crate) fn correction_reporter() -> Option<impl FnOnce() -> bool> {
     let corrected = CORRECTED.try_with(Arc::clone).ok()?;
-    Some(move |kind| corrected.set(kind).is_ok())
+    Some(move || corrected.set(()).is_ok())
 }
 
 /// A bare adapter has no attempt recorder to resend a corrected request.
@@ -63,29 +55,23 @@ pub(crate) async fn resend_stream(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
-    first_refusal: Option<StreamChunk>,
+    first_refusal: StreamChunk,
 ) {
-    let trying = first_refusal.is_some();
     if tx
         .send(StreamChunk::ProviderRequestSent {
-            request: TRYING.sync_scope(trying, || {
-                provider.provider_request_snapshot(&request, true)
-            }),
+            request: trial_request(|| provider.provider_request_snapshot(&request, true)),
             destination: provider.provider_request_destination(&request, true),
         })
         .is_err()
     {
         return;
     }
-    let mut stream = TRYING.sync_scope(trying, || provider.stream(request));
+    let mut stream = trial_request(|| provider.stream(request));
     let mut output_started = false;
     while let Some(chunk) = stream.next().await {
         output_started |= contains_user_visible_content(&chunk);
-        if !output_started
-            && can_replace_refusal(&chunk)
-            && let Some(first) = first_refusal
-        {
-            let _ = tx.send(first);
+        if !output_started && can_replace_refusal(&chunk) {
+            let _ = tx.send(first_refusal);
             return;
         }
         if tx.send(chunk).is_err() {
@@ -674,7 +660,7 @@ impl LlmProvider for RetryProvider {
                                 != limit_before))
                 {
                     resent_after_refusal = true;
-                    if corrected.get() == Some(&Correction::Trial) {
+                    if corrected.get().is_some() {
                         first_refusal = Some(terminal);
                     }
                     continue;

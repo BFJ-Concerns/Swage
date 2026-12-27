@@ -3543,13 +3543,14 @@ says by asking the model. `asking.rs` sends the requests and reads the replies,
 `when.rs` decides when, and `mod.rs` keeps the findings.
 
 - **Where answers live.** `ModelListings.checks` in `model-listings.json`, by
-  provider and model for the endpoint asked (`ListingEndpoint`): `found` for the
-  endpoint itself, `upstreams` by the name a relay's replies give
-  (`provider` in OpenRouter's). `ModelListings::found_of` gives a row what holds:
-  `CheckedCapabilities::agreed` over upstreams, and `holding_over` the API the
-  model is spoken to in, since `asked_over` names the API the other answers were
-  asked over. Each answer is a `Checked { answer, failed, checked_at }`; no
-  `answer` is "not known", and a `failed` one never replaces a found one.
+  provider and model for the endpoint asked (`ListingEndpoint`) and the
+  mark of the key sent (`KeyMark`). API discovery belongs to that account
+  and model. `findings` holds the other answers by API, with `found` for
+  the endpoint itself and `upstreams` by the name a relay's replies give.
+  `ModelListings::found_of` uses the serving API and requires agreement
+  across named upstreams. Each answer is a `Checked { answer, failed,
+  checked_at }`. A failure at one upstream leaves a disagreement or
+  missing answer unsettled.
 - **Sources** (`CapabilitySource`): `model`, `provider` (the provider's `api`,
   or `openai-responses`), `listing`, `check`, `protocol_default`, `not_known`.
 - **API.** `ProviderEndpointConfig::settled_api` gives the model's `served_api`

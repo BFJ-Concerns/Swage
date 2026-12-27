@@ -91,10 +91,6 @@ impl<T: Clone + Default> HeldByConnection<T> {
 
     /// What is held of every connection on `account`, whichever model and
     /// API: all that a refusal of its key concerns.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the checks a refused key ends")
-    )]
     pub(crate) fn on_account(&self, account: &ProviderAccount) -> Vec<T> {
         self.0
             .lock()

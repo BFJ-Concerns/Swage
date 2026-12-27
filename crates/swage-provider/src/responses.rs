@@ -138,25 +138,26 @@ impl ResponsesRequest {
                 None => return false,
             },
         };
+        let parsed =
+            serde_json::from_str::<Value>(body).unwrap_or_else(|_| Value::String(body.into()));
+        self.summary_diagnostic(parsed.get("error").unwrap_or(&parsed), server_error)
+    }
+
+    fn summary_diagnostic(&self, error: &Value, server_error: bool) -> bool {
         let Some(reasoning) = self.reasoning.as_ref().filter(|r| r.summary.is_some()) else {
             return false;
         };
         // Dropping the entire object is safe only if we added it solely
         // for the summary. A caller's effort must survive the correction.
         let summary_only = reasoning.effort.is_none();
-        let parsed = serde_json::from_str::<Value>(body).ok();
-        let error = parsed
-            .as_ref()
-            .map(|value| value.get("error").unwrap_or(value));
-        let param = error.and_then(|e| e["param"].as_str()).unwrap_or_default();
+        let param = error["param"].as_str().unwrap_or_default();
         match param {
-            "reasoning.summary" | "summary" if !server_error => return true,
             "reasoning.summary" | "summary" | "reasoning" | "" => {}
             _ => return false,
         }
         // Structured validation errors often echo the input. Only a path
         // in the request controls can identify the setting we can change.
-        if let Some(errors) = error.and_then(|e| e["detail"].as_array()) {
+        if let Some(errors) = error["detail"].as_array() {
             return errors.iter().any(|e| {
                 e["loc"].as_array().is_some_and(|path| {
                     let path = match path.as_slice() {
@@ -173,13 +174,17 @@ impl ResponsesRequest {
                 })
             });
         }
-        let text = error
-            .map_or(body, |e| {
-                e["message"]
-                    .as_str()
-                    .or_else(|| e["detail"].as_str())
-                    .or_else(|| e.as_str())
-                    .unwrap_or_default()
+        let text = error["message"]
+            .as_str()
+            .or_else(|| error["detail"].as_str())
+            .or_else(|| error.as_str())
+            .unwrap_or_default();
+        // A validator can quote the offending value after its diagnostic.
+        // That value might itself contain field names or even error messages.
+        let text = ["'input':", "\"input\":"]
+            .into_iter()
+            .fold(text, |text, marker| {
+                text.split_once(marker).map_or(text, |(before, _)| before)
             })
             .to_ascii_lowercase();
         // Some proxies put a validator's diagnostic in the message,
@@ -188,6 +193,14 @@ impl ResponsesRequest {
             text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .any(|word| word == key)
         };
+        // An earlier reasoning item also has a summary. Changing the
+        // request option cannot repair a complaint about that item.
+        if names("input") || names("items") || names("item") || names("messages") {
+            return false;
+        }
+        if !server_error && matches!(param, "reasoning.summary" | "summary") {
+            return true;
+        }
         // A server failure must explicitly reject the field. Merely
         // mentioning it must not disable summaries on later requests.
         let rejected = [
@@ -340,7 +353,7 @@ struct ResponsesResponse {
     #[serde(default)]
     usage: Option<ResponsesUsage>,
     #[serde(default)]
-    error: Option<ResponsesError>,
+    error: Option<Value>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -387,12 +400,6 @@ impl ResponsesUsage {
     }
 }
 
-#[derive(Deserialize, Debug)]
-struct ResponsesError {
-    #[serde(default)]
-    message: String,
-}
-
 // ---------------------------------------------------------------------------
 // ResponsesProvider
 // ---------------------------------------------------------------------------
@@ -418,11 +425,57 @@ pub(crate) fn summary_text(items: &[Value]) -> String {
         .join("\n\n")
 }
 
+/// Some servers omit output_index. Use item_id (item.id on an item
+/// event) to recognise a repeat, and the order of completed items when
+/// the server sends neither. The final output array uses the same order.
+#[derive(Default)]
+struct OutputPositions {
+    by_id: BTreeMap<String, u64>,
+    next: u64,
+    current: Option<u64>,
+    current_named: bool,
+}
+
+impl OutputPositions {
+    fn position(&mut self, payload: &Value, done: bool) -> u64 {
+        let id = payload["item_id"]
+            .as_str()
+            .or_else(|| payload["item"]["id"].as_str())
+            .filter(|id| !id.is_empty());
+        let known = id.and_then(|id| self.by_id.get(id).copied());
+        let index = known
+            .or_else(|| payload["output_index"].as_u64())
+            .or_else(|| self.current.filter(|_| id.is_none() || !self.current_named))
+            .unwrap_or(self.next);
+        if let Some(id) = id {
+            if known.is_none() {
+                self.by_id.insert(id.to_owned(), index);
+            }
+            self.current_named = true;
+        } else if self.current != Some(index) {
+            self.current_named = false;
+        }
+        self.next = self.next.max(index.saturating_add(1));
+        self.current = (!done).then_some(index);
+        index
+    }
+
+    fn final_index(&self, index: u64, item: &Value) -> u64 {
+        item["id"]
+            .as_str()
+            .and_then(|id| self.by_id.get(id))
+            .copied()
+            .unwrap_or(index)
+    }
+}
+
 /// One output item can have several summary parts. A part's deltas are
 /// fragments of one paragraph, while each new part starts a fresh passage.
 #[derive(Default)]
 struct SeenOutput {
     tool_call: bool,
+    error: Option<Value>,
+    positions: OutputPositions,
     summaries: std::collections::BTreeSet<(u64, u64)>,
     current_part: BTreeMap<u64, u64>,
 }
@@ -449,7 +502,7 @@ impl SeenOutput {
     }
 
     fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
-        let item = payload["output_index"].as_u64().unwrap_or(0);
+        let item = self.positions.position(payload, false);
         if let Some(index) = payload["summary_index"].as_u64() {
             self.current_part.insert(item, index);
         }
@@ -471,6 +524,7 @@ impl SeenOutput {
     }
 
     fn finished_summary(&mut self, index: u64, item: &Value) -> Vec<StreamChunk> {
+        let index = self.positions.final_index(index, item);
         summary_parts(item)
             .filter_map(|(part, text)| self.summary(index, part, text, false))
             .collect()
@@ -731,8 +785,10 @@ impl ResponsesProvider {
             Some(level) => level != "none",
             None => is_openai_reasoning_model(model) || self.config.asks_for_reasoning(false),
         };
-        let summary =
-            (reasons && !self.config.corrections.no_summary.contains(model)).then_some("auto");
+        let summary = (reasons
+            && !crate::retry::trying_correction()
+            && !self.config.corrections.no_summary.contains(model))
+        .then_some("auto");
         (effort.is_some() || summary.is_some()).then_some(ResponsesReasoning { effort, summary })
     }
 
@@ -981,6 +1037,7 @@ impl ResponsesProvider {
                     Ok(payload) => payload,
                     Err(error) => return vec![Self::parse_error(error)],
                 };
+                seen.positions.position(&payload, false);
                 let Some(index) = payload["output_index"]
                     .as_u64()
                     .and_then(|i| u32::try_from(i).ok())
@@ -1013,9 +1070,9 @@ impl ResponsesProvider {
                     let Some(item) = payload.get("item") else {
                         return Vec::new();
                     };
+                    let index = seen.positions.position(&payload, true);
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                        return seen
-                            .finished_summary(payload["output_index"].as_u64().unwrap_or(0), item);
+                        return seen.finished_summary(index, item);
                     }
                     // The output limit leaves a call `incomplete`, its arguments cut
                     // off; the `response.incomplete` that follows says why.
@@ -1058,7 +1115,11 @@ impl ResponsesProvider {
                 if let Some(usage) = response.get("usage").and_then(ResponsesUsage::from_event) {
                     chunks.push(StreamChunk::Usage(usage));
                 }
-                if kind == "response.failed" {
+                if kind == "response.failed"
+                    || response["status"] == "failed"
+                    || !response["error"].is_null()
+                {
+                    seen.error = response.get("error").cloned();
                     chunks.push(crate::http::stream_failure(
                         provider,
                         &response["error"],
@@ -1089,6 +1150,7 @@ impl ResponsesProvider {
             "error" => {
                 let payload = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
                 let error = payload.get("error").unwrap_or(&payload);
+                seen.error = Some(error.clone());
                 vec![crate::http::stream_failure(provider, error, || {
                     error["message"]
                         .as_str()
@@ -1119,16 +1181,46 @@ impl ResponsesProvider {
         &self,
         mut body: ResponsesRequest,
         report: &CallReport<'_>,
-    ) -> Result<ResponsesResponse, ProviderError> {
-        match self.complete_once(&body, report).await {
-            Err(error) if body.summary_refused(&error) => {
-                self.config.corrections.no_summary.remember(&body.model);
-                let effort = body.reasoning.and_then(|r| r.effort);
-                body.reasoning = self.reasoning(&body.model, effort);
-                self.complete_once(&body, report).await
+    ) -> Result<(ResponsesResponse, ResponseOutput), ProviderError> {
+        let first = self.complete_once(&body, report).await;
+        let refused = match &first {
+            Err(error) => body.summary_refused(error),
+            Ok(response) => {
+                response.output.is_empty()
+                    && response
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| body.summary_diagnostic(error, false))
             }
-            result => result,
+        };
+        let trial = refused && crate::retry::correction_reporter().is_none_or(|reserve| reserve());
+        let response = if trial {
+            let effort = body.reasoning.and_then(|reasoning| reasoning.effort);
+            body.reasoning = crate::retry::trial_request(|| self.reasoning(&body.model, effort));
+            self.complete_once(&body, report).await?
+        } else {
+            first?
+        };
+        if let Some(error) = &response.error {
+            let message = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .unwrap_or("response failed without a message");
+            return Err(ProviderError::InvalidResponse(
+                crate::provider::without_key(message, self.config.api_key.as_deref()),
+            ));
         }
+        if response.status.as_deref() == Some("failed") {
+            return Err(ProviderError::InvalidResponse(
+                "response failed without a message".into(),
+            ));
+        }
+        let output =
+            Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        if trial && (!output.text.trim().is_empty() || !output.calls.is_empty()) {
+            self.config.corrections.no_summary.remember(&body.model);
+        }
+        Ok((response, output))
     }
 
     async fn complete_once(
@@ -1206,13 +1298,7 @@ impl LlmProvider for ResponsesProvider {
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let body = self.build_request(&request, false);
-        let response = self.complete_request(body, report).await?;
-        if let Some(error) = response.error {
-            return Err(ProviderError::InvalidResponse(error.message));
-        }
-
-        let output =
-            Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        let (response, output) = self.complete_request(body, report).await?;
 
         Ok(CompletionResponse {
             usage: response.usage.as_ref().map(|usage| usage.token_usage()),
@@ -1246,13 +1332,7 @@ impl LlmProvider for ResponsesProvider {
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
         let body = self.build_tool_request(&request, false);
-        let response = self.complete_request(body, report).await?;
-        if let Some(error) = response.error {
-            return Err(ProviderError::InvalidResponse(error.message));
-        }
-
-        let output =
-            Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
+        let (response, output) = self.complete_request(body, report).await?;
 
         Ok(ToolCompletionResponse {
             usage: response.usage.as_ref().map(|usage| usage.token_usage()),
@@ -1283,6 +1363,7 @@ impl LlmProvider for ResponsesProvider {
 
         let provider = self.clone();
         let correction = crate::retry::correction_reporter();
+        let trying = crate::retry::trying_correction();
         let document = Self::request_document(&body, true);
 
         spawn_stream_forwarder(move |tx| async move {
@@ -1294,7 +1375,7 @@ impl LlmProvider for ResponsesProvider {
                 }
             };
             let departure = crate::call_wrapper::StreamDeparture::default();
-            let (metadata, sse_stream) = match client
+            let (mut terminal, refused) = match client
                 .post_stream(
                     ProviderCallPurpose::Round,
                     RESPONSES_PATH,
@@ -1304,24 +1385,49 @@ impl LlmProvider for ResponsesProvider {
                 )
                 .await
             {
-                Ok(s) => s,
-                Err(error) => {
-                    if body.summary_refused(&error) {
+                Ok((metadata, sse_stream)) => {
+                    let Some(end) =
+                        forward_responses_stream(metadata, origin, sse_stream, &tx).await
+                    else {
+                        return;
+                    };
+                    let refused = matches!(end.terminal, StreamChunk::Error { .. })
+                        && end
+                            .initial_error
+                            .as_ref()
+                            .is_some_and(|error| body.summary_diagnostic(error, false));
+                    if trying && end.saw_output && matches!(end.terminal, StreamChunk::Done { .. })
+                    {
                         provider.config.corrections.no_summary.remember(&body.model);
-                        if let Some(correction) = correction {
-                            correction(crate::retry::Correction::Learned);
-                        } else {
-                            return crate::retry::resend_stream(&provider, request, tx, None).await;
-                        }
                     }
-                    let mut failure = crate::http::failure_chunk(error);
-                    crate::provider::mask_failure(&mut failure, provider.config.api_key.as_deref());
-                    return departure.fail(&tx, failure);
+                    (end.terminal, refused)
+                }
+                Err(error) => {
+                    let refused = body.summary_refused(&error);
+                    (crate::http::failure_chunk(error), refused)
                 }
             };
-            forward_responses_stream(metadata, origin, sse_stream, tx).await;
+            crate::provider::mask_failure(&mut terminal, provider.config.api_key.as_deref());
+            if refused {
+                if let Some(correction) = correction {
+                    correction();
+                } else {
+                    return crate::retry::resend_stream(&provider, request, tx, terminal).await;
+                }
+            }
+            if matches!(terminal, StreamChunk::Done { .. }) {
+                let _ = tx.send(terminal);
+            } else {
+                departure.fail(&tx, terminal);
+            }
         })
     }
+}
+
+struct StreamEnd {
+    saw_output: bool,
+    terminal: StreamChunk,
+    initial_error: Option<Value>,
 }
 
 /// Forward a Responses event stream as chunks, closing it with the
@@ -1332,8 +1438,8 @@ async fn forward_responses_stream(
     metadata: StreamResponseMetadata,
     origin: ReasoningOrigin,
     sse_stream: impl Stream<Item = Result<SseEvent, ProviderError>>,
-    tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
-) {
+    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+) -> Option<StreamEnd> {
     tokio::pin!(sse_stream);
     let mut seen = SeenOutput::default();
     let mut output = ModelOutputWitness::default();
@@ -1346,13 +1452,16 @@ async fn forward_responses_stream(
         .send(StreamChunk::ProviderResponseWitness(latest.clone()))
         .is_err()
     {
-        return;
+        return None;
     }
-    while let Some(result) = sse_stream.next().await {
+    let terminal = 'events: loop {
+        let Some(result) = sse_stream.next().await else {
+            break None;
+        };
         let event = match result {
             Err(error @ ProviderError::CallStopped { .. }) => {
                 let _ = tx.send(crate::http::failure_chunk(error));
-                return;
+                return None;
             }
             Err(error) => {
                 let message = if witness.has_content() {
@@ -1360,18 +1469,12 @@ async fn forward_responses_stream(
                 } else {
                     error.to_string()
                 };
-                return crate::http::end_reply(
-                    &tx,
-                    sse_stream.as_mut(),
-                    StreamChunk::Error { message },
-                    wrapped.as_ref(),
-                )
-                .await;
+                break Some(StreamChunk::Error { message });
             }
-            Ok(event) if event.data == crate::http::END_OF_EVENTS => break,
+            Ok(event) if event.data == crate::http::END_OF_EVENTS => break None,
             Ok(event) => event.with_payload_type(),
         };
-        if witness.observe(&event, &tx) {
+        if witness.observe(&event, tx) {
             let snapshot = witness.snapshot();
             if snapshot != latest {
                 latest = snapshot;
@@ -1379,7 +1482,7 @@ async fn forward_responses_stream(
                     .send(StreamChunk::ProviderResponseWitness(latest.clone()))
                     .is_err()
                 {
-                    return;
+                    return None;
                 }
             }
         }
@@ -1397,31 +1500,30 @@ async fn forward_responses_stream(
                     | StreamChunk::ProviderFailure(_)
             );
             let Some(chunk) = output.observe(chunk) else {
-                return crate::http::end_reply(
-                    &tx,
-                    sse_stream.as_mut(),
-                    output.anomaly("Responses"),
-                    wrapped.as_ref(),
-                )
-                .await;
+                break 'events Some(output.anomaly("Responses"));
             };
             if settles {
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped.as_ref())
-                    .await;
+                break 'events Some(chunk);
             }
             if tx.send(chunk).is_err() {
-                return;
+                return None;
             }
         }
-    }
-    // An end before the provider's last word is a known failure, and the
-    // rest is read as one's is, for a wrapper's stop in it.
-    let early = if witness.has_content() {
-        stream_ended_early("Responses", true)
-    } else {
-        output.anomaly("Responses")
     };
-    crate::http::end_reply(&tx, sse_stream.as_mut(), early, wrapped.as_ref()).await;
+    // A wrapper can still stop the call after the provider's last word.
+    let terminal = terminal.unwrap_or_else(|| {
+        stream_ended_early("Responses", witness.has_content() || output.saw_output)
+    });
+    let terminal = crate::http::ReadOn::default()
+        .settle(sse_stream.as_mut(), terminal, wrapped.as_ref())
+        .await;
+    Some(StreamEnd {
+        saw_output: output.saw_output,
+        terminal,
+        initial_error: seen
+            .error
+            .filter(|_| !output.saw_output && !witness.has_content()),
+    })
 }
 
 /// The provider's account of a Responses reply, without its content: the
@@ -1436,6 +1538,7 @@ struct ResponsesStreamWitness {
     witness: ProviderResponseWitness,
     /// Each output item seen, by its place in the response's output.
     items: BTreeMap<u64, ItemTally>,
+    positions: OutputPositions,
 }
 
 struct ItemTally {
@@ -1452,21 +1555,11 @@ impl ResponsesStreamWitness {
                 ..ProviderResponseWitness::default()
             },
             items: BTreeMap::new(),
+            positions: OutputPositions::default(),
         }
     }
 
-    /// The item at `payload`'s `output_index`, opened as `item_type` when
-    /// the stream has not named it yet. An event without an index is placed
-    /// after every item seen.
-    fn item(&mut self, payload: &Value, item_type: &str) -> &mut ItemTally {
-        let index = payload
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .unwrap_or_else(|| {
-                self.items
-                    .last_key_value()
-                    .map_or(0, |(index, _)| index.saturating_add(1))
-            });
+    fn item(&mut self, index: u64, item_type: &str) -> &mut ItemTally {
         self.items.entry(index).or_insert_with(|| ItemTally {
             item_type: item_type.to_owned(),
             bytes: 0,
@@ -1510,18 +1603,13 @@ impl ResponsesStreamWitness {
                 .to_owned()
         };
         match kind {
-            "response.output_item.added" => {
+            "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = payload.get("item") {
                     let item_type = item_type(item);
-                    let tally = self.item(&payload, &item_type);
-                    tally.item_type = item_type;
-                    tally.bytes = tally.bytes.max(content_bytes(item));
-                }
-            }
-            "response.output_item.done" => {
-                if let Some(item) = payload.get("item") {
-                    let item_type = item_type(item);
-                    let tally = self.item(&payload, &item_type);
+                    let index = self
+                        .positions
+                        .position(&payload, kind == "response.output_item.done");
+                    let tally = self.item(index, &item_type);
                     tally.item_type = item_type;
                     tally.bytes = tally.bytes.max(content_bytes(item));
                 }
@@ -1533,10 +1621,8 @@ impl ResponsesStreamWitness {
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
                         let item_type = item_type(item);
-                        let tally = self.items.entry(index as u64).or_insert_with(|| ItemTally {
-                            item_type: item_type.clone(),
-                            bytes: 0,
-                        });
+                        let index = self.positions.final_index(index as u64, item);
+                        let tally = self.item(index, &item_type);
                         tally.item_type = item_type;
                         tally.bytes = tally.bytes.max(content_bytes(item));
                     }
@@ -1552,7 +1638,8 @@ impl ResponsesStreamWitness {
             }
             delta if delta.rsplit('.').next() == Some("delta") => {
                 if let Some(text) = payload.get("delta").and_then(Value::as_str) {
-                    self.item(&payload, delta_item_type(delta)).bytes += text.len() as u64;
+                    let index = self.positions.position(&payload, false);
+                    self.item(index, delta_item_type(delta)).bytes += text.len() as u64;
                 }
             }
             _ => {}
@@ -1909,6 +1996,247 @@ mod tests {
             r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}]}"#
                 .into(),
         )
+    }
+
+    const SUMMARY_ERROR: &str =
+        r#"{"param":"reasoning.summary","message":"Unsupported parameter"}"#;
+
+    #[tokio::test]
+    async fn a_late_summary_error_never_replays_output() {
+        for first in [
+            r#"{"type":"response.output_text.delta","delta":"Hello"}"#,
+            r#"{"type":"response.reasoning_summary_text.done","text":"Thinking"}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{"}"#,
+        ] {
+            let server = crate::test_support::serve_sse_once(format!(
+                "data: {first}\n\ndata: {{\"type\":\"error\",\"error\":{SUMMARY_ERROR}}}\n\n"
+            ));
+            let provider =
+                ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", server.base_url()));
+            let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Error { message }) if message == "Unsupported parameter"),
+                "{chunks:?}"
+            );
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::ProviderRequestSent { .. }))
+            );
+            assert!(!provider.config.corrections.no_summary.contains("gpt-5"));
+        }
+    }
+
+    async fn embedded_summary_refusal(stream: bool, failed_event: bool) {
+        let server = crate::test_support::serve_requests(2, move |body| {
+            if body["reasoning"]["summary"] == "auto" {
+                let failed = format!(r#"{{"status":"failed","error":{SUMMARY_ERROR}}}"#);
+                if !stream {
+                    return ("200 OK", "application/json", failed);
+                }
+                let frame = if failed_event {
+                    format!(r#"{{"type":"response.failed","response":{failed}}}"#)
+                } else {
+                    format!(r#"{{"type":"error","error":{SUMMARY_ERROR}}}"#)
+                };
+                return (
+                    "200 OK",
+                    "text/event-stream",
+                    format!("data: {{\"type\":\"response.created\"}}\n\ndata: {frame}\n\n"),
+                );
+            }
+            assert!(body.get("reasoning").is_none());
+            hello(&body)
+        });
+        let config = ProviderConfig::keyless("gpt-5", server.base_url());
+        let provider = crate::retry::RetryProvider::new(
+            ResponsesProvider::from_config(config.clone()),
+            crate::retry::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        );
+        let request = empty_completion_request();
+        if stream {
+            let chunks: Vec<_> = provider.stream(request.clone()).collect().await;
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                "{chunks:?}"
+            );
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| matches!(c, StreamChunk::Delta { content } if content == "Hello"))
+            );
+        } else {
+            assert_eq!(
+                provider.complete(request.clone()).await.unwrap().content,
+                "Hello"
+            );
+        }
+        let fresh = ResponsesProvider::from_config(config);
+        assert!(fresh.build_request(&request, false).reasoning.is_none());
+    }
+
+    #[tokio::test]
+    async fn summary_refusal_in_a_whole_reply() {
+        embedded_summary_refusal(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn summary_refusal_in_an_initial_error() {
+        embedded_summary_refusal(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn summary_refusal_in_a_failed_event() {
+        embedded_summary_refusal(true, true).await;
+    }
+
+    async fn failed_summary_trial(stream: bool) {
+        let server = crate::test_support::serve_requests(2, move |body| {
+            if body["reasoning"]["summary"] == "auto" {
+                return ("400 Bad Request", "application/json", SUMMARY_ERROR.into());
+            }
+            let call = r#"{"type":"function_call","name":"search","call_id":"c","arguments":"{"}"#;
+            if stream {
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    format!("data: {{\"type\":\"response.output_item.done\",\"item\":{call}}}\n\n"),
+                )
+            } else {
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(r#"{{"output":[{call}]}}"#),
+                )
+            }
+        });
+        let provider =
+            ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", server.base_url()));
+        let request = empty_completion_request();
+        if stream {
+            let chunks: Vec<_> = provider.stream(request.clone()).collect().await;
+            assert!(!matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+        } else {
+            assert!(provider.complete(request.clone()).await.is_err());
+        }
+        assert_eq!(
+            provider.provider_request_snapshot(&request, stream)["body"]["reasoning"]["summary"],
+            "auto"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_summary_trial_whole() {
+        failed_summary_trial(false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_summary_trial_stream() {
+        failed_summary_trial(true).await;
+    }
+
+    #[test]
+    fn input_summary_diagnostics_leave_the_request_alone() {
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        let mut request = empty_completion_request();
+        request.model = Some("gpt-5".into());
+        let body = provider.build_request(&request, false);
+        for message in [
+            "Unsupported field input[0].reasoning.summary",
+            "Invalid value for input.1.summary",
+            "Unknown field 'summary' in input item 2",
+            "Invalid reasoning summary in previous input",
+            "[{'type':'extra_forbidden','loc': ('body', 'input', 0, 'summary')}]",
+        ] {
+            assert!(
+                !body.summary_refused(&ProviderError::HttpError {
+                    status: 400,
+                    body: message.into()
+                }),
+                "{message}"
+            );
+        }
+    }
+
+    fn live_summary(chunks: &[StreamChunk]) -> String {
+        chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Reasoning { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unindexed_deltas_and_finished_items_count_once() {
+        let mut events = vec![];
+        let mut items = vec![];
+        for id in ["a", "b"] {
+            let item = serde_json::json!({"id":id,"type":"reasoning","summary":[{"type":"summary_text","text":"Same"}]});
+            for fragment in ["Sa", "me"] {
+                events.push(Ok(event(
+                    "response.reasoning_summary_text.delta",
+                    &serde_json::json!({"item_id":id,"delta":fragment}).to_string(),
+                )));
+            }
+            events.push(Ok(event(
+                "response.output_item.done",
+                &serde_json::json!({"item":item}).to_string(),
+            )));
+            items.push(item);
+        }
+        events.push(Ok(event(
+            "response.completed",
+            &serde_json::json!({"response":{"status":"completed","output":items}}).to_string(),
+        )));
+        let chunks = forwarded(events).await;
+        let witness = witness_of(&chunks);
+        assert_eq!(witness.content_blocks[0].count, 2);
+        assert_eq!(witness.content_blocks[0].bytes, 8);
+        let live = live_summary(&chunks);
+        assert_eq!(live, "Same\n\nSame");
+    }
+
+    #[tokio::test]
+    async fn unindexed_summary_items_survive_a_status_only_end() {
+        for ids in [true, false] {
+            let mut events = vec![];
+            for text in ["First", "Second"] {
+                let mut item = serde_json::json!({"type":"reasoning","summary":[{"type":"summary_text","text":text}]});
+                if ids {
+                    item["id"] = text.into();
+                    events.push(Ok(event(
+                        "response.reasoning_summary_text.done",
+                        &serde_json::json!({"item_id":text,"summary_index":0,"text":text})
+                            .to_string(),
+                    )));
+                }
+                events.push(Ok(event(
+                    "response.output_item.done",
+                    &serde_json::json!({"item":item}).to_string(),
+                )));
+            }
+            events.push(Ok(event(
+                "response.completed",
+                r#"{"response":{"status":"completed"}}"#,
+            )));
+            let chunks = forwarded(events).await;
+            let live = live_summary(&chunks);
+            let kept = chunks
+                .iter()
+                .filter_map(|c| match c {
+                    StreamChunk::NativeReasoning(item) => Some(crate::recorded_reasoning(item)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            assert_eq!(live, "First\n\nSecond");
+            assert_eq!(kept, live);
+        }
     }
 
     #[tokio::test]
@@ -2973,7 +3301,7 @@ mod tests {
 
     async fn forwarded(events: Vec<Result<SseEvent, ProviderError>>) -> Vec<StreamChunk> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        forward_responses_stream(
+        let end = forward_responses_stream(
             StreamResponseMetadata {
                 wrapped: None,
                 status: 200,
@@ -2981,9 +3309,12 @@ mod tests {
             },
             local_provider_config().reasoning_origin(ADAPTER, "gpt-test"),
             futures::stream::iter(events),
-            tx,
+            &tx,
         )
-        .await;
+        .await
+        .unwrap();
+        tx.send(end.terminal).unwrap();
+        drop(tx);
         let mut chunks = Vec::new();
         while let Some(chunk) = rx.recv().await {
             chunks.push(chunk);
@@ -3086,13 +3417,7 @@ mod tests {
             vec![],
         ] {
             let chunks = forwarded(events.into_iter().chain([end.clone()]).map(Ok).collect()).await;
-            let shown: String = chunks
-                .iter()
-                .filter_map(|chunk| match chunk {
-                    StreamChunk::Reasoning { content, .. } => Some(content.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let shown = live_summary(&chunks);
             assert_eq!(shown, expected);
         }
     }
@@ -3286,7 +3611,7 @@ mod tests {
     #[tokio::test]
     async fn a_wrappers_stop_after_an_early_done_ends_the_call() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        forward_responses_stream(
+        let end = forward_responses_stream(
             StreamResponseMetadata {
                 wrapped: Some(crate::call_wrapper::WrappedReply::default()),
                 status: 200,
@@ -3309,9 +3634,12 @@ mod tests {
                     sent: true,
                 }),
             ]),
-            tx,
+            &tx,
         )
-        .await;
+        .await
+        .unwrap();
+        tx.send(end.terminal).unwrap();
+        drop(tx);
         let mut chunks = Vec::new();
         while let Some(chunk) = rx.recv().await {
             chunks.push(chunk);

@@ -206,14 +206,83 @@ impl ProviderKeys {
         self.read_locked(&mut read, source, provider).await
     }
 
+    /// Loading the catalogue can compare addresses and key references only.
+    /// Once keys are available, keep answers only for the accounts that will
+    /// send requests. Refresh the served rows too, including API discovery.
+    pub(crate) async fn retain_current_findings(
+        &self,
+        config: &mut swage_config::ResolvedConfig,
+    ) -> bool {
+        let checks = &mut config.models.listings.checks;
+        let mut stale = BTreeSet::new();
+        for (id, saved) in checks.iter() {
+            if let Some(provider) = config.providers.entries.get(id)
+                && saved.endpoint == swage_config::ListingEndpoint::of(provider)
+                && BuiltKey::of(&self.key(provider).await) == BuiltKey::Sent(saved.key.clone())
+            {
+                continue;
+            }
+            stale.insert(id.clone());
+        }
+        if stale.is_empty() {
+            return false;
+        }
+        Self::forget_findings(config, &stale);
+        true
+    }
+
+    /// A turn checks just the selected account. Reading every other
+    /// provider's key would audit a secret access for each at every turn.
+    pub(crate) async fn without_stale_findings(
+        &self,
+        config: &swage_config::ResolvedConfig,
+        key: &str,
+    ) -> Result<Option<Box<swage_config::ResolvedConfig>>, ProviderError> {
+        if let Some(route) =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))
+            && let Some(saved) = config.models.listings.checks.get(route.provider_id)
+            && saved.endpoint == swage_config::ListingEndpoint::of(route.endpoint)
+            && self.key(route.endpoint).await?.as_deref().map(key_mark) != saved.key
+        {
+            let mut current = config.clone();
+            Self::forget_findings(
+                &mut current,
+                &BTreeSet::from([route.provider_id.to_string()]),
+            );
+            return Ok(Some(Box::new(current)));
+        }
+        Ok(None)
+    }
+
+    fn forget_findings(config: &mut swage_config::ResolvedConfig, stale: &BTreeSet<String>) {
+        config
+            .models
+            .listings
+            .checks
+            .retain(|id, _| !stale.contains(id));
+        // A scoped turn may already have discovered another model's API.
+        // Reproject only the affected rows, preserving that choice.
+        for row in config
+            .models
+            .entries
+            .values_mut()
+            .chain(config.models.withheld.values_mut())
+        {
+            if stale.contains(&row.provider_id) {
+                row.checked = Default::default();
+                row.served_api = config
+                    .providers
+                    .entries
+                    .get(&row.provider_id)
+                    .and_then(|provider| provider.settled_api(None));
+            }
+        }
+    }
+
     /// The connection to `model` on `provider`'s endpoint, for work that
     /// makes its requests with these keys: the key marked is the one
     /// [`key`](Self::key) goes on giving that work. To learn which connection
     /// the next request would use, ask keys made anew.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for a check of a model, which reads its own key")
-    )]
     pub(crate) async fn connection(
         &self,
         provider: &swage_config::ProviderEndpointConfig,
@@ -333,15 +402,23 @@ struct Stale {
 /// build and its installing. The voice provider is left as it is, with its
 /// observed speech state, unless `stale` names it.
 async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale: Stale) {
-    if !stale.chat && !stale.voice {
-        return;
-    }
-    let config = state.active_config();
-    if stale.chat {
+    let mut config = state.active_config();
+    let changed = keys.retain_current_findings(&mut config).await;
+    if stale.chat || changed {
         let provider = crate::startup::create_state_provider(state, &config, keys).await;
         let built = keys.built().await;
         state.replace_provider(provider);
         state.note_chat_keys_built(built.chat);
+    }
+    if changed {
+        config.revision += 1;
+        *state
+            .runtime_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config.clone();
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
     if stale.voice {
         let voice = crate::startup::create_voice_provider(
@@ -417,7 +494,9 @@ async fn follow_secret_change(state: &AppState, id: Uuid) {
         chat: sends.iter().any(|id| built.chat.contains_key(*id)),
         voice: sends.iter().any(|id| built.voice_sends_for(id)),
     };
-    rebuild_running_providers(state, &ProviderKeys::new(&state.secret_manager), stale).await;
+    if !sends.is_empty() {
+        rebuild_running_providers(state, &ProviderKeys::new(&state.secret_manager), stale).await;
+    }
     // A turn on a provider built from its own configuration may send the
     // secret though no running provider does.
     state.note_provider_keys_changed();
@@ -1298,6 +1377,88 @@ mod tests {
         .await;
         assert!(!Arc::ptr_eq(&running, &state.active_provider()));
         assert_ne!(running_built(&state, "local"), first);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_checks_for_the_account_still_in_use_survive_a_key_change() {
+        use swage_config::{Checked, CheckedCapabilities, OpenAiApi};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _home) = gateway();
+        let path = dir.path().join("edited");
+        let edited = file_secret(&state.secret_manager, &path, Some("sk-first")).await;
+        let kept = file_secret(
+            &state.secret_manager,
+            &dir.path().join("stable"),
+            Some("sk-stable"),
+        )
+        .await;
+        save_providers(
+            &state,
+            "http://127.0.0.1:9/v1",
+            &edited.reference,
+            Some(&kept.reference),
+        )
+        .await;
+        let mut config = state.active_config();
+        for (id, model) in [("local", "m0"), ("other", "m1")] {
+            let BuiltKey::Sent(mark) = running_built(&state, id) else {
+                panic!("key unreadable")
+            };
+            let found = CheckedCapabilities {
+                api: Some(Checked {
+                    answer: Some(OpenAiApi::Responses),
+                    failed: false,
+                    checked_at: chrono::Utc::now(),
+                }),
+                ..Default::default()
+            };
+            config.models.listings.record_check(
+                id,
+                &config.providers.entries[id],
+                model,
+                None,
+                found,
+                mark,
+            );
+        }
+        config.models.serve(&config.providers);
+        let initial = config.clone();
+        assert!(
+            !ProviderKeys::new(&state.secret_manager)
+                .retain_current_findings(&mut config)
+                .await
+        );
+        assert_eq!(
+            config.models.entries["local:m0"].served_api.unwrap().value,
+            OpenAiApi::Responses
+        );
+        *state.runtime_config.write().unwrap() = config;
+        write_key(&path, Some("sk-second"));
+        follow_key_changes(
+            &state,
+            &ProviderKeys::new(&state.secret_manager),
+            &CancellationToken::new(),
+        )
+        .await;
+        let current = state.active_config();
+        assert_eq!(current.revision, initial.revision + 1);
+        assert!(current.models.entries["local:m0"].served_api.is_none());
+        assert_eq!(
+            current.models.entries["other:m1"].served_api.unwrap().value,
+            OpenAiApi::Responses
+        );
+        assert!(!current.models.listings.checks.contains_key("local"));
+
+        // On restart the file still names the earlier account.
+        let mut loaded = initial;
+        write_key(&path, None);
+        assert!(
+            ProviderKeys::new(&state.secret_manager)
+                .retain_current_findings(&mut loaded)
+                .await
+        );
+        assert_eq!(loaded.models.listings, current.models.listings);
     }
 
     /// Once shutdown has been asked for, the sweep builds nothing.
