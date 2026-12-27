@@ -617,6 +617,86 @@ fn write_owner_catalogue(partial: &mut swage_config::PartialConfig, catalogue: O
     });
 }
 
+/// Apply the same row edits to the file as to a page that has been left
+/// open. A row added by hand remains on disk, out of the running catalogue.
+fn update_file_catalogue(
+    file: &mut swage_config::PartialConfig,
+    before: swage_config::PartialConfig,
+    after: &swage_config::PartialConfig,
+) -> Result<(), ApiError> {
+    let old = before.providers.unwrap_or_default();
+    let new = after
+        .providers
+        .as_ref()
+        .expect("owner catalogue includes providers");
+    let providers = file.providers.get_or_insert_default();
+    if old.default != new.default {
+        providers.default.clone_from(&new.default);
+    }
+    providers.entries = file_rows(
+        "Provider",
+        old.entries,
+        &new.entries,
+        providers.entries.take(),
+    )?;
+
+    let old = before.models.unwrap_or_default();
+    let new = after
+        .models
+        .as_ref()
+        .expect("owner catalogue includes models");
+    let models = file.models.get_or_insert_default();
+    if old.default != new.default {
+        models.default.clone_from(&new.default);
+        models.default_model_id = None;
+    }
+    if old.light != new.light {
+        models.light.clone_from(&new.light);
+    }
+    models.entries = file_rows("Model", old.entries, &new.entries, models.entries.take())?;
+
+    let presets = file_rows(
+        "Generation preset",
+        before.generation.and_then(|section| section.presets),
+        &after
+            .generation
+            .as_ref()
+            .and_then(|section| section.presets.clone()),
+        file.generation.take().and_then(|section| section.presets),
+    )?;
+    file.generation = presets.map(|presets| swage_config::merge::PartialGenerationConfig {
+        presets: Some(presets),
+    });
+    if providers.entries.is_none() && providers.default.is_none() {
+        file.providers = None;
+    }
+    if models.entries.is_none()
+        && models.default.is_none()
+        && models.light.is_none()
+        && models.default_model_id.is_none()
+    {
+        file.models = None;
+    }
+    Ok(())
+}
+
+fn file_rows<Row: Clone + Serialize + DeserializeOwned>(
+    entity: &str,
+    before: Option<HashMap<String, Row>>,
+    after: &Option<HashMap<String, Row>>,
+    file: Option<HashMap<String, Row>>,
+) -> Result<Option<HashMap<String, Row>>, ApiError> {
+    let present = file.is_some();
+    let rows = apply_catalogue_edits(
+        entity,
+        before.unwrap_or_default(),
+        after.clone().unwrap_or_default(),
+        &file.unwrap_or_default(),
+    )
+    .map_err(|error| ApiError::validation(format!("Check config.toml. {}", error.message())))?;
+    Ok((present || !rows.is_empty()).then_some(rows))
+}
+
 /// `partial` as a TOML value, which compares its tables by content.
 fn toml_value(partial: &swage_config::PartialConfig) -> Result<toml::Value, ApiError> {
     toml::Value::try_from(partial)
@@ -736,8 +816,10 @@ fn unserved_new_default_efforts(
                 .every_row()
                 .any(|(earlier, model)| earlier == key && model.default_effort == Some(level));
             let protocol = &resolved.providers.entries.get(&row.provider_id)?.protocol;
+            let control = row.served_effort(protocol);
             (!unchanged
-                && swage_core::served_effort_level(level, &row.served_effort(protocol)).is_none())
+                && control.validate().is_ok()
+                && swage_core::served_effort_level(level, &control).is_none())
             .then(|| swage_config::ConfigProblem {
                 file_path: path.to_path_buf(),
                 field_path: Some(format!("models.entries.{key}.default_effort")),
@@ -1423,6 +1505,42 @@ fn edits_between(read: &Value, edited: &Value) -> Option<Value> {
     Some(Value::Object(patch))
 }
 
+// Each capability has its own control on the page. A preset's metadata,
+// by contrast, is one field even when its value happens to be an object.
+fn merge_row_fields(
+    fields: &mut serde_json::Map<String, Value>,
+    before: &serde_json::Map<String, Value>,
+    after: &serde_json::Map<String, Value>,
+) {
+    for key in before
+        .keys()
+        .chain(after.keys().filter(|key| !before.contains_key(*key)))
+    {
+        if before.get(key) == after.get(key) {
+            continue;
+        }
+        if key == "capabilities" {
+            let mut current = fields
+                .remove(key)
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let empty = serde_json::Map::new();
+            merge_row_fields(
+                &mut current,
+                before.get(key).and_then(Value::as_object).unwrap_or(&empty),
+                after.get(key).and_then(Value::as_object).unwrap_or(&empty),
+            );
+            if !current.is_empty() {
+                fields.insert(key.clone(), Value::Object(current));
+            }
+        } else if let Some(value) = after.get(key) {
+            fields.insert(key.clone(), value.clone());
+        } else {
+            fields.remove(key);
+        }
+    }
+}
+
 fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
     entity: &str,
     baseline: HashMap<String, Row>,
@@ -1451,18 +1569,7 @@ fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
                 "{entity} settings must serialise as an object"
             )));
         };
-        for key in before.keys().chain(after.keys()) {
-            if before.get(key) != after.get(key) {
-                match after.get(key) {
-                    Some(value) => {
-                        fields.insert(key.clone(), value.clone());
-                    }
-                    None => {
-                        fields.remove(key);
-                    }
-                }
-            }
-        }
+        merge_row_fields(&mut fields, &before, &after);
         *current = serde_json::from_value(Value::Object(fields))
             .map_err(|error| ApiError::validation(error.to_string()))?;
     }
@@ -1715,12 +1822,73 @@ pub(super) async fn change_catalogue_on_publish(
         );
     }
 
+    let path = global_config_path(&state.config_root);
+    let on_disk = read_partial_config(&path).await?;
+    let original = toml_value(&on_disk)?;
+    // Decide the final credential references before matching any listing.
+    let mut credentials = Vec::new();
+    for (provider_id, provider) in &requested_providers {
+        let replacing_agent_key = caller.made_by_an_agent()
+            && prior_settings
+                .providers
+                .get(provider_id)
+                .is_some_and(|prior| prior.api_key_secret_ref == provider.api_key_secret_ref);
+        // A turn or model check already under way keeps its endpoint and
+        // resolves its reference again. Rotating that reference for another
+        // address would give the old endpoint the new key.
+        let needs_own_key = |id| {
+            let shared = |other: &str, named: &swage_config::ProviderEndpointConfig| {
+                other != provider_id
+                    && named
+                        .api_key_secret_ref
+                        .as_deref()
+                        .and_then(|name| parse_secret_reference(name).ok())
+                        == Some(id)
+            };
+            !previous_config
+                .providers
+                .entries
+                .get(provider_id)
+                .is_some_and(|before| same_endpoint(before, &providers[provider_id]))
+                || providers.iter().any(|(other, named)| shared(other, named))
+                || previous_config
+                    .providers
+                    .entries
+                    .iter()
+                    .any(|(other, named)| shared(other, named))
+                || on_disk
+                    .providers
+                    .as_ref()
+                    .and_then(|section| section.entries.as_ref())
+                    .is_some_and(|entries| {
+                        entries.iter().any(|(other, named)| shared(other, named))
+                    })
+                || scope_files::may_share_provider_key(&state.config_root, id)
+        };
+        let Some(write) = provider_credential_write(
+            state,
+            provider_id,
+            provider,
+            replacing_agent_key,
+            needs_own_key,
+        )
+        .await?
+        else {
+            continue;
+        };
+        if let CredentialWrite::Create(record) = &write {
+            providers
+                .get_mut(provider_id)
+                .expect("requested provider was collected")
+                .api_key_secret_ref = Some(prepared_secret_reference(record));
+        }
+        credentials.push((provider_id.clone(), write));
+    }
+
     // A listing describes the endpoint it was read from: one whose
     // provider is gone or now reaches another endpoint is read afresh.
     listings.retain_current(&providers);
 
-    let path = global_config_path(&state.config_root);
-    let on_disk = read_partial_config(&path).await?;
     for (key, row) in &mut requested_models {
         row.from_listing = previous_config
             .models
@@ -1745,41 +1913,6 @@ pub(super) async fn change_catalogue_on_publish(
     // Swage's is in force.
     let previous_owners_default =
         (!previous_config.models.default_is_automatic()).then_some(&previous_config.models.default);
-    // What `config.toml` names as the default. While Swage's default stands
-    // the file's line is left as it is where the catalogue this save writes
-    // still serves it, so a default written there by hand and not yet
-    // loaded is neither taken up by a save nor lost to one; where the save
-    // switches the owner's default off it is cleared. A line naming a row
-    // this save does not write (the save writes the catalogue as it runs,
-    // as it does every hand-edited row), a switched-off model, or a key two
-    // providers could have written is cleared with it, so the file the save
-    // writes always loads.
-    let file_default = on_disk
-        .models
-        .as_ref()
-        .and_then(|models| models.default.clone())
-        .filter(|name| {
-            let catalogue = swage_config::ProviderCatalogConfig {
-                default: default_provider.clone(),
-                entries: providers.clone(),
-            };
-            let readings = swage_config::model_listing::listing_key_readings(name, &catalogue);
-            requested_models.get(name).map_or_else(
-                || readings.len() == 1,
-                |row| row.offered && (!row.from_listing || readings.len() == 1),
-            )
-        })
-        .unwrap_or_default();
-    let written_default = |owners: bool, default: &str, owner_had_one: bool| {
-        if owners {
-            default.to_owned()
-        } else if owner_had_one {
-            String::new()
-        } else {
-            file_default.clone()
-        }
-    };
-
     // A row the listing alone offers, saved as it was served, is the
     // listing's and not written; the owner's rows are, and so is a row this
     // save names as the owner's default or a diagnosis model. A name the
@@ -1844,18 +1977,14 @@ pub(super) async fn change_catalogue_on_publish(
     // what it is to hold: the file is written only where they differ, so an
     // edit that changes nothing of the owner's, such as a listing read,
     // leaves the file as the owner has it.
-    let unchanged = {
-        let mut unchanged = on_disk.clone();
+    let before = {
+        let mut unchanged = swage_config::PartialConfig::default();
         write_owner_catalogue(
             &mut unchanged,
             OwnerCatalogue {
                 default_provider: &previous_config.providers.default,
                 providers: &previous_config.providers.entries,
-                default_model: &written_default(
-                    previous_owners_default.is_some(),
-                    &previous_config.models.default,
-                    false,
-                ),
+                default_model: previous_owners_default.map_or("", String::as_str),
                 light_model: &previous_config.models.light,
                 models: &previous_config
                     .models
@@ -1866,58 +1995,82 @@ pub(super) async fn change_catalogue_on_publish(
                 generation_presets: &previous_config.generation.presets,
             },
         );
-        toml_value(&unchanged)?
+        unchanged
     };
     let prior_file = swage_config::merge::resolve(swage_config::PartialConfig {
         model_listings: Some(previous_config.models.listings.clone()),
         ..on_disk.clone()
     });
-    let mut partial = on_disk;
+    let mut partial = swage_config::PartialConfig::default();
     write_owner_catalogue(
         &mut partial,
         OwnerCatalogue {
             default_provider: &default_provider,
             providers: &providers,
-            default_model: &written_default(
-                owners_default,
-                &default_model,
-                previous_owners_default.is_some(),
-            ),
+            default_model: if owners_default { &default_model } else { "" },
             light_model: &light_model,
             models: &models,
             generation_presets: &generation_presets,
         },
     );
-    // The file takes each runtime setting this save changes, and no other:
-    // what it says of the rest stays as it is, so a value written there by
-    // hand and not yet loaded waits for the restart that takes it up.
-    partial
-        .runtime
+    // The first file has no rows to merge into. Establish the catalogue
+    // when it changes, leaving a no-op save without a file as before.
+    let mut file = on_disk;
+    if !path.exists() && toml_value(&before)? != toml_value(&partial)? {
+        file = partial.clone();
+    } else {
+        update_file_catalogue(&mut file, before, &partial)?;
+    }
+    file.runtime
         .write_changes(&previous_config.runtime, &next_runtime);
-    let body = toml::to_string_pretty(&partial)
-        .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
-    let mut validated = swage_config::validation::parse_and_validate(&body, &path)
-        .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))?;
-    validated.model_listings = Some(listings.clone());
-    let resolved = swage_config::merge::resolve(validated);
-    // Check both the runtime and the file because a hand edit may have
-    // changed the diagnosis model without applying it to the runtime.
-    let mut problems: Vec<_> =
-        swage_config::validation::validate_resolved_catalog_references(&resolved, &path)
-            .into_iter()
-            .filter(|problem| {
-                !problem
-                    .field_path
-                    .as_deref()
-                    .is_some_and(|field| field.starts_with("context.diagnosis_"))
-            })
-            .collect();
+    let write_settings = toml_value(&file)? != original;
+    // Validate the running catalogue independently: a pending file edit
+    // must neither hide a bad change nor become active before restart.
+    let validate = |candidate: &swage_config::PartialConfig| -> Result<_, ApiError> {
+        let body = toml::to_string_pretty(candidate).map_err(|error| {
+            ApiError::validation(format!("failed to serialise settings: {error}"))
+        })?;
+        let mut checked =
+            swage_config::validation::parse_and_validate(&body, &path).map_err(|problems| {
+                ApiError::validation(format!("invalid config.toml: {problems:?}"))
+            })?;
+        checked.model_listings = Some(listings.clone());
+        let config = swage_config::merge::resolve(checked);
+        // Diagnosis settings may already name a model that disappeared.
+        // Check below whether this save broke either assignment.
+        let problems =
+            swage_config::validation::validate_resolved_catalog_references(&config, &path)
+                .into_iter()
+                .filter(|problem| {
+                    !problem
+                        .field_path
+                        .as_deref()
+                        .is_some_and(|field| field.starts_with("context.diagnosis_"))
+                })
+                .collect::<Vec<_>>();
+        Ok((body, config, problems))
+    };
+    let (_, resolved, mut problems) = validate(&partial)?;
+    let (body, written, file_problems) = validate(&file)?;
+    problems.extend(file_problems);
     problems.extend(diagnosis_models_the_save_breaks(
-        &resolved,
-        &resolved.runtime.context,
+        &written,
+        &written.runtime.context,
         &prior_file,
         &path,
     ));
+    for (id, _) in &credentials {
+        if !written
+            .providers
+            .entries
+            .get(id)
+            .is_some_and(|entry| same_endpoint(entry, &providers[id]))
+        {
+            return Err(ApiError::validation(format!(
+                "The address or key for provider '{id}' in config.toml differs from the running provider. Reload the file before replacing its key."
+            )));
+        }
+    }
     problems.extend(unserved_new_default_efforts(
         &resolved,
         &previous_config.models,
@@ -1946,6 +2099,8 @@ pub(super) async fn change_catalogue_on_publish(
             },
         );
         let mut reasons: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        reasons.sort();
+        reasons.dedup();
         let refused = scope_files::refusals(&state.config_root, &previous_config, &next);
         if !refused.is_empty() {
             reasons.push(scope_files::describe(&refused));
@@ -1960,75 +2115,12 @@ pub(super) async fn change_catalogue_on_publish(
             ApiError::validation(format!("failed to create config directory: {error}"))
         })?;
     }
-    let mut credentials = Vec::new();
-    for (provider_id, provider) in &requested_providers {
-        let replacing_agent_key = caller.made_by_an_agent()
-            && prior_settings
-                .providers
-                .get(provider_id)
-                .is_some_and(|prior| prior.api_key_secret_ref == provider.api_key_secret_ref);
-        // A turn or model check already under way keeps its endpoint and
-        // resolves its reference again. Rotating that reference for another
-        // address would give the old endpoint the new key.
-        let needs_own_key = |id| {
-            let shared = |other: &str, named: &swage_config::ProviderEndpointConfig| {
-                other != provider_id
-                    && named
-                        .api_key_secret_ref
-                        .as_deref()
-                        .and_then(|name| parse_secret_reference(name).ok())
-                        == Some(id)
-            };
-            !previous_config
-                .providers
-                .entries
-                .get(provider_id)
-                .is_some_and(|before| same_endpoint(before, &providers[provider_id]))
-                || providers.iter().any(|(other, named)| shared(other, named))
-                || previous_config
-                    .providers
-                    .entries
-                    .iter()
-                    .any(|(other, named)| shared(other, named))
-                || scope_files::may_share_provider_key(&state.config_root, id)
-        };
-        let Some(write) = provider_credential_write(
-            state,
-            provider_id,
-            provider,
-            replacing_agent_key,
-            needs_own_key,
-        )
-        .await?
-        else {
-            continue;
-        };
-        if let CredentialWrite::Create(record) = &write {
-            partial
-                .providers
-                .as_mut()
-                .and_then(|catalogue| catalogue.entries.as_mut())
-                .expect("settings save always writes provider entries")
-                .get_mut(provider_id)
-                .expect("requested provider was collected")
-                .api_key_secret_ref = Some(prepared_secret_reference(record));
-        }
-        credentials.push((provider_id.clone(), write));
-    }
-    let body = toml::to_string_pretty(&partial)
-        .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
-
-    let saved_providers = partial
-        .providers
-        .as_ref()
-        .and_then(|providers| providers.entries.as_ref())
-        .expect("settings save always writes provider entries");
     let listings_changed = listings != previous_config.models.listings;
     let mut runtime_config = next_runtime_config(
         &previous_config,
         NextCatalogue {
             default_provider,
-            providers: saved_providers.clone(),
+            providers,
             default_model,
             light_model,
             models,
@@ -2066,7 +2158,7 @@ pub(super) async fn change_catalogue_on_publish(
         SettingsEntity::Document => None,
         SettingsEntity::ModelProvider(id) => Some(id.to_owned()),
     };
-    let write_settings = toml_value(&partial)? != unchanged;
+
     let voice_route_unchanged = crate::startup::voice_route(&runtime_config)
         == crate::startup::voice_route(&previous_config)
         && crate::startup::voice_endpoint_chosen_by(&runtime_config)
@@ -2120,6 +2212,24 @@ pub(super) async fn change_catalogue_on_publish(
                     "invalid settings: {}",
                     scope_files::describe(&refused)
                 )));
+            }
+
+            if (write_settings || !credentials.is_empty())
+                && toml_value(&read_partial_config(&path).await?)? != original
+            {
+                return Err(ApiError::conflict(
+                    "config.toml changed while saving. Check the file and try again.".into(),
+                ));
+            }
+            for (provider, write) in &credentials {
+                if let CredentialWrite::Rotate { id, .. } = write
+                    && scope_files::may_share_provider_key(&state.config_root, *id)
+                {
+                    return Err(ApiError::conflict(format!(
+                        "A topic or agent may now share the key for '{provider}'. Nothing was saved. \
+                         Try again to give this provider a separate key."
+                    )));
+                }
             }
 
             // A listing belongs to the endpoint that supplied it. Publish the
@@ -4254,7 +4364,7 @@ mod tests {
         assert!(error.message().contains("missing-assembly"));
     }
 
-    fn tool_rules_state(home: &SwageHomeGuard, text: &str) -> AppState {
+    fn state_from_file(home: &SwageHomeGuard, text: &str) -> AppState {
         std::fs::write(global_config_path(home.path()), text).unwrap();
         let config = swage_config::load_resolved_config_from(
             home.path(),
@@ -4278,7 +4388,7 @@ mod tests {
     async fn tool_rules_keep_a_bundle_named_for_approval() {
         let home = SwageHomeGuard::new();
         let text = "[tools]\nrequire_approval = ['review']\n[tools.bundles]\nreview = ['shell']\n";
-        let state = tool_rules_state(&home, text);
+        let state = state_from_file(&home, text);
         let mut request = succession_settings_request(None);
         let mut tools = state.active_config().runtime.tools;
         tools.permissions.bundles.remove("review");
@@ -4296,7 +4406,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn tool_rules_keep_a_bundle_another_scope_names_for_approval() {
         let home = SwageHomeGuard::new();
-        let state = tool_rules_state(&home, "[tools.bundles]\nreview = ['shell']\n");
+        let state = state_from_file(&home, "[tools.bundles]\nreview = ['shell']\n");
         let topic = home.path().join("topics/orchard");
         std::fs::create_dir_all(&topic).unwrap();
         std::fs::write(
@@ -4317,7 +4427,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn tool_rules_load_bad_patterns_but_refuse_new_ones() {
         let home = SwageHomeGuard::new();
-        let state = tool_rules_state(&home, "[tools]\ndeny = ['[']\n");
+        let state = state_from_file(&home, "[tools]\ndeny = ['[']\n");
         let mut request = succession_settings_request(None);
         let mut tools = state.active_config().runtime.tools;
         tools.permissions.deny.push("browser_**".into());
@@ -4451,6 +4561,27 @@ mod tests {
         assert_eq!(key_named(&alone, "local"), shared);
         let shared_replaced = stored(&shared).await.updated_at;
         assert_ne!(shared_replaced, shared_before);
+
+        // Another file begins using the key after rotation was planned.
+        let path = global_config_path(home.path());
+        let original = std::fs::read_to_string(&path).unwrap();
+        let (reached, resume) = config_write_pause::before_write(path.clone());
+        let mut request = saving(Some(&shared), None, Some("replacement"));
+        request.providers.get_mut("local").unwrap().display_name = Some("Mine".into());
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { save_settings(&state, request).await }
+        });
+        reached.await.unwrap();
+        let scope = home.path().join("topics/orchard/config.toml");
+        std::fs::create_dir_all(scope.parent().unwrap()).unwrap();
+        std::fs::write(&scope, format!("[providers.entries.another]\nprotocol = 'openai'\nbase_url = 'https://elsewhere.test'\napi_key_secret_ref = '{shared}'\n")).unwrap();
+        resume.send(()).unwrap();
+        let refused = waiting.await.unwrap().unwrap_err();
+        assert!(refused.message().contains("share the key"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(stored(&shared).await.updated_at, shared_replaced);
+        std::fs::remove_file(scope).unwrap();
 
         // Shared with another provider, the key stays as it is for that
         // one, and the pasted key is stored as the first provider's own.
@@ -4785,6 +4916,18 @@ mod tests {
         let mut request = succession_settings_request(None);
         request.models.get_mut("kept").unwrap().default_effort =
             Some(swage_protocol::client::settings::Effort::High);
+        let mut invalid = request.clone();
+        invalid.models.get_mut("kept").unwrap().capabilities.effort = Some(
+            serde_json::from_value(
+                json!({"control": "levels", "levels": [], "can_disable": false}),
+            )
+            .unwrap(),
+        );
+        let refusal = save_settings(&state, invalid).await.unwrap_err();
+        assert!(
+            refusal.message().contains("capabilities.effort"),
+            "{refusal}"
+        );
         let error = save_settings(&state, request).await.unwrap_err();
         assert!(
             error
@@ -5430,6 +5573,85 @@ mod tests {
         assert!(
             error.message().contains("diagnosis_reader_model"),
             "{error:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_keeps_catalogue_fields_edited_by_hand_until_restart() {
+        let home = SwageHomeGuard::new();
+        let text = r#"
+[providers.entries.local]
+protocol = "openai"
+base_url = "https://example.test"
+[models]
+default = "kept"
+[models.entries.kept]
+provider_id = "local"
+model_id = "wire"
+generation_preset = "short"
+[generation.presets.short]
+max_tokens = 256
+"#;
+        let state = state_from_file(&home, text);
+        let path = global_config_path(home.path());
+        let edited = text
+            .replace("example.test", "edited.test")
+            .replace("wire", "edited-wire")
+            .replace("256", "512");
+        std::fs::write(&path, &edited).unwrap();
+        let mut request = saved_document(&load_settings(&state).await.unwrap());
+        save_settings(&state, request.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        request.providers.get_mut("local").unwrap().display_name = Some("Mine".into());
+        request
+            .models
+            .get_mut("kept")
+            .unwrap()
+            .aliases
+            .push("second".into());
+        request
+            .generation_presets
+            .get_mut("short")
+            .unwrap()
+            .temperature = Some(0.5);
+        let running = save_settings(&state, request).await.unwrap();
+        assert_eq!(running.models["kept"].model_id, "wire");
+        assert_eq!(running.generation_presets["short"].max_tokens, Some(256));
+        assert_eq!(
+            running.providers["local"].base_url.as_deref(),
+            Some("https://example.test")
+        );
+        let loaded = swage_config::load_running_config_from(home.path()).unwrap();
+        assert_eq!(
+            loaded.providers.entries["local"].base_url.as_deref(),
+            Some("https://edited.test")
+        );
+        assert_eq!(
+            loaded.providers.entries["local"].display_name.as_deref(),
+            Some("Mine")
+        );
+        assert_eq!(loaded.models.entries["kept"].model_id, "edited-wire");
+        assert_eq!(loaded.models.entries["kept"].aliases, ["second"]);
+        assert_eq!(loaded.generation.presets["short"].max_tokens, Some(512));
+        assert_eq!(loaded.generation.presets["short"].temperature, Some(0.5));
+
+        let mut remove = saved_document(&running);
+        remove.generation_presets.clear();
+        remove.models.get_mut("kept").unwrap().generation_preset = None;
+        let dependent = format!(
+            "{}\n[models.entries.extra]\nprovider_id = 'local'\nmodel_id = 'extra'\ngeneration_preset = 'short'\n",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        std::fs::write(&path, &dependent).unwrap();
+        let error = save_settings(&state, remove).await.unwrap_err();
+        assert!(error.message().contains("extra"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), dependent);
+        assert!(
+            state
+                .active_config()
+                .generation
+                .presets
+                .contains_key("short")
         );
     }
 
@@ -6192,7 +6414,21 @@ mod tests {
             .aliases
             .push("fast".into());
 
+        live.get_mut("local:fast")
+            .unwrap()
+            .capabilities
+            .reads_images = Some(true);
+        draft
+            .get_mut("local:fast")
+            .unwrap()
+            .capabilities
+            .supports_tools = Some(false);
         let merged = apply_catalogue_edits("Model", baseline, draft, &live).unwrap();
+        assert_eq!(merged["local:fast"].capabilities.reads_images, Some(true));
+        assert_eq!(
+            merged["local:fast"].capabilities.supports_tools,
+            Some(false)
+        );
         assert_eq!(
             merged["local:fast"].default_effort,
             Some(swage_core::Effort::High)
