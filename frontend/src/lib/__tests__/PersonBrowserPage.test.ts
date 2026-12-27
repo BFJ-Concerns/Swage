@@ -345,6 +345,36 @@ describe("the page's address", () => {
     await vi.waitFor(() => expect(address().value).toBe("https://example.org/sign-in"));
   });
 
+  it("keeps the failed address when the notice arrives before the error page", async () => {
+    await open(showing({}));
+    type(address(), "exmaple.org");
+    button("Go").click();
+    const problem = "There is no website at exmaple.org. Check the address.";
+    give(showing({ stamp: "s2", problem }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
+    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem }));
+    await settle();
+    expect(address().value).toBe("exmaple.org");
+
+    button("Reload").click();
+    give(showing({ stamp: "s4", address: "https://exmaple.org/" }));
+    await vi.waitFor(() => expect(address().value).toBe("https://exmaple.org/"));
+    expect(document.body.textContent).not.toContain(problem);
+  });
+
+  it("leaves a correction alone when the error page catches up", async () => {
+    await open(showing({}));
+    type(address(), "exmaple.org");
+    button("Go").click();
+    const problem = "The site did not open.";
+    give(showing({ stamp: "s2", problem }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
+    type(address(), "example.org");
+    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem }));
+    await settle();
+    expect(address().value).toBe("example.org");
+  });
+
   it("gives way to where the page went", async () => {
     await open(showing({}));
     type(address(), "example.com");

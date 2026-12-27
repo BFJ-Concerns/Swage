@@ -46,8 +46,6 @@
   // What the person has typed in place of the page's address, where the page
   // was then, and whether they have asked for it.
   let address = $state.raw<{ typed: string; from: string; sent: boolean } | null>(null);
-  // The address they last asked for.
-  let asked: string | null = null;
   // How the person is ending their use of the page, if they are.
   let ending = $state<"finish" | "close" | null>(null);
   // Whether Swage has been told. Nothing takes that back.
@@ -79,11 +77,12 @@
 
   function show(next: BrowserPageView): void {
     if (!next.dialog) parts = { parts: next.parts, missing: next.parts_missing };
-    if (address?.sent && next.address !== address.from) address = null;
-    // An address that did not open is there to put right.
-    if (next.problem && asked !== null) {
-      address ??= { typed: asked, from: next.address, sent: true };
-      asked = null;
+    // The failure notice and Chromium's error page can arrive in either
+    // order. Keep the address to correct through both.
+    if (address?.sent && next.address !== address.from) {
+      address = next.problem || next.address.startsWith("chrome-error:")
+        ? { ...address, from: next.address }
+        : null;
     }
     view = next;
   }
@@ -188,14 +187,12 @@
     event.preventDefault();
     const typed = address?.typed.trim();
     if (!typed) return;
-    asked = typed;
     address = { typed, from: view?.address ?? "", sent: true };
     void act({ kind: "open", address: typed });
   }
 
   function back(): void {
     if (address?.sent) address = null;
-    asked = null;
     void act({ kind: "back" });
   }
 
@@ -206,7 +203,6 @@
 
   function dropAddress(): void {
     address = null;
-    asked = null;
   }
 </script>
 
