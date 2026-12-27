@@ -2812,6 +2812,47 @@ describe("SettingsPage", () => {
     else choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
   }
 
+  for (const [protocol, destination] of [
+    ["openai", "https://api.openai.com/v1"],
+    ["openai-responses", "https://api.openai.com/v1"],
+    ["anthropic", "https://api.anthropic.com"],
+    ["google", "https://generativelanguage.googleapis.com"],
+    ["openrouter", "https://openrouter.ai/api/v1"],
+  ] as const) {
+    it.each(["paste", "selection"] as const)(`shows the ${protocol} default before confirming a %s after a proxy is removed`, async source => {
+      const original = configuredProvider("environment");
+      original.providers.proxy.protocol = protocol;
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+      offerSavedKey();
+      const revision = writable(0);
+      const live = fromStore(revision);
+      component = mount(SettingsPage, { target: document.body, props: {
+        tab: "providers", get settingsRevision() { return live.current; },
+      } });
+      await flushUi();
+      await openProvider();
+      changeKey(source);
+      const updated = configuredProvider("environment");
+      updated.providers.proxy.protocol = protocol;
+      updated.providers.proxy.base_url = null;
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(updated);
+      revision.set(1);
+      await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
+      const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+      expect(url.value).toBe("");
+      expect(url.placeholder).toBe(destination);
+      expect(descriptionOf(url)).toContain(destination);
+      expect(document.querySelector(".provider-section [role=alert]")?.textContent).toContain(destination);
+      expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      buttonNamed("Apply key change to this address").click();
+      await waitForSaveCall();
+      expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy).toMatchObject({
+        base_url: null,
+        ...(source === "paste" ? { api_key: "replacement" } : { api_key_secret_ref: "secret:chosen" }),
+      });
+    });
+  }
+
   it.each([
     ["openai", "paste", "https://next.example"],
     ["anthropic", "selection", "https://next.example"],

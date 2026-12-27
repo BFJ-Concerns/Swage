@@ -14,6 +14,7 @@
   import type { ProviderCapabilitiesRequest } from "../../protocol/ProviderCapabilitiesRequest";
   import type { ProviderCapabilitiesResponse } from "../../protocol/ProviderCapabilitiesResponse";
   import { installedProgram } from "../../installed-programs";
+  import { providerAddresses } from "../../protocol/provider-addresses";
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
@@ -36,7 +37,7 @@
     context: SettingsResponse["context"];
     lightModel?: string;
     savedModels: SettingsResponse["models"];
-    models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; checkEndpoint: string | null; baseUrlDraft?: string;
+    models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; checkEndpoint: string | null; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
@@ -52,13 +53,13 @@
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
     onrefresh: (id: string) => void;
-    savedAddress?: string | null;
+    savedProvider?: ProviderSettings;
     keyChangedElsewhere: boolean;
     reviewKey?: (use: boolean) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { savedAddress, keyChangedElsewhere, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, keyChangedElsewhere, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -70,10 +71,9 @@
     onselect(id, opening);
   }
   let confirmingRemoval = $state(false);
-  // Whether the provider names its own address, as a proxy or a server of
-  // the person's own does; a hosted provider has one already, and its field
-  // is there for sending requests through a proxy.
-  const namesItsAddress = untrack(() => Boolean(provider.base_url) || provider.protocol === "plugin");
+  const saved = $derived(!!savedProvider);
+  const savedAddress = $derived(savedProvider && (savedProvider.base_url || providerAddresses[savedProvider.protocol]));
+  const defaultAddress = $derived(providerAddresses[provider.protocol]);
   let manualModelId = $state("");
 
   // The gateway answers what a turn does with this provider's rows as the
@@ -137,6 +137,7 @@
   }
 
   const baseUrlError = $derived(endpointError(baseUrlText.trim()));
+  const destination = $derived(baseUrlError ? "" : baseUrlText.trim() || defaultAddress);
 
   function finishBaseUrl(): void {
     if (baseUrlDraft === undefined || baseUrlError) return;
@@ -266,9 +267,11 @@
   <div class="setting">
     <div class="setting-text">
       <label for={`provider-${id}-base-url`}>{settingsLabels["providers.*.base_url"]}</label>
-      <small id={`provider-${id}-base-url-help`}>{namesItsAddress
-        ? provider.protocol === "anthropic" ? "Where requests are sent, for example https://api.anthropic.com. Leave off /v1: Swage adds /v1/messages." : "Where requests are sent."
-        : provider.protocol === "anthropic" ? "Leave empty to use the provider's own address. Set it to go through a proxy. Leave off /v1: Swage adds /v1/messages." : "Leave empty to use the provider's own address. Set it to go through a proxy."}</small>
+      <small id={`provider-${id}-base-url-help`}>
+        {#if defaultAddress}Leave empty to use the provider's own address. Requests then go to {defaultAddress}.
+        {:else}Where requests are sent.{/if}
+        {#if provider.protocol === "anthropic"}Leave off /v1: Swage adds /v1/messages.{/if}
+      </small>
     </div>
     <div class="setting-control">
       <input
@@ -289,12 +292,12 @@
         onkeydown={(event) => {
           if (event.key === "Enter" && !event.isComposing) finishBaseUrl();
         }}
-        placeholder={namesItsAddress ? "https://" : "The provider's own address"}
+        placeholder={defaultAddress || "https://"}
         autocomplete="off"
       />
       {#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="setting-error field-error" role="alert">{baseUrlError}</p>{/if}
       {#if baseUrlDraft !== undefined && !baseUrlError}
-        <p class="setting-note" role="status">Press Enter or leave this field to {baseUrlText.trim() ? "use this address" : "use the provider’s own address"}. Until then the key stays unchanged.</p>
+        <p class="setting-note" role="status">Press Enter or leave this field to use {destination}. Until then the key stays unchanged.</p>
       {/if}
       {#if agentSetAddress && baseUrlDraft === undefined && ontrustaddress}<AgentSetAddressNote ontrust={ontrustaddress} />{/if}
     </div>
@@ -356,10 +359,11 @@
             {/if}
             {#if reviewKey}
               <p class="setting-error" role="alert">{keyChangedElsewhere ? "The provider’s key changed elsewhere." : "The provider’s address changed elsewhere."}
-                {#if (savedAddress ?? "") !== baseUrlText}The saved address is {savedAddress || "the provider’s own address"}.{/if}
+                {#if savedAddress && savedAddress !== destination}The saved address is {savedAddress}.{/if}
+                {#if destination}If you apply this change, requests will go to {destination}.{/if}
                 Check the key and Base URL before saving. Keeping the current key also keeps the saved address.</p>
               <div class="key-choices">
-                <button type="button" class="btn small" disabled={!!baseUrlError} onclick={() => reviewKey?.(true)}>{keyChangedElsewhere ? "Use this key at this address" : "Apply key change to this address"}</button>
+                <button type="button" class="btn small" disabled={!destination} onclick={() => reviewKey?.(true)}>{keyChangedElsewhere ? "Use this key at this address" : "Apply key change to this address"}</button>
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>Keep current key</button>
               </div>
             {/if}

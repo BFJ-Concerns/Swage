@@ -9,6 +9,7 @@
   import { installedProgram } from "../../installed-programs";
   import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
+  import { providerAddresses } from "../../protocol/provider-addresses";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
@@ -477,7 +478,7 @@
     settings.providers[id] = {
       display_name: kind.label,
       protocol: kind.protocol,
-      base_url: kind.id === "OpenRouter" ? "https://openrouter.ai/api/v1" : null,
+      base_url: kind.id === "OpenRouter" ? providerAddresses.openrouter : null,
       api_key_secret_ref: null,
       api_key_env: null,
       has_credential: false,
@@ -609,8 +610,8 @@
       <ProviderConfiguration
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
-        defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        savedAddress={savedProviders[id]?.base_url} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
+        defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
+        savedProvider={savedProviders[id]} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
         {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

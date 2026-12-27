@@ -813,6 +813,20 @@ pub enum ProviderProtocol {
     Plugin,
 }
 
+impl ProviderProtocol {
+    /// Where a key goes when the provider has no explicit Base URL.
+    /// Installed programs and plugin adapters have no default address.
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Google => "https://generativelanguage.googleapis.com",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Codex | Self::Antigravity | Self::ClaudeSubscription | Self::Plugin => "",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct ProviderSettings {
