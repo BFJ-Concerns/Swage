@@ -54,7 +54,7 @@ fn same_catalogue(a: &ResolvedConfig, b: &ResolvedConfig) -> bool {
 /// The refusal a settings save gives for `refused`.
 pub(super) fn describe(refused: &[String]) -> String {
     format!(
-        "a topic's or agent's own configuration would no longer load after this catalogue change; change it there first: {}",
+        "this catalogue change conflicts with a topic or agent. Check the settings in {}",
         refused.join("; ")
     )
 }
@@ -79,30 +79,42 @@ fn files_refused_after(
                 layers.agent.as_deref(),
             )
         };
-        if let Err(error) = resolve(previous) {
-            for problem in error
-                .problems
-                .into_iter()
-                .filter(|problem| matches!(problem.kind, ConfigProblemKind::DiscoveryError { .. }))
-            {
-                let failure = problem.to_string();
-                if !refusals.contains(&failure) {
-                    refusals.push(failure);
+        let before = match resolve(previous) {
+            Ok(config) => config,
+            Err(error) => {
+                for problem in error.problems.into_iter().filter(|problem| {
+                    matches!(problem.kind, ConfigProblemKind::DiscoveryError { .. })
+                }) {
+                    let failure = problem.to_string();
+                    if !refusals.contains(&failure) {
+                        refusals.push(failure);
+                    }
+                }
+                continue;
+            }
+        };
+        match resolve(next) {
+            Ok(after) => {
+                // A shared alias still loads. Compare the actual catalogues
+                // after each scope has replaced any rows it defines itself.
+                if let Err(error) =
+                    super::refuse_a_name_two_models_would_share(&before.models, &after.models)
+                {
+                    let (_, path) = layers.file(root);
+                    refusals.push(format!("{}: {}", path.display(), error.message()));
                 }
             }
-            continue;
-        }
-        // Each refusal names the file that brought it, so a topic's own is
-        // met again under each of its agents and is named once.
-        if let Err(error) = resolve(next) {
-            for problem in error
-                .problems
-                .into_iter()
-                .filter(|problem| problem.file_path != root)
-            {
-                let refusal = problem.to_string();
-                if !refusals.contains(&refusal) {
-                    refusals.push(refusal);
+            Err(error) => {
+                // A topic's own refusal may recur under each of its agents.
+                for problem in error
+                    .problems
+                    .into_iter()
+                    .filter(|problem| problem.file_path != root)
+                {
+                    let refusal = problem.to_string();
+                    if !refusals.contains(&refusal) {
+                        refusals.push(refusal);
+                    }
                 }
             }
         }
@@ -115,17 +127,7 @@ fn files_refused_after(
 /// too, and miss an override with the same provider id and address.
 pub(super) fn may_share_provider_key(root: &Path, id: uuid::Uuid) -> bool {
     scope_layers(root).into_iter().any(|layer| {
-        let (level, directory) = match layer.agent {
-            Some(agent) => (
-                swage_config::HierarchyLevel::Agent,
-                layer.scope.agent_dir(root, &agent),
-            ),
-            None => (
-                swage_config::HierarchyLevel::Topic,
-                layer.scope.data_dir(root),
-            ),
-        };
-        let path = directory.join("config.toml");
+        let (level, path) = layer.file(root);
         let Ok(partial) = swage_config::resolve::load_config_layer(&path, &level) else {
             // A broken file may still name this key. Leave it intact.
             return true;
@@ -149,6 +151,22 @@ pub(super) fn may_share_provider_key(root: &Path, id: uuid::Uuid) -> bool {
 pub(crate) struct ScopeLayers {
     pub(crate) scope: ScopeLocation,
     pub(crate) agent: Option<String>,
+}
+
+impl ScopeLayers {
+    fn file(&self, root: &Path) -> (swage_config::HierarchyLevel, PathBuf) {
+        let (level, directory) = match &self.agent {
+            Some(agent) => (
+                swage_config::HierarchyLevel::Agent,
+                self.scope.agent_dir(root, agent),
+            ),
+            None => (
+                swage_config::HierarchyLevel::Topic,
+                self.scope.data_dir(root),
+            ),
+        };
+        (level, directory.join("config.toml"))
+    }
 }
 
 /// Every scope and agent the loader finds whose layers include a file of
@@ -265,6 +283,105 @@ mod tests {
             "generation_presets": {},
         }))
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_reserved_by_a_scope_cannot_be_taken_by_an_install_alias_or_key() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        let original = settings("openai");
+        crate::settings::save_settings(&state, original.clone())
+            .await
+            .unwrap();
+        let install = home.path().join("config.toml");
+        let held = std::fs::read_to_string(&install).unwrap();
+        for scope in [
+            "general",
+            "topics/orchard",
+            "general/agents/scribe",
+            "topics/orchard/agents/scribe",
+        ] {
+            let file = home.path().join(scope).join("config.toml");
+            write(
+                &file,
+                "[models.entries.scoped]\nprovider_id = 'local'\nmodel_id = 'third'\naliases = ['shared', 'reserved']\n",
+            );
+            for name in ["shared", "scoped", "reserved"] {
+                let mut draft = original.clone();
+                if name == "reserved" {
+                    let mut added = draft.models["local:plain"].clone();
+                    added.model_id = "fourth".into();
+                    draft.models.insert(name.into(), added);
+                } else {
+                    draft
+                        .models
+                        .get_mut("local:plain")
+                        .unwrap()
+                        .aliases
+                        .push(name.into());
+                }
+                let error = crate::settings::save_settings(&state, draft)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.message().contains(&file.display().to_string()),
+                    "{error}"
+                );
+                assert!(error.message().contains(name), "{error}");
+                assert_eq!(std::fs::read_to_string(&install).unwrap(), held);
+                let live = state.active_config().models;
+                assert!(live.entries["local:plain"].aliases.is_empty());
+                assert!(!live.entries.contains_key("reserved"));
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scope_only_usable_after_restart_keeps_its_names_and_allows_unrelated_edits() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        let mut draft = settings("openai");
+        crate::settings::save_settings(&state, draft.clone())
+            .await
+            .unwrap();
+        let install = home.path().join("config.toml");
+        let held = std::fs::read_to_string(&install).unwrap();
+        write(
+            &install,
+            &format!(
+                "{held}\n[models.entries.pending]\nprovider_id = 'local'\nmodel_id = 'pending'\naliases = ['existing']\n"
+            ),
+        );
+        let agent = home.path().join("topics/orchard/agents/scribe/config.toml");
+        write(
+            &agent,
+            "[models]\ndefault = 'pending'\n[models.entries.scoped]\nprovider_id = 'local'\nmodel_id = 'third'\naliases = ['existing', 'reserved']\n",
+        );
+        draft.models.get_mut("local:plain").unwrap().context_window = Some(4096);
+        crate::settings::save_settings(&state, draft.clone())
+            .await
+            .unwrap();
+        draft
+            .models
+            .get_mut("local:plain")
+            .unwrap()
+            .aliases
+            .push("reserved".into());
+        let error = crate::settings::save_settings(&state, draft)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains(&agent.display().to_string()),
+            "{error}"
+        );
+        assert!(error.message().contains("reserved"), "{error}");
+        let restarted = swage_config::load_running_config_from(home.path()).unwrap();
+        assert_eq!(
+            restarted.models.entries["local:plain"].context_window,
+            Some(4096)
+        );
+        assert!(restarted.models.entries["local:plain"].aliases.is_empty());
     }
 
     /// The provider held by hand to Chat Completions, which carries no
