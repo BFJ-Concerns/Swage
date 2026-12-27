@@ -395,7 +395,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    item.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click();
     await flushUi();
     expect(item.querySelector(".run-outcome strong")?.textContent).toBe("Three");
     expect(item.querySelector(".run-outcome script")).toBeNull();
