@@ -1599,3 +1599,75 @@ async fn one_offs_keep_the_agent_warning_while_they_can_be_run_again() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_now_is_remembered_after_a_skipped_script_ages_out() {
+    for by_agent in [false, true] {
+        let fixture = fixture(1, |_| {}).await;
+        let schedule = fixture
+            .schedule(
+                "test -e seen || { touch seen; echo '{\"wakeAgent\": false}'; }",
+                ScriptFollowUp::WakeAgent,
+            )
+            .await;
+        crate::schedule::pause_schedule(&fixture.state, schedule)
+            .await
+            .unwrap();
+        let caller = if by_agent {
+            let topic = fixture.storage.general_scope().await.unwrap();
+            let session = fixture
+                .storage
+                .create_session(swage_storage::fixtures::new_session(topic.id))
+                .await
+                .unwrap();
+            crate::config_change::AgentCaller::from_tool(
+                "schedule",
+                &swage_tool::context::MockToolContext::new("gateway", session.id.to_string()),
+            )
+            .unwrap()
+            .into()
+        } else {
+            RouteCaller::PERSON
+        };
+        let skipped = crate::schedule::fire_now(&fixture.state, schedule, caller)
+            .await
+            .unwrap()
+            .ended()
+            .await
+            .unwrap();
+        assert_eq!(skipped.state, ScheduleRunState::Skipped);
+        assert_eq!(
+            skipped.trigger,
+            if by_agent {
+                wire::ScheduleRunTrigger::Agent
+            } else {
+                wire::ScheduleRunTrigger::Manual
+            }
+        );
+        let removed = fixture
+            .storage
+            .prune_schedule_runs(
+                Utc::now() + chrono::Duration::days(2),
+                std::time::Duration::from_secs(86400),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        let listed = crate::schedule::get_schedule_wire(&fixture.state, schedule)
+            .await
+            .unwrap();
+        assert_eq!(listed.status, wire::ScheduleStatus::Paused);
+        assert_eq!(listed.last_run_at, Some(skipped.created_at));
+        assert_eq!(
+            fixture.run(schedule).await.state,
+            ScheduleRunState::Completed
+        );
+        let asked = format!("{:?}", fixture.asked.lock().unwrap()[0].messages);
+        assert!(
+            asked.contains("No earlier run of this schedule is on record"),
+            "{asked}"
+        );
+        assert!(!asked.contains("first run"), "{asked}");
+    }
+}

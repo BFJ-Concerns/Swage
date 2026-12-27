@@ -2219,11 +2219,13 @@ impl ScheduleStore for MockStorage {
             started_at: None,
             completed_at: terminal.then(chrono::Utc::now),
         };
-        self.db
-            .lock()
-            .await
-            .schedule_runs
-            .insert(created.id, created.clone());
+        let mut db = self.db.lock().await;
+        if created.trigger != swage_storage::ScheduleRunTrigger::Tick
+            && let Some(schedule) = db.schedules.get_mut(&created.schedule_id)
+        {
+            schedule.last_run_at = Some(created.created_at);
+        }
+        db.schedule_runs.insert(created.id, created.clone());
         Ok(created)
     }
 

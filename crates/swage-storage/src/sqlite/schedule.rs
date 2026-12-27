@@ -559,7 +559,8 @@ impl ScheduleStore for SqliteStorage {
             // is recorded; a pending run has not finished.
             let completed_at = run.state.is_terminal().then(|| now.to_rfc3339());
 
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO schedule_runs
                  (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
                   error_message, created_at, completed_at)
@@ -576,6 +577,16 @@ impl ScheduleStore for SqliteStorage {
                     &completed_at,
                 ],
             )?;
+
+            // The clock already stamped its due instant before spawning this
+            // run. Run now needs its own stamp that survives history pruning.
+            if run.trigger != crate::ScheduleRunTrigger::Tick {
+                tx.execute(
+                    "UPDATE schedules SET last_run_at = ?2 WHERE id = ?1",
+                    params![run.schedule_id.to_string(), created_at],
+                )?;
+            }
+            tx.commit()?;
 
             Ok(ScheduleRun {
                 id,

@@ -2524,8 +2524,8 @@ async fn previous_run_outcome(
 ) -> Result<String, GatewayError> {
     let mut runs = state.storage.list_schedule_runs(schedule.id).await?;
     runs.retain(|run| run.id != run_id);
-    // The clock stamps the schedule as it fires it, after `schedule` was
-    // read; runs older than the history kept leave only that stamp.
+    // Every firing stamps the schedule after this snapshot was read.
+    // That stamp outlives the run history.
     let nothing_kept = if !runs.is_empty() {
         "Every earlier run of this schedule on record was skipped."
     } else if schedule.last_run_at.is_some() {
