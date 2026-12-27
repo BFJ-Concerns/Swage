@@ -767,13 +767,17 @@ fn stream_usage(usage: &Usage) -> StreamChunk {
 }
 
 /// Any counts reported on an error frame precede the provider's reason.
-fn error_frame_chunks(error: &serde_json::Value, usage: Option<&Usage>) -> Vec<StreamChunk> {
+fn error_frame_chunks(
+    provider: &str,
+    error: &serde_json::Value,
+    usage: Option<&Usage>,
+) -> Vec<StreamChunk> {
     usage
         .map(stream_usage)
         .into_iter()
-        .chain([StreamChunk::Error {
-            message: stream_error_message(error),
-        }])
+        .chain([crate::http::stream_failure(provider, error, || {
+            stream_error_message(error)
+        })])
         .collect()
 }
 
@@ -1697,7 +1701,7 @@ impl OpenAiProvider {
     ) -> Vec<StreamChunk> {
         match Self::decode_event(event, false) {
             Ok(chunk) => match &chunk.error {
-                Some(error) => error_frame_chunks(error, chunk.usage.as_ref()),
+                Some(error) => error_frame_chunks(ADAPTER, error, chunk.usage.as_ref()),
                 None => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
             },
             Err(chunks) => chunks,
@@ -2286,7 +2290,11 @@ impl LlmProvider for OpenAiProvider {
                                 if finish.is_none() {
                                     embedded_refusal = body.embedded_refusal(error);
                                 }
-                                error_frame_chunks(error, chunk.usage.as_ref())
+                                error_frame_chunks(
+                                    origin.provider_id(),
+                                    error,
+                                    chunk.usage.as_ref(),
+                                )
                             } else if finish.is_some() {
                                 OpenAiProvider::parse_late_event_chunks(
                                     chunk,
@@ -2318,7 +2326,9 @@ impl LlmProvider for OpenAiProvider {
                             finish = Some(chunk);
                             read_on.heard();
                         }
-                        StreamChunk::Error { .. } if finish.is_some() => {
+                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                            if finish.is_some() =>
+                        {
                             for held in reply_pieces(inline_thinking.finish()) {
                                 if let Some(held) = output.observe(held)
                                     && tx.send(held).is_err()
@@ -2339,6 +2349,7 @@ impl LlmProvider for OpenAiProvider {
                         // Text the splitter still holds is the reply's or
                         // its reasoning's, however the stream ends.
                         StreamChunk::Error { .. }
+                        | StreamChunk::ProviderFailure(_)
                         | StreamChunk::ProviderCallStopped { .. }
                         | StreamChunk::ProviderClientUnavailable { .. }
                         | StreamChunk::ProviderRedirected { .. } => {

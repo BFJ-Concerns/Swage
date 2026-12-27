@@ -625,6 +625,10 @@ pub(crate) struct ReasoningOrigin {
 }
 
 impl ReasoningOrigin {
+    pub(crate) fn provider_id(&self) -> &str {
+        &self.provider
+    }
+
     /// `item`, reasoning in `format`, kept to be sent back to its origin.
     pub(crate) fn keep(
         &self,

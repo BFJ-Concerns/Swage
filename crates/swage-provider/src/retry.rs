@@ -928,8 +928,13 @@ mod tests {
                     }
                     let call = received_calls.fetch_add(1, Ordering::SeqCst);
                     let status = statuses[call.min(statuses.len() - 1)];
+                    let content_type = if body.starts_with("data:") || body.starts_with("event:") {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
                     let response = format!(
-                        "HTTP/1.1 {status} Rejected\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Rejected\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     socket.write_all(response.as_bytes()).await.unwrap();
@@ -1183,6 +1188,108 @@ mod tests {
                     })],
                     "the error names the configured route, not the response body"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_key_errors_stop_once_and_leave_the_breaker_closed() {
+        use crate::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerProvider};
+        for (adapter, frame) in [
+            (
+                "anthropic",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}\n\n",
+            ),
+            (
+                "responses",
+                "data: {\"error\":{\"code\":\"invalid_api_key\"}}\n\n",
+            ),
+            (
+                "openai",
+                "data: {\"error\":{\"code\":401,\"message\":\"test-key\"}}\n\n",
+            ),
+            (
+                "openai",
+                "data: {\"error\":{\"code\":\"invalid_api_key\"},\"choices\":[{}]}\n\n",
+            ),
+            (
+                "responses",
+                "event: error\ndata: {\"code\":\"invalid_api_key\",\"message\":\"test-key\"}\n\n",
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"401\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+            ),
+            (
+                "anthropic",
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"test-key\"}}\n\n",
+            ),
+            (
+                "google",
+                "data: {\"error\":{\"status\":\"UNAUTHENTICATED\",\"message\":\"test-key\"}}\n\n",
+            ),
+            (
+                "google",
+                "data: {\"error\":{\"code\":403,\"details\":[{\"reason\":\"API_KEY_SERVICE_BLOCKED\"}]}}\n\n",
+            ),
+        ] {
+            let endpoint = ErrorEndpoint::start(vec![200], frame).await;
+            let breaker = CircuitBreakerProvider::new(
+                http_provider(adapter, &endpoint.base_url),
+                CircuitBreakerConfig::new(1, Duration::from_secs(60)).unwrap(),
+            );
+            let retry = RetryProvider::new_erased(Box::new(breaker), zero_backoff());
+            // A second, independent turn can still reach this provider.
+            for expected in 1..=2 {
+                let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+                assert_eq!(
+                    endpoint.calls.load(Ordering::SeqCst),
+                    expected,
+                    "{adapter}: {chunks:?}"
+                );
+                assert!(
+                    matches!(chunks.last(), Some(StreamChunk::ProviderFailure(ProviderError::Auth { provider })) if provider == &format!("office: backup {adapter}")),
+                    "{chunks:?}"
+                );
+                assert!(
+                    !chunks
+                        .iter()
+                        .any(|chunk| matches!(chunk, StreamChunk::ProviderRetryStarted { .. }))
+                );
+                if frame.contains("input_tokens") {
+                    assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::ProviderAttempt(attempt) if attempt.usage.as_ref().and_then(|u| u.input_tokens) == Some(12))));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_keys_are_refused_in_completions_and_streams() {
+        let feature = r#"{"error":{"status":"INVALID_ARGUMENT","message":"This API key cannot use summaries"}}"#;
+        assert!(!crate::http::key_refused(403, feature, false));
+        let body = r#"{"error":{"code":403,"message":"test-key","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_SERVICE_BLOCKED"}]}}"#;
+        for adapter in ["google", "openai", "responses", "anthropic"] {
+            let endpoint = ErrorEndpoint::start(vec![403], body).await;
+            let chunks = http_error_chunks(adapter, &endpoint).await;
+            assert!(
+                matches!(
+                    chunks.as_slice(),
+                    [StreamChunk::ProviderFailure(ProviderError::Auth { .. })]
+                ),
+                "{chunks:?}"
+            );
+            assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
+            for status in [200, 403] {
+                let endpoint = ErrorEndpoint::start(vec![status], body).await;
+                let retry = RetryProvider::new_erased(
+                    http_provider(adapter, &endpoint.base_url),
+                    zero_backoff(),
+                );
+                assert!(matches!(
+                    retry.complete(completion_req()).await,
+                    Err(ProviderError::Auth { .. })
+                ));
+                assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
             }
         }
     }

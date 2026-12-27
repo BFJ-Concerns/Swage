@@ -201,6 +201,23 @@ pub async fn reply_json<R: DeserializeOwned>(
     serde_json::from_str(&text).map_err(|error| describe(error.to_string()))
 }
 
+/// Some endpoints return a protocol error in a successful HTTP reply,
+/// including for non-streamed completions and token counts.
+pub(crate) async fn completion_json<R: DeserializeOwned>(
+    response: reqwest::Response,
+    address: &str,
+    provider: &str,
+) -> Result<R, ProviderError> {
+    let reply: serde_json::Value =
+        reply_json(response, address, ProviderError::InvalidResponse).await?;
+    if identifies_key_failure(&reply["error"]) {
+        return Err(ProviderError::Auth {
+            provider: provider.to_owned(),
+        });
+    }
+    serde_json::from_value(reply).map_err(|error| ProviderError::InvalidResponse(error.to_string()))
+}
+
 pub(crate) async fn read_failure_body(
     mut response: reqwest::Response,
 ) -> (String, Option<reqwest::Error>) {
@@ -265,6 +282,27 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 pub struct SseEvent {
     pub event_type: Option<String>,
     pub data: String,
+}
+
+impl SseEvent {
+    /// Some servers omit the event line and send its type in the JSON alone.
+    pub(crate) fn with_payload_type(mut self) -> Self {
+        if self
+            .event_type
+            .as_deref()
+            .is_none_or(|kind| kind.is_empty() || kind == "message")
+        {
+            self.event_type = serde_json::from_str::<serde_json::Value>(&self.data)
+                .ok()
+                .and_then(|payload| {
+                    payload["type"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| payload["error"].is_object().then(|| "error".to_owned()))
+                });
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,7 +422,7 @@ impl HttpClient {
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
-        reply_json(response, &self.base_url, ProviderError::InvalidResponse).await
+        completion_json(response, &self.base_url, &self.provider_id).await
     }
 
     /// POST JSON body to `path` and return a stream of parsed SSE events.
@@ -628,11 +666,12 @@ async fn settle_reply(
         (StreamChunk::Done { .. }, Some(wrapped)) if wrapped.reads_reply() => {
             Some((WRAPPED_END_LIMIT, wrapped))
         }
-        (StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }, Some(wrapped))
-            if wrapped.reads_reply() =>
-        {
-            Some((FAILURE_DRAIN_LIMIT, wrapped))
-        }
+        (
+            StreamChunk::Error { .. }
+            | StreamChunk::ProviderFailure(_)
+            | StreamChunk::ProviderAnomaly { .. },
+            Some(wrapped),
+        ) if wrapped.reads_reply() => Some((FAILURE_DRAIN_LIMIT, wrapped)),
         (_, Some(wrapped)) => {
             wrapped.mark_finished();
             None
@@ -794,36 +833,74 @@ pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
     }
 }
 
-/// Whether a reply that refused a request as malformed says the key is what
-/// is wrong with it. Most endpoints answer a key they do not know with HTTP
-/// 401; Google's answer HTTP 400, as an error in Google's form whose reason
-/// is `API_KEY_INVALID`, or, at the address where it speaks OpenAI's
-/// protocol, as an invalid argument whose message speaks of the API key.
-fn says_the_key_is_not_valid(reply: &str) -> bool {
-    let Ok(reply) = serde_json::from_str::<serde_json::Value>(reply) else {
-        return false;
+/// An endpoint can reject a key in an error object even after sending
+/// HTTP 200. Look only at the protocol's error identifiers. A forbidden
+/// feature or a quota failure is not a refusal of the key.
+fn identifies_key_failure(error: &serde_json::Value) -> bool {
+    let identifier = |value: &serde_json::Value| {
+        value.as_u64() == Some(401)
+            || matches!(
+                value.as_str(),
+                Some(
+                    "401"
+                        | "invalid_api_key"
+                        | "authentication_error"
+                        | "UNAUTHENTICATED"
+                        | "API_KEY_INVALID"
+                        | "API_KEY_EXPIRED"
+                        | "API_KEY_SERVICE_BLOCKED"
+                        | "API_KEY_HTTP_REFERRER_BLOCKED"
+                        | "API_KEY_IP_ADDRESS_BLOCKED"
+                        | "API_KEY_ANDROID_APP_BLOCKED"
+                        | "API_KEY_IOS_APP_BLOCKED"
+                )
+            )
     };
-    // That address wraps its error in a list of one.
-    let error = &reply.get(0).unwrap_or(&reply)["error"];
-    let reason_says_so = error["details"].as_array().is_some_and(|details| {
-        details
-            .iter()
-            .any(|detail| detail["reason"] == "API_KEY_INVALID")
-    });
-    let message_says_so = error["status"] == "INVALID_ARGUMENT"
-        && error["message"]
-            .as_str()
-            .is_some_and(|message| message.to_ascii_lowercase().contains("api key"));
-    reason_says_so || message_says_so
+    identifier(&error["code"])
+        || identifier(&error["type"])
+        || identifier(&error["status"])
+        || error["details"]
+            .as_array()
+            .is_some_and(|details| details.iter().any(|detail| identifier(&detail["reason"])))
 }
 
-/// A key refusal can be reported as a malformed request by Google.
-/// A forbidden listing also needs authorisation. On a completion 403
-/// can instead refuse a particular feature, such as reasoning summaries.
+/// The failure in a stream's error event. Never repeat an authentication
+/// error's body, which may include the key itself.
+pub(crate) fn stream_failure(
+    provider: &str,
+    error: &serde_json::Value,
+    fallback: impl FnOnce() -> String,
+) -> StreamChunk {
+    if identifies_key_failure(error) {
+        StreamChunk::ProviderFailure(ProviderError::Auth {
+            provider: provider.to_owned(),
+        })
+    } else {
+        StreamChunk::Error {
+            message: fallback(),
+        }
+    }
+}
+
+/// A forbidden listing needs authorisation. A completion's 403 may
+/// instead reject a particular feature, such as reasoning summaries.
 pub fn key_refused(status: u16, body: &str, listing: bool) -> bool {
-    status == 401
-        || (listing && status == 403)
-        || (status == 400 && says_the_key_is_not_valid(body))
+    if status == 401 || (listing && status == 403) {
+        return true;
+    }
+    if !matches!(status, 400 | 403) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|reply| {
+        // Google's OpenAI-compatible address wraps its error in a list of one.
+        let reply = reply.get(0).unwrap_or(&reply);
+        let error = reply.get("error").unwrap_or(reply);
+        identifies_key_failure(error)
+            // Google's OpenAI-compatible address can omit ErrorInfo on 400.
+            || (status == 400 && error["status"] == "INVALID_ARGUMENT"
+                && error["message"].as_str().is_some_and(|message|
+                    message.to_ascii_lowercase().contains("api key")))
+    })
 }
 
 /// Map an HTTP error status code to the appropriate `ProviderError` variant.

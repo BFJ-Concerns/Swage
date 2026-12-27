@@ -572,12 +572,7 @@ struct MessageStartInfo {
 /// `error` event payload.
 #[derive(Deserialize)]
 struct ErrorPayload {
-    error: ErrorDetail,
-}
-
-#[derive(Deserialize)]
-struct ErrorDetail {
-    message: String,
+    error: serde_json::Value,
 }
 
 struct AnthropicStreamWitness {
@@ -761,7 +756,7 @@ async fn forward_anthropic_stream(
                 )
                 .await;
             }
-            Ok(event) => event,
+            Ok(event) => event.with_payload_type(),
         };
 
         if let Err(error) = witness.observe(&event) {
@@ -831,8 +826,13 @@ async fn forward_anthropic_stream(
             break;
         }
 
-        if let Some(chunk) = AnthropicProvider::parse_sse_event(&event) {
-            if matches!(chunk, StreamChunk::Error { .. }) {
+        if let Some(chunk) =
+            AnthropicProvider::parse_sse_event(thinking_acc.origin.provider_id(), &event)
+        {
+            if matches!(
+                chunk,
+                StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+            ) {
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
@@ -1245,7 +1245,7 @@ impl AnthropicProvider {
     /// Returns `None` for event types that don't map to visible stream output
     /// (e.g. `message_start`, `content_block_start`). This keeps the stream
     /// forward-compatible with new event types Anthropic may add.
-    pub(crate) fn parse_sse_event(event: &SseEvent) -> Option<StreamChunk> {
+    pub(crate) fn parse_sse_event(provider: &str, event: &SseEvent) -> Option<StreamChunk> {
         match event.event_type.as_deref() {
             Some("content_block_delta") => {
                 let payload: ContentBlockDeltaPayload = match serde_json::from_str(&event.data) {
@@ -1276,9 +1276,16 @@ impl AnthropicProvider {
                         });
                     }
                 };
-                Some(StreamChunk::Error {
-                    message: payload.error.message,
-                })
+                Some(crate::http::stream_failure(
+                    provider,
+                    &payload.error,
+                    || {
+                        payload.error["message"]
+                            .as_str()
+                            .unwrap_or("Anthropic stream error")
+                            .to_owned()
+                    },
+                ))
             }
             // Unrecognised or informational events (message_start, content_block_start…).
             _ => None,
@@ -2371,7 +2378,7 @@ mod tests {
             "content_block_delta",
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#,
         );
-        let chunk = AnthropicProvider::parse_sse_event(&ev).unwrap();
+        let chunk = AnthropicProvider::parse_sse_event(ADAPTER, &ev).unwrap();
         assert!(matches!(chunk, StreamChunk::Delta { ref content } if content == "hello"));
     }
 
@@ -2382,7 +2389,7 @@ mod tests {
             "content_block_delta",
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
         );
-        assert!(AnthropicProvider::parse_sse_event(&ev).is_none());
+        assert!(AnthropicProvider::parse_sse_event(ADAPTER, &ev).is_none());
     }
 
     #[tokio::test]
@@ -2686,7 +2693,7 @@ mod tests {
             "error",
             r#"{"type":"error","error":{"type":"overloaded_error","message":"Server overloaded"}}"#,
         );
-        let chunk = AnthropicProvider::parse_sse_event(&ev).unwrap();
+        let chunk = AnthropicProvider::parse_sse_event(ADAPTER, &ev).unwrap();
         assert!(
             matches!(chunk, StreamChunk::Error { ref message } if message.contains("overloaded"))
         );
@@ -2696,7 +2703,7 @@ mod tests {
     fn parse_unknown_event_type_returns_none() {
         // message_start, content_block_start are informational and not surfaced.
         let ev = event("message_start", r#"{"type":"message_start"}"#);
-        assert!(AnthropicProvider::parse_sse_event(&ev).is_none());
+        assert!(AnthropicProvider::parse_sse_event(ADAPTER, &ev).is_none());
     }
 
     #[tokio::test]
@@ -2714,7 +2721,7 @@ mod tests {
             event_type: None,
             data: "data".to_owned(),
         };
-        assert!(AnthropicProvider::parse_sse_event(&ev).is_none());
+        assert!(AnthropicProvider::parse_sse_event(ADAPTER, &ev).is_none());
     }
 
     // --- request building ---
