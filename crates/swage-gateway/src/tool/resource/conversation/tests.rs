@@ -651,6 +651,116 @@ async fn search_resumes_after_newer_messages_arrive() {
     );
 }
 
+/// The name of a field stands in every result of a tool. It neither counts
+/// as something the tool returned nor hides what it did return.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_quotes_what_a_tool_returned_and_not_the_names_of_its_fields() {
+    use swage_core::Role;
+    use swage_storage::{
+        NewToolCall, NewTurn, TurnState,
+        fixtures::{append_message, new_session},
+    };
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    store
+        .append_message(append_message(
+            thread,
+            Role::Assistant,
+            "The migration was a success on Tuesday.",
+        ))
+        .await
+        .unwrap();
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let mut results = vec![
+        json!({"stdout":"","success":false,
+               "traceback":"Traceback (most recent call last):\n  File x\nValueError: bad row 41"}),
+        json!({"output":"The report says output fell in March"}),
+        json!({"item":"brass lamp","order":48213,"sent":null}),
+        json!({"sizes":{"src/lantern.rs":912}}),
+        json!([{"item":"tin kettle"},{"item":"oak shelf"}]),
+        json!("plain words from a kiln"),
+    ];
+    results.extend(
+        (0..12).map(|n| json!({"stdout":format!("built {n}"),"exit_code":0,"success":true})),
+    );
+    for (position, result) in results.into_iter().enumerate() {
+        store
+            .create_tool_call(NewToolCall {
+                turn_id: turn.id,
+                agent_id: session.agent_id.clone(),
+                call_id: format!("call-{position}"),
+                tool: "shell".into(),
+                arguments: "{}".into(),
+                result: Some(result.to_string()),
+                model_result: None,
+                execution: None,
+                status: Some("success".into()),
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: position as i32,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut reply = append_message(thread, Role::Assistant, "Done.");
+    reply.turn_id = Some(turn.id);
+    store.append_message(reply).await.unwrap();
+
+    for (text, quoted) in [
+        ("success", &["The migration was a success on Tuesday."][..]),
+        ("traceback", &["ValueError: bad row 41"]),
+        ("output", &["The report says output fell in March"]),
+        ("48213", &["brass lamp"]),
+        ("lantern", &["src/lantern.rs: 912"]),
+        ("kettle", &["oak shelf"]),
+        ("kiln", &["plain words from a kiln"]),
+        ("exit_code", &[]),
+        ("stdout", &[]),
+        ("true", &[]),
+        ("null", &[]),
+    ] {
+        let page = tool
+            .execute(
+                json!({"operation":"search_conversations","query":{"text":text}}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let excerpts: Vec<_> = page["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["excerpt"].as_str().unwrap())
+            .collect();
+        assert_eq!(excerpts.len(), quoted.len(), "{text}: {excerpts:?}");
+        for (excerpt, words) in excerpts.iter().zip(quoted) {
+            assert!(excerpt.contains(words), "{text}: {excerpt}");
+        }
+    }
+}
+
 /// A search that has to read a whole store of 500 MB, in made-up words: 2000
 /// short conversations and one of 1500 turns, the oldest and the longest
 /// holding a rare word each and all of them a value registered since. Timed by hand on an optimised build, with the store's
@@ -793,6 +903,8 @@ async fn how_long_searches_of_a_large_store_take() {
         ("foxglove", 1),
         ("snapdragon", 0),
         ("exit_code\": 1", 0),
+        // A field of every result, so each document is read and none holds it.
+        ("exit_code", 0),
         ("stored-value", 0),
         ("zq", 0),
         ("bakilo", 12),

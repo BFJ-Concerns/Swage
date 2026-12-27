@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, hash_map::Entry};
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
@@ -216,30 +217,92 @@ fn matches_in<'a>(
         }))
 }
 
-// Read decoded strings so quotes, backslashes and line breaks match
-// literally even inside structured results.
 fn result_excerpt(value: &Value, pattern: &Regex) -> Option<String> {
-    match value {
-        Value::String(text) => excerpt(text, pattern),
-        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
-            excerpt(key, pattern).or_else(|| result_excerpt(value, pattern))
-        }),
-        Value::Array(values) => values.iter().find_map(|v| result_excerpt(v, pattern)),
-        scalar => excerpt(&scalar.to_string(), pattern),
+    let mut reading = ResultReading::default();
+    reading.read(value, pattern);
+    Some(quoted(&reading.text, reading.found?))
+}
+
+/// A tool's result written out for a reader, one value to a line beside the
+/// name of its field, with the place of the first match in what the tool
+/// returned. The decoded strings are read, so quotes, backslashes and line
+/// breaks match as themselves.
+#[derive(Default)]
+struct ResultReading {
+    text: String,
+    found: Option<Range<usize>>,
+}
+
+impl ResultReading {
+    fn read(&mut self, value: &Value, pattern: &Regex) {
+        match value {
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    self.start_line();
+                    // Every result of a tool has the same field names. They
+                    // stand beside a match but are none themselves, unless
+                    // the name is one the tool returned, such as a path.
+                    if is_field_name(name) {
+                        self.text.push_str(name);
+                    } else {
+                        self.write(name, pattern);
+                    }
+                    self.text.push_str(": ");
+                    self.read(value, pattern);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    self.start_line();
+                    self.read(value, pattern);
+                }
+            }
+            Value::String(text) => self.write(text, pattern),
+            Value::Number(number) => self.write(&number.to_string(), pattern),
+            // Written by the format, like a field name.
+            Value::Bool(_) | Value::Null => self.text.push_str(&value.to_string()),
+        }
+    }
+
+    fn start_line(&mut self) {
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+    }
+
+    fn write(&mut self, returned: &str, pattern: &Regex) {
+        if self.found.is_none() {
+            let before = self.text.len();
+            self.found = pattern
+                .find(returned)
+                .map(|found| before + found.start()..before + found.end());
+        }
+        self.text.push_str(returned);
     }
 }
 
+fn is_field_name(name: &str) -> bool {
+    name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn excerpt(text: &str, pattern: &Regex) -> Option<String> {
-    let found = pattern.find(text)?;
-    let start = text[..found.start()]
+    Some(quoted(text, pattern.find(text)?.range()))
+}
+
+/// The words at `found` with those around them.
+fn quoted(text: &str, found: Range<usize>) -> String {
+    let start = text[..found.start]
         .char_indices()
         .rev()
         .nth(CONTEXT - 1)
         .map_or(0, |(index, _)| index);
-    let end = text[found.end()..]
+    let end = text[found.end..]
         .char_indices()
         .nth(CONTEXT)
-        .map_or(text.len(), |(index, _)| found.end() + index);
+        .map_or(text.len(), |(index, _)| found.end + index);
     let mut snippet = String::new();
     if start > 0 {
         snippet.push('…');
@@ -248,7 +311,7 @@ fn excerpt(text: &str, pattern: &Regex) -> Option<String> {
     if end < text.len() {
         snippet.push('…');
     }
-    Some(snippet)
+    snippet
 }
 
 #[cfg(test)]
@@ -263,10 +326,10 @@ mod tests {
                 .is_in(RecordedText::ToolResult(result))
         };
         let result = r#"{"lines":["say \"Hi\"\nto Zoë"],"path":"C:\\temp","total":12}"#;
-        for shown in ["say \"hi\"\nTO", "ZOË", r"c:\temp", "lines", "12", "\n"] {
+        for shown in ["say \"hi\"\nTO", "ZOË", r"c:\temp", "12", "\n"] {
             assert!(holds(shown, result), "{shown:?}");
         }
-        for not_shown in [r#"":[""#, r"\n", r"\\", "nto", "\"total\":12"] {
+        for not_shown in [r#"":[""#, r"\n", r"\\", "nto", "\"total\":12", "lines"] {
             assert!(!holds(not_shown, result), "{not_shown:?}");
         }
         // Another program's JSON, and output that is no JSON at all.
