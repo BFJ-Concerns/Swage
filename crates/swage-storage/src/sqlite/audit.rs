@@ -292,7 +292,7 @@ fn fixed_width_time(at: DateTime<Utc>) -> String {
 /// [`row_to_prompt_cache_observation`] takes them.
 const PROMPT_CACHE_COLUMNS: &str = "call_id, observed_at, provider_id, model, session_id, turn_id,
     input_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, verdict,
-    changed_at, wait_ms, expected_tokens, stated_lifetime_seconds";
+    changed_at, wait_ms, expected_tokens, stated_lifetime_seconds, output_tokens";
 
 fn row_to_prompt_cache_observation(
     row: &rusqlite::Row<'_>,
@@ -320,6 +320,7 @@ fn row_to_prompt_cache_observation(
         wait_ms: wait_ms.map(|wait| wait.max(0) as u64),
         expected_tokens: row.get(13)?,
         stated_lifetime_seconds: stated_lifetime.map(|lifetime| lifetime.max(0) as u64),
+        output_tokens: row.get(15)?,
     })
 }
 
@@ -330,7 +331,7 @@ fn insert_prompt_cache_observation(
     conn.execute(
         &format!(
             "INSERT INTO prompt_cache_observations ({PROMPT_CACHE_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             observation.call_id.to_string(),
@@ -348,6 +349,7 @@ fn insert_prompt_cache_observation(
             stored_count(observation.wait_ms),
             observation.expected_tokens,
             stored_count(observation.stated_lifetime_seconds),
+            observation.output_tokens,
         ],
     )
     .map(drop)
@@ -611,12 +613,25 @@ impl AuditStore for SqliteStorage {
 
     async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError> {
         self.with_conn(|conn| {
+            // A call an installed program told of is on record by its use of
+            // the prompt cache alone.
             conn.prepare(&format!(
-                "SELECT {MODEL_CALL_COLUMNS} FROM model_calls WHERE turn_id IN (
+                "WITH unsettled AS (
                      SELECT id FROM turns
                      WHERE NOT cost_settled AND cost_microcents IS NULL
                        AND state NOT IN ('pending', 'processing', 'awaiting_approval', 'delegating')
-                 )"
+                 )
+                 SELECT {MODEL_CALL_COLUMNS} FROM model_calls
+                  WHERE turn_id IN (SELECT id FROM unsettled)
+                 UNION ALL
+                 SELECT told.call_id, told.session_id, told.observed_at, told.turn_id, NULL,
+                        told.model, 'reported', told.input_tokens, told.output_tokens,
+                        told.cache_read_tokens, told.cache_write_tokens,
+                        told.cache_write_long_tokens, told.verdict, NULL, NULL, TRUE
+                   FROM prompt_cache_observations AS told
+                  WHERE told.turn_id IN (SELECT id FROM unsettled)
+                    AND NOT EXISTS (SELECT 1 FROM model_calls AS listed
+                                     WHERE listed.event_id = told.call_id)"
             ))?
             .query_map([], |row| Ok(row_to_model_call(row)?.call))?
             .collect()
@@ -1165,6 +1180,7 @@ mod tests {
             cache_read_tokens: Some(11_000),
             cache_write_tokens: Some(900),
             cache_write_long_tokens: Some(900),
+            output_tokens: Some(50),
             verdict,
             changed_at: Some("message 4".into()),
             wait_ms: Some(61_000),
@@ -1636,6 +1652,7 @@ mod tests {
             cache_read_tokens: Some(80),
             cache_write_tokens: None,
             cache_write_long_tokens: None,
+            output_tokens: Some(5),
             verdict: PromptCacheVerdict::Served,
             changed_at: None,
             wait_ms: None,
@@ -1752,6 +1769,7 @@ mod tests {
                 cache_read_tokens: read,
                 cache_write_tokens: None,
                 cache_write_long_tokens: None,
+                output_tokens: Some(50),
                 verdict: PromptCacheVerdict::Unreported,
                 changed_at: None,
                 wait_ms: None,

@@ -2522,8 +2522,9 @@ written beside the event, in the same transaction, as a row of
 `model_calls` (`AuditStore::record_model_call`), so a page and its totals
 cost the same whatever the calls were sent. A turn run in an installed
 program (`codex/`, `installed_program/`) writes no `completion` event, so
-its calls are not listed; `turn/runtime_launch.rs` records each such turn
-as an `installed_program_turn` event, and the response's `program_turns`
+its calls are not listed (what it tells of each one is kept by
+`model_calls::record_program_call`); `turn/runtime_launch.rs` records each
+such turn as an `installed_program_turn` event, and the response's `program_turns`
 gives, by program, how many turns the list covers and what the program
 reported of their calls (`AuditStore::list_program_turn_calls`: the calls,
 their input and their cache counts from the turns' rows in

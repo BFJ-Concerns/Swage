@@ -40,7 +40,7 @@ use swage_protocol::hosting::{
 use swage_provider::attribution::MadeFor;
 use swage_storage::{
     AuditCursor, INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallRecord, NewAuditEvent,
-    NewModelCall,
+    NewModelCall, PromptCacheObservation,
 };
 use uuid::Uuid;
 
@@ -127,6 +127,24 @@ pub(crate) async fn record_installed_program_turn(
             %error,
             "a turn in an installed program is not recorded as one: a list of the session's model calls will not say its calls are missing"
         );
+    }
+}
+
+/// Keep what an installed program told of one model call it made for a
+/// turn: in the turn's cost, and in the record of prompt-cache use. The
+/// record is reconstructive: a failed write is logged and the turn goes on.
+pub(crate) async fn record_program_call(state: &AppState, call: PromptCacheObservation) {
+    if let Some(turn_id) = call.turn_id {
+        let usage = swage_core::TokenUsage::reported(call.input_tokens, call.output_tokens)
+            .with_cache(
+                call.cache_read_tokens,
+                call.cache_write_tokens,
+                call.cache_write_long_tokens,
+            );
+        crate::completion_record::turn_cost::program_call(turn_id, call.model.clone(), usage);
+    }
+    if let Err(error) = state.storage.record_prompt_cache_observation(call).await {
+        tracing::warn!(%error, "failed to record what an installed program told of a model call");
     }
 }
 
@@ -304,8 +322,7 @@ mod tests {
 
     use swage_protocol::hosting::PromptCacheVerdict;
     use swage_storage::{
-        AuditStore, NewSession, PromptCacheObservation, SessionOrigin, SessionStore, SqliteStorage,
-        TopicStore,
+        AuditStore, NewSession, SessionOrigin, SessionStore, SqliteStorage, TopicStore,
     };
 
     use super::*;
@@ -699,6 +716,7 @@ mod tests {
                     cache_read_tokens: cache_read,
                     cache_write_tokens: None,
                     cache_write_long_tokens: None,
+                    output_tokens: Some(50),
                     verdict: PromptCacheVerdict::Unreported,
                     changed_at: None,
                     wait_ms: None,

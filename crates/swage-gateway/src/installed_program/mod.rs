@@ -981,8 +981,8 @@ async fn record_audit(
         .map(drop)
 }
 
-/// Record the prompt cache's part in one model call the program made, from
-/// the use it reported. The program sends its requests itself, so the call
+/// Record one model call the program made, in the turn's cost and the record
+/// of prompt-cache use, from the use it reported. The program sends its requests itself, so the call
 /// is judged by its own report alone, and has no `completion` event for its
 /// record to name.
 async fn record_cache_use(
@@ -1007,17 +1007,12 @@ async fn record_cache_use(
         cache_read_tokens: usage.cache_read,
         cache_write_tokens: usage.cache_write,
         cache_write_long_tokens: usage.cache_write_long,
+        output_tokens: Some(usage.output),
         verdict: crate::prompt_cache::Judgement::alone(&reported).verdict,
         changed_at: None,
         wait_ms: None,
         expected_tokens: None,
         stated_lifetime_seconds: None,
     };
-    if let Err(error) = state
-        .storage
-        .record_prompt_cache_observation(observation)
-        .await
-    {
-        tracing::warn!(%error, "failed to record a program's use of its prompt cache");
-    }
+    crate::model_calls::record_program_call(state, observation).await;
 }

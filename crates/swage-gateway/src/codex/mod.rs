@@ -1096,8 +1096,8 @@ fn provider_error(message: impl Into<String>) -> AgentError {
     AgentError::ProviderFailed(swage_core::ProviderError::InvalidResponse(message.into()))
 }
 
-/// Record the prompt cache's part in one model call Codex made inside a
-/// turn, from the usage it reported for the call (`usage`, its `last`
+/// Record one model call Codex made inside a turn, in the turn's cost and
+/// the record of prompt-cache use, from the usage it reported for the call (`usage`, its `last`
 /// usage; `None` where it reported none). Codex sends its requests itself,
 /// so the call is judged by its own report alone, and has no `completion`
 /// event for its record to name.
@@ -1114,6 +1114,7 @@ async fn record_cache_use(
             .and_then(|count| u32::try_from(count).ok())
     };
     let input_tokens = count("inputTokens");
+    let output_tokens = count("outputTokens");
     let reported = swage_core::TokenUsage::new(input_tokens.unwrap_or(0), 0).with_cache(
         count("cachedInputTokens"),
         count("cacheWriteInputTokens"),
@@ -1134,19 +1135,14 @@ async fn record_cache_use(
         cache_read_tokens: reported.cache_read_input_tokens,
         cache_write_tokens: reported.cache_write_input_tokens,
         cache_write_long_tokens: None,
+        output_tokens,
         verdict: judgement.verdict,
         changed_at: None,
         wait_ms: None,
         expected_tokens: None,
         stated_lifetime_seconds: None,
     };
-    if let Err(error) = state
-        .storage
-        .record_prompt_cache_observation(observation)
-        .await
-    {
-        tracing::warn!(%error, "failed to record a Codex call's use of its prompt cache");
-    }
+    crate::model_calls::record_program_call(state, observation).await;
 }
 #[cfg(test)]
 mod tests {

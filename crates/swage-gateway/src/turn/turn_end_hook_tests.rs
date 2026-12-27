@@ -1316,7 +1316,8 @@ async fn a_child_dropped_with_its_parent_is_charged_for_its_end_hook() {
 }
 
 /// A turn the gateway stopped under keeps what its recorded calls are known
-/// to have cost, as part of a cost that is not known whole.
+/// to have cost, those an installed program told of included, as part of a
+/// cost that is not known whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
     let root = tempfile::tempdir().unwrap();
@@ -1333,7 +1334,31 @@ async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
         })
         .await
         .unwrap();
-    let id = Uuid::new_v4().to_string();
+    let told = |call_id, input, output| swage_storage::PromptCacheObservation {
+        call_id,
+        observed_at: chrono::Utc::now(),
+        provider_id: "plan".into(),
+        model: "mock-model".into(),
+        session_id: Some(session_id),
+        turn_id: Some(turn.id),
+        input_tokens: Some(input),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        cache_write_long_tokens: None,
+        output_tokens: Some(output),
+        verdict: swage_protocol::hosting::PromptCacheVerdict::Unreported,
+        changed_at: None,
+        wait_ms: None,
+        expected_tokens: None,
+        stated_lifetime_seconds: None,
+    };
+    state
+        .storage
+        .record_prompt_cache_observation(told(Uuid::new_v4(), 30, 5))
+        .await
+        .unwrap();
+    let own = Uuid::new_v4();
+    let id = own.to_string();
     state
         .storage
         .record_model_call(
@@ -1352,7 +1377,7 @@ async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
                 output_tokens: Some(2),
                 ..swage_storage::fixtures::new_model_call("mock-model", "finished")
             },
-            None,
+            Some(told(own, 9, 2)),
             vec![],
         )
         .await
@@ -1366,7 +1391,7 @@ async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
     let turn = state.storage.get_turn(turn.id).await.unwrap().unwrap();
     assert!(turn.state.is_terminal());
     assert_eq!(turn.cost_microcents, None);
-    assert_eq!(turn.known_cost_microcents, Some(11));
+    assert_eq!(turn.known_cost_microcents, Some(9 + 2 + 30 + 5));
     assert_eq!(settle().await.unwrap(), 0, "it is settled once");
 }
 

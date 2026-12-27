@@ -403,6 +403,16 @@ impl Session {
             step_failures: self.steps.as_ref().map(|steps| Arc::clone(&steps.failures)),
             failure_wording: crate::turn::TurnFailureWording::new("a-model", None),
         };
+        // As the turn's coordinator does before it hands the turn over.
+        let costs = crate::completion_record::turn_cost::TurnCosts::watch(&self.state, turn.id);
+        crate::model_calls::record_installed_program_turn(
+            &self.state,
+            self.session_id,
+            turn.id,
+            self.program.name(),
+            Some(self.provider_id),
+        )
+        .await;
         let state = self.state.clone();
         let mut answers = self.answers.clone().into_iter();
         let stops = self.stops_at_an_open_question;
@@ -453,6 +463,7 @@ impl Session {
             playing.parts.lock().unwrap().is_empty(),
             "the program was run fewer times than expected: {result:?}"
         );
+        drop(costs);
         let played = std::mem::take(&mut *playing.played.lock().unwrap());
         for part in played {
             tokio::time::timeout(Duration::from_secs(5), part)
@@ -1452,4 +1463,50 @@ async fn a_resumed_program_that_fails_once_let_act_is_not_asked_again() {
         )
         .await;
     assert!(matches!(ran.result, Err(AgentError::ProviderFailed(_))));
+}
+
+/// A program that fails, or is stopped, after telling what its calls took
+/// leaves the turn charged for them, as a part of a cost not known whole:
+/// what it did not get to tell is missing from it.
+#[tokio::test]
+async fn a_program_that_fails_leaves_the_turn_what_it_told_of_its_calls() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let mut config = session.state.active_config();
+    config.runtime.pricing.models.insert(
+        "claude-a".into(),
+        swage_config::ModelPricing {
+            input_price_per_mtok: 1_000_000,
+            output_price_per_mtok: 1_000_000,
+            ..Default::default()
+        },
+    );
+    session.state.replace_runtime(
+        config,
+        session.state.active_provider(),
+        ToolDispatcher::allow_all(vec![]),
+    );
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(move |mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("conversation-1")).await;
+                claude_says(&mut stage, "m1", "One moment.").await;
+                claude_says(&mut stage, "m2", "Another.").await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "error_during_execution",
+                        "is_error": true, "result": "The program broke.",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    assert!(ran.result.is_err(), "{:?}", ran.result);
+    crate::completion_record::completion_records_written(Duration::from_secs(5)).await;
+    let turn = session.turn(ran.turn_id).await;
+    // Each call read 240 tokens and wrote 5, at a microcent a token.
+    assert_eq!(turn.known_cost_microcents, Some(490));
+    assert_eq!(turn.cost_microcents, None);
 }

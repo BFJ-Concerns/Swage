@@ -1390,6 +1390,9 @@ pub struct PromptCacheObservation {
     pub cache_read_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
     pub cache_write_long_tokens: Option<u32>,
+    /// What the model wrote, which with the counts above prices a call that
+    /// has no other record. `None` where the provider did not say.
+    pub output_tokens: Option<u32>,
     pub verdict: swage_protocol::hosting::PromptCacheVerdict,
     /// The part where the call's opening first differed, for `changed`.
     pub changed_at: Option<String>,

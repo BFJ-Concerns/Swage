@@ -427,11 +427,14 @@ and cache use the program reported for each call it made in the turn. Codex and
 Antigravity do not say how long a write to the cache is kept, so the price
 for the longer lifetime applies to none of theirs.
 
-A turn's cost, in its context, takes in every call made for the turn, the
-calls plugins make as it ends included, whether the turn finished, failed or
-was stopped. It says the cost is not final while such a call may still come.
-Where a call reported no usage or its model has no price, it says what the
-turn cost at least, or that the cost is unknown.
+A turn's cost, in its context, takes in every call known to have been made for
+the turn, the calls plugins make as it ends included, whether the turn
+finished, failed, was stopped or was refused before it ran. It says the cost is
+not final while such a call may still come. Where a call was cut short or
+reported no usage, or its model has no price, it says what the turn cost at
+least, or that the cost is unknown. So does a turn that Swage itself stopped
+under, and one whose installed program ended before it had finished: they count
+the calls on record and those the program had reported.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of

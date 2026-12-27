@@ -403,6 +403,7 @@ CREATE TABLE prompt_cache_observations (
     cache_read_tokens INTEGER CHECK (cache_read_tokens >= 0),
     cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0),
     cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
     verdict TEXT NOT NULL CHECK (verdict IN (
         'served', 'partly_served', 'missed', 'lapsed', 'changed', 'nothing_to_read',
         'unreported'

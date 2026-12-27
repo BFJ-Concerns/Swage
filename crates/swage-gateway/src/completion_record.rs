@@ -723,6 +723,7 @@ impl PromptCacheAccount {
             cache_read_tokens: self.usage.cache_read_input_tokens,
             cache_write_tokens: self.usage.cache_write_input_tokens,
             cache_write_long_tokens: self.usage.cache_write_long_input_tokens,
+            output_tokens: self.usage.output_tokens,
             verdict: self.judgement.verdict,
             changed_at: self.judgement.changed_at.clone(),
             wait_ms: self.judgement.wait_ms,

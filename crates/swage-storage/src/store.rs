@@ -479,8 +479,8 @@ pub trait AuditStore: Send + Sync {
         beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError>;
     /// The recorded calls of each turn that has ended without its cost
-    /// settling, as one the gateway stopped under has. None of a turn with
-    /// no call on record.
+    /// settling, as one the gateway stopped under has, those an installed
+    /// program told of among them. None of a turn with no call on record.
     async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError>;
     /// One page of the model calls the record holds under a filter, newest
     /// first, with the totals of every call the filter covers. It reads

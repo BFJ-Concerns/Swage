@@ -48,9 +48,20 @@ impl Charge {
     }
 }
 
+/// What part of the turn a call is, which says what else can tell its cost.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// A round of the reply, which the turn's record keeps an attempt of.
+    Reply,
+    /// A call an installed program told of, one of those behind the figures
+    /// it gives for the whole reply.
+    Program,
+    Beside,
+}
+
 /// One call of the turn, which stays unpriced until it has ended.
 struct Listed {
-    reply_round: bool,
+    part: Part,
     charge: Arc<OnceLock<Charge>>,
     /// Cancelled once nothing more is to be done to record the call.
     recorded: CancellationToken,
@@ -63,8 +74,8 @@ pub(super) struct Call {
     _account: Arc<Account>,
 }
 
-/// A reply none of whose calls are recorded, as when an installed program
-/// makes them.
+/// A reply the gateway made none of the calls of, as when an installed
+/// program makes them.
 #[derive(Clone, Copy, Default)]
 enum UnrecordedReply {
     /// None that the turn has been told of.
@@ -117,10 +128,12 @@ impl Sum {
 
 impl Figures {
     /// A reply attempt and its recorded call are the same request, so the
-    /// reply is counted from one or the other. Every other call, a failed
-    /// try at a summary included, is counted beside it.
+    /// reply is counted from one or the other. So is one an installed
+    /// program made: by the figure it gave for the whole of it, or else by
+    /// the calls it had told of. Every other call, a failed try at a summary
+    /// included, is counted beside it.
     fn cost(&self) -> TurnCost {
-        let recorded = self.calls.iter().any(|call| call.reply_round);
+        let recorded = self.calls.iter().any(|call| call.part == Part::Reply);
         let reply = match self.attempts {
             Some(cost) => Some((Some(cost), true)),
             None if recorded => None,
@@ -130,10 +143,11 @@ impl Figures {
                 UnrecordedReply::Cost(cost) => Some((Some(cost), true)),
             },
         };
+        let told_whole = matches!(reply, Some((Some(_), _)));
         Sum::of(
             self.calls
                 .iter()
-                .filter(|call| !call.reply_round || self.attempts.is_none())
+                .filter(|call| call.part == Part::Beside || !told_whole)
                 .map(|call| {
                     call.charge.get().map_or((None, false), |charge| {
                         (charge.price(&self.prices), charge.whole())
@@ -252,12 +266,16 @@ pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
     let account = account(completion.attribution?.turn_id?)?;
     let charge = Arc::default();
     let recorded = CancellationToken::new();
+    let replies = completion
+        .made_for
+        .as_ref()
+        .is_some_and(|made_for| made_for.purpose == ModelCallPurpose::Reply);
     account.figures().calls.push(Listed {
-        reply_round: completion.streamed
-            && completion
-                .made_for
-                .as_ref()
-                .is_some_and(|made_for| made_for.purpose == ModelCallPurpose::Reply),
+        part: if completion.streamed && replies {
+            Part::Reply
+        } else {
+            Part::Beside
+        },
         charge: Arc::clone(&charge),
         recorded: recorded.clone(),
     });
@@ -266,6 +284,25 @@ pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
         _recorded: recorded.drop_guard(),
         _account: account,
     })
+}
+
+/// An installed program told what one of its own calls for the turn used.
+pub(crate) fn program_call(turn: Uuid, model: String, usage: swage_core::TokenUsage) {
+    if let Some(account) = account(turn) {
+        let recorded = CancellationToken::new();
+        recorded.cancel();
+        account.figures().calls.push(Listed {
+            part: Part::Program,
+            charge: Arc::new(OnceLock::from(Charge {
+                model,
+                usage,
+                cost_usd: None,
+                sent: true,
+                finished: true,
+            })),
+            recorded,
+        });
+    }
 }
 
 pub(super) fn ended(completion: &CompletionAccount) {
@@ -290,8 +327,9 @@ pub(crate) fn expect_more_after_reply(turn: Uuid) {
     }
 }
 
-/// The turn's reply comes from an installed program, whose calls are not
-/// recorded: its cost is unknown until the program says what it used.
+/// The turn's reply comes from an installed program, which sends its own
+/// calls: its cost is unknown until the program says what it used in all,
+/// and the calls it tells of meanwhile are the least it came to.
 pub(crate) fn reply_unrecorded(turn: Uuid) {
     if let Some(account) = account(turn) {
         let mut figures = account.figures();
