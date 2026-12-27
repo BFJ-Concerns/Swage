@@ -1370,7 +1370,9 @@ mod tests {
         let store = swage_protocol::client::runtime_settings::LoginsConfig {
             save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
             read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
-            remove_command: format!("echo attempt >> '{at}/attempts'; sleep 60"),
+            remove_command: format!(
+                "echo attempt >> '{at}/attempts'; sleep 60; rm '{at}/'$SWAGE_LOGIN_ID"
+            ),
         };
         state.runtime_config.write().unwrap().runtime.logins = store.clone();
         let manager = state.secret_manager.as_ref().clone().storing_in(&store);

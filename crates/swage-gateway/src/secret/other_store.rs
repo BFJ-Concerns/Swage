@@ -16,8 +16,10 @@
 //! person's commands may go by the name instead, or by anything else, and a
 //! save would then write over what is there. So the place a login is about to
 //! be saved in is read first, and a save that would write over something is
-//! refused. An entry is removed after a replacement only where it is known to
-//! be another than the one in use.
+//! refused. A locked store and an empty place both fail to be read, so a read
+//! that fails refuses the save as well, unless the commands go by the id and
+//! there is nothing to write over. An entry is removed after a replacement only
+//! where it is known to be another than the one in use.
 //!
 //! A login is read when it is used, and otherwise only as the gateway starts
 //! and as a revoked one is restored, so that it is blanked from what Swage
@@ -31,7 +33,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use swage_core::GatewayError;
 use swage_protocol::client::runtime_settings::LoginsConfig;
-use swage_storage::SecretRecord;
+use swage_storage::{NewSecretRecord, SecretRecord};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -85,17 +87,15 @@ pub(super) fn note_keeping(
 }
 
 pub(super) fn notice_id(record: &SecretRecord) -> Option<Uuid> {
-    record.metadata[KEPT_WITH]["notice_id"]
-        .as_str()?
-        .parse()
-        .ok()
+    id_in(&record.metadata, "notice_id")
+}
+
+fn id_in(metadata: &Value, key: &str) -> Option<Uuid> {
+    metadata[KEPT_WITH][key].as_str()?.parse().ok()
 }
 
 fn entry_id(record: &SecretRecord) -> Uuid {
-    record.metadata[KEPT_WITH]["entry_id"]
-        .as_str()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(record.id)
+    id_in(&record.metadata, "entry_id").unwrap_or(record.id)
 }
 
 /// The name the entry was saved under, which a command that goes by the name
@@ -169,7 +169,73 @@ fn command_for(command: &str, entry: Uuid) -> String {
         .replace("$SWAGE_LOGIN_ID", &id)
 }
 
+/// What the store has where a login is about to be saved.
+enum Place {
+    Empty,
+    Taken,
+    /// The read failed, as it does for an empty place and for a locked store.
+    Unknown,
+}
+
+/// What the person is told of the entry `entry` once nothing here uses it.
+fn left_behind(
+    name: &str,
+    entry: Uuid,
+    notice: Uuid,
+    read_command: &str,
+    by_the_id: bool,
+) -> SecretProblem {
+    let command = command_for(read_command, entry);
+    let or_leave_it = if by_the_id {
+        ""
+    } else {
+        "Leave it if your commands go by the login's name, since it is then the one in use. "
+    };
+    SecretProblem {
+        secret_id: notice,
+        name: format!("{name} (unused entry)"),
+        kind: SecretProblemKind::LeftInOwnStore,
+        detail: format!(
+            "Swage does not use this entry. It may still be in your password store. Check entry \
+             {entry} and remove it there if present. {or_leave_it}Clearing this notice leaves \
+             your password store as it is. The entry's read command is {command}"
+        ),
+    }
+}
+
 impl SecretManager {
+    /// Keep for `login`, which a recovery export brings with its entry in the
+    /// person's password store, what they are told once nothing uses that
+    /// entry. A login stored here has it from its save.
+    pub(crate) async fn note_imported_entry(
+        &self,
+        login: &NewSecretRecord,
+    ) -> Result<(), GatewayError> {
+        let Some(notice) = id_in(&login.metadata, "notice_id") else {
+            return Ok(());
+        };
+        let kept = &login.metadata[KEPT_WITH];
+        let command = |key: &str| kept[key].as_str().unwrap_or_default().to_owned();
+        let store = LoginsConfig {
+            save_command: command("save_command"),
+            read_command: login.external_reference.clone().unwrap_or_default(),
+            remove_command: command("remove_command"),
+        };
+        self.storage
+            .record_password_store_notice(
+                login.id,
+                left_behind(
+                    kept["entry_name"].as_str().unwrap_or(&login.name),
+                    id_in(&login.metadata, "entry_id").unwrap_or(login.id),
+                    notice,
+                    &store.read_command,
+                    go_by_the_id(&store),
+                ),
+            )
+            .await
+            .map_err(GatewayError::Storage)
+    }
+
     /// Keep the address before starting the command. Only the local commit
     /// makes it current. Dropping this future at any await leaves a notice
     /// for every entry whose removal is uncertain, without a value on disk.
@@ -186,37 +252,34 @@ impl SecretManager {
         if self.stopping.is_cancelled() {
             return Err(GatewayError::RuntimeError("Swage is stopping.".into()));
         }
-        if self.holds_something(entry, name).await? {
-            return Err(GatewayError::ValidationError(format!(
-                "Your password store already has something where \"{name}\" would be saved, so \
+        let by_the_id = go_by_the_id(&self.store);
+        match self.place_of(entry, name).await? {
+            Place::Empty => {}
+            Place::Unknown if by_the_id => {}
+            Place::Unknown => {
+                return Err(GatewayError::ValidationError(format!(
+                    "Swage could not tell whether your password store already has something where \
+                     \"{name}\" would be saved, so nothing was changed. The command that reads a \
+                     login failed, as it does both where there is no entry and where the store is \
+                     locked. In Settings, under Logins, use SWAGE_LOGIN_ID in all three commands, \
+                     so that every login has a place of its own. Or have the read command succeed \
+                     and print nothing where there is no entry."
+                )));
+            }
+            Place::Taken => {
+                return Err(GatewayError::ValidationError(format!(
+                    "Your password store already has something where \"{name}\" would be saved, so \
                  nothing was changed. The commands under Logins in Settings go by the login's \
                  name, and not by SWAGE_LOGIN_ID, which every save has its own of. Change the \
                  login in your password store itself, and Swage reads what is there. Or give the \
                  commands SWAGE_LOGIN_ID to go by, which later logins are then saved with."
-            )));
+                )));
+            }
         }
-        let command = command_for(&self.store.read_command, entry);
-        let by_the_id = go_by_the_id(&self.store);
         self.storage
             .record_password_store_notice(
                 login,
-                SecretProblem {
-                    secret_id: notice,
-                    name: format!("{name} (unused entry)"),
-                    kind: SecretProblemKind::LeftInOwnStore,
-                    detail: format!(
-                        "Swage does not use this entry. It may still be in your password store. \
-                         Check entry {entry} and remove it there if present. {}Clearing \
-                         this notice leaves your password store as it is. The entry's read \
-                         command is {command}",
-                        if by_the_id {
-                            ""
-                        } else {
-                            "Leave it if your commands go by the login's name, since it is then \
-                             the one in use. "
-                        }
-                    ),
-                },
+                left_behind(name, entry, notice, &self.store.read_command, by_the_id),
             )
             .await
             .map_err(GatewayError::Storage)?;
@@ -259,10 +322,8 @@ impl SecretManager {
         }
     }
 
-    /// Whether the store has a value where the entry `entry` called `name`
-    /// goes. A command that fails says that it has none. One that never ended
-    /// says nothing, and the store may be waiting to be unlocked.
-    async fn holds_something(&self, entry: Uuid, name: &str) -> Result<bool, GatewayError> {
+    /// What the store has where the entry `entry` called `name` goes.
+    async fn place_of(&self, entry: Uuid, name: &str) -> Result<Place, GatewayError> {
         let read = self
             .until_stopping(Box::pin(output_of(
                 &self.store.read_command,
@@ -272,7 +333,13 @@ impl SecretManager {
                 "read",
             )))
             .await?;
-        Ok(read.status.success() && !read.stdout.trim_ascii().is_empty())
+        Ok(if !read.stdout.trim_ascii().is_empty() {
+            Place::Taken
+        } else if read.status.success() {
+            Place::Empty
+        } else {
+            Place::Unknown
+        })
     }
 
     /// `command`, given up when the gateway stops: a store that waits to be
@@ -328,10 +395,15 @@ impl SecretManager {
     /// only while the store is open, which reading `current` shows.
     async fn keeps_entries_apart(&self, current: &SecretRecord) -> Option<bool> {
         self.until_stopping(read(current)).await.ok()?;
-        self.holds_something(Uuid::new_v4(), entry_name(current))
+        let another = self
+            .place_of(Uuid::new_v4(), entry_name(current))
             .await
-            .ok()
-            .map(|holds| !holds)
+            .ok()?;
+        match another {
+            Place::Empty => Some(true),
+            Place::Taken => Some(false),
+            Place::Unknown => None,
+        }
     }
 
     async fn discard_entry(&self, entry: Uuid, name: &str, notice: Uuid) -> bool {

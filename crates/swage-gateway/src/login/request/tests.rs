@@ -836,7 +836,7 @@ async fn a_refusal_during_an_unlock_leaves_no_login_or_grant() {
             save_command: format!(
                 "cat > '{at}/saved' && until [ -e '{at}/go' ]; do sleep 0.01; done"
             ),
-            read_command: format!("cat '{at}/saved'"),
+            read_command: format!("[ ! -e '{at}/saved' ] || cat '{at}/saved'"),
             remove_command: format!("rm '{at}/saved'"),
         };
 
