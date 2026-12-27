@@ -1770,10 +1770,11 @@ it before the start records anything. A secret that cannot be read keeps the
 last value read for it and leaves the others alone. `store_value` holds a new
 value in the set from before the store is written. Readings are ordered by
 when they began, so one that a change or a newer reading overtook never drops
-a stored value. A value handed to a program or a tool (`keep_given`) stays in
-the set until the process ends, whatever becomes of its secret. A value under
-four characters (`SHORTEST_MASKED_SECRET`) is
-not masked, because it occurs by chance in ordinary text.
+a stored value, nor calls a secret unreadable that has been given a value since.
+A value handed to a program or a tool (`keep_given`) stays in the set until the
+process ends, whatever becomes of its secret. A value under four characters
+(`SHORTEST_MASKED_SECRET`) is not masked, because it occurs by chance in
+ordinary text.
 
 `GET /api/secrets` answers with `problems` beside `secrets`: each active
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
@@ -1934,7 +1935,7 @@ value is `LoginDetails`:
 
 | Detail | Meaning |
 |---|---|
-| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
+| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.3.0 and earlier have none. Under the `workspace` preset a login that names no agent is asked about, and refused where nobody can answer |
 | `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
 | `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` checks for removals every minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
 
@@ -1978,11 +1979,13 @@ program named it in `needs`. A login at the `site` scope, or any scope but
 `global`, is refused. Each fetch is an `accessed` event whose
 `metadata.detail` has `by` `swage-login`, `part`, `agent_id` and `turn_id`; a
 refusal is a `resource_decided` event and is told in the `refused` field of
-the result of the command whose output names the login. The refusal of a login
+the result of the call whose program asked, which `SWAGE_LOGIN_CALL` names. One
+from a program that names no running call, such as a Python program, is told
+with the output that names the login. The refusal of a login
 the agent may not use says that it exists. The value is registered for masking
 when it is stored, so a printed one is blanked, one under four characters
-excepted. A one-time code is registered while the turn goes on and for ten
-minutes from when it is given.
+excepted. A one-time code is registered while the turn goes on and until ten
+minutes after the next code takes its place.
 
 #### Asking the person for one
 
@@ -2001,8 +2004,9 @@ unless a separate addition was requested. A login that leaves the agent out meet
 nothing: the list gives it to the person as `already_stored`,
 `POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
 `ask` does not mention it. The same agent asking again in the same conversation
-makes the same request unless the original work was stopped. In that case
-the new request replaces the old one under a fresh id.
+makes the same request, which is from then on the later turn's: a Stop of that
+turn ends it, and the answer goes to its chat and schedules. Where the original
+work was stopped, the new request replaces the old one under a fresh id.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
@@ -2019,7 +2023,11 @@ turn and workflow run behind it, those of an earlier answer included
 A stop or a missing link in the chain prevents resumption through admission.
 A Stop that lands later takes a waiting answer out of its queue, with a
 `messages_removed` event, and stops a turn already running on one
-(`resumption::stop_what_follows`).
+(`resumption::stop_what_follows`). A workflow outlives a Stop of the turn that
+started it, so the turns above the workflow are not in the chain. A turn whose
+own agent, or a helper of it, stops the work it went on from is let go on, with
+a `went_on_without_stopped_work` event, and what it asks for later no longer
+hangs on that work.
 A settled request answers `validation_error`. The settlement, any grant and
 `pending_name` commit together. The gateway retries pending answers at
 startup and every 30 seconds. The `login_answer_queued` receipt commits
@@ -2056,11 +2064,13 @@ without running another command on a later sweep or restart.
 `publish_entry` first runs `read_command` for the new entry, under
 `SWAGE_LOGIN_ID` and `SWAGE_LOGIN_NAME`, and refuses the save where it prints
 something: the store files entries by name, and the save would write over the
-one in use. `metadata.kept_with.entry_name` keeps the name an entry was saved
-under, which every later command for it is given, so a renamed login is still
-found. After a replacement the old entry is removed only where the store is
-known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or a
-read under an id nobody has finds nothing.
+one in use. Where it fails, the place may be empty or the store locked, so the
+save is refused unless all three commands contain `SWAGE_LOGIN_ID`.
+`metadata.kept_with.entry_name` keeps the name an entry was saved under, which
+every later command for it is given, so a renamed login is still found. After a
+replacement the old entry is removed only where the store is known to keep the
+two apart: all three commands contain `SWAGE_LOGIN_ID`, or a read under an id
+nobody has succeeds and prints nothing.
 
 ### Codex auth store registration
 
@@ -2691,8 +2701,9 @@ or import one.
 
 A bundle holds topics, attached folders (path, permissions, trust), sessions
 (agent and metadata, without messages), secrets, channel links, devices and
-schedules. A `managed` secret carries its value in clear; an `env` or `file`
-secret carries its reference alone. Messages, memory, the knowledge base,
+schedules. A `managed` secret carries its value in clear; an `env`, `file` or
+`command` secret, a login in the person's own password store included, carries
+its reference alone. Messages, memory, the knowledge base,
 `config.toml` and the audit trail are not in it.
 
 A topic is carried without its own `config.toml` or instructions, and a

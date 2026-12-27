@@ -370,7 +370,8 @@ the conversation it worked in.
 export](interfaces-and-tooling.md#recovery-exports) and lists those captured, as
 Settings → Recovery does, each by what it counts. An export carries the value of
 every secret Swage stores itself, so no agent reads one: you download it from
-Settings → Recovery.
+Settings → Recovery. A login that a command reads, one in your own password
+store included, is in it without its value.
 
 None of these tools changes the permission preset of a conversation, the
 agent's own or any other. You switch it from the **Permissions** menu in
@@ -1399,7 +1400,7 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
-| A login | The agent wants to use a login you marked to be asked about first |
+| A login | The agent wants to use a login you marked to be asked about first or, under the **Workspace** preset, any login that names no agents. A schedule's run, with nobody to ask, is refused it. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked under every preset, since nobody else can do it |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 

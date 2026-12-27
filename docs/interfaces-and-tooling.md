@@ -2051,9 +2051,12 @@ conversation. For each you can say:
 - **One website**, where it is to be typed on that site and nowhere else.
   With none, any site or program an agent signs in to can have it.
 - **Who may use it**: any agent as far as its own permissions let it, or only
-  the agents you choose. You can also have an agent ask you before it uses
-  the login. That ends whatever you had allowed about it before, for good or
-  in a turn already under way, and what you allow from then on counts. A
+  the agents you choose. Under the default **Workspace** preset an agent asks
+  you before it uses a login that names no agents, and is refused it in a
+  schedule's run, where nobody can answer. Choose the agent by name, and it has
+  the login without that question. You can also have an agent ask you before it
+  uses the login. That ends whatever you had allowed about it before, for good
+  or in a turn already under way, and what you allow from then on counts. A
   conversation you switched to unrestricted asks nothing, this included.
 - **How long it is kept**: until you remove it, to the end of a day, until
   the conversation is archived or deleted, or until a schedule has made its
@@ -2070,18 +2073,20 @@ restored. You can restore it, and so can an agent you have let use the
 
 #### When an agent asks for a login
 
-An agent that needs a login it lacks can ask you to store one. A box opens
-over the foot of the conversation, saying what the login is for. The password,
-key or code you type there goes to your logins and is not part of the
-conversation: no model sees it, and it is not sent to a linked chat app. The
-agent is then told that the login is there, by its name, and goes on. It can
-also see the user name, the website and what the login is for. Its next reply
-goes back to the chat that asked if it is still linked. The work keeps
-the permissions it had when it asked. If you stopped that work, including
-a helper or workflow, your answer does not start it again. If you stop it
-after answering, whatever went on from your answer stops too. **Don't store it**
-tells the agent no. **Later** puts the box away, and the request waits under
-Settings → Logins too.
+An agent that needs a login it lacks can ask you to store one. A box opens over
+the foot of the conversation, saying what the login is for. The password, key
+or code you type there goes to your logins and is not part of the conversation:
+no model sees it, and it is not sent to a linked chat app. The agent is then
+told that the login is there, by its name, and goes on. It can also see the
+user name, the website and what the login is for. Its next reply goes back to
+the chat that asked if it is still linked. The work keeps the permissions it
+had when it asked. If you stopped that work, including a helper or workflow,
+your answer does not start it again. If you stop it after answering, whatever
+went on from your answer stops too. A workflow you left running when you
+stopped the reply that started it still gets the logins it asks for. **Don't
+store it** tells the agent no. **Later** puts the box away with what you have
+typed in it, and the request waits under Settings → Logins too. What you typed
+is there when you open the box again, until you reload the page.
 
 Asking takes the `login` tool. An agent you allow only some tools has it where
 its list holds that name or the `logins` bundle.
@@ -2159,14 +2164,21 @@ needed, and an agent cannot change them. Each has a minute to finish, so a
 store that asks to be unlocked has time to be answered. One that takes
 longer is stopped, with everything it started.
 
-Before it saves a login, Swage runs the read command for the new entry, which
-should fail or print nothing. If it prints something, Swage saves nothing,
-because the save would write over what is there. Commands that file a login
-under its name meet this whenever you replace one. Swage goes on reading and
-removing such a login, but cannot replace it: change it in your password
-manager itself, and Swage reads the new value. You can also have the
-commands go by `SWAGE_LOGIN_ID`. Swage keeps the read command each login was
-saved with, so those you have already stored stay readable.
+Before it saves a login, Swage runs the read command for the new entry. If it
+prints something, Swage saves nothing, because the save would write over what
+is there. If it fails, Swage cannot tell an empty place from a locked store.
+It then saves the login only if all three commands contain `SWAGE_LOGIN_ID`,
+which gives every save a place of its own, and otherwise saves nothing and says
+why. If your commands go by something else, have the read command succeed and
+print nothing for a login that is not there. If a script of your own files
+logins by the id, pass it `"$SWAGE_LOGIN_ID"` in each command.
+
+Commands that file a login under its name cannot replace one, since the new
+login would be written over the one in use. Swage goes on reading and removing
+it. Change it in your password manager itself, and Swage reads the new value.
+Swage keeps the read command each login was saved with, so if you have the
+commands go by `SWAGE_LOGIN_ID` later, those you have already stored stay
+readable.
 
 Swage reads a login when something uses it. It also reads them
 once as it starts, so that it can blank them in what it records. If your store
@@ -2696,9 +2708,17 @@ the page shows, in a private chat. A code works once and lasts a day. The page
 says which topic new codes link chats to, and the chat talks to **Assistant**
 there.
 
-Swage checks the stored token for each poll and message. Replacing,
-revoking or restoring it takes effect without a restart. A token that
-expires stops working too. Chats linked to one bot stay with that bot.
+Replacing, revoking or restoring the stored token takes effect without a
+restart. A token that expires stops working too. Swage reads the token when it
+changes or when Telegram refuses it, and keeps what it read in between, so a
+token in your own password store does not ask you to unlock the store again and
+again. While a token cannot be read or goes on being refused, Swage reads it
+again after a minute, and then less and less often, up to an hour apart. To
+have it read at once, revoke and restore it or restart Swage. A message to be
+sent tries a store that could not be read at once.
+
+Chats linked through one bot stay with that bot. A schedule or a home address
+that names a bot Swage has never met is sent through the bot it has.
 
 To move a chat to another topic, link it again with a new code from that
 topic. It starts a new session there. Swage reads text messages in private
@@ -3157,9 +3177,10 @@ root](../README.md#where-things-live) instead.
 > The file holds the value of every secret Swage stores itself, unencrypted.
 > Keep it as you would keep those keys.
 
-A secret read from an environment variable or a file is in the export by where
-it is read from, without its value, so the machine you move to needs that
-variable or file too.
+A secret read from an environment variable, a file or a command is in the export
+by where it is read from, without its value, so the machine you move to needs
+that variable, file or command too. That goes for each login in your own
+password store: set up the store there before you import.
 
 To import one, start Swage on the new machine and send it the file from there:
 
@@ -3171,7 +3192,9 @@ jq '{bundle: .}' swage-recovery-<id>.json |
 
 Swage answers 202 once everything is in place. It takes an import only while
 it has no topics of its own, no sessions in General, and no linked chats,
-devices or schedules. Secrets keep their references, so a provider entry
+devices or schedules, and none if a login there has the name of one in the
+file. A login whose end has come since you made the export is left out. Secrets
+keep their references, so a provider entry
 copied from the old `config.toml` finds its key once you have restarted Swage.
 An import that fails part-way keeps what it had written, and the same Swage
 then usually refuses the file: start again with an empty data root. The
