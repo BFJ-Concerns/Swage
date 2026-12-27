@@ -40,6 +40,7 @@
     INTERVAL_UNITS,
     intervalParts,
     intervalText,
+    LOCAL_LOG,
     momentWords,
     runOutcomeWords,
     runRegister,
@@ -55,6 +56,7 @@
     scriptTrouble,
     scriptWords,
     scriptWrote,
+    targetKey,
     undeliveredWords,
     webAddresses,
     whenWords,
@@ -340,7 +342,7 @@
   let chosenTargets = $state<string[]>([]);
   let addresses = $state<string[]>([""]);
   const offeredTargets = $derived(
-    [...new Map([...keptTargets, ...linkedChats].map((target) => [targetKey(target), target])).entries()],
+    [...new Map([...keptTargets, ...linkedChats, LOCAL_LOG].map((target) => [targetKey(target), target])).entries()],
   );
 
   let sessions = $state<RecentSession[]>([]);
@@ -370,14 +372,6 @@
     }
     return () => { current = false; };
   });
-
-  /** The same for two descriptions of one destination, however their fields are ordered. */
-  function targetKey(target: DeliveryTarget): string {
-    if (target.kind === "channel") return JSON.stringify([target.kind, target.integration, target.account, target.conversation]);
-    if (target.kind === "surface") return JSON.stringify([target.kind, target.surface_id]);
-    if (target.kind === "webhook") return JSON.stringify([target.kind, target.url]);
-    return JSON.stringify([target.kind]);
-  }
 
   async function loadLinkedChats(): Promise<void> {
     try {
@@ -457,7 +451,7 @@
   }
 
   function fillDestinations(schedule: Schedule | null): void {
-    const targets = schedule ? scheduleDestinations(schedule) : [];
+    const targets = schedule ? scheduleDestinations(schedule) : [LOCAL_LOG];
     addresses = webAddresses(targets);
     if (!addresses.length) addresses = [""];
     keptTargets = targets.filter((target) => target.kind !== "webhook");
@@ -589,14 +583,13 @@
       }
       targets.push({ kind: "webhook", url: address });
     }
-    if (!editing && targets.length === 0) return null;
-    const before = editing?.routing;
-    const logged = !before || before.store_local_output || before.explicit_targets?.some(({ kind }) => kind === "local_storage");
+    if (!targets.length) throw new Error("Choose a destination, such as the gateway’s own log.");
+    const explicit = targets.filter((target) => target.kind !== "local_storage");
+    if (!editing && !explicit.length) return null;
     return {
       deliver_to_origin: false,
-      explicit_targets: targets,
-      // Something has to take the output, so one sent nowhere is logged.
-      store_local_output: targets.length === 0 || Boolean(logged),
+      explicit_targets: explicit,
+      store_local_output: targets.some((target) => target.kind === "local_storage"),
     };
   }
 
@@ -1082,7 +1075,7 @@
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     <p class="run-check" class:failed={delivery.status === "failed"}>
                       {deliveryWords(delivery, runAddresses)}
-                      {#if delivery.status === "failed" && delivery.target.kind !== "local_storage" && !scheduleDestinations(schedule).some((target) => targetKey(target) === targetKey(delivery.target))}
+                      {#if delivery.status === "failed" && !scheduleDestinations(schedule).some((target) => targetKey(target) === targetKey(delivery.target))}
                         Removed from this schedule. Send again will still send here.
                       {/if}
                     </p>

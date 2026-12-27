@@ -164,12 +164,12 @@ describe("destination words", () => {
     expect(destinationWords({ kind: "webhook", url: "not an address" })).toBe("invalid address");
   });
 
-  it("lists where a schedule sends beyond keeping its output", () => {
+  it("counts the log and other destinations once across routing fields", () => {
     const schedule = makeSchedule({
-      routing: { deliver_to_origin: false, home_target: TELEGRAM, explicit_targets: [{ kind: "local_storage" }], store_local_output: true },
+      routing: { deliver_to_origin: false, home_target: TELEGRAM, explicit_targets: [TELEGRAM, { kind: "local_storage" }], store_local_output: true },
     });
-    expect(scheduleDestinations(schedule)).toEqual([TELEGRAM]);
-    expect(scheduleDestinations(makeSchedule())).toEqual([]);
+    expect(scheduleDestinations(schedule)).toEqual([TELEGRAM, { kind: "local_storage" }]);
+    expect(scheduleDestinations(makeSchedule())).toEqual([{ kind: "local_storage" }]);
   });
 
   it("says what became of a delivery, and why where it did not arrive", () => {

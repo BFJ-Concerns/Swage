@@ -2103,11 +2103,11 @@ id cannot take over after you delete a topic’s agent.
 
 ### Where a schedule's output goes
 
-Every run's output is kept with the run, on the **Schedules** page. To have it
-sent to you as well, choose a destination under **Where its output goes** when
-you make or change the schedule: any Telegram chat [linked to Swage](#telegram),
-a web address, or both. An agent that makes a schedule for you can see which
-chats are linked. The card names the destinations, and **Show runs** says of
+Every run's output is kept with the run on the **Schedules** page. Under
+**Where its output goes**, choose at least one destination. The gateway’s own
+log is selected by default. You can also send output to a Telegram chat
+[linked to Swage](#telegram), a web address, or both. An agent that makes a
+schedule for you can see which chats are linked. The card names the destinations, and **Show runs** says of
 each run where it was sent and whether it arrived.
 
 When something could not be sent, the card, the run and the **Activity** page say

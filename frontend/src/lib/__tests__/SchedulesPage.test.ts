@@ -951,6 +951,74 @@ describe("SchedulesPage", () => {
     });
   });
 
+  it.each(["home", "explicit", "flag", "all"])("keeps the local log (%s) when editing a web address", async (source) => {
+    const log = { kind: "local_storage" } as const;
+    const address = { kind: "webhook", url: "https://hooks.example/old" } as const;
+    const routing = {
+      deliver_to_origin: false,
+      home_target: source === "home" || source === "all" ? log : null,
+      explicit_targets: source === "explicit" || source === "all" ? [address, log] : [address],
+      store_local_output: source === "flag" || source === "all",
+    };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
+      { ...RUN, deliveries: [{ target: log, status: "sent", at: RUN.created_at }] },
+    ] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Output goes to").match(/the gateway’s own log/g)).toHaveLength(1);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    expect(item.querySelector("ol li")?.textContent).toContain("Sent to the gateway’s own log");
+    buttonIn(item, "Edit")!.click();
+    await flushUi();
+    expect((fieldLabelled("the gateway’s own log") as HTMLInputElement).checked).toBe(true);
+    setFieldValue(fieldLabelled("Web address 1"), "https://hooks.example/new");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      routing: { deliver_to_origin: false, explicit_targets: [{ kind: "webhook", url: "https://hooks.example/new" }], store_local_output: true },
+    });
+  });
+
+  it("asks for a destination when the log is cleared and keeps the replacement alone", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    fieldLabelled("the gateway’s own log").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Choose a destination");
+    fieldLabelled("Telegram · 42").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
+    });
+  });
+
+  it("removes the log only when deselected and keeps the home chat", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, routing: { deliver_to_origin: false, home_target: TELEGRAM, store_local_output: true } },
+    ] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    fieldLabelled("the gateway’s own log").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
+    });
+  });
+
   it("shows where a schedule's output goes, and changes that alone", async () => {
     const surface = { kind: "surface", surface_id: "surface-1" } as const;
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
@@ -996,7 +1064,7 @@ describe("SchedulesPage", () => {
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
     const labels = ["hooks.example (web address 1)", "hooks.example (web address 2)", "surface inbox", "surface archive", "Telegram · 42 via bot", "Telegram · 42 via second"];
-    expect(fact(item, "Output goes to")).toBe(labels.join(", "));
+    expect(fact(item, "Output goes to")).toBe([...labels, "the gateway’s own log"].join(", "));
     expect(item.querySelector(".notice.error")?.textContent).toContain(labels[1]);
     buttonIn(item, "Show runs")!.click();
     await flushUi();
@@ -1022,7 +1090,7 @@ describe("SchedulesPage", () => {
     vi.mocked(channelsApi.listChannelLinks).mockResolvedValue([]);
     render();
     await flushUi();
-    expect(fact(scheduleItem(SCHEDULE.message), "Output goes to")).toBe("Nowhere; it is kept with its runs");
+    expect(fact(scheduleItem(SCHEDULE.message), "Output goes to")).toBe("the gateway’s own log");
     buttonContaining("New schedule").click();
     await flushUi();
     expect(document.querySelector('form a[href="/settings/channels"]')?.textContent).toBe("Link one");

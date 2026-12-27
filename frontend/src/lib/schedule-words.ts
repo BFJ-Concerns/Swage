@@ -55,10 +55,22 @@ export function agentMissingWords(schedule: Schedule): string | null {
     : "The agent of the session this schedule continues has been deleted, so the schedule does not run. Restore the agent where it was deleted, or delete this schedule and make one that continues another session.";
 }
 
-/** Where a schedule sends its output, beyond keeping it with its runs. */
+export const LOCAL_LOG = { kind: "local_storage" } as const;
+
+/** The same for two descriptions of one destination, however their fields are ordered. */
+export function targetKey(target: DeliveryTarget): string {
+  if (target.kind === "channel") return JSON.stringify([target.kind, target.integration, target.account, target.conversation]);
+  if (target.kind === "surface") return JSON.stringify([target.kind, target.surface_id]);
+  if (target.kind === "webhook") return JSON.stringify([target.kind, target.url]);
+  return JSON.stringify([target.kind]);
+}
+
+/** Match the gateway's destination order and count each target only once. */
 export function scheduleDestinations(schedule: Schedule): DeliveryTarget[] {
-  const { home_target: home, explicit_targets: explicit } = schedule.routing;
-  return [...(home ? [home] : []), ...(explicit ?? [])].filter((target) => target.kind !== "local_storage");
+  const { home_target, explicit_targets, store_local_output } = schedule.routing;
+  const targets = [...(home_target ? [home_target] : []), ...(explicit_targets ?? [])];
+  if (store_local_output) targets.push(LOCAL_LOG);
+  return [...new Map(targets.map((target) => [targetKey(target), target])).values()];
 }
 
 /** Number addresses in the order shown in Edit. Paths and queries can contain keys. */
