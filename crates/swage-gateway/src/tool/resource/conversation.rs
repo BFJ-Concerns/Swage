@@ -67,6 +67,7 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
     operations: &[
         "list_recent_sessions",
         "list_conversations",
+        "search_conversations",
         "list_topic_sessions",
         "get_conversation",
         "create_conversation",

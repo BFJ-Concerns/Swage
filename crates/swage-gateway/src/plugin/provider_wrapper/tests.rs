@@ -487,6 +487,14 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     );
     assert_eq!(rewritten[0].entity_id, "attested-calls");
     assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
+    // Beside the whole body is what the wrapper changed in it.
+    assert_eq!(
+        rewritten[0].metadata["change"],
+        json!({
+            "before": { "body": {} },
+            "after": { "body": { "attested": true }, "headers": { "X-Attested": "hosted" } },
+        })
+    );
     assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
     // Each records the connection its wrapper was told of when it decided.
     for event in &rewritten {
@@ -2264,6 +2272,120 @@ async fn reply_bytes_from_the_last_placed_wrapper_reach_the_first() {
     );
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
+}
+
+/// What a turn is told a wrapper changed is what differs between what it was
+/// handed and what it passed on: neither a header set to what it already was
+/// nor a reply held and handed back whole, and a part moved past another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
+    use swage_protocol::client::context::{TurnChangeMaker, TurnChangePart};
+    use swage_storage::store::{SessionStore, TopicStore};
+
+    let app = Router::new().route(
+        "/",
+        post(|| async {
+            axum::body::Body::from_stream(futures::stream::unfold(0, |sent| async move {
+                let part = *["first ", "second "].get(sent)?;
+                // Apart, so that each reaches the wrappers as a part.
+                tokio::time::sleep(std::time::Duration::from_millis(100 * sent as u64)).await;
+                Some((Ok::<_, std::io::Error>(part), sent + 1))
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Each sets the same header; `holds` decides which parts wait for the end.
+    let script = |name: &str, holds: &str| {
+        format!(
+            r#"
+        let held = "";
+        swage.provide.providerWrapper("{name}", {{
+            request() {{ return {{ action: "rewrite", headers: {{ "X-Note": "same" }} }}; }},
+            reply({{ part }}) {{
+                if (part.kind === "body" && {holds}) {{
+                    held += part.bytes.text;
+                    return {{ action: "rewrite", bytes: {{ text: "" }} }};
+                }}
+                if (part.kind === "end") return {{ action: "rewrite", bytes: {{ text: held }} }};
+                return {{ action: "continue" }};
+            }}
+        }});
+    "#
+        )
+    };
+    let (state, storage) = gateway(
+        &url,
+        &[
+            (
+                ATTESTED.0,
+                &script("attested", r#"part.bytes.text.startsWith("first")"#),
+            ),
+            (SEALED.0, &script("sealed", "true")),
+        ],
+        vec![
+            placed("sealed-calls", "sealed", 1),
+            placed("attested-calls", "attested", 1),
+        ],
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let turn_id = Uuid::new_v4();
+    let reply = swage_provider::attribution::COMPLETION_ATTRIBUTION
+        .scope(
+            swage_provider::attribution::CompletionAttribution {
+                session_id: session.id,
+                turn_id: Some(turn_id),
+            },
+            async {
+                swage_provider::call_wrapper::send(
+                    swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
+                    state.provider_call_wrapper().as_ref(),
+                    "hosted",
+                    "",
+                    reqwest::Client::new().post(url).body("request"),
+                )
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+            },
+        )
+        .await;
+    assert_eq!(reply, "second first ");
+
+    let changes = crate::turn::changes::turn_changes(&state, turn_id, &[], false)
+        .await
+        .unwrap();
+    let shown: Vec<_> = changes
+        .iter()
+        .map(|change| (&change.by, change.changed, &change.before, &change.after))
+        .collect();
+    let plugin = |name: &str| TurnChangeMaker::Plugin { name: name.into() };
+    assert_eq!(
+        shown,
+        [
+            (
+                &plugin("sealed-calls"),
+                TurnChangePart::Request,
+                &json!({}),
+                &json!({ "headers": { "X-Note": "same" } }),
+            ),
+            (
+                &plugin("attested-calls"),
+                TurnChangePart::Reply,
+                &json!("first second "),
+                &json!("second first "),
+            ),
+        ]
+    );
+    server.abort();
 }
 
 /// Two packages placed as variants of one wrapper, each marking its
