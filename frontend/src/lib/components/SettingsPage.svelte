@@ -517,6 +517,20 @@
     return rows;
   }
 
+  // A removal (including the old name in a rename) takes the whole
+  // bundle. Keep the original reading for the gateway's conflict check
+  // if someone changed its members or took the new name meanwhile.
+  function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): SettingsResponse {
+    const original = read.tools.bundles;
+    const edited = draft.tools.bundles;
+    const current = live.tools.bundles;
+    const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
+    if (!removed.length) return live;
+    const changed = removed.some(name => requestKey(current[name]) !== requestKey(original[name]));
+    const taken = Object.keys(edited).some(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name));
+    return changed || taken ? { ...live, tools: read.tools } : live;
+  }
+
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
   function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
@@ -574,6 +588,7 @@
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       const draft = settings;
+      live = keepBundleReading(draft, baseline, live);
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
@@ -631,7 +646,7 @@
     status = "";
     saveSucceeded = false;
     try {
-      const answer = await saveSettings({
+      const response = await saveSettings({
         ...withoutUnchangedSettings(request, saved),
         model_baseline: {
           key_updates: Object.fromEntries(Object.entries(saved.providers).flatMap(([id, row]) =>
@@ -645,6 +660,7 @@
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
       });
+      const answer = keepBundleReading(settings, sentCopy, response);
       const stored: SettingsPayload = structuredClone(request);
       for (const [id, sent] of Object.entries(request.providers)) {
         if (sent.api_key?.trim() && answer.providers[id]) {
@@ -899,7 +915,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedBundles={saved?.tools.bundles} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

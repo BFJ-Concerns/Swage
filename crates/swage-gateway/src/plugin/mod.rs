@@ -917,7 +917,6 @@ impl PluginService {
 
     /// Hold up every install, removal and change of grants, as one under way
     /// does, until the guard is dropped.
-    #[cfg(test)]
     pub(crate) async fn hold_installs(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.install_lock).lock_owned().await
     }

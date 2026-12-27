@@ -967,7 +967,7 @@ fn expanded_allow(
     ))
 }
 
-fn expanded_approval_entries(
+pub(super) fn expanded_approval_entries(
     permissions: &swage_config::model::ToolPermissionConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> Vec<swage_config::model::RequireApprovalEntry> {
@@ -2665,21 +2665,12 @@ mod tests {
                 .register_builtin(std::sync::Arc::clone(tool))
                 .unwrap();
         }
-        let grants = swage_tool::permission::PermissionConfig {
-            allow: config.runtime.tools.permissions.allow.clone(),
-            deny: config.runtime.tools.permissions.deny.clone(),
-            bundles: config
-                .runtime
-                .tools
-                .permissions
-                .bundles
-                .clone()
-                .into_iter()
-                .collect(),
-            require_approval: crate::turn::expand_require_approval_entries(config, |name| {
-                registry.get(name).is_some()
-            }),
-        };
+        let rules = &config.runtime.tools.permissions;
+        let grants = crate::turn::expanded_permissions(
+            rules,
+            rules,
+            &registry.list().into_iter().map(str::to_owned).collect(),
+        );
         serde_json::to_value(effective_tool_permissions_record(
             &grants,
             &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
