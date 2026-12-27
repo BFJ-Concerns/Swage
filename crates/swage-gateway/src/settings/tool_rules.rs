@@ -63,6 +63,15 @@ pub(super) fn check_bundle_edits(
     edited: &Bundles,
     held: &Bundles,
 ) -> Result<(), ApiError> {
+    // A membership edit needs a bundle to apply to. Replaying the
+    // whole list against a missing name would undo a deletion or rename.
+    for (name, members) in read {
+        if edited.get(name).is_some_and(|draft| draft != members) && !held.contains_key(name) {
+            return Err(ApiError::conflict(format!(
+                "Bundle '{name}' was removed or renamed. Nothing was saved. Check which bundle should hold these tools."
+            )));
+        }
+    }
     for name in affected_bundles(read, edited) {
         if read.get(&name) != held.get(&name) {
             return Err(ApiError::conflict(format!(
@@ -92,11 +101,11 @@ pub(super) async fn check_tool_rules(
             )));
         }
     }
+    check_bundle_edits(&before.bundles, &next.bundles, &file.bundles)?;
     let names = affected_bundles(&before.bundles, &next.bundles);
     if names.is_empty() {
         return Ok(None);
     }
-    check_bundle_edits(&before.bundles, &next.bundles, &file.bundles)?;
     let catalogue = state.plugins.hold_installs().await;
     let tools = choices::rule_tool_names(state).await?;
     let root = &state.config_root;

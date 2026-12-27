@@ -614,3 +614,25 @@ async fn independent_membership_edits_can_save_with_a_bundle_added_or_removed() 
         assert_eq!(bundles["review"].contains(&"file_edit".to_owned()), add);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_edit_cannot_restore_a_removed_or_renamed_bundle() {
+    for destination in [None, Some("checking")] {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, BUNDLE);
+        let stale = bundle_draft(&state, &[("review", &["shell", "file_read"])]);
+        save_settings(&state, rename(&state, "review", destination))
+            .await
+            .unwrap();
+        refused(&state, stale, "review", "removed").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_edit_cannot_restore_a_bundle_removed_in_the_file() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, BUNDLE);
+    let edit = bundle_draft(&state, &[("review", &["shell", "file_read"])]);
+    std::fs::write(global_config_path(home.path()), "[tools.bundles]\n").unwrap();
+    refused(&state, edit, "review", "removed").await;
+}
