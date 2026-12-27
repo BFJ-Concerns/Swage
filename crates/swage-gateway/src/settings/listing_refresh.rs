@@ -330,8 +330,10 @@ async fn fetch_listing(
     let provider =
         provider_for_discovery(&state.config_root, &config.providers, provider_id).await?;
     let read = state.listing_reads.begin();
-    let listing = super::list_models(state, keys, provider_id, &provider, None).await?;
-    Ok((read, provider, listing))
+    let standing = state.provider_standings.of(provider_id, &provider);
+    let listing = super::list_models(state, keys, provider_id, &provider, None).await;
+    standing.listing_read(&listing);
+    Ok((read, provider, listing?))
 }
 
 /// Follow every provider's listing as the gateway starts, then every

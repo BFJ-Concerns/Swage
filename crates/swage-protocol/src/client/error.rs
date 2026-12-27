@@ -42,6 +42,9 @@ pub enum ErrorCode {
     AlreadyConnected,
     /// An upstream model provider failed.
     ProviderError,
+    /// No reply could be had from the upstream model provider's server: no
+    /// connection to it could be made, or it never answered.
+    ProviderUnreachable,
     /// An upstream model provider refused the key it was sent, or asked for
     /// one where none was sent: a new key is what mends it.
     ProviderRefusedKey,
@@ -74,6 +77,7 @@ impl ErrorCode {
             Self::ValidationError | Self::ProviderKeyUnavailable | Self::SignInUnsupported => 422,
             Self::InternalError | Self::RuntimeError => 500,
             Self::ProviderError
+            | Self::ProviderUnreachable
             | Self::ProviderRefusedKey
             | Self::SignInFailed
             | Self::DeliveryFailed => 502,
@@ -121,6 +125,7 @@ mod tests {
             ErrorCode::TurnInProgress,
             ErrorCode::AlreadyConnected,
             ErrorCode::ProviderError,
+            ErrorCode::ProviderUnreachable,
             ErrorCode::ProviderRefusedKey,
             ErrorCode::ProviderKeyUnavailable,
             ErrorCode::SignInUnsupported,

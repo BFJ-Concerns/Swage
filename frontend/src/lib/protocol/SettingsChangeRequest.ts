@@ -6,8 +6,8 @@
  * `change` is a JSON merge patch (RFC 7396) over the document as a save
  * takes it. That reads as `get_settings` answers, but for what the reading
  * reports and a save cannot set: `revision`, `listed_model_counts`,
- * `model_effort_choices`, `agent_set_addresses`, `restart_required`,
- * `can_restart`, a provider's `has_credential`, a model's `listed`,
+ * `model_effort_choices`, `agent_set_addresses`, `provider_problems`,
+ * `restart_required`, `can_restart`, a provider's `has_credential`, a model's `listed`,
  * `missing_from_listing` and `from_listing`, and `sandbox` and the security
  * checks, which are changed through their own routes. Naming one to set it,
  * or a name that is no setting, is refused. A field given a value takes it;

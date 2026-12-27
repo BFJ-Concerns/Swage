@@ -4,6 +4,7 @@
   import { readPluginListing } from "../../api/plugins";
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
+  import type { ProviderProblem } from "../../protocol/ProviderProblem";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import { ApiError } from "../../api/error";
   import { installedProgram } from "../../installed-programs";
@@ -63,7 +64,7 @@
     source: string;
     count?: number;
     note?: string;
-    refused?: boolean;
+    problem?: ProviderProblem;
     keyUnavailable?: string;
     error?: string;
   }
@@ -290,6 +291,16 @@
     return listings[id]?.source === discoverySource(id) ? listings[id] : undefined;
   }
 
+  /** What stops a provider being used: as its listing has just told an open section, and otherwise as the gateway last found of the saved one. */
+  function providerProblem(id: string): ProviderProblem | undefined {
+    const listing = openProviders.includes(id) || !(id in savedProviders) ? currentListing(id) : undefined;
+    if (listing?.problem) return listing.problem;
+    if (id in baseUrlDrafts || discoveryWaitingForSave(id)) return undefined;
+    const noted = settings.provider_problems?.[id];
+    // A listing given to anyone says nothing of the key.
+    return listing?.count !== undefined && noted !== "key_refused" ? undefined : noted;
+  }
+
   /** The other providers, by name, that use the saved key this one uses. */
   function keySharedWith(id: string, providers: SettingsResponse["providers"]): string[] {
     const reference = providers[id]?.api_key_secret_ref;
@@ -346,12 +357,17 @@
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
       if (err instanceof ApiError && err.is("provider_key_unavailable")) {
+        listings[id].problem = "key_unavailable";
         listings[id].keyUnavailable = reason;
       } else if (err instanceof ApiError && err.is("provider_refused_key")) {
-        if (hasKey(provider)) listings[id].refused = true;
-        else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
-      } else if (hasKey(provider)) listings[id].error = reason;
-      else listings[id].note = `Could not load models from this provider: ${reason}`;
+        listings[id].problem = "key_refused";
+        if (!hasKey(provider)) listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
+      } else {
+        // The gateway refuses to ask where it may not connect.
+        if (err instanceof ApiError && (err.is("provider_unreachable") || err.is("validation_error"))) listings[id].problem = "not_reached";
+        if (hasKey(provider)) listings[id].error = reason;
+        else listings[id].note = `Could not load models from this provider: ${reason}`;
+      }
     }
   }
 
@@ -620,7 +636,7 @@
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} reviewReason={keysAwaitingReview[id]} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
-        {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} problem={providerProblem(id)} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

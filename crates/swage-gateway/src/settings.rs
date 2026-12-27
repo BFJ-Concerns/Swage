@@ -79,13 +79,25 @@ pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiErro
         state.restart_required().await?,
         state.can_restart(),
     )?;
-    read_key_updates(state, &mut settings).await;
+    read_provider_state(state, &mut settings).await;
     Ok(settings)
 }
 
-// A rotation keeps its reference. Compare the store's change time without
-// reading the key itself. Missing metadata must not prevent repairing a key.
-async fn read_key_updates(state: &AppState, settings: &mut SettingsResponse) {
+/// Add what the configuration does not hold of each provider: when its key
+/// was last changed, and what last stopped the gateway using it.
+async fn read_provider_state(state: &AppState, settings: &mut SettingsResponse) {
+    settings.provider_problems = state
+        .active_config()
+        .providers
+        .entries
+        .iter()
+        .filter_map(|(id, endpoint)| {
+            let problem = state.provider_standings.problem(id, endpoint)?;
+            Some((id.clone(), problem))
+        })
+        .collect();
+    // A rotation keeps its reference. Compare the store's change time without
+    // reading the key itself. Missing metadata must not prevent repairing a key.
     for provider in settings.providers.values_mut() {
         if let Some(reference) = &provider.api_key_secret_ref
             && let Ok(id) = parse_secret_reference(reference)
@@ -189,6 +201,7 @@ fn settings_from_config(
             number: config.revision,
         },
         agent_set_addresses,
+        provider_problems: Default::default(),
         providers,
         listed_model_counts,
         model_effort_choices,
@@ -361,6 +374,7 @@ fn install_snapshot(
         "models",
         "model_effort_choices",
         "listed_model_counts",
+        "provider_problems",
         "default_provider",
         "can_restart",
         "restart_required",
@@ -2406,6 +2420,11 @@ pub(super) async fn change_catalogue_on_publish(
             // changed since, here or anywhere else; the rest are reused, by this
             // change and by the operation that holds them.
             keys.forget_changed().await;
+            for provider_id in rotations.keys() {
+                if let Some(endpoint) = runtime_config.providers.entries.get(provider_id) {
+                    state.provider_standings.key_changed(provider_id, endpoint);
+                }
+            }
             let provider =
                 crate::startup::create_state_provider(state, &runtime_config, keys).await;
             let tool_dispatcher =
@@ -2518,7 +2537,7 @@ pub(super) async fn change_catalogue_on_publish(
                     error.message()
                 )));
             }
-            read_key_updates(state, &mut response).await;
+            read_provider_state(state, &mut response).await;
             Ok(response)
         }
         .in_current_span()
@@ -2613,7 +2632,12 @@ pub async fn discover_models_for(
     // of the provider's key.
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     let read = state.listing_reads.begin();
-    let mut models = list_models(state, &keys, &provider_id, &provider, draft_api_key).await?;
+    let standing = follows_listing.then(|| state.provider_standings.of(&provider_id, &provider));
+    let listing = list_models(state, &keys, &provider_id, &provider, draft_api_key).await;
+    if let Some(standing) = standing {
+        standing.listing_read(&listing);
+    }
+    let mut models = listing?;
     if follows_listing {
         listing_refresh::follow_listing_for(
             state,
@@ -2830,6 +2854,9 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
         | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
         ProviderError::Auth { provider } => {
             listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
+        }
+        ProviderError::NotConnected(_) | ProviderError::Timeout { .. } => {
+            listing_call::unreachable(error.to_string())
         }
         _ => listing_call::listing_failure(error.to_string()),
     }
@@ -3070,6 +3097,7 @@ fn settings_response_from_saved_config(
         restart_required: true,
         can_restart: state.can_restart(),
         agent_set_addresses: Vec::new(),
+        provider_problems: Default::default(),
     }
 }
 

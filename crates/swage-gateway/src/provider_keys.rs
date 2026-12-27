@@ -400,6 +400,12 @@ async fn follow_secret_change(state: &AppState, id: Uuid) {
         chat: sends.iter().any(|id| built.chat.contains_key(*id)),
         voice: sends.iter().any(|id| built.voice_sends_for(id)),
     };
+    // Before the rebuild, whose providers answer for the key as it now is.
+    for provider_id in sends {
+        state
+            .provider_standings
+            .key_changed(provider_id, &config.providers.entries[provider_id]);
+    }
     rebuild_running_providers(state, &ProviderKeys::new(&state.secret_manager), stale).await;
     // A turn on a provider built from its own configuration may send the
     // secret though no running provider does.

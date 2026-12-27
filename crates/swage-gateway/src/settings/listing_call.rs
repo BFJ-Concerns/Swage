@@ -26,6 +26,15 @@ pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
     )
 }
 
+/// A listing asked of an endpoint that could not be connected to, or gave
+/// no reply.
+pub(super) fn unreachable(message: impl Into<String>) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderUnreachable,
+        message,
+    )
+}
+
 /// A listing `endpoint` would not give because it did not take the request
 /// as authorised (`status`), whether it refuses the key it was sent or was
 /// sent none and wants one. It is told apart from every other failure,
@@ -143,7 +152,7 @@ impl ListingCall {
         );
         let response = tokio::time::timeout_at(self.deadline, Box::pin(sending))
             .await
-            .map_err(|_| listing_failure(self.out_of_time()))?
+            .map_err(|_| unreachable(self.out_of_time()))?
             .map_err(|error| match error {
                 SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason)),
                 SendError::ReplyStopped(stopped) => listing_failure(self.stopped(&stopped.reason)),
@@ -165,7 +174,7 @@ impl ListingCall {
                     swage_core::ProviderError::from(failure)
                 )),
                 SendError::Transport(error) => self.failed(error),
-                SendError::Connection(error) => listing_failure(format!(
+                SendError::Connection(error) => unreachable(format!(
                     "model discovery at {} failed: {}",
                     self.endpoint,
                     error.without_url()
@@ -275,7 +284,7 @@ impl ListingCall {
             Some(why) => why.to_string(),
             None => error.without_url().to_string(),
         };
-        listing_failure(format!(
+        unreachable(format!(
             "model discovery at {} failed: {why}",
             self.endpoint
         ))

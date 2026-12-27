@@ -21,6 +21,7 @@
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
+  import type { ProviderProblem } from "../../protocol/ProviderProblem";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import type { SecretResponse } from "../../protocol/SecretResponse";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
@@ -43,8 +44,8 @@
     listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
     startsOpen?: boolean;
-    /** Whether the provider's endpoint refused the key the provider uses now. */
-    keyRefused?: boolean;
+    /** What stops the provider being used, as last found. */
+    problem?: ProviderProblem;
     keyUnavailable?: string;
     /** The other providers, by name, that use the saved key this one uses. */
     savedKeySharedWith?: readonly string[];
@@ -63,7 +64,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, problem, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -185,9 +186,11 @@
   // The key the provider uses now, in a word or two for its heading and
   // beside its field.
   const removed = $derived(!saved && (draftHeld || !!reviewKey));
-  const keyProblem = $derived(keyRefused || !!keyUnavailable);
+  const hasKeyChoice = $derived(Boolean(provider.api_key_secret_ref || provider.api_key_env));
+  const keyRefused = $derived(problem === "key_refused" && (hasKeyChoice || !!savedProvider?.has_credential));
+  const keyProblem = $derived(keyRefused || problem === "key_unavailable");
   const credentialSource = $derived(removed ? "Provider removed"
-    : keyUnavailable ? "Key unavailable" : keyRefused ? "Key refused"
+    : problem === "key_unavailable" ? "Key unavailable" : keyRefused ? "Key refused" : problem === "key_refused" ? "Key needed"
     : savedProvider?.api_key_secret_ref
       ? currentSecret?.backend_kind === "managed" ? "Key stored"
         : currentSecret?.backend_kind === "env" ? "Key from the environment"
@@ -198,6 +201,9 @@
     if (!pendingKey && !reviewKey) return credentialSource;
     return isPersisting && baseUrlDraft === undefined && !reviewKey && !draftHeld ? "Saving the key…" : "Key not saved yet";
   });
+  // The heading is all a closed section shows, so what stops the provider
+  // being used stands there in place of where its key comes from.
+  const headingStatus = $derived(problem === "not_reached" && !removed ? "Cannot connect" : credentialSource);
   // The same, in a sentence: which key it is and where it is kept.
   const credentialInUse = $derived.by(() => {
     if (removed) return "This provider was removed and uses no key.";
@@ -230,7 +236,6 @@
         : selectedSecret || provider.api_key_env
           ? "Paste a key to store one for this provider in its place; the key in use now stays where it is kept."
           : "Paste a key to store one for this provider.");
-  const hasKeyChoice = $derived(Boolean(provider.api_key_secret_ref || provider.api_key_env));
   // The other keys Swage holds that this provider could use in place of its own.
   const otherSecrets = $derived(secrets.filter((secret) => secret.reference !== provider.api_key_secret_ref
     && (secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id))));
@@ -341,7 +346,7 @@
         <h2>{displayName}</h2>
         <span class="provider-meta-line"><span class="meta-protocol">{kindLabel}</span>{#if provider.base_url}<span class="meta-endpoint">{provider.base_url}</span>{/if}<span>{offeredModels} {offeredModels === 1 ? "model" : "models"} offered</span></span>
       </span>
-      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !keyProblem}>{program ? signInWords : credentialSource}</span>
+      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !problem} class:problem={!program && !!problem && !removed}>{program ? signInWords : headingStatus}</span>
     </button>
   </div>
   {#if !collapsed}
@@ -402,10 +407,10 @@
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>{saved ? "Keep current key" : "Leave provider removed"}</button>
               </div>
             {/if}
-            {#if keyUnavailable}
-              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{keyUnavailable}</p>
+            {#if problem === "key_unavailable"}
+              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{keyUnavailable ?? "This key could not be read on the machine Swage runs on."}</p>
             {:else if keyRefused}
-              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
+              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
             {/if}
             {#if otherSecrets.length > 0 || hasKeyChoice}
               <div class="key-choices">

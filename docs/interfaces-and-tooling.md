@@ -1466,6 +1466,14 @@ again:
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
 
+A closed provider's heading says what last stopped Swage using it, in place of
+where its key comes from: **Key refused**, **Key needed** where it has none,
+**Key unavailable** where the key could not be read, or **Cannot connect**.
+Reading a listing and sending a message both count. Many servers list their
+models to anyone, so a key refused for a message is called good again only once
+a message is answered or the key is replaced. Open the provider to read what
+went wrong. Swage starts afresh each time the gateway does.
+
 A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
 with their display name and input and output token limits.
@@ -2807,6 +2815,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_unreachable` | 502 | No connection to the upstream model provider's server could be made, or it never replied |
 | `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |
