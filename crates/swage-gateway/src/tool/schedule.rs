@@ -273,15 +273,18 @@ impl Tool for ScheduleTool {
                                     and `run_id`; refused when the schedule is running no \
                                     script, which may have just ended. send_again: send what the \
                                     run named by `run_id` kept to each destination it did not \
-                                    reach, without running the agent or the script again, as \
-                                    run_now would. It goes where that run was to send it, so a \
-                                    change made to `routing` since then does not redirect it. \
-                                    Returns the run; refused when nothing that run sent is still \
-                                    waiting to arrive. Where a destination still cannot be \
-                                    reached, the call fails with the reason; any other has been \
-                                    sent to all the same, and another send_again goes only to \
-                                    what is left. One that may have received it already is sent \
-                                    to again only once nothing else is left. runs: return the \
+                                    reach, or only to the one `destination` names, without \
+                                    running the agent or the script again, as run_now would. It \
+                                    goes where that run was to send it, so a change made to \
+                                    `routing` since then does not redirect it. Returns the run; \
+                                    refused when nothing that run sent is still waiting to \
+                                    arrive. Where a destination it sends to still cannot be \
+                                    reached, the call fails with the reason. With no \
+                                    `destination`, any other has been sent to all the same, and \
+                                    another send_again goes only to what is left; one that may \
+                                    have received it already is sent to again only once nothing \
+                                    else is left. The run's `deliveries` mark with \
+                                    `next_to_send` each one such a call would go to. runs: return the \
                                     schedule's recorded runs with their outcomes, and in each one's `deliveries` whether what it sent \
                                     reached each destination, with the `problem` where it did not."
                 },
@@ -297,6 +300,26 @@ impl Tool for ScheduleTool {
                                     from `runs`, or `undelivered.run_id` on a schedule from \
                                     `list`, which is there while the latest run with anything to \
                                     send has not reached every destination. Required for send_again; ignored otherwise."
+                },
+                "destination": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "For send_again only, and ignored otherwise: the one \
+                                    destination to send to. Where a schedule's runs send is set \
+                                    in `routing`. Give the `position` of an entry in the run's \
+                                    `deliveries` from `runs`, or in `undelivered.deliveries` on \
+                                    a schedule from `list`. Read it from the entry and do not \
+                                    count entries, because `list` leaves out destinations that \
+                                    lack nothing and those no longer in `routing`. Name a \
+                                    destination to try it whatever else is outstanding, for \
+                                    example while another address keeps refusing. No other is \
+                                    sent to, and the schedule is not changed. It is sent to even \
+                                    where it may already have the message (`status` is \
+                                    `uncertain`), so the message can arrive there twice. The \
+                                    call succeeds or fails on this destination alone, and is \
+                                    refused, with nothing sent, where the run has no such \
+                                    destination or this one lacks nothing. Omit it to send to \
+                                    every delivery marked `next_to_send`."
                 },
                 "message": {
                     "type": "string",
