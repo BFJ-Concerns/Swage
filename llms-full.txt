@@ -3009,9 +3009,25 @@ text and attachments until one of these settles it:
   it on a turn that has ended: the agent has it. A message copied to a branch
   carries the `client_id` without the turn, and settles nothing.
 - `message_refused` names it: give the message back to the person.
-- An idle conversation's record shows it neither in its messages nor in
-  `arriving`: it did not arrive, and can be sent again. While a turn runs, or
-  `arriving` names it, read the record again before deciding.
+- The record of a conversation with no turn running has it in none of
+  `messages`, `queued` and `arriving`, and it can't still be on its way (see
+  `view` below): the agent does not have it, and it can be sent again.
+
+`GET /api/conversations/{id}` gives all three lists. For a message sent on a
+branch, read that first for `arriving`, then `GET /api/threads/{id}` for the
+branch's `messages` and `queued`. Until the message is settled, go by where
+the record has it:
+
+- **In `queued`**, the gateway holds it. Do not send it again, or the agent
+  gets it twice. It stays there after a turn that was cancelled or
+  interrupted, with no turn running, until another message is sent to the
+  conversation or the gateway restarts.
+- **In `arriving`**, or in no list while a turn runs, read the record again
+  before deciding.
+- **In no list, with `view` naming the view that sent it**, the gateway may
+  not have read it from that view's socket yet. If the view is your own and
+  its connection was lost, connect again and read the record after `attached`.
+  If it is another view, read the record again later.
 
 A turn that ends as `cancelled`, `turn_failed`, `turn_interrupted`, `error` or
 `shutdown` settles nothing by itself: read the record. After a reconnect,
