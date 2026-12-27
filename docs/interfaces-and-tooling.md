@@ -1193,9 +1193,11 @@ no tools. Your own answer always wins over what a check found.
 
 A check never guesses. Where the requests failed, or the replies could not
 settle a question, the answer reads **Not known**, beside the one Swage goes by
-meanwhile. An endpoint that could not read the picture it was shown says
-nothing of the model, so whether it reads images stays **Not known** too. A server that reports no token counts, for one, can leave the
-reasoning questions open. Questions whose requests failed are asked again when
+meanwhile. A provider that refuses the picture it is shown settles that its
+model reads none only where it says it takes no pictures. Any other refusal may
+be of that one picture, so whether the model reads images stays **Not known**.
+A server that reports no token counts, for one, can leave the reasoning
+questions open. Questions whose requests failed are asked again when
 the model is used half an hour or more later; the rest wait for **Check again**.
 
 Every request is in the record as any model call is, with its tokens and, where

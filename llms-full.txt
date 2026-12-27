@@ -3597,9 +3597,9 @@ says by asking the model. `asking.rs` sends the requests and reads the replies,
 - **Images and tools.** A two-colour picture whose colours must be named; two
   tool calls asked for at once with `parallel_tool_calls` true where the API
   takes it. A refusal counts as a no only where the same request without the
-  picture or the tool is answered, and a refusal that finds fault with the
-  picture itself (`faults_the_picture`) is "could not tell". A turn's own
-  requests keep `parallel_tool_calls: false`.
+  picture or the tool is answered. A refusal of the picture must also say that
+  the model or endpoint takes none (`image_refusal.rs`); any other is "could not
+  tell". A turn's own requests keep `parallel_tool_calls: false`.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose

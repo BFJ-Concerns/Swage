@@ -64,8 +64,8 @@ enum Images {
     Reads,
     Ignores,
     Refuses,
-    /// Tries to read the picture, and cannot.
-    CannotRead,
+    /// Takes pictures, and refuses this one in these words.
+    FindsFault(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -196,8 +196,10 @@ impl Endpoint {
         if shown_image && self.reads_images == Images::Refuses {
             return refused("this model takes text only");
         }
-        if shown_image && self.reads_images == Images::CannotRead {
-            return refused("Could not process image");
+        if let Images::FindsFault(words) = self.reads_images
+            && shown_image
+        {
+            return refused(words);
         }
         let has_tools = body["tools"]
             .as_array()
@@ -918,24 +920,35 @@ async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_endpoint_that_cannot_read_the_picture_does_not_make_its_model_blind() {
-    let endpoint = running(Endpoint {
-        reads_images: Images::CannotRead,
-        ..CARRIES
-    })
-    .await;
-    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
-    let checked = gateway.check_again().await;
-    assert_eq!(checked.failed, None);
-    assert_eq!(checked.failures.len(), 1, "{checked:?}");
-    assert!(
-        checked.failures[0].contains("HTTP 400")
-            && checked.failures[0].contains("Could not process image"),
-        "{checked:?}"
-    );
-    let answer = gateway.row().await.answers.unwrap().reads_images;
-    assert_eq!(answer.source, CapabilitySource::NotKnown);
-    assert_eq!(gateway.refuses_a_picture(), None);
+async fn a_refusal_of_the_picture_does_not_make_its_model_blind() {
+    for words in [
+        "Could not process image",
+        "Provided image is not valid.",
+        "Image could not be processed",
+        "The request was refused",
+    ] {
+        for api in [OpenAiApi::ChatCompletions, OpenAiApi::Responses] {
+            let endpoint = running(Endpoint {
+                only: Some(api),
+                reads_images: Images::FindsFault(words),
+                ..CARRIES
+            })
+            .await;
+            let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+            let checked = gateway.check_again().await;
+            assert_eq!(checked.failed, None);
+            assert!(
+                checked
+                    .failures
+                    .iter()
+                    .any(|failure| failure.contains("HTTP 400") && failure.contains(words)),
+                "{checked:?}"
+            );
+            let answer = gateway.row().await.answers.unwrap().reads_images;
+            assert_eq!(answer.source, CapabilitySource::NotKnown, "{words}");
+            assert_eq!(gateway.refuses_a_picture(), None, "{words}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

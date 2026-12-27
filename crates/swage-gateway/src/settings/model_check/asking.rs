@@ -27,6 +27,7 @@ use swage_core::{
 };
 use swage_provider::LlmProvider;
 
+use super::image_refusal::takes_no_pictures;
 use crate::experimentation::{LOCATION_MODEL_CHECK_PROMPT, select_value_once};
 use crate::state::AppState;
 
@@ -167,7 +168,12 @@ pub(super) enum Miss {
     /// No other API or capability request can fix a failed key.
     Key(ProviderError),
     /// The endpoint will not take the request as it was made.
-    Refused { status: u16, words: String },
+    Refused {
+        status: u16,
+        words: String,
+        /// The whole of what it answered.
+        body: String,
+    },
     /// The endpoint answered with an error of its own, or with something
     /// that is no reply in the API it was asked over.
     Broken(String),
@@ -186,6 +192,7 @@ impl Miss {
                 Self::Refused {
                     status,
                     words: answered(status, body),
+                    body: body.clone(),
                 }
             }
             ProviderError::HttpError { status, ref body } => Self::Broken(answered(status, body)),
@@ -837,12 +844,13 @@ impl<'a> Examination<'a> {
                 }
                 Some(reply)
             }
-            Err(Miss::Refused { ref words, .. })
-                if self.upstream.is_some() || faults_the_picture(words) =>
+            // Any other refusal may be of this picture alone.
+            Err(Miss::Refused { ref body, .. })
+                if self.upstream.is_none() && takes_no_pictures(body) =>
             {
-                return Ok(Finding::CannotTell);
+                None
             }
-            Err(Miss::Refused { .. }) => None,
+            Err(Miss::Refused { .. }) => return Ok(Finding::CannotTell),
             Err(key @ Miss::Key(_)) => return Err(key),
             Err(_) => return Ok(Finding::Failed),
         };
@@ -984,43 +992,6 @@ impl CodeWord {
     }
 }
 
-/// Whether a refusal finds fault with the picture itself. An endpoint that
-/// tried to read it says nothing against the model.
-fn faults_the_picture(refusal: &str) -> bool {
-    let refusal = refusal.to_lowercase().replace(['_', '-'], " ");
-    let names_it = ["image", "picture", "png", "base64"];
-    let faults = [
-        "could not process",
-        "couldn't process",
-        "unable to process",
-        "failed to process",
-        "decode image",
-        "decode the image",
-        "decode base64",
-        "decoding image",
-        "decoding the image",
-        "image decod",
-        "corrupt",
-        "truncated",
-        "checksum",
-        "invalid image",
-        "invalid base64",
-        "valid image",
-        "image parse",
-        "image format",
-        "cannot identify",
-        "load image",
-        "load the image",
-        "too small",
-        "too large",
-        "dimension",
-        "download",
-        "fetch",
-    ];
-    names_it.iter().any(|name| refusal.contains(name))
-        && faults.iter().any(|fault| refusal.contains(fault))
-}
-
 /// A picture whose left half is green and right half orange.
 fn two_colours_url() -> String {
     format!(
@@ -1059,30 +1030,6 @@ mod tests {
             let (left, right) = row.split_at(row.len() / 2);
             assert!(left.chunks(3).all(|p| p[1] > p[0] && p[1] > p[2]));
             assert!(right.chunks(3).all(|p| p[0] > p[1] && p[1] > p[2]));
-        }
-    }
-
-    #[test]
-    fn a_complaint_of_the_picture_is_told_from_one_that_the_model_takes_none() {
-        for complaint in [
-            "Could not process image",
-            "Unable to process input image. Please retry or report",
-            "You uploaded an unsupported image. Please make sure your image is valid image data",
-            r#"{"error":{"code":"image_parse_error"}}"#,
-            r#"{"error":{"code":"invalid_base64_image"}}"#,
-            "cannot identify image file <_io.BytesIO>",
-        ] {
-            assert!(faults_the_picture(complaint), "{complaint}");
-        }
-        for incapable in [
-            "this model takes text only",
-            "This model does not support image input",
-            "Invalid content type. image_url is only supported by certain models.",
-            "messages[0]: unknown variant `image_url`, expected `text`",
-            "At most 0 image(s) may be provided in one prompt.",
-            "chat is not a multimodal model",
-        ] {
-            assert!(!faults_the_picture(incapable), "{incapable}");
         }
     }
 
