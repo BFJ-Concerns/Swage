@@ -67,15 +67,18 @@ pub fn unfinished_document(text: &str) -> usize {
 
 /// The spellings matched verbatim, longest first. A stream must hold
 /// prefixes of exactly the spellings a complete record would mask.
-pub(super) fn literal_forms(values: &[String]) -> Vec<Cow<'_, str>> {
+pub(super) fn literal_forms<'a>(values: &'a [String]) -> Vec<Cow<'a, str>> {
     let mut forms = Vec::new();
     for value in values.iter().filter(|value| !value.is_empty()) {
-        forms.push(Cow::Borrowed(value.as_str()));
-        let quoted = serde_json::to_string(value).expect("secret text serialises");
-        let escaped = &quoted[1..quoted.len() - 1];
-        if escaped != value {
-            forms.push(Cow::Owned(escaped.to_owned()));
-        }
+        let mut add = |form: Cow<'a, str>| {
+            if form.contains(['\\', '"']) || form.chars().any(char::is_control) {
+                let quoted = serde_json::to_string(form.as_ref()).expect("secret text serialises");
+                forms.push(Cow::Owned(quoted[1..quoted.len() - 1].to_owned()));
+            }
+            forms.push(form);
+        };
+        add(Cow::Borrowed(value.as_str()));
+        super::shell::spellings(value, |form| add(Cow::Owned(form)));
     }
     forms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     forms.dedup();

@@ -347,12 +347,12 @@ pub enum ServerEvent {
         /// Recognised channels from this request, in the order requested.
         channels: Vec<String>,
     },
-    /// A piece of the running turn's reply text, as the model wrote it and in
-    /// the order it did. A registered secret in it is not masked. A replay may
-    /// carry several pieces as one.
+    /// A piece of the running turn's reply, in order, with registered
+    /// secrets masked. A possible match can wait for the next piece.
+    /// A replay may carry several pieces as one.
     Token { content: String },
-    /// A fragment of the model's readable reasoning, separate from the reply
-    /// and, like it, as the model wrote it.
+    /// A fragment of the model's readable reasoning, separate from the
+    /// reply and with registered secrets masked.
     Reasoning { content: String },
     /// Preparation of a shorter conversation history has begun or ended.
     ContextCompaction {

@@ -159,3 +159,76 @@ fn a_decoded_key_cannot_count_for_two_distinct_fields() {
         &[r#"{"a b":1,"other":2}"#.to_owned()]
     ));
 }
+
+#[test]
+fn shell_output_is_masked_in_prose_json_and_across_pieces() {
+    for (value, spelling) in [
+        ("Autumn's pears", r"Autumn\'s\ pears"),
+        ("Autumn's pears", r"Autumn'\''s pears"),
+        ("Autumn's pears", r#"Autumn'"'"'s pears"#),
+        ("Autumn's pears", r"Autumn\'s pears"),
+        ("one\ntwo's", r"one\ntwo\'s"),
+        ("line\twith\nbreak", r"line\twith\nbreak"),
+        ("#a,$@ ^", r"\#a\,\$@\ \^"),
+        ("shell $HOME", r"shell \$HOME"),
+        ("a\u{1b}b\u{7}c", r"a\Eb\ac"),
+        ("café bleu", r"caf\303\251 bleu"),
+        ("one\\two'!", r"one\\two\'\!"),
+    ] {
+        let values = [value.to_owned()];
+        let input = format!("show {spelling} here");
+        let expected = "show [REDACTED_SECRET] here";
+        let mut text = input.clone();
+        assert!(mask_record_text(&mut text, &values), "{input}");
+        assert_eq!(text, expected);
+        check_splits(&input, &values, expected);
+        let mut json = serde_json::json!({"output":input,"count":2}).to_string();
+        let expected = serde_json::json!({"output":expected,"count":2}).to_string();
+        check_splits(&json, &values, &expected);
+        assert!(mask_record_text(&mut json, &values));
+        assert_eq!(json, expected);
+    }
+}
+
+#[test]
+fn a_pause_does_not_release_a_prefix_of_a_quoted_value() {
+    let values = ["Autumn's pears".into()];
+    let mut stream = StreamMasking::records();
+    assert_eq!(stream.push(r"check 'Autumn'\", &values), "check '");
+    assert_eq!(stream.pause(&values), "");
+    assert_eq!(
+        stream.push("''s pears' now", &values),
+        "[REDACTED_SECRET]' now"
+    );
+    assert_eq!(stream.finish(&values), "");
+}
+
+#[test]
+fn shell_delimiters_and_surrounding_output_survive() {
+    let values = ["fruit's bowl".into(), "fruit's\nbowl".into()];
+    for (input, expected) in [
+        (r"+ echo 'fruit'\''s bowl'", r"+ echo '[REDACTED_SECRET]'"),
+        (r"+ echo $'fruit\'s\nbowl'", r"+ echo $'[REDACTED_SECRET]'"),
+    ] {
+        let mut text = input.to_owned();
+        assert!(mask_record_text(&mut text, &values));
+        assert_eq!(text, expected);
+        check_splits(input, &values, expected);
+    }
+}
+
+#[test]
+fn ordinary_lookalikes_survive() {
+    let values = ["Autumn's pears".to_owned(), "line\nbreak".to_owned()];
+    for input in [
+        r"Autumn\'s\ peaches",
+        r"Autumn pears",
+        r"line\\break",
+        r"AutumnX's pears",
+        r"$'line\nbrew'",
+        "https://example.test/?q=Autumn+pear%20pie",
+    ] {
+        assert!(!mask_record_text(&mut input.to_owned(), &values));
+        check_splits(input, &values, input);
+    }
+}

@@ -8,6 +8,7 @@
 //! came in.
 
 mod recognise;
+mod shell;
 mod stream;
 
 use std::borrow::Cow;
@@ -311,7 +312,7 @@ impl RecordMask {
 /// its own syntax becomes the marker string whole. It is written out again
 /// only when something was replaced, so no record is left holding the value
 /// and none is left unparsable. Any other text is masked as text, in the
-/// value's plain form, JSON, URL percent encoding and form
+/// value's plain form, shell quoting, JSON, URL percent encoding and form
 /// encoding. A match needing URL decoding withholds the field as a whole,
 /// as does a field still encoded after the decoding limit.
 pub fn mask_record_text(text: &mut String, values: &[String]) -> bool {
@@ -702,8 +703,12 @@ fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
                 bytes = &rest[2..];
             }
             _ => {
-                decoded.push(byte);
-                bytes = rest;
+                let count = 1 + rest
+                    .iter()
+                    .position(|&b| b == b'%' || (form && b == b'+'))
+                    .unwrap_or(rest.len());
+                decoded.extend_from_slice(&bytes[..count]);
+                bytes = &bytes[count..];
             }
         }
     }
@@ -856,9 +861,16 @@ fn encoded_secret(text: &str, matcher: &Matcher, depth: usize) -> RecordMask {
             }
             continue;
         }
-        result = result
-            .merge(found)
-            .merge(encoded_secret(&decoded, matcher, depth + 1));
+        result = result.merge(found);
+        // A plus already present was handled by this layer's form pass.
+        // Only newly uncovered pluses or percent escapes need another.
+        if decoded.contains('%')
+            || changed
+                .iter()
+                .any(|&offset| decoded.as_bytes().get(offset) == Some(&b'+'))
+        {
+            result = result.merge(encoded_secret(&decoded, matcher, depth + 1));
+        }
         if result == RecordMask::Secret {
             break;
         }

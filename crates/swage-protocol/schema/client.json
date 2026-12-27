@@ -11621,7 +11621,7 @@
           "type": "object"
         },
         {
-          "description": "A piece of the running turn's reply text, as the model wrote it and in\nthe order it did. A registered secret in it is not masked. A replay may\ncarry several pieces as one.",
+          "description": "A piece of the running turn's reply, in order, with registered\nsecrets masked. A possible match can wait for the next piece.\nA replay may carry several pieces as one.",
           "properties": {
             "content": {
               "type": "string"
@@ -11638,7 +11638,7 @@
           "type": "object"
         },
         {
-          "description": "A fragment of the model's readable reasoning, separate from the reply\nand, like it, as the model wrote it.",
+          "description": "A fragment of the model's readable reasoning, separate from the\nreply and with registered secrets masked.",
           "properties": {
             "content": {
               "type": "string"

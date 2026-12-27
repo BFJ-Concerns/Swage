@@ -42,7 +42,7 @@ impl Hook for RewriteReply {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_a_hook_rewrites_is_shown_as_written_and_then_as_recorded() {
     assert_shown_then_recorded(
-        &["Original ", "reply."],
+        &[("Original ", "Original "), ("reply.", "reply.")],
         None,
         Some(RewriteReply),
         "Rewritten reply.",
@@ -51,11 +51,14 @@ async fn a_reply_a_hook_rewrites_is_shown_as_written_and_then_as_recorded() {
 }
 
 /// The reply opens like a document, which masking can only judge whole, and
-/// the value is cut across its pieces: neither keeps a piece from the person.
+/// the value is cut across its pieces. Only the masked document can be sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_holding_a_registered_secret_is_shown_as_written_and_recorded_masked() {
+async fn a_registered_secret_is_masked_before_the_view_or_record_gets_it() {
     assert_shown_then_recorded(
-        &[r#"{"pin":7391"#, "8264}"],
+        &[
+            (r#"{"pin":7391"#, ""),
+            ("8264}", r#"{"pin":"[REDACTED_SECRET]"}"#),
+        ],
         Some("73918264"),
         None,
         r#"{"pin":"[REDACTED_SECRET]"}"#,
@@ -63,10 +66,24 @@ async fn a_reply_holding_a_registered_secret_is_shown_as_written_and_recorded_ma
     .await;
 }
 
-/// Each piece of the reply reaches the view before the model writes the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_quoted_reply_is_masked_as_it_arrives_and_when_reopened() {
+    assert_shown_then_recorded(
+        &[
+            (r"fruit Autumn\", "fruit "),
+            (r"'s\ pears done", "[REDACTED_SECRET] done"),
+        ],
+        Some("Autumn's pears"),
+        None,
+        "fruit [REDACTED_SECRET] done",
+    )
+    .await;
+}
+
+/// Each safe passage reaches the view before the model writes the next.
 /// Once the turn has ended the view is sent the reply the record holds.
 async fn assert_shown_then_recorded(
-    chunks: &[&str],
+    chunks: &[(&str, &str)],
     registered_secret: Option<&str>,
     hook: Option<RewriteReply>,
     recorded: &str,
@@ -132,14 +149,17 @@ async fn assert_shown_then_recorded(
         ))
         .await
         .unwrap();
-        for &content in chunks {
+        for &(content, expected) in chunks {
             tx.send(StreamChunk::Delta {
                 content: content.into(),
             })
             .await
             .unwrap();
+            if expected.is_empty() {
+                continue;
+            }
             let events = ws_collect_until(&mut stream, "token", Duration::from_secs(10)).await;
-            assert_eq!(events.last().unwrap()["content"], content);
+            assert_eq!(events.last().unwrap()["content"], expected);
         }
         tx.send(StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),

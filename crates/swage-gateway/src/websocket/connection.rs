@@ -351,7 +351,7 @@ fn is_heartbeat(frame: &str) -> bool {
 
 /// Forward the connection's ordered session stream and unrelated broadcasts,
 /// each frame masked against the registered secret values as every answer is,
-/// but for the model's words as it writes them
+/// including words already masked across pieces by LiveTurn
 /// ([`crate::answer_masking::mask_server_event`]).
 ///
 /// The first item from `rx` (the opening `attached` frame on a live socket) is
@@ -537,7 +537,7 @@ mod tests {
     use swage_core::{FinishReason, StreamChunk};
 
     /// An in-memory store masking `values`, as the socket's forwarder reads it.
-    fn store_masking(values: &[&str]) -> Arc<dyn SecretStore> {
+    fn store_masking(values: &[&str]) -> Arc<swage_storage::SqliteStorage> {
         let store = swage_storage::SqliteStorage::in_memory().unwrap();
         store
             .registered_secret_values()
@@ -598,11 +598,15 @@ mod tests {
         assert_eq!(event["call_id"], "call-1");
     }
 
-    /// The model's words reach the person as it writes them: nothing waits
-    /// for what may follow, and a registered value among them is shown.
+    /// Reasoning and reply fragments reach the view as soon as they
+    /// are safe, with matches held across the two independent streams.
     #[tokio::test]
-    async fn the_models_words_reach_the_socket_as_they_are_written() {
-        let value = "verifier-canary-7F29";
+    async fn the_socket_forwards_each_safe_piece_as_it_arrives() {
+        use swage_agent::AgentEvent;
+        let store = store_masking(&["verifier-canary-7F29"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store.clone(), "model");
+        let turn_id = Uuid::new_v4();
         let (sender, receiver) = mpsc::unbounded_channel();
         let (_hb_tx, hb_rx) = mpsc::unbounded_channel();
         let (_broadcast_sender, broadcast) = broadcast::channel(4);
@@ -614,24 +618,42 @@ mod tests {
             hb_rx,
             broadcast,
             SubscriptionState::new(false),
-            store_masking(&[value]),
+            store,
         ));
         let words = [
-            ServerEvent::Reasoning {
-                content: "Look for verifier-".into(),
-            },
-            ServerEvent::Reasoning {
-                content: format!("canary-7F29, which is {value}."),
-            },
-            ServerEvent::Token {
-                content: "[the key is verifier-canary-".into(),
-            },
-            ServerEvent::Token {
-                content: format!("7F29, or {value}"),
-            },
+            (
+                AgentEvent::Reasoning {
+                    content: "Look for verifier-".into(),
+                },
+                "reasoning",
+                "Look for ",
+            ),
+            (
+                AgentEvent::Token {
+                    content: "[the key is verifier-canary-".into(),
+                },
+                "token",
+                "[the key is ",
+            ),
+            (
+                AgentEvent::Reasoning {
+                    content: "canary-7F29.".into(),
+                },
+                "reasoning",
+                "[REDACTED_SECRET].",
+            ),
+            (
+                AgentEvent::Token {
+                    content: "7F29, or verifier-canary-7F29".into(),
+                },
+                "token",
+                "[REDACTED_SECRET], or [REDACTED_SECRET]",
+            ),
         ];
-        for event in words {
-            let expected = serde_json::to_value(&event).unwrap();
+        for (piece, kind, content) in words {
+            assert!(live.show(turn_id, piece).is_none());
+            let event = shown.try_recv().unwrap();
+            let expected = serde_json::json!({"type":kind,"content":content});
             sender.send(ViewFrame::event(event)).unwrap();
             // Each piece arrives before the next is written.
             let Some(Message::Text(frame)) = output.next().await else {
