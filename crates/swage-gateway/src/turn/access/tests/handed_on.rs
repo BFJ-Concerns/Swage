@@ -116,16 +116,16 @@ async fn a_folder_only_the_conversation_was_given_is_read_as_the_sender_would_re
     }
 }
 
-/// A site the conversation decided for its own work is decided again for work
-/// handed to it.
+/// A site one turn was allowed is decided again for the next, whether that is
+/// the conversation's own or work handed to it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_page_left_open_keeps_no_site_for_work_handed_on() {
+async fn a_page_left_open_keeps_no_site_for_the_next_turn() {
     use crate::browser::tests::sites::{hop, policy};
     use swage_tool::session_policy::TurnAttendance;
 
     let free = PermissionPreset::Unrestricted;
     let policy = policy(free, TurnAttendance::Attended);
-    for (limits, asked) in [(Limits::NONE, 0), (sent_by(free, &[]), 1)] {
+    for limits in [Limits::NONE, sent_by(free, &[])] {
         let Some(mut turn) = turn(free, None).await else {
             return;
         };
@@ -134,7 +134,7 @@ async fn a_page_left_open_keeps_no_site_for_work_handed_on() {
         assert_eq!(hop(&browser, &page, policy, Ok(())).await, (true, 1));
         turn.handed_on = limits.hold(&mut turn.config);
         let turn = turn.next().await;
-        assert_eq!(hop(&browser, &page, policy, Ok(())).await, (true, asked));
+        assert_eq!(hop(&browser, &page, policy, Ok(())).await, (true, 1));
         turn.end().await;
     }
 }
