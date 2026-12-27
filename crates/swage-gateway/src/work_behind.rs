@@ -207,6 +207,24 @@ pub(crate) async fn of_caller(
     }
 }
 
+/// The sessions whose work asks for what a configuration change by `caller`
+/// has the gateway do later; none for a change of the person's.
+pub(crate) async fn requesting_change(
+    state: &AppState,
+    caller: &crate::config_change::ConfigChangeCaller<'_>,
+) -> Vec<Uuid> {
+    let Some(AskedIn { session_id, asker }) = caller.asked_in() else {
+        return Vec::new();
+    };
+    match of_request(state, session_id, asker).await {
+        Ok(behind) => behind.requested().to_vec(),
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "could not read what led to a settings change");
+            vec![session_id]
+        }
+    }
+}
+
 /// The work `session_id` is doing now ([`of_session`]), asked for by `asker`.
 /// Where what asked is not known, everything behind the session stands for it.
 pub(crate) async fn of_request(

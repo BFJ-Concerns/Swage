@@ -52,24 +52,29 @@ use crate::state::AppState;
 pub struct ConfigChangeCaller<'a> {
     source: &'a str,
     session_id: Option<Uuid>,
+    /// What in the session made the change.
+    asker: Option<crate::work_behind::Asker>,
 }
 
 impl<'a> ConfigChangeCaller<'a> {
     pub const OPERATOR_HTTP: Self = Self {
         source: "operator_http",
         session_id: None,
+        asker: None,
     };
 
     /// The gateway following a provider's model listing.
     pub const MODEL_LISTING: Self = Self {
         source: "model_listing",
         session_id: None,
+        asker: None,
     };
 
     /// The gateway keeping what a check of a model on its provider found.
     pub const MODEL_CHECK: Self = Self {
         source: "model_check",
         session_id: None,
+        asker: None,
     };
 
     /// A person's message making another model the conversation's own,
@@ -77,6 +82,7 @@ impl<'a> ConfigChangeCaller<'a> {
     pub const MODEL_CHOICE: Self = Self {
         source: "model_choice",
         session_id: None,
+        asker: None,
     };
 
     /// Use the dispatched tool's name and the session from its execution context.
@@ -84,11 +90,21 @@ impl<'a> ConfigChangeCaller<'a> {
         Ok(Self {
             source: name,
             session_id: Some(calling_session(name, context)?),
+            asker: crate::work_behind::Asker::of_tool(context),
         })
     }
 
     pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
+    }
+
+    /// What an agent that made the change made it in; `None` for a change of
+    /// the person's or the gateway's own.
+    pub(crate) fn asked_in(&self) -> Option<crate::work_behind::AskedIn> {
+        Some(crate::work_behind::AskedIn {
+            session_id: self.session_id?,
+            asker: self.asker,
+        })
     }
 
     /// Who a store that changes a secret or a grant is told made the change.
@@ -113,6 +129,7 @@ impl<'a> ConfigChangeCaller<'a> {
 pub(crate) struct HeldConfigChangeCaller {
     source: std::sync::Arc<str>,
     session_id: Option<Uuid>,
+    asker: Option<crate::work_behind::Asker>,
 }
 
 impl HeldConfigChangeCaller {
@@ -120,6 +137,7 @@ impl HeldConfigChangeCaller {
         ConfigChangeCaller {
             source: &self.source,
             session_id: self.session_id,
+            asker: self.asker,
         }
     }
 }
@@ -129,6 +147,7 @@ impl From<ConfigChangeCaller<'_>> for HeldConfigChangeCaller {
         Self {
             source: caller.source.into(),
             session_id: caller.session_id,
+            asker: caller.asker,
         }
     }
 }
@@ -236,6 +255,7 @@ impl RouteCaller {
             Some(agent) => ConfigChangeCaller {
                 source: agent.tool,
                 session_id: Some(agent.session_id),
+                asker: agent.asker(),
             },
             None => ConfigChangeCaller::OPERATOR_HTTP,
         }

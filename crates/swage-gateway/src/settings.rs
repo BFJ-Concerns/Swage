@@ -2258,6 +2258,7 @@ pub(super) async fn change_catalogue_on_publish(
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
+    let requesting = crate::work_behind::requesting_change(&state, &caller).await;
     use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
@@ -2444,7 +2445,12 @@ pub(super) async fn change_catalogue_on_publish(
                     before.chat.get(provider_id).is_some_and(|was| was != key)
                 });
             state.replace_runtime(runtime_config, provider, tool_dispatcher);
-            model_check::queue_newly_chosen(state, &previous_config, &state.active_config());
+            model_check::queue_newly_chosen(
+                state,
+                &previous_config,
+                &state.active_config(),
+                &requesting,
+            );
             published();
             state.note_chat_keys_built(built.chat);
             if let Some(voice_provider) = voice_provider {
