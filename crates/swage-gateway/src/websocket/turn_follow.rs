@@ -10,7 +10,7 @@ use axum::{
     },
     response::Response,
 };
-use swage_core::secret_masking::{StreamMasking, mask_record_text, unfinished_document};
+use swage_core::secret_masking::{StreamMasking, mask_record_text};
 use swage_protocol::{
     client::{
         question::QuestionOwner,
@@ -243,7 +243,7 @@ async fn serve(
         return;
     }
 
-    let mut streamed = FollowedText::default();
+    let mut streamed = StreamMasking::records();
     let secrets = state.storage.registered_secret_values();
     let mut approvals = HashSet::new();
     let mut started = false;
@@ -367,51 +367,6 @@ async fn serve(
     }
 }
 
-/// The reply's text on its way to a follower, which may be a script or a file:
-/// registered values in it are masked, as they are in the recorded reply. A
-/// JSON document can hold a value in another spelling than its own, which only
-/// the whole document shows, so one still being written waits for its end.
-#[derive(Default)]
-struct FollowedText {
-    document: String,
-    words: StreamMasking,
-}
-
-impl FollowedText {
-    /// Take the next piece and return what can be sent now.
-    fn push(&mut self, piece: &str, values: &[String]) -> String {
-        self.document.push_str(piece);
-        let held = if values.is_empty() {
-            self.document.len()
-        } else {
-            unfinished_document(&self.document)
-        };
-        let rest = self.document.split_off(held);
-        let mut ready = std::mem::replace(&mut self.document, rest);
-        mask_record_text(&mut ready, values);
-        let mut text = self.words.push(&ready, values);
-        mask_record_text(&mut text, values);
-        text
-    }
-
-    /// What can be sent before another event. An unfinished document waits on.
-    fn pause(&mut self, values: &[String]) -> String {
-        let mut text = self.words.finish(values);
-        mask_record_text(&mut text, values);
-        text
-    }
-
-    /// Everything left once the reply has ended.
-    fn finish(&mut self, values: &[String]) -> String {
-        let mut rest = std::mem::take(&mut self.document);
-        mask_record_text(&mut rest, values);
-        let mut text = self.words.push(&rest, values);
-        text.push_str(&self.words.finish(values));
-        mask_record_text(&mut text, values);
-        text
-    }
-}
-
 fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
     Some(match event {
         ServerEvent::TurnComplete {
@@ -487,7 +442,7 @@ mod tests {
     /// What a follower is sent for each piece, and then at the reply's end.
     fn followed(pieces: &[&str], values: &[&str]) -> Vec<String> {
         let values: Vec<_> = values.iter().map(|value| value.to_string()).collect();
-        let mut text = FollowedText::default();
+        let mut text = StreamMasking::records();
         let mut sent: Vec<_> = pieces
             .iter()
             .map(|piece| text.push(piece, &values))
@@ -535,7 +490,7 @@ mod tests {
     #[test]
     fn an_unfinished_document_waits_through_a_pause_and_is_sent_at_the_end() {
         let values = ["hidden".to_owned()];
-        let mut text = FollowedText::default();
+        let mut text = StreamMasking::records();
         assert_eq!(text.push(r#"Got {"a": "#, &values), "Got ");
         assert_eq!(text.pause(&values), "");
         assert_eq!(text.finish(&values), r#"{"a": "#);
