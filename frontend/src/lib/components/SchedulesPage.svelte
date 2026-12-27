@@ -1100,7 +1100,7 @@
                 {#if readingRuns[schedule.id]}
                   <li class="run none">Loading runs…</li>
                 {:else if !runErrors[schedule.id]}
-                  <li class="run none">It has not run yet.</li>
+                  <li class="run none">{schedule.last_run_at ? "No runs remain in the history." : "It has not run yet."}</li>
                 {/if}
               {/each}
             </ol>

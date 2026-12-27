@@ -486,7 +486,11 @@ describe("SchedulesPage", () => {
     }
   });
 
-  it("says when a schedule has not run yet", async () => {
+  it.each([
+    [null, "It has not run yet."],
+    ["2026-01-01T00:00:00Z", "No runs remain in the history."],
+  ] as const)("describes an empty history with last run %s", async (last_run_at, words) => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, last_run_at }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [] });
     render();
     await flushUi();
@@ -495,7 +499,7 @@ describe("SchedulesPage", () => {
     buttonIn(item, "Show runs")!.click();
     await flushUi();
 
-    expect(item.querySelector("ol")?.textContent?.trim()).toBe("It has not run yet.");
+    expect(item.querySelector("ol")?.textContent?.trim()).toBe(words);
   });
 
   it("says when nothing is scheduled", async () => {
