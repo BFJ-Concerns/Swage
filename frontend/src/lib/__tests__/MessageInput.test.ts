@@ -1300,8 +1300,9 @@ describe("MessageInput", () => {
     await shelf.entries();
     const sendMessage = vi.fn<NonNullable<StreamingStoreOptions["connectionStore"]>["sendMessage"]>(() => connected);
     const append = vi.fn();
+    const stopTurn = vi.fn(async () => {});
     const base = createStreamingStore({
-      page: "first-tab",
+      stopTurn, page: "first-tab",
       conversationStore: {
         get activeConversation() { return active ? { id: active, messages: [] } : null; },
         appendOptimisticUserMessage: append, appendAssistantMessage: vi.fn(),
@@ -1327,8 +1328,42 @@ describe("MessageInput", () => {
       props: { store, sessionId: active, modelOptions: ["model-a"], modelCatalogueReady: true },
     });
     flushSync();
-    return { input, base, source, shelf, url, sendMessage, append };
+    return { input, base, source, shelf, url, sendMessage, append, stopTurn };
   }
+
+  it.each(["Send", "Queue"])("Stop takes back %s during a slow browser write", async (action) => {
+    const { input, shelf, url, sendMessage, append, stopTurn } =
+      await savedComposer(action, true, action === "Send", "Wait for me");
+    try {
+      localStorage.setItem("full", "D".repeat(4_999_990));
+      // Wait for the transfer to start, including session creation,
+      // then press Stop before IndexedDB completes the transaction.
+      const together = shelf.together!;
+      await new Promise<void>((started) => {
+        vi.spyOn(shelf, "together").mockImplementationOnce((change) => {
+          const result = together(change);
+          started();
+          return result;
+        });
+        flushSync(() => button(action)!.click());
+      });
+      flushSync();
+      flushSync(() => button("Stop")!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain("because you pressed Stop"));
+      expect(textarea().value).toBe("Wait for me");
+      expect(draftOf(get(drafts), "conv-1").pictures[0].url === url).toBe(true);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(append).not.toHaveBeenCalled();
+      expect(stopTurn).toHaveBeenCalledTimes(action === "Queue" ? 1 : 0);
+      const records = await shelf.entries();
+      expect([...records.keys()].filter((key) => key.startsWith("sent:"))).toEqual([]);
+      expect(records.get("draft-pictures:conv-1")).toHaveLength(1);
+    } finally {
+      input.$destroy();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
 
   it.each([
     ["Send", true, true],

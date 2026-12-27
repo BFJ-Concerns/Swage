@@ -107,6 +107,8 @@ export interface ConversationStreamState {
   readonly parts: readonly MessagePart[];
   /** The text among `parts`. */
   readonly streamedContent: string;
+  /** The browser is saving a message that Stop can still take back. */
+  readonly savingSend?: boolean;
   readonly sendError?: string | null;
   readonly turnError: { code: string; message: string } | null;
   readonly turnStartedAt: string | null;
@@ -415,6 +417,7 @@ export function createStreamingStore(
     stopRequestedState: { current: boolean };
     /** The running turn's output, in the order it arrived. */
     partsStore: Writable<MessagePart[]>;
+    saving: { current: Set<string> };
     sendError: { current: string | null };
     turnErrorStore: Writable<{ code: string; message: string } | null>;
     turnStartedAtStore: Writable<string | null>;
@@ -513,6 +516,7 @@ export function createStreamingStore(
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
       partsStore,
+      saving: fromStore(writable(new Set<string>())),
       sendError,
       turnErrorStore,
       turnStartedAtStore,
@@ -635,6 +639,7 @@ export function createStreamingStore(
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
       get parts() { return stream.partsState.current; },
       get streamedContent() { return textOf(stream.partsState.current); },
+      get savingSend() { return stream.saving.current.size > 0; },
       get sendError() { return stream.sendError.current; },
       get turnError() { return stream.turnErrorState.current; },
       // A window the gateway sends nothing live, because another holds the
@@ -1717,12 +1722,19 @@ export function createStreamingStore(
         if (saved) dispatch();
         return;
       }
+      // Stop can arrive before the transfer commits. Let it finish so
+      // there is still just one copy, then give that copy back locally.
+      stream.saving.current = new Set(stream.saving.current).add(clientId);
       return saved.then((ok) => {
+        const saving = new Set(stream.saving.current);
+        const withdrawn = !saving.delete(clientId);
+        stream.saving.current = saving;
         if (!ok) {
           stream.sendError.current = "Message not sent. Your browser could not save it. Free some space and try again.";
           return null;
         }
-        dispatch();
+        if (withdrawn && conversationId) ledger.refuse(conversationId, clientId, NOT_SENT_STOPPED);
+        else dispatch();
         return conversationId;
       });
     },
@@ -1731,6 +1743,7 @@ export function createStreamingStore(
       const conversationId = currentConversationId();
       if (!conversationId) return;
       const stream = streams.get(conversationId);
+      if (stream?.saving.current.size) stream.saving.current = new Set();
       if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
       // The gateway knows nothing of a message still waiting for its
       // connection, and there may be no turn beside it for the gateway to
