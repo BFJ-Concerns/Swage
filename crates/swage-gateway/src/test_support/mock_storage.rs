@@ -5317,10 +5317,16 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         completion: swage_storage::NewAuditEvent,
         call: swage_storage::NewModelCall,
+        prompt_cache: Option<swage_storage::PromptCacheObservation>,
         beside: Vec<swage_storage::NewAuditEvent>,
     ) -> Result<(), StorageError> {
         let events = std::iter::once(completion).chain(beside).collect();
         let recorded = self.create_audit_events(events).await?;
+        self.db
+            .lock()
+            .await
+            .prompt_cache_observations
+            .extend(prompt_cache);
         let completion = &recorded[0];
         self.db
             .lock()

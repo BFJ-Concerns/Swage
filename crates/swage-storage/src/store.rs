@@ -469,12 +469,13 @@ pub trait AuditStore: Send + Sync {
     ) -> Result<Vec<AuditEvent>, StorageError>;
     /// Record a model call the gateway made: its `completion` event,
     /// `call` beside it for the lists that show the call without what it
-    /// was sent and returned, and the events of the same account in
-    /// `beside`. Every one of them is kept, or none is.
+    /// was sent and returned, its use of its prompt cache, and the events of
+    /// the same account in `beside`. Every one of them is kept, or none is.
     async fn record_model_call(
         &self,
         completion: NewAuditEvent,
         call: NewModelCall,
+        prompt_cache: Option<PromptCacheObservation>,
         beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError>;
     /// The recorded calls of each turn that has ended without its cost
@@ -497,7 +498,9 @@ pub trait AuditStore: Send + Sync {
         &self,
         sessions: Vec<Uuid>,
     ) -> Result<Vec<ProgramTurnCalls>, StorageError>;
-    /// Keep a provider call's use of its prompt cache.
+    /// Keep the use of its prompt cache of a call the gateway did not make
+    /// itself. One it made has it kept with the call
+    /// ([`Self::record_model_call`]).
     async fn record_prompt_cache_observation(
         &self,
         observation: PromptCacheObservation,
@@ -3281,6 +3284,7 @@ mod tests {
             &self,
             _: NewAuditEvent,
             _: NewModelCall,
+            _: Option<PromptCacheObservation>,
             _: Vec<NewAuditEvent>,
         ) -> Result<(), StorageError> {
             unimplemented!()

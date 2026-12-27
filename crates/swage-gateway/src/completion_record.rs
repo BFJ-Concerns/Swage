@@ -38,8 +38,8 @@
 //! Each call's record also says how much of its input the provider's prompt
 //! cache served and wrote, and how the call fared with the cache it could
 //! expect from the earlier requests of its conversation
-//! ([`crate::prompt_cache`]); the same account is kept beside the event in
-//! the record of prompt-cache use by provider and model.
+//! ([`crate::prompt_cache`]); the same account is kept beside the event, in
+//! the same write, in the record of prompt-cache use by provider and model.
 //!
 //! A request carrying reasoning a step supplied, sent to a model that does
 //! not accept supplied reasoning, also leaves a `supplied_reasoning_left_out`
@@ -768,19 +768,10 @@ impl CompletionRecorder {
         );
         if let Err(error) = self
             .storage
-            .record_model_call(completion, call, beside)
+            .record_model_call(completion, call, observation, beside)
             .await
         {
             tracing::warn!(%error, "failed to record a completion in the audit record");
-            return;
-        }
-        if let Some(observation) = observation
-            && let Err(error) = self
-                .storage
-                .record_prompt_cache_observation(observation)
-                .await
-        {
-            tracing::warn!(%error, "failed to record a completion's use of its prompt cache");
         }
     }
 

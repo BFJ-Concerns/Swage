@@ -2680,8 +2680,9 @@ A `completion` event's `prompt_cache` metadata holds `verdict`,
 `read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
 `wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
 call that failed having reported no usage, and the report below leaves such a
-call out of every count. Any other call's account is also kept in
-`prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
+call out of every count. Any other call's account is also kept, in the same
+transaction, in `prompt_cache_observations`, which
+`GET /api/operator/prompt-cache?days=`
 (`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
 `{since, models}`. Each of `models` is one provider and model: `calls`,
 `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,

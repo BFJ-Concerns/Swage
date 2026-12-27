@@ -426,6 +426,7 @@ async fn model_calls_follow_immediate_and_queued_continuations_without_sharing_t
                         turn_id: Some(id),
                         ..swage_storage::fixtures::new_model_call("test", "finished")
                     },
+                    None,
                     vec![],
                 )
                 .await
@@ -984,6 +985,7 @@ async fn a_schedules_calls_elsewhere_are_listed_with_the_work_that_asked_for_the
                 turn_id: Some(turn),
                 ..swage_storage::fixtures::new_model_call("test", "finished")
             },
+            None,
             vec![],
         )
         .await

@@ -1342,6 +1342,7 @@ async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
                 output_tokens: Some(2),
                 ..swage_storage::fixtures::new_model_call("mock-model", "finished")
             },
+            None,
             vec![],
         )
         .await

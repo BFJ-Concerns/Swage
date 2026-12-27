@@ -375,6 +375,7 @@ mod tests {
                     metadata: serde_json::json!({}),
                 },
                 call,
+                None,
                 Vec::new(),
             )
             .await

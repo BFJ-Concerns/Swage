@@ -288,6 +288,12 @@ fn fixed_width_time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+/// The columns of `prompt_cache_observations`, in the order
+/// [`row_to_prompt_cache_observation`] takes them.
+const PROMPT_CACHE_COLUMNS: &str = "call_id, observed_at, provider_id, model, session_id, turn_id,
+    input_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, verdict,
+    changed_at, wait_ms, expected_tokens, stated_lifetime_seconds";
+
 fn row_to_prompt_cache_observation(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<PromptCacheObservation> {
@@ -317,45 +323,44 @@ fn row_to_prompt_cache_observation(
     })
 }
 
+fn insert_prompt_cache_observation(
+    conn: &rusqlite::Connection,
+    observation: &PromptCacheObservation,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO prompt_cache_observations ({PROMPT_CACHE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+        ),
+        params![
+            observation.call_id.to_string(),
+            fixed_width_time(observation.observed_at),
+            observation.provider_id,
+            observation.model,
+            observation.session_id.map(|id| id.to_string()),
+            observation.turn_id.map(|id| id.to_string()),
+            observation.input_tokens,
+            observation.cache_read_tokens,
+            observation.cache_write_tokens,
+            observation.cache_write_long_tokens,
+            verdict_text(observation.verdict),
+            observation.changed_at,
+            stored_count(observation.wait_ms),
+            observation.expected_tokens,
+            stored_count(observation.stated_lifetime_seconds),
+        ],
+    )
+    .map(drop)
+}
+
 #[async_trait]
 impl AuditStore for SqliteStorage {
     async fn record_prompt_cache_observation(
         &self,
         observation: PromptCacheObservation,
     ) -> Result<(), StorageError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO prompt_cache_observations (
-                    call_id, observed_at, provider_id, model, session_id, turn_id,
-                    input_tokens, cache_read_tokens, cache_write_tokens,
-                    cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
-                    stated_lifetime_seconds
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    observation.call_id.to_string(),
-                    fixed_width_time(observation.observed_at),
-                    observation.provider_id,
-                    observation.model,
-                    observation.session_id.map(|id| id.to_string()),
-                    observation.turn_id.map(|id| id.to_string()),
-                    observation.input_tokens,
-                    observation.cache_read_tokens,
-                    observation.cache_write_tokens,
-                    observation.cache_write_long_tokens,
-                    verdict_text(observation.verdict),
-                    observation.changed_at,
-                    observation
-                        .wait_ms
-                        .map(|wait| i64::try_from(wait).unwrap_or(i64::MAX)),
-                    observation.expected_tokens,
-                    observation
-                        .stated_lifetime_seconds
-                        .map(|lifetime| i64::try_from(lifetime).unwrap_or(i64::MAX)),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.with_conn(move |conn| insert_prompt_cache_observation(conn, &observation))
+            .await
     }
 
     async fn list_prompt_cache_observations(
@@ -363,15 +368,12 @@ impl AuditStore for SqliteStorage {
         since: DateTime<Utc>,
     ) -> Result<Vec<PromptCacheObservation>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT call_id, observed_at, provider_id, model, session_id, turn_id,
-                        input_tokens, cache_read_tokens, cache_write_tokens,
-                        cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
-                        stated_lifetime_seconds
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {PROMPT_CACHE_COLUMNS}
                  FROM prompt_cache_observations
                  WHERE observed_at >= ?1
-                 ORDER BY observed_at, rowid",
-            )?;
+                 ORDER BY observed_at, rowid"
+            ))?;
             let rows =
                 stmt.query_map([fixed_width_time(since)], row_to_prompt_cache_observation)?;
             rows.collect()
@@ -439,6 +441,7 @@ impl AuditStore for SqliteStorage {
         &self,
         mut completion: NewAuditEvent,
         call: NewModelCall,
+        prompt_cache: Option<PromptCacheObservation>,
         mut beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
@@ -477,6 +480,12 @@ impl AuditStore for SqliteStorage {
             }
             let event = insert_audit_event(&tx, completion)?;
             insert_model_call(&tx, &event, &call)?;
+            if let Some(mut observation) = prompt_cache {
+                // Under the session the call is filed under, where the one it
+                // was made in has gone.
+                observation.session_id = observation.session_id.and(event.session_id);
+                insert_prompt_cache_observation(&tx, &observation)?;
+            }
             for event in beside {
                 insert_audit_event(&tx, event)?;
             }
@@ -1289,7 +1298,7 @@ mod tests {
             ),
         ] {
             storage
-                .record_model_call(completion(id, session), call, Vec::new())
+                .record_model_call(completion(id, session), call, None, Vec::new())
                 .await
                 .unwrap();
         }
@@ -1424,6 +1433,7 @@ mod tests {
                         input_tokens: Some(5),
                         ..call("fixture", "finished")
                     },
+                    None,
                     vec![],
                 )
                 .await
@@ -1493,6 +1503,7 @@ mod tests {
                 .record_model_call(
                     completion(&id.to_string(), Some(owner)),
                     call("check", "finished"),
+                    None,
                     vec![NewAuditEvent::model_call_cause(id, other)],
                 )
                 .await
@@ -1528,6 +1539,7 @@ mod tests {
                     input_tokens: Some(15),
                     ..call("check", "finished")
                 },
+                None,
                 vec![
                     NewAuditEvent::model_call_cause(id, creator),
                     NewAuditEvent::model_call_cause(id, editor),
@@ -1539,6 +1551,7 @@ mod tests {
             .record_model_call(
                 completion("private", Some(runner)),
                 call("other", "finished"),
+                None,
                 vec![],
             )
             .await
@@ -1612,10 +1625,36 @@ mod tests {
             limit: 10,
         };
 
+        let cache_use = || crate::PromptCacheObservation {
+            call_id: uuid::Uuid::new_v4(),
+            observed_at: Utc::now(),
+            provider_id: "plan".into(),
+            model: "fixture-model".into(),
+            session_id: Some(conversation),
+            turn_id: None,
+            input_tokens: Some(100),
+            cache_read_tokens: Some(80),
+            cache_write_tokens: None,
+            cache_write_long_tokens: None,
+            verdict: PromptCacheVerdict::Served,
+            changed_at: None,
+            wait_ms: None,
+            expected_tokens: None,
+            stated_lifetime_seconds: None,
+        };
+        let cache_uses = async || {
+            storage
+                .list_prompt_cache_observations(Utc::now() - chrono::Duration::hours(1))
+                .await
+                .unwrap()
+                .len()
+        };
+
         let refused = storage
             .record_model_call(
                 completion("kept-whole", Some(conversation)),
                 call("fixture-model", "finished"),
+                Some(cache_use()),
                 // An event under a session that is not stored is refused.
                 vec![NewAuditEvent {
                     event_kind: "supplied_reasoning_left_out".into(),
@@ -1641,11 +1680,13 @@ mod tests {
                 .calls,
             0
         );
+        assert_eq!(cache_uses().await, 0);
 
         storage
             .record_model_call(
                 completion("kept-whole", Some(conversation)),
                 call("fixture-model", "finished"),
+                Some(cache_use()),
                 vec![NewAuditEvent {
                     event_kind: "supplied_reasoning_left_out".into(),
                     ..completion("beside", Some(conversation))
@@ -1670,6 +1711,7 @@ mod tests {
                 .calls,
             1
         );
+        assert_eq!(cache_uses().await, 1);
 
         assert!(storage.delete_session(conversation).await.unwrap());
         let left: i64 = storage
@@ -1783,6 +1825,7 @@ mod tests {
             .record_model_call(
                 completion(&the_gateways_own.to_string(), Some(conversation)),
                 call("fixture-model", "finished"),
+                None,
                 Vec::new(),
             )
             .await
