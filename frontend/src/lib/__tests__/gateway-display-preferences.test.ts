@@ -438,6 +438,27 @@ describe("two tabs of one browser", () => {
     for (const tab of tabs) tab.close();
   });
 
+  it("reveals a newer confirmed theme under a lost reply even when the recovery read has the same revision", async () => {
+    const reads: Answer[] = [];
+    const tab = openTab(reads);
+    reads[0](older);
+    await settle();
+    let rejectSave!: (reason: Error) => void;
+    vi.mocked(client.changeSettings).mockReturnValue(new Promise((_, reject) => { rejectSave = reject; }));
+    const saving = saveDisplayPreferences({ theme: "system" }, tab.page);
+    void tab.signal();
+    reads[1](newer);
+    await settle();
+    expect(tab.drawn.theme).toBe("system");
+    rejectSave(new Error("connection lost"));
+    await expect(saving).rejects.toThrow("connection lost");
+    reads[2](newer);
+    await settle();
+    expect(tab.drawn.theme).toBe("dark");
+    expect(readDisplayPreferences(tab.page).theme).toBe("dark");
+    tab.close();
+  });
+
   it("leaves a choice the gateway refused drawn in this browser", async () => {
     const reads: Answer[] = [];
     const tabs = [openTab(reads), openTab(reads)];
