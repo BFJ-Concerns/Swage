@@ -89,6 +89,22 @@ fn write_installation_config(
     .unwrap();
 }
 
+async fn open_helper(
+    fixture: &DelegationBoundsFixture,
+    id: uuid::Uuid,
+) -> swage_protocol::client::conversation::ConversationDetail {
+    let response = crate::handlers::conversations::get_conversation(
+        axum::extract::State(fixture.state.clone()),
+        crate::error::Path(id),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 async fn parent_session(fixture: &DelegationBoundsFixture) -> uuid::Uuid {
     fixture
         .storage
@@ -629,6 +645,16 @@ async fn a_child_with_every_model_of_its_own_switched_off_runs_on_its_conversati
         }
     }
 
+    let detail = open_helper(&fixture, child.id).await;
+    assert!(detail.selected_model_id.is_none());
+    let inherited = detail.inherited_model.unwrap();
+    assert_eq!(inherited.key, "conversation");
+    assert!(inherited.unavailable_reason.is_none());
+    assert_eq!(
+        inherited.effort_choices.served_default,
+        Some(swage_core::Effort::High)
+    );
+
     let captured = fixture.captured.lock().unwrap();
     assert_eq!(captured.len(), 3);
     assert!(
@@ -636,6 +662,40 @@ async fn a_child_with_every_model_of_its_own_switched_off_runs_on_its_conversati
             .iter()
             .all(|request| request.model.as_deref() == Some("gpt-5.6-terra"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_composer_checks_the_original_model_even_when_the_helper_offers_its_key() {
+    let config = two_model_config();
+    let fixture = delegation_bounds_state(vec![delegation_answer()], config.clone()).await;
+    write_installation_config(&fixture, config);
+    let parent = parent_session(&fixture).await;
+    fixture
+        .storage
+        .set_session_selected_model(parent, Some("conversation".into()))
+        .await
+        .unwrap();
+    let child = delegate_to_a(&fixture).await;
+    let dir = swage_core::ScopeLocation::General.agent_dir(&fixture.state.config_root, "root");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, offered, reason) in [
+        ("gpt-5.6-terra", false, Some("switched off in Settings")),
+        (
+            "gpt-5.6-sol",
+            true,
+            Some("now the name of a different model"),
+        ),
+        ("gpt-5.6-terra", true, None),
+    ] {
+        std::fs::write(dir.join("config.toml"), format!(
+            "[models.entries.conversation]\nprovider_id = \"local\"\nmodel_id = {id:?}\noffered = {offered}\n"
+        )).unwrap();
+        let model = open_helper(&fixture, child.id)
+            .await
+            .inherited_model
+            .unwrap();
+        assert_eq!(model.unavailable_reason.as_deref(), reason);
+    }
 }
 
 /// A conversation whose own model is switched off delegates nothing: the
@@ -777,6 +837,12 @@ async fn address_both_ways(protocol: &str, owner: &str) {
         .unwrap()
         .pop()
         .unwrap();
+    let model = open_helper(&fixture, child.id)
+        .await
+        .inherited_model
+        .unwrap();
+    assert_eq!(model.key, "own-model");
+    assert!(model.unavailable_reason.is_none());
     let folder = crate::turn::configuration::session_tool_output_directory(
         &fixture.state.config_root,
         &scope,
@@ -859,6 +925,12 @@ async fn direct_messages_follow_the_inherited_or_light_model_until_a_person_choo
             .pop()
             .unwrap();
         assert!(child.selected_model_id.is_none());
+        let model = open_helper(&fixture, child.id)
+            .await
+            .inherited_model
+            .unwrap();
+        assert_eq!(model.key, if light { "light" } else { "conversation" });
+        assert!(model.unavailable_reason.is_none());
         for choice in [None, Some("install-default".to_owned()), None] {
             crate::turn::entry_points::process_person_turn(
                 &fixture.state,
@@ -869,6 +941,9 @@ async fn direct_messages_follow_the_inherited_or_light_model_until_a_person_choo
             .await
             .unwrap();
         }
+        let detail = open_helper(&fixture, child.id).await;
+        assert!(detail.inherited_model.is_none());
+        assert_eq!(detail.selected_model_id.as_deref(), Some("install-default"));
         let captured = fixture.captured.lock().unwrap();
         let models: Vec<_> = captured
             .iter()

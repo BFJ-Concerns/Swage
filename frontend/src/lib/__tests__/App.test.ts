@@ -312,6 +312,41 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => expect(modelOptions()).toEqual(["replacement"]));
   });
 
+  it("refreshes a helper's inherited model with Settings and sends without a local override", async () => {
+    const signal = mockSessionSignal();
+    const helper = {
+      ...detail("conv-1"),
+      inherited_model: { key: "parent", name: "Parent model", effort_choices: { levels: [] } },
+    };
+    const read = vi.mocked(getConversation).mockResolvedValue(helper);
+    onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+    const empty = [makeAgentDefinition("gateway", "topic", {
+      model_catalogue: { offered: {}, switched_off: ["parent"] },
+    })];
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce(empty);
+    await mountAppOnConversation();
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    const draft = fillDraft("Continue here");
+    const send = () => document.querySelector<HTMLButtonElement>(".action.send")!;
+    expect(send().disabled).toBe(false);
+    expect(document.querySelector('[aria-label="Model"]')?.textContent).toContain("Parent model");
+
+    read.mockResolvedValueOnce({
+      ...helper, inherited_model: { ...helper.inherited_model, unavailable_reason: "switched off in Settings" },
+    });
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce(empty);
+    signal({ type: "settings_changed" });
+    await vi.waitFor(() => expect(send().disabled).toBe(true));
+    expect(draft.value).toBe("Continue here");
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce(empty);
+    signal({ type: "settings_changed" });
+    await vi.waitFor(() => expect(send().disabled).toBe(false));
+    flushSync(() => send().click());
+    const frame = wsClient.send.mock.lastCall?.[0];
+    expect(frame).toMatchObject({ type: "send_message", content: "Continue here" });
+    expect(frame).not.toHaveProperty("selected_model_id");
+  });
+
   it("clears stale scoped options after a failed read and lets the composer refresh them", async () => {
     const signal = mockSessionSignal();
     const definitions = vi.mocked(listEffectiveAgentDefinitions);

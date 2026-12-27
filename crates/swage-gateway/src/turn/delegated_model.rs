@@ -11,6 +11,9 @@
 //! A turn the platform makes over what a conversation said takes that
 //! conversation's model by the same reading ([`ModelFrom`]).
 
+use std::path::Path;
+use swage_storage::store::TopicStore;
+
 use swage_config::{
     GenerationPresetConfig, ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig,
 };
@@ -119,26 +122,47 @@ pub(crate) fn own_provider_scope(session: &Session) -> ModelProviderScope {
 /// `scope`'s configuration, read now, or `None` where its topic is gone. A
 /// configuration that cannot be read is an error, never another scope's.
 async fn scope_config(
-    state: &AppState,
+    topics: &dyn TopicStore,
+    root: &Path,
+    active: ResolvedConfig,
     scope: &ModelProviderScope,
 ) -> Result<Option<ResolvedConfig>, GatewayError> {
-    let Some(topic) = state.topic_store.get(scope.topic_id).await? else {
+    let Some(topic) = topics.get(scope.topic_id).await? else {
         return Ok(None);
     };
-    super::load_session_config(state, &topic.location(), &scope.agent_id).map(Some)
+    super::load_session_config_from_root(root, active, &topic.location(), &scope.agent_id).map(Some)
 }
 
-/// What `scope`'s configuration, read now, says of catalogue key `key`.
-pub(crate) async fn origin_model(
-    state: &AppState,
+/// Read a helper's original selection for the composer and for work
+/// using that selection, even when its own catalogue has the same key.
+pub(crate) async fn selected_model_at(
+    topics: &dyn TopicStore,
+    root: &Path,
+    active: ResolvedConfig,
     scope: &ModelProviderScope,
-    key: &str,
+    selection: &DelegatedSelection,
 ) -> Result<ModelStanding, GatewayError> {
-    Ok(scope_config(state, scope)
+    let current = scope_config(topics, root, active, scope)
         .await?
         .map_or(ModelStanding::Gone, |config| {
-            catalogue_standing(&config, key)
-        }))
+            catalogue_standing(&config, &selection.model_key)
+        });
+    Ok(as_selected(current, selection))
+}
+
+async fn origin_model(
+    state: &AppState,
+    scope: &ModelProviderScope,
+    selection: &DelegatedSelection,
+) -> Result<ModelStanding, GatewayError> {
+    selected_model_at(
+        state.topic_store.as_ref(),
+        &state.config_root,
+        state.active_config(),
+        scope,
+        selection,
+    )
+    .await
 }
 
 /// What `config`'s catalogue says of key `key`.
@@ -236,10 +260,7 @@ pub(crate) async fn conversation_model(
             .unwrap_or_else(|| own_provider_scope(session));
         // The model a child was handed stands only while the configuration
         // it came from still offers it, as the same model.
-        let standing = as_selected(
-            origin_model(state, &provider_scope, &selection.model_key).await?,
-            selection,
-        );
+        let standing = origin_model(state, &provider_scope, selection).await?;
         return Ok(Some(ConversationModel {
             key: selection.model_key.clone(),
             provider_scope,
@@ -272,7 +293,14 @@ pub(crate) async fn conversation_model(
     let catalogue_scope = recorded_catalogue_scope(session);
     if let Some(scope) = catalogue_scope.as_ref() {
         // A scope whose topic is gone offers nothing.
-        let scoped = scope_config(state, scope).await?.unwrap_or_default();
+        let scoped = scope_config(
+            state.topic_store.as_ref(),
+            &state.config_root,
+            state.active_config(),
+            scope,
+        )
+        .await?
+        .unwrap_or_default();
         super::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
     let config = super::effective_session_config(
@@ -570,11 +598,10 @@ pub(crate) async fn restore_child_model(
     selection: &DelegatedSelection,
 ) -> Result<(), GatewayError> {
     let key = &selection.model_key;
-    let current = match selection.provider_scope.as_ref() {
-        Some(scope) => origin_model(state, scope, key).await?,
-        None => catalogue_standing(config, key),
+    let standing = match selection.provider_scope.as_ref() {
+        Some(scope) => origin_model(state, scope, selection).await?,
+        None => as_selected(catalogue_standing(config, key), selection),
     };
-    let standing = as_selected(current, selection);
     if matches!(standing, ModelStanding::Replaced(_)) {
         return Err(GatewayError::ValidationError(format!(
             "The named child's model '{key}' now points to a different model. Start a new child under a different name."

@@ -319,7 +319,11 @@
     catalogue ? catalogue.default_model ?? null : composerAgent?.model_id ?? defaultModelId,
   );
   const unmatchedModel = $derived(activeConversation?.unmatched_model_choice ?? null);
-  const composerModel = $derived(unmatchedModel !== null ? null : activeConversation?.selected_model_id || configuredModel);
+  // A session update can bring a new explicit choice through the sidebar
+  // before the next full read of the conversation.
+  const inheritedModel = $derived(activeConversation?.selected_model_id || unmatchedModel !== null
+    ? null : activeConversation?.inherited_model ?? null);
+  const composerModel = $derived(unmatchedModel !== null || inheritedModel ? null : activeConversation?.selected_model_id || configuredModel);
   const catalogueReady = $derived(Boolean(catalogue) || modelCatalogueReady);
   const configurationError = $derived(
     scopedCatalogueError ?? (catalogue ? catalogue.configuration_error ?? null : topicConfigurationError),
@@ -549,7 +553,7 @@
       </p>
     {/if}
     {#if composerShown}
-      <MessageInput {actions} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
+      <MessageInput {actions} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {inheritedModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

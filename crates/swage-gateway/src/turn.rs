@@ -89,7 +89,7 @@ pub(crate) use delegated_model::{
     ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, ModelFrom, WORKER_MODEL_METADATA_KEY,
     agent_model_choice, conversation_model, delegated_selection, inherited_selection,
     own_provider_scope, recorded_catalogue_scope, recorded_worker_model, restore_child_model,
-    restore_session_model, settle_child_model,
+    restore_session_model, selected_model_at, settle_child_model,
 };
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;

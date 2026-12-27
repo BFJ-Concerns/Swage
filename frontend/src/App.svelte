@@ -533,16 +533,33 @@
   let scopedCatalogueError = $state<string | null>(null);
 
   async function refreshScopeModels(): Promise<void> {
-    if (scopeLoadedFor !== undefined) await loadScopeAgentDefinitions(scopeLoadedFor);
+    if (scopeLoadedFor === undefined) return;
+    const open = conversationStore.activeConversation;
+    await loadScopeAgentDefinitions(scopeLoadedFor, open?.inherited_model && !open.selected_model_id ? open : null);
   }
 
-  async function loadScopeAgentDefinitions(topicId: string | null): Promise<void> {
+  async function loadScopeAgentDefinitions(topicId: string | null, helper: ConversationDetail | null = null): Promise<void> {
     const generation = ++scopeDefinitionsGeneration;
     try {
-      const definitions = await listEffectiveAgentDefinitions(topicId);
+      const [definitions, detail] = await Promise.all([
+        listEffectiveAgentDefinitions(topicId),
+        helper ? getConversation(helper.id) : null,
+      ]);
       if (generation === scopeDefinitionsGeneration && scopeLoadedFor === topicId) {
         agentDefinitions = definitions;
         scopedCatalogueError = null;
+        // A settings change can withdraw the inherited model at its source.
+        // Keep live messages, the branch in view and any newer choice.
+        const current = conversationStore.activeConversation;
+        if (detail && current?.id === detail.id && current.inherited_model === helper?.inherited_model &&
+            !current.selected_model_id && !current.unmatched_model_choice) {
+          conversationStore.replaceActiveConversationIfCurrent?.({
+            ...current,
+            inherited_model: detail.inherited_model,
+            selected_model_id: detail.selected_model_id,
+            unmatched_model_choice: detail.unmatched_model_choice,
+          });
+        }
       }
     } catch (error) {
       if (generation === scopeDefinitionsGeneration && scopeLoadedFor === topicId) {

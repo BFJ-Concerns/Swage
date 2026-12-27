@@ -867,6 +867,79 @@ describe("AppLayout shell navigation", () => {
     expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null);
   });
 
+  function openHelper(
+    offered: Record<string, string>,
+    unavailable_reason?: string,
+    selected_model_id?: string,
+  ) {
+    const startTurn = vi.fn();
+    const detail = makeConversationDetail({
+      agent_id: "helper", topic_id: "default", selected_model_id,
+      inherited_model: {
+        key: "conversation", name: "Parent model",
+        effort_choices: { levels: ["high"] }, unavailable_reason,
+      },
+    });
+    component = mountLayout({
+      pendingStart: null,
+      conversationStore: { ...mockConversationStore(), activeConversation: detail },
+      streamingStore: { ...mockStreamingStore(), startTurn },
+      agentDefinitions: [agentDefinition({
+        id: "helper", display_name: "Helper",
+        model_catalogue: {
+          offered, switched_off: offered.conversation ? [] : ["conversation"],
+          default_model: Object.keys(offered)[0],
+          effort_choices: { conversation: { levels: ["low"] } },
+        },
+      })],
+    });
+    flushSync();
+    typeMessage("Carry on");
+    return { startTurn, send: buttonNamed("Send"), picker: document.querySelector('[aria-label="Model"]') as HTMLSelectElement };
+  }
+
+  it.each<Record<string, string>>([{}, { installation: "Installation default" }])(
+    "lets a helper answer on its inherited model when its own catalogue offers %j",
+    (offered) => {
+      const { picker, send, startTurn } = openHelper(offered);
+      expect(send.disabled).toBe(false);
+      expect(document.querySelector(".model-guidance")).toBeNull();
+      expect(picker.selectedOptions[0].textContent).toContain("Parent model");
+      expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("High");
+      send.click();
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+    },
+  );
+
+  it("keeps the inherited provider distinct from a helper model with the same key", () => {
+    const { picker, send, startTurn } = openHelper({ conversation: "Local model" });
+    expect(picker.selectedOptions[0].textContent).toContain("Parent model");
+    chooseOption(picker, "conversation");
+    expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("Low");
+    chooseOption(picker, "");
+    expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("High");
+    send.click();
+    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+  });
+
+  it("requires a choice when the inherited model was switched off at its source", () => {
+    const { picker, send, startTurn } = openHelper({ conversation: "Local model" }, "switched off in Settings");
+    expect(send.disabled).toBe(true);
+    expect(document.querySelector(".model-guidance")?.textContent).toContain("switched off");
+    chooseOption(picker, "conversation");
+    expect(send.disabled).toBe(false);
+    send.click();
+    expect(startTurn).toHaveBeenCalledWith("Carry on", "conversation", null, null);
+  });
+
+  it("uses an explicit choice from the session list ahead of the previous inherited model", () => {
+    const { picker, send, startTurn } = openHelper({ conversation: "Local model" }, undefined, "conversation");
+    expect(picker.selectedOptions[0].textContent).toBe("Local model");
+    expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("Low");
+    send.click();
+    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+  });
+
   it.each([
     ["a switched-off model", "writer", true, ""],
     ["an offered catalogue key", "local/f", false, "local/f"],
