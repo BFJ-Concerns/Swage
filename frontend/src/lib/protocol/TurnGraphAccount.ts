@@ -2,8 +2,14 @@
 import type { ContextProgramAccount } from "./ContextProgramAccount";
 import type { SuccessionAccount } from "./SuccessionAccount";
 import type { TurnHookAccount } from "./TurnHookAccount";
+import type { TurnStep } from "./TurnStep";
 
 /**
  * The revision, slot implementations, hooks and branches recorded for a turn.
  */
-export type TurnGraphAccount = { revision: number, context_program: ContextProgramAccount, succession: SuccessionAccount, hooks: TurnHookAccount, branches: Array<string>, };
+export type TurnGraphAccount = { revision: number, context_program: ContextProgramAccount, succession: SuccessionAccount, hooks: TurnHookAccount,
+/**
+ * The steps added before and after the kernel's own, each naming the
+ * plugin that placed it where one did.
+ */
+steps?: Array<TurnStep>, branches: Array<string>, };

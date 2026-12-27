@@ -1130,6 +1130,7 @@ async fn step_failure_notice_masks_secrets_and_uses_a_generic_reason_for_host_fa
                 site: "model_call",
                 implementation: Some("plugin redo"),
                 fallback: None,
+                location: None,
                 input: None,
                 failures: Some(&policy),
                 cancellation: None,

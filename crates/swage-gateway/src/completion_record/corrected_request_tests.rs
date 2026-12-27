@@ -130,7 +130,17 @@ pub(super) async fn completions(storage: &SqliteStorage) -> Vec<Value> {
     events
 }
 
-async fn ask(provider: &RecordingProvider, streamed: bool) {
+/// Each request is one attempt of a call, as a turn's provider makes them:
+/// the retry layer stands around what records.
+fn retried(provider: RecordingProvider) -> impl LlmProvider {
+    let at_once = swage_provider::retry::RetryConfig {
+        initial_backoff: std::time::Duration::ZERO,
+        ..Default::default()
+    };
+    swage_provider::retry::RetryProvider::new(provider, at_once)
+}
+
+async fn ask(provider: &dyn LlmProvider, streamed: bool) {
     if streamed {
         let _: Vec<StreamChunk> = provider.stream(request()).collect().await;
     } else {
@@ -149,10 +159,14 @@ fn sent(records: &[Value]) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_request_and_its_correction_are_each_recorded() {
-    for streamed in [false, true] {
+    for (streamed, in_a_turn) in [(false, false), (true, false), (false, true), (true, true)] {
         let (url, received) = refusing_endpoint(false).await;
         let (provider, storage) = recorded(&url, None);
-        ask(&provider, streamed).await;
+        if in_a_turn {
+            ask(&retried(provider), streamed).await;
+        } else {
+            ask(&provider, streamed).await;
+        }
 
         let records = completions(&storage).await;
         let received = received.lock().unwrap().clone();

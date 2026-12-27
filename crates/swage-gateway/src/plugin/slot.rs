@@ -30,6 +30,7 @@ use swage_provider::LlmProvider;
 use swage_provider::attribution::{
     COMPLETION_ATTRIBUTION, CompletionAttribution, current_attribution,
 };
+use swage_storage::SelectionReason;
 use swage_storage::model::NewAuditEvent;
 use swage_tool::context::ToolContext;
 use swage_tool::dispatch::{CallHookDecision, ToolCallHook};
@@ -284,6 +285,8 @@ pub struct PluginSlot {
     /// what it was serving and the reason.
     terminations: Option<TerminationRecorder>,
     turn_scope: Option<Arc<TurnScope>>,
+    /// The location a trial can put another plugin at: see [`SlotDraw`].
+    stands_at: Option<String>,
 }
 
 /// The turn an attached hook or a graph step's slot serves: its completions
@@ -383,6 +386,7 @@ impl PluginSlot {
             context,
             terminations: None,
             turn_scope: None,
+            stands_at: None,
         }
     }
 
@@ -515,12 +519,12 @@ impl PluginSlot {
             .map_err(SuccessionError::from)?;
         let summary: swage_protocol::plugin::isolate::SuccessionSummary =
             serde_json::from_value(output).map_err(|error| {
-                SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.plugin))
+                SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.shown()))
             })?;
         if summary.summary.trim().is_empty() {
             return Err(SuccessionError::Summariser(format!(
                 "{}: the slot answered without a summary",
-                self.plugin
+                self.shown()
             )));
         }
         Ok(summary.summary)
@@ -555,7 +559,7 @@ impl PluginSlot {
     ) -> Result<StepReturn, crate::turn_graph::steps::StepFailure> {
         let host = self
             .invocation_host("slot", function)
-            .map_err(|error| StepFailure::host(format!("{}: {error}", self.plugin)))?;
+            .map_err(|error| StepFailure::host(format!("{}: {error}", self.shown())))?;
         let read_secret = Arc::new(AtomicBool::new(false));
         let host = Arc::new(SecretReadWatch {
             inner: host,
@@ -574,7 +578,7 @@ impl PluginSlot {
 
     fn step_failure(&self, function: &str, error: swage_plugin::PluginError) -> StepFailure {
         self.note_failure(function, &error);
-        let recorded = format!("{}: {error}", self.plugin);
+        let recorded = format!("{}: {error}", self.shown());
         match error {
             swage_plugin::PluginError::Script(thrown) => {
                 StepFailure::told(recorded, thrown_reason(&thrown))
@@ -686,7 +690,7 @@ impl PluginSlot {
         .await?;
         let output: swage_protocol::plugin::ContextProgramOutput = serde_json::from_value(output)
             .map_err(|error| {
-            format!("{}: invalid context composition: {error}", self.plugin)
+            format!("{}: invalid context composition: {error}", self.shown())
         })?;
         let messages = output
             .messages
@@ -696,18 +700,18 @@ impl PluginSlot {
                 swage_core::step_message_value(message).map_err(|reason| {
                     format!(
                         "{}: message {index} of the composition {reason}",
-                        self.plugin
+                        self.shown()
                     )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         if messages.is_empty() {
-            return Err(format!("{}: the slot composed no messages", self.plugin));
+            return Err(format!("{}: the slot composed no messages", self.shown()));
         }
         if let Some(incomplete) = swage_core::incomplete_tool_round(&messages) {
             return Err(format!(
                 "{}: the composition would be refused by a provider: {incomplete}",
-                self.plugin
+                self.shown()
             ));
         }
         let composed = message_values(&messages);
@@ -716,6 +720,22 @@ impl PluginSlot {
         // it declared left out, and nothing it claims about where an element
         // came from, what it held or what was compacted stands.
         let mut report = swage_context::report::AssemblyReport::new(assembly_name);
+        // Every message the host gave the plugin, by whichever way.
+        let handed: Vec<Value> = descriptors
+            .iter()
+            .flat_map(|element| element.messages.iter().chain(&element.rendered_messages))
+            .cloned()
+            .chain(
+                work.compactions
+                    .iter()
+                    .flat_map(|compaction| message_values(&compaction.output)),
+            )
+            .chain(
+                work.named
+                    .iter()
+                    .flat_map(|named| message_values(&named.messages)),
+            )
+            .collect();
         // A composition that carries the named assembly the host ran is
         // that assembly's account — the assembly that actually served, its
         // compactions included.
@@ -776,6 +796,26 @@ impl PluginSlot {
                 None => report.elements = supplied,
             }
         }
+        // What the plugin wrote itself came from no element, so it has a row
+        // of its own: the person sees what it put in front of the model.
+        let added: Vec<ChatMessage> = messages
+            .iter()
+            .zip(&composed)
+            .filter(|(_, value)| !handed.contains(value))
+            .map(|(message, _)| message.clone())
+            .collect();
+        if !added.is_empty() {
+            let name = self.served_as();
+            report.elements.push(swage_context::report::ElementReport {
+                source: "written by the plugin that composed the context".to_owned(),
+                token_count: tokeniser.count_messages(&added),
+                preview: None,
+                full_text: Some(swage_context::report::element_full_text(&added)),
+                priority: 0,
+                named_assembly: None,
+                name,
+            });
+        }
         report.budget = config.budget;
         report.total_tokens = tokeniser.count_messages(&messages);
         report.budget_remaining = report
@@ -783,6 +823,25 @@ impl PluginSlot {
             .map(|budget| budget as isize - report.total_tokens as isize);
         report.duration = started.elapsed();
         AssemblyOutput::new(messages, report)
+    }
+
+    /// The plugin's name for what the person is shown, or the location it
+    /// serves where a trial can put another plugin in its place.
+    pub(super) fn shown(&self) -> &str {
+        self.stands_at.as_deref().unwrap_or(&self.plugin)
+    }
+
+    /// What serves the slot, as the turn's report tells the person.
+    pub(crate) fn served_as(&self) -> String {
+        match &self.stands_at {
+            Some(location) => format!("the plugin serving {location}"),
+            None => format!("plugin {}", self.plugin),
+        }
+    }
+
+    /// Where a trial can put another plugin in this one's place.
+    pub(crate) fn stands_at(&self) -> Option<&str> {
+        self.stands_at.as_deref()
     }
 
     /// Where the hook this slot serves is attached, as the record names it:
@@ -1213,7 +1272,9 @@ pub enum CallHookRecord {
 #[derive(Debug, Clone)]
 pub struct RewrittenCall {
     pub call_id: Option<String>,
+    pub turn_id: Option<Uuid>,
     pub plugin: String,
+    pub location: String,
     pub from_name: String,
     pub from_arguments: Value,
     pub to_name: String,
@@ -1293,7 +1354,9 @@ impl ToolCallHook for PluginCallHook {
                     );
                     self.record(CallHookRecord::Rewritten(RewrittenCall {
                         call_id: ctx.call_id().map(str::to_owned),
+                        turn_id: ctx.turn_id(),
                         plugin: slot.plugin.clone(),
+                        location: slot.hook_label("tool_call").to_owned(),
                         from_name: name.clone(),
                         from_arguments: event.masked()["arguments"].clone(),
                         to_name: to_name.clone(),
@@ -1343,6 +1406,8 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                 ),
                 metadata: json!({
                     "call_id": rewrite.call_id,
+                    "turn_id": rewrite.turn_id,
+                    "location": rewrite.location,
                     "from": { "name": rewrite.from_name, "arguments": rewrite.from_arguments },
                     "to": { "name": rewrite.to_name, "arguments": rewrite.to_arguments },
                 }),
@@ -1373,12 +1438,44 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
     })
 }
 
-/// What the `message_inbound` hooks left: the content, and the plugins
-/// whose rewrite changed it, in order.
+/// What the `message_inbound` hooks left: the content, and each rewrite
+/// that changed it, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboundOutcome {
     pub content: String,
-    pub rewritten_by: Vec<String>,
+    pub rewrites: Vec<InboundRewrite>,
+}
+
+/// One `message_inbound` hook's change to a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboundRewrite {
+    pub plugin: String,
+    /// Where the hook is attached: [`PluginSlot::hook_label`].
+    pub location: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl InboundRewrite {
+    pub const EVENT_KIND: &str = "inbound_message_rewritten";
+
+    /// The rewrite in the audit trail, under the plugin whose hook made it.
+    pub fn into_audit_event(self, session_id: Uuid, turn_id: Uuid) -> NewAuditEvent {
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "plugin".to_owned(),
+            event_kind: Self::EVENT_KIND.to_owned(),
+            summary: format!("Plugin {} rewrote an incoming message", self.plugin),
+            metadata: json!({
+                "turn_id": turn_id,
+                "location": self.location,
+                "from": self.from,
+                "to": self.to,
+            }),
+            entity_id: self.plugin,
+        }
+    }
 }
 
 /// The plugin hooks attached at `message_inbound` over the raw content, in
@@ -1389,7 +1486,7 @@ pub async fn inbound_hooks(
     content: String,
 ) -> Result<InboundOutcome, String> {
     let mut content = content;
-    let mut rewritten_by = Vec::new();
+    let mut rewrites = Vec::new();
     for (mode, slot) in hooks {
         match slot
             .hook("message_inbound", *mode, json!({ "content": content }))
@@ -1400,8 +1497,13 @@ pub async fn inbound_hooks(
                 if let Some(rewritten) = event.get("content").and_then(Value::as_str)
                     && rewritten != content
                 {
-                    content = rewritten.to_owned();
-                    rewritten_by.push(slot.plugin.clone());
+                    let from = std::mem::replace(&mut content, rewritten.to_owned());
+                    rewrites.push(InboundRewrite {
+                        plugin: slot.plugin.clone(),
+                        location: slot.hook_label("message_inbound").to_owned(),
+                        from,
+                        to: content.clone(),
+                    });
                 }
             }
             HookAction::Veto(reason) => {
@@ -1413,10 +1515,7 @@ pub async fn inbound_hooks(
             }
         }
     }
-    Ok(InboundOutcome {
-        content,
-        rewritten_by,
-    })
+    Ok(InboundOutcome { content, rewrites })
 }
 
 /// The plugin hooks at an observe-only point (`turn_start`, `turn_end`):
@@ -1515,10 +1614,9 @@ pub(crate) async fn hooks_for_turn(
                     stop: stop.cloned(),
                 }));
                 hooks.attached.push((attachment.mode, slot));
-                hooks.serving.push(HookAttachment {
-                    plugin: binding.owner,
-                    ..attachment
-                });
+                // As the revision attaches it. The hook's audit events name
+                // the package that serves a location variants share.
+                hooks.serving.push(attachment);
             }
             Err(reason) => {
                 if let Some(location) = location {
@@ -1592,6 +1690,10 @@ async fn record_hook_admission(
 pub struct SlotDraw {
     pub name: String,
     pub refusal: Option<String>,
+    /// The location, where a trial can put one plugin in another's place
+    /// there. It stands for the plugin's name in everything the person is
+    /// shown, whichever plugin was drawn; the audit trail holds the draw.
+    pub stands_at: Option<String>,
 }
 
 /// The plugin that fills `function` this turn: the revision's named filler, or
@@ -1618,7 +1720,8 @@ pub async fn slot_variant(
     let location = format!("slot.{function}");
     let candidates = state.plugins.variants_of(&location, topic_id);
     let registered: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    match crate::experimentation::select_session_variant(
+    let rivals = candidates.iter().any(|candidate| candidate != named);
+    let decision = crate::experimentation::select_session_variant(
         state,
         config,
         &location,
@@ -1627,33 +1730,44 @@ pub async fn slot_variant(
         session_id,
         turn_id,
     )
-    .await
-    {
+    .await;
+    // Told apart by whether a draw could go more than one way, never by how
+    // it went: a name shown only where the named filler was drawn would say
+    // so as plainly as the other's name.
+    let on_trial = match &decision {
+        Ok(decision) => match decision.reason {
+            SelectionReason::Disabled => false,
+            SelectionReason::Drawn => true,
+            SelectionReason::Forced => rivals || decision.variant != named,
+            SelectionReason::DefaultOnly | SelectionReason::RecordUnavailable => rivals,
+        },
+        Err(_) => rivals,
+    };
+    let refusal = match decision {
         Ok(decision) if decision.variant == named || candidates.contains(&decision.variant) => {
-            SlotDraw {
+            return SlotDraw {
                 name: decision.variant,
                 refusal: None,
-            }
+                stands_at: on_trial.then_some(location),
+            };
         }
         Ok(decision) => {
-            let refusal = format!(
-                "the session's recorded choice '{}' at {location} is neither the named filler nor a candidate for this scope now",
-                decision.variant
-            );
-            tracing::warn!(slot = function, %refusal, "the named filler serves");
-            SlotDraw {
-                name: named.to_owned(),
-                refusal: Some(refusal),
-            }
+            let choice = if on_trial {
+                "the session's recorded choice".to_owned()
+            } else {
+                format!("the session's recorded choice '{}'", decision.variant)
+            };
+            format!(
+                "{choice} at {location} is neither the named filler nor a candidate for this scope now"
+            )
         }
-        Err(error) => {
-            let refusal = format!("the slot's variant could not be drawn: {error}");
-            tracing::warn!(slot = function, %refusal, "the named filler serves");
-            SlotDraw {
-                name: named.to_owned(),
-                refusal: Some(refusal),
-            }
-        }
+        Err(error) => format!("the slot's variant could not be drawn: {error}"),
+    };
+    tracing::warn!(slot = function, %refusal, "the named filler serves");
+    SlotDraw {
+        name: named.to_owned(),
+        refusal: Some(refusal),
+        stands_at: on_trial.then_some(location),
     }
 }
 
@@ -1726,6 +1840,30 @@ fn isolate_slot(
         context: context.for_plugin(plugin),
         terminations: Some(recorder),
         turn_scope: None,
+        stands_at: None,
+    }
+}
+
+/// [`slot_for_plugin`] for the plugin a draw settled on, which goes unnamed
+/// in what the person is shown where a trial can put another in its place.
+pub(crate) fn slot_for_draw(
+    state: &AppState,
+    draw: &SlotDraw,
+    context: &InvocationContext,
+    topic_id: Option<Uuid>,
+) -> Result<PluginSlot, String> {
+    match (
+        slot_for_plugin(state, &draw.name, context, topic_id),
+        &draw.stands_at,
+    ) {
+        (Ok(mut slot), stands_at) => {
+            slot.stands_at.clone_from(stands_at);
+            Ok(slot)
+        }
+        (Err(_), Some(location)) => Err(format!(
+            "the plugin chosen at {location} is not serving or not enabled for this scope"
+        )),
+        (Err(reason), None) => Err(reason),
     }
 }
 
@@ -2416,6 +2554,13 @@ mod tests {
             output.report.elements[0].full_text.as_deref(),
             Some("old question\n\nold answer\n\nrecent question\n\nrecent answer")
         );
+        // What the plugin wrote has a row of its own, under its name.
+        let [_, written] = output.report.elements.as_slice() else {
+            panic!("the history and what was written: {:?}", output.report);
+        };
+        assert_eq!(written.name, "plugin report-composer");
+        assert_eq!(written.full_text.as_deref(), Some("composed afresh"));
+        assert!(written.token_count > 0);
     }
 
     /// A tool round carries its call and result as replay, not as ordinary
@@ -2948,15 +3093,20 @@ mod tests {
         .expect("continues");
         assert_eq!(outcome.content, "hello");
         assert_eq!(
-            outcome.rewritten_by,
-            vec!["tidier".to_owned()],
+            outcome.rewrites,
+            [InboundRewrite {
+                plugin: "tidier".into(),
+                location: "message_inbound".into(),
+                from: "  hello  ".into(),
+                to: "hello".into(),
+            }],
             "the observer could not rewrite and the failed handler did not"
         );
         let unchanged = inbound_hooks(&[(HookMode::Rewrite, tidier)], "hello".into())
             .await
             .expect("continues");
         assert!(
-            unchanged.rewritten_by.is_empty(),
+            unchanged.rewrites.is_empty(),
             "a rewrite to the same content is no rewrite"
         );
     }

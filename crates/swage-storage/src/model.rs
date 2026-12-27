@@ -663,6 +663,8 @@ pub struct AuditEventFilter {
     /// conversation itself or something of its own, or done elsewhere by an
     /// agent calling from it.
     pub involving_session: Option<Uuid>,
+    /// Events whose metadata names this turn as theirs (`turn_id`).
+    pub turn_id: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
     /// Literal, case-sensitive prefix, for every location in a namespace.
@@ -677,6 +679,7 @@ impl Default for AuditEventFilter {
         Self {
             session_id: None,
             involving_session: None,
+            turn_id: None,
             entity_kind: None,
             entity_id: None,
             entity_id_prefix: None,

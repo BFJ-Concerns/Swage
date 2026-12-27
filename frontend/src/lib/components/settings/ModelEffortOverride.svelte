@@ -6,18 +6,19 @@
   import type { ProviderProtocol } from "../../protocol/ProviderProtocol";
   import type { ModelSettings } from "../../types";
 
-  let { model, modelKey, protocol, labels }: {
+  let { model, modelKey, protocol, usesChat, automatic, labels }: {
     model: ModelSettings;
     modelKey: string;
     protocol: ProviderProtocol;
+    usesChat: boolean;
+    automatic?: EffortCapability | null;
     labels: Record<Effort, string>;
   } = $props();
 
   const installed = $derived(["codex", "antigravity", "claude-subscription"].includes(protocol));
   const canSwitch = $derived(protocol === "plugin" || protocol === "openrouter" ||
-    (protocol === "openai" && model.answers?.api?.answer !== "responses" &&
+    (usesChat &&
       !!(model.capabilities?.effort_parameters ?? model.listed?.effort_parameters)?.switch));
-  const automatic = $derived(model.found?.effort?.answer ?? model.listed?.effort);
   const own = $derived(model.capabilities?.effort);
   const named = $derived((Object.keys(labels) as Effort[]).filter(level => level !== "off"));
   // A range needs both ends and named levels need at least one choice.

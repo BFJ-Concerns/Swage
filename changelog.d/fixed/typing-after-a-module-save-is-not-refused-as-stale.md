@@ -1,4 +1,4 @@
-- What you go on typing in a module while its save is out is saved the next
-  time against the module as that save left it. Where the surface could not
-  be read again, or you had looked at another surface meanwhile, the next
-  save was refused as if somebody else had changed the module.
+- What you go on typing in a module while its save is out stays in the
+  editor, and is saved the next time against the module as that save left
+  it. The editor used to close when the save came back, and what you had
+  typed since was lost.

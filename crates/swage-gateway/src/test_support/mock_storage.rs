@@ -5267,6 +5267,11 @@ impl swage_storage::store::AuditStore for MockStorage {
             })
             .filter(|event| {
                 filter
+                    .turn_id
+                    .is_none_or(|id| event.metadata["turn_id"] == id.to_string())
+            })
+            .filter(|event| {
+                filter
                     .entity_kind
                     .as_deref()
                     .is_none_or(|kind| event.entity_kind == kind)
