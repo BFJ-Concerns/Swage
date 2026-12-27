@@ -14,36 +14,47 @@ use std::path::{Path, PathBuf};
 use swage_config::{ConfigProblemKind, ResolvedConfig};
 use swage_core::scope::ScopeLocation;
 
-/// What the topic and agent files would refuse under `next` where it
-/// changes a provider's protocol or removes a provider or model of
-/// `previous` (see [`files_refused_after`]); nothing for any other change.
+/// Each previously usable scope must still load on both the running
+/// catalogue and the one the gateway will load on restart. Check each
+/// distinct pair once, even when a scope breaks in both.
 pub(super) fn refusals(
     root: &Path,
-    previous: &ResolvedConfig,
-    next: &ResolvedConfig,
+    (running, next): (&ResolvedConfig, &ResolvedConfig),
+    (file, written): (&ResolvedConfig, &ResolvedConfig),
 ) -> Vec<String> {
-    let protocol_changed_or_removed = previous.providers.entries.iter().any(|(id, before)| {
-        next.providers
-            .entries
-            .get(id)
-            .is_none_or(|provider| !before.serves_rows_as(provider))
-    });
-    let model_removed = previous
-        .models
-        .entries
-        .keys()
-        .any(|key| !next.models.entries.contains_key(key));
-    if protocol_changed_or_removed || model_removed {
-        files_refused_after(root, previous, next)
-    } else {
-        Vec::new()
+    let mut refused = Vec::new();
+    if !same_catalogue(running, next) {
+        refused = files_refused_after(root, running, next);
     }
+    if !same_catalogue(file, written)
+        && (!same_catalogue(running, file) || !same_catalogue(next, written))
+    {
+        refused.extend(files_refused_after(root, file, written));
+        refused.sort();
+        refused.dedup();
+    }
+    refused
+}
+
+// Changing a default, rebinding a row or removing a preset can strand a
+// scope even if no model key disappeared. A provider's display name, for
+// example, has no bearing on which rows its protocol can serve.
+fn same_catalogue(a: &ResolvedConfig, b: &ResolvedConfig) -> bool {
+    a.models == b.models
+        && a.generation == b.generation
+        && a.providers.entries.len() == b.providers.entries.len()
+        && a.providers.entries.iter().all(|(id, before)| {
+            b.providers
+                .entries
+                .get(id)
+                .is_some_and(|after| before.serves_rows_as(after))
+        })
 }
 
 /// The refusal a settings save gives for `refused`.
 pub(super) fn describe(refused: &[String]) -> String {
     format!(
-        "a topic's or agent's own configuration would no longer load under this provider change; change it there first: {}",
+        "a topic's or agent's own configuration would no longer load after this catalogue change; change it there first: {}",
         refused.join("; ")
     )
 }
