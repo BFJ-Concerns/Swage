@@ -16345,6 +16345,17 @@
             "null"
           ]
         },
+        "expected_routing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryRoutingRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When replacing routing, refuse the edit if the destinations changed\nsince the caller read them."
+        },
         "gate": {
           "anyOf": [
             {

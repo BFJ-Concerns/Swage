@@ -2994,6 +2994,8 @@ pub struct UpdateSchedule {
     pub kind: Option<ScheduleKind>,
     pub expression: Option<String>,
     pub delivery_routing: Option<serde_json::Value>,
+    /// Match the routing read before validation, even if another field changed.
+    pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.

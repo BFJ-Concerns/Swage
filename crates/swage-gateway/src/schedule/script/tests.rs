@@ -1775,3 +1775,54 @@ async fn deleting_an_agent_during_a_script_reports_the_work_already_done() {
     );
     assert!(notice.contains(&run.error_message.unwrap()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_edit_checks_what_was_read_both_before_and_after_validation() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let id = fixture
+        .schedule("true", ScriptFollowUp::DeliverOutput)
+        .await;
+    let original = crate::schedule::get_schedule_wire(state, id).await.unwrap();
+    let edit = wire::UpdateScheduleRequest {
+        expected_routing: Some(original.routing.clone()),
+        routing: Some(to_address("https://example.com/replacement".into())),
+        message: Some("Do not partially apply".into()),
+        ..Default::default()
+    };
+    let (_, validated) = crate::schedule::resolve_update_schedule(state, id, edit.clone())
+        .await
+        .unwrap();
+    let mut other = to_address("https://example.com/other".into());
+    other.store_local_output = true;
+    let changed = crate::schedule::update_schedule(
+        state,
+        id,
+        wire::UpdateScheduleRequest {
+            routing: Some(other),
+            expected_routing: Some(original.routing),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let refused = crate::schedule::update_schedule(state, id, edit)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("destinations changed"),
+        "{refused}"
+    );
+    fixture
+        .storage
+        .update_schedule(id, validated)
+        .await
+        .unwrap_err();
+    let saved = crate::schedule::get_schedule_wire(state, id).await.unwrap();
+    assert_eq!(
+        saved.routing.explicit_targets,
+        changed.routing.explicit_targets
+    );
+    assert!(saved.routing.store_local_output);
+    assert_eq!(saved.message, original.message);
+}

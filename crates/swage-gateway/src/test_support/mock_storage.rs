@@ -2165,6 +2165,13 @@ impl ScheduleStore for MockStorage {
                 entity: "Schedule".into(),
                 id: id.to_string(),
             })?;
+        if let Some(expected) = update.expected_delivery_routing
+            && schedule.delivery_routing != expected
+        {
+            return Err(StorageError::ConstraintViolation(
+                "schedule destinations changed".into(),
+            ));
+        }
         if let Some(message) = update.message {
             schedule.message = message;
         }

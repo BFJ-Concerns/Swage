@@ -420,7 +420,15 @@ pub(crate) async fn update_schedule_change(
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
-    state.storage.update_schedule(schedule_id, update).await?;
+    let replacing_destinations = update.expected_delivery_routing.is_some();
+    match state.storage.update_schedule(schedule_id, update).await {
+        Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
+            return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()).into());
+        }
+        result => {
+            result?;
+        }
+    }
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -447,6 +455,8 @@ pub(crate) async fn update_schedule_change(
         .map_err(ScheduleChangeError::Applied)
 }
 
+const DESTINATIONS_CHANGED: &str = "The destinations changed while you were editing. Reopen the schedule to review them before saving.";
+
 /// Validate the complete schedule but write only the fields the caller
 /// supplied. A tick or another client can change the rest during validation.
 async fn resolve_update_schedule(
@@ -459,6 +469,15 @@ async fn resolve_update_schedule(
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
     if let Some(routing) = &request.routing {
+        if let Some(expected) = &request.expected_routing {
+            let stored: DeliveryRoutingRequest =
+                serde_json::from_value(existing.delivery_routing.clone()).map_err(|error| {
+                    GatewayError::ValidationError(format!("invalid delivery routing: {error}"))
+                })?;
+            if routing_to_value(expected)? != routing_to_value(&stored)? {
+                return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()));
+            }
+        }
         validate_schedule_delivery_targets(state, &existing.session_policy, routing.clone())
             .await?;
     }
@@ -492,6 +511,10 @@ async fn resolve_update_schedule(
         kind: parsed.as_ref().map(ParsedSpec::kind),
         expression: parsed.as_ref().map(ParsedSpec::expression),
         delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
+        expected_delivery_routing: request
+            .routing
+            .as_ref()
+            .map(|_| existing.delivery_routing.clone()),
         gate,
         script,
         next_run_at: armed.map(|(_, next)| next),

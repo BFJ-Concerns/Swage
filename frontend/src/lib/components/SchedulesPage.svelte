@@ -575,13 +575,29 @@
     return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
   }
 
-  function routingFromForm(): DeliveryRoutingRequest | null {
-    const targets = offeredTargets.filter(([key]) => chosenTargets.includes(key)).map(([, target]) => target);
+  function routingFromForm(latest?: Schedule): DeliveryRoutingRequest | null {
+    let targets = offeredTargets.filter(([key]) => chosenTargets.includes(key)).map(([, target]) => target);
     for (const address of addresses.map((url) => url.trim()).filter(Boolean)) {
       if (!URL.canParse(address) || !/^https?:$/.test(new URL(address).protocol)) {
         throw new Error("Give the web address in full, starting with https:// or http://, or leave it empty.");
       }
       targets.push({ kind: "webhook", url: address });
+    }
+    if (editing && latest) {
+      // Only apply the person's changes. A refresh while Edit was open
+      // may have added or removed other destinations.
+      const original = new Set(scheduleDestinations(editing).map(targetKey));
+      const current = new Map(scheduleDestinations(latest).map((target) => [targetKey(target), target]));
+      const selected = new Set(targets.map(targetKey));
+      for (const key of original) {
+        if (!selected.has(key) && !current.has(key)) {
+          throw new Error("That destination changed while you were editing. Reopen the schedule to review it before saving.");
+        }
+      }
+      targets = targets.filter((target) => !original.has(targetKey(target)) || current.has(targetKey(target)));
+      for (const [key, target] of current) {
+        if (!original.has(key) && !selected.has(key)) targets.push(target);
+      }
     }
     if (!targets.length) throw new Error("Choose a destination, such as the gateway’s own log.");
     const explicit = targets.filter((target) => target.kind !== "local_storage");
@@ -618,7 +634,11 @@
           const script = scriptFromForm();
           patch.script = script ? { action: "set", ...script } : { action: "clear" };
         }
-        if (destinationFields() !== initialDestinations) patch.routing = routingFromForm();
+        if (destinationFields() !== initialDestinations) {
+          const latest = schedules.find(({ id }) => id === editing?.id) ?? editing;
+          patch.routing = routingFromForm(latest);
+          patch.expected_routing = latest.routing;
+        }
         if (Object.keys(patch).length === 0) {
           closeForm();
           return;

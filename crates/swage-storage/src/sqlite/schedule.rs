@@ -469,6 +469,11 @@ impl ScheduleStore for SqliteStorage {
             .as_ref()
             .map(serialise_json)
             .transpose()?;
+        let expected_delivery = update
+            .expected_delivery_routing
+            .as_ref()
+            .map(serialise_json)
+            .transpose()?;
         let gate = update.gate.flatten();
         let (gate_model, gate_criteria, gate_observations) = gate_columns(gate.as_ref());
         let script_json = json_column(update.script.flatten().as_ref())?;
@@ -493,7 +498,7 @@ impl ScheduleStore for SqliteStorage {
                      next_run_at = CASE WHEN ?14 THEN ?15 ELSE next_run_at END,
                      last_run_at = CASE WHEN ?16 THEN ?17 ELSE last_run_at END,
                      updated_at = ?18
-                 WHERE id = ?19",
+                 WHERE id = ?19 AND (?23 IS NULL OR delivery_json = ?23)",
                     params![
                         message_set,
                         &message,
@@ -517,10 +522,19 @@ impl ScheduleStore for SqliteStorage {
                         &gate_observations,
                         script_set,
                         &script_json,
+                        &expected_delivery,
                     ],
                 )
             })
             .await?;
+        if affected == 0
+            && update.expected_delivery_routing.is_some()
+            && self.get_schedule(id).await?.is_some()
+        {
+            return Err(StorageError::ConstraintViolation(
+                "schedule destinations changed".into(),
+            ));
+        }
         if affected == 0 {
             return Err(StorageError::NotFound {
                 entity: "Schedule".into(),

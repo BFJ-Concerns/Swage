@@ -663,6 +663,7 @@ impl ScheduleTool {
             message,
             spec,
             routing,
+            expected_routing: None,
             gate,
             script,
         };

@@ -439,6 +439,11 @@ pub struct UpdateScheduleRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub routing: Option<DeliveryRoutingRequest>,
+    /// When replacing routing, refuse the edit if the destinations changed
+    /// since the caller read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub expected_routing: Option<DeliveryRoutingRequest>,
     /// Set or clear the gate. Absent leaves the existing gate untouched.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]

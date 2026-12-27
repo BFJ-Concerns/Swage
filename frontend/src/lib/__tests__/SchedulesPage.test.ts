@@ -982,7 +982,46 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: routing,
       routing: { deliver_to_origin: false, explicit_targets: [{ kind: "webhook", url: "https://hooks.example/new" }], store_local_output: true },
+    });
+  });
+
+  it.each(["add", "remove", "replace"])("keeps concurrent destination changes on save (%s)", async (change) => {
+    const old = { kind: "webhook", url: "https://hooks.example/old" } as const;
+    const other = { kind: "webhook", url: "https://hooks.example/other" } as const;
+    const added = { kind: "webhook", url: "https://hooks.example/added" } as const;
+    const before = { deliver_to_origin: false, explicit_targets: change === "remove" ? [old, other, TELEGRAM] : [old], store_local_output: change === "remove" };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing: before }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    const latest = {
+      deliver_to_origin: false,
+      home_target: change === "add" ? TELEGRAM : null,
+      explicit_targets: change === "add" ? [old, added] : [change === "replace" ? other : old],
+      store_local_output: change === "add",
+    };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing: latest }] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    const replacement = { kind: "webhook", url: "https://hooks.example/new" };
+    setFieldValue(fieldLabelled("Web address 1"), replacement.url);
+    buttonContaining("Save changes").click();
+    await flushUi();
+    if (change === "replace") {
+      expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+      expect(document.querySelector("form [role='alert']")?.textContent).toContain("destination changed");
+      expect(fieldLabelled("Web address 1").value).toBe(replacement.url);
+      return;
+    }
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: latest,
+      routing: {
+        deliver_to_origin: false, store_local_output: change === "add",
+        explicit_targets: change === "add" ? [replacement, TELEGRAM, added] : [replacement],
+      },
     });
   });
 
@@ -1002,6 +1041,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: SCHEDULE.routing,
       routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
     });
   });
@@ -1019,6 +1059,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: { deliver_to_origin: false, home_target: TELEGRAM, store_local_output: true },
       routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
     });
   });
@@ -1042,6 +1083,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM, surface], store_local_output: false },
       routing: { deliver_to_origin: false, explicit_targets: [surface], store_local_output: false },
     });
   });
@@ -1086,6 +1128,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
       routing: { deliver_to_origin: false, explicit_targets: [...targets.slice(2), targets[0]], store_local_output: true },
     });
   });
