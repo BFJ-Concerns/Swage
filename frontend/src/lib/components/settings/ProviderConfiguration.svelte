@@ -383,6 +383,9 @@
             {#if baseUrlError}
               <p class="setting-note" role="status">The key in use stays the same until you correct the Base URL.</p>
             {/if}
+            {#if draftHeld && savedAddress && savedAddress !== destination}
+              <p class="setting-note">The saved provider uses {savedAddress}. Your draft uses {destination || "the Base URL you finish entering"}.</p>
+            {/if}
             {#if reviewKey}
               <p class="setting-error" role="alert">{keyChangedElsewhere ? "The provider’s key changed elsewhere." : "The provider’s address changed elsewhere."}
                 {#if savedAddress && savedAddress !== destination}The saved address is {savedAddress}.{/if}

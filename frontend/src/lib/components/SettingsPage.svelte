@@ -373,6 +373,11 @@
     return { ...providerKeyChoice(provider), api_key: provider?.api_key };
   }
 
+  function destinationChanged(before: Providers[string], row: Providers[string]): boolean {
+    return (before.base_url ?? null) !== (row.base_url ?? null) || before.protocol !== row.protocol
+      || (before.adapter ?? null) !== (row.adapter ?? null);
+  }
+
   function connection(provider: Providers[string]) {
     return {
       protocol: provider.protocol,
@@ -529,18 +534,15 @@
         continue;
       }
       if (!before || !current || !rows[id]) continue;
-      const destinationChanged = (row: Providers[string]) =>
-        (before.base_url ?? null) !== (row.base_url ?? null) || before.protocol !== row.protocol
-        || (before.adapter ?? null) !== (row.adapter ?? null);
       const localKey = requestKey(credential(edited)) !== requestKey(credential(before));
       const incomingKey = (current.api_key_secret_ref || current.api_key_env) && (
         current.api_key_secret_ref !== before.api_key_secret_ref || current.api_key_env !== before.api_key_env
         || current.key_updated_at !== before.key_updated_at
       );
       // A focused field has not put its address on the row yet.
-      const moving = destinationChanged(edited) || id in baseUrlDrafts;
+      const moving = destinationChanged(before, edited) || id in baseUrlDrafts;
       if (localKey) Object.assign(rows[id], credential(edited));
-      if (localKey && destinationChanged(current)) keysAwaitingReview[id] = "address";
+      if (localKey && destinationChanged(before, current)) keysAwaitingReview[id] = "address";
       else if (moving && incomingKey) keysAwaitingReview[id] = "key";
     }
     return rows;
@@ -720,6 +722,18 @@
   function settleDraft(row: Conflict, keep: boolean): void {
     if (!settings || !saved) return;
     const { group, id } = row;
+    if (keep && group === "providers") {
+      const draft = settings.providers[id];
+      const current = saved.providers[id];
+      // The replacement can name the same stored key after its value
+      // changed. Reusing the draft address then needs a fresh decision,
+      // even if that key is still hidden behind a paste.
+      const reference = draft.keyBeforePaste?.api_key_secret_ref ?? draft.api_key_secret_ref;
+      if (reference && current?.api_key_secret_ref === reference && current.key_updated_at !== draft.key_updated_at
+        && (destinationChanged(current, draft) || id in baseUrlDrafts)) {
+        keysAwaitingReview[id] = "key";
+      }
+    }
     if (!keep) {
       const draft = settings;
       const discardingModel = (key: string) => group === "models" ? key === id
