@@ -2217,7 +2217,7 @@ wrote, the **Activity** page names the schedule, and a message goes where
 the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
-**Stop the script** ends a script that is running. It stands beside the
+**Stop script** ends a script that is running. It stands beside the
 script on the schedule's card, beside the run in **Show runs** and on the
 **Activity** page, which lists a running script. The run
 is recorded as stopped, no agent is woken, nothing is sent, and the schedule
