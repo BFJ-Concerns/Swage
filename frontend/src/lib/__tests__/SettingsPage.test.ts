@@ -3742,6 +3742,11 @@ describe("SettingsPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings, "the limit is not cleared").not.toHaveBeenCalled();
+    expect(saveState()).toBe("Changes not saved yet");
+    Object.defineProperty(limit, "validity", { configurable: true, value: { badInput: false } });
+    limit.dispatchEvent(new Event("change", { bubbles: true }));
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
   });
 
   it("clears a deleted saved preset binding while its draft replacement is withheld", async () => {

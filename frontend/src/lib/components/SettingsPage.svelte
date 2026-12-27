@@ -95,7 +95,8 @@
   let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
+  let unreadableNumbers = $state({});
+  const refusedEditsShown = $derived(Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
   // text typed in it, when the person leaves it or presses Enter. Until then
@@ -757,7 +758,7 @@
   {/if}
 
   {#if editsGatewaySettings && settings}
-    {#if status}
+    {#if status && !(saveSucceeded && refusedEditsShown)}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
       </div>
@@ -796,7 +797,7 @@
       />
       {/key}
     {:else if tab === "generation" && settings}
-      <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
+      <GenerationSettingsPanel bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}
       {@render choicesNotice()}
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
