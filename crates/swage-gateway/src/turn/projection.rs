@@ -245,6 +245,7 @@ pub(super) async fn project_agent_events<T>(
                 | AgentEvent::Reasoning { .. }
                 | AgentEvent::Token { .. }
                 | AgentEvent::ToolStart { .. }
+                | AgentEvent::ToolProgress { .. }
         ) {
             activity_tracker.record_activity();
         }
@@ -718,6 +719,7 @@ pub(super) async fn project_agent_events<T>(
             | AgentEvent::Reasoning { .. }
             | AgentEvent::Token { .. }
             | AgentEvent::ToolStart { .. }
+            | AgentEvent::ToolProgress { .. }
             | AgentEvent::ToolEnd { .. }
             | AgentEvent::OutputSchemaRetry { .. }
             | AgentEvent::ProviderRetryStarted { .. }

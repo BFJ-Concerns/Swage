@@ -125,6 +125,25 @@ pub fn build_client_for(
     })
 }
 
+/// Whether `error` is an endpoint's refusal of the request itself, which the
+/// same request would meet again. Streaming can retry timeouts and conflicts
+/// before any output.
+pub(crate) fn rejects_the_request(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::HttpError {
+            status: 400..=499,
+            ..
+        }
+    ) && !matches!(
+        error,
+        ProviderError::HttpError {
+            status: 408 | 409 | 429,
+            ..
+        }
+    )
+}
+
 /// Keep known causes through the stream. A free-form stream error
 /// carries no status, whatever the endpoint wrote in its message.
 pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
@@ -134,11 +153,7 @@ pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
         | ProviderError::KeyUnavailable { .. }
         | ProviderError::NotConnected(_)
         | ProviderError::AfterRedirect(_) => StreamChunk::ProviderFailure(error),
-        // Streaming can retry timeouts and conflicts before any output.
-        ProviderError::HttpError {
-            status: status @ 400..=499,
-            ..
-        } if !matches!(status, 408 | 409 | 429) => StreamChunk::ProviderFailure(error),
+        _ if rejects_the_request(&error) => StreamChunk::ProviderFailure(error),
         ProviderError::ClientUnavailable { .. } => {
             StreamChunk::ProviderClientUnavailable { message }
         }

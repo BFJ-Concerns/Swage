@@ -206,6 +206,10 @@ impl RunningTurn {
                 return;
             }
             ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            // A call's latest word stands in place of what it said before,
+            // and its end in place of them all.
+            ServerEvent::ToolProgress { call_id, .. } => self.forget_progress(call_id),
+            ServerEvent::ToolEnd { call_id, .. } => self.forget_progress(call_id),
             _ => {}
         }
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content })
@@ -254,6 +258,16 @@ impl RunningTurn {
         }
         self.frames.push(kept_event);
         self.kept_at.push(std::time::Instant::now());
+    }
+
+    fn forget_progress(&mut self, of: &str) {
+        let said = self.frames.iter().rposition(
+            |frame| matches!(frame, ServerEvent::ToolProgress { call_id, .. } if call_id == of),
+        );
+        if let Some(index) = said {
+            self.frames.remove(index);
+            self.kept_at.remove(index);
+        }
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -417,6 +431,8 @@ pub struct GatewayState {
     pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
     /// What last stopped the gateway using each provider.
     pub(crate) provider_standings: Arc<crate::provider_standing::ProviderStandings>,
+    /// What refusals have taught of the requests each model connection takes.
+    pub(crate) model_corrections: Arc<crate::model_connection::HeldCorrections>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -794,6 +810,7 @@ impl AppState {
             listing_reads: Arc::default(),
             model_checks: Arc::default(),
             provider_standings,
+            model_corrections: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -1585,6 +1602,42 @@ mod tests {
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
         turn.keep(&ServerEvent::ToolPreparationEnded);
         assert_eq!(turn.previews().count(), 0);
+    }
+
+    #[test]
+    fn a_running_calls_latest_word_alone_is_sent_again_and_none_once_it_ends() {
+        let said = |turn: &RunningTurn| {
+            turn.replay()
+                .filter_map(|frame| match frame {
+                    ServerEvent::ToolProgress {
+                        call_id, message, ..
+                    } => Some(format!("{call_id}: {message}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        for (call_id, message) in [("a", "10 of 40"), ("b", "started"), ("a", "20 of 40")] {
+            turn.keep(&ServerEvent::ToolProgress {
+                call_id: call_id.into(),
+                message: message.into(),
+                parent_call_id: None,
+            });
+        }
+        assert_eq!(said(&turn), ["b: started", "a: 20 of 40"]);
+        turn.keep(&ServerEvent::ToolEnd {
+            call_id: "a".into(),
+            tool: "import".into(),
+            result: serde_json::Value::Null,
+            status: "success".into(),
+            execution: None,
+            admitted_as: None,
+            duration_ms: 1,
+            truncated: false,
+            total_bytes: None,
+            parent_call_id: None,
+        });
+        assert_eq!(said(&turn), ["b: started"]);
     }
 
     #[test]

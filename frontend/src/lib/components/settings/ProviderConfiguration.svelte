@@ -90,11 +90,15 @@
   // The gateway answers what a turn does with this provider's rows as the
   // page holds them, so a row just added or a protocol just changed shows
   // its own effort levels and earlier-reasoning control before any save.
+  function modelApi(model: ModelSettings): OpenAiApi | null {
+    if (provider.protocol !== "openai") return null;
+    return provider.api ?? (checkEndpoint ? model.answers?.api?.answer : null) ?? null;
+  }
   const capabilityRequest = $derived(JSON.stringify({
     protocol: provider.protocol,
     models: Object.fromEntries(models.map(([key, model]) => [key, {
       model_id: model.model_id,
-      api: provider.protocol === "openai" ? provider.api ?? model.answers?.api?.answer ?? null : null,
+      api: modelApi(model),
       effort: model.capabilities?.effort ?? null,
       effort_parameters: model.capabilities?.effort_parameters ?? null,
       listed_effort: model.listed?.effort ?? null,
@@ -247,6 +251,13 @@
   function setApi(value: OpenAiApi | ""): void {
     provider.protocol = "openai";
     provider.api = value || undefined;
+    // An explicit switch changes every row. Discovery alone leaves the
+    // preference intact in case the model later uses Chat Completions.
+    if (value === "responses") {
+      for (const [, model] of models) {
+        if (model.capabilities?.instruction_layout) model.capabilities.instruction_layout = undefined;
+      }
+    }
   }
   const advancedSet = $derived((speaksOpenAi && apiByHand !== "") || (provider.plaintext_credentials ?? "warn") !== "warn");
   /** Take what is typed in the key's field as the provider's new key. */
@@ -432,7 +443,11 @@
             <div class="setting">
               <div class="setting-text">
                 <label for={`provider-${id}-api`}>{settingsLabels["providers.*.api"]}</label>
-                <small id={`provider-${id}-api-help`}>Swage asks each model which of OpenAI's two APIs it answers before it is first used. Choose one here to use it for every model on this provider without asking.</small>
+                <small id={`provider-${id}-api-help`}>Swage asks each model which of OpenAI's two APIs it answers before it is first used. Choose one here to use it for every model on this provider without asking.
+                  {#if models.some(([, model]) => model.capabilities?.instruction_layout)}
+                    Choosing Responses clears the Chat Completions instruction layouts on this provider.
+                  {/if}
+                </small>
               </div>
               <div class="setting-control">
                 <select
@@ -476,7 +491,7 @@
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
-      <ProviderModelManagement protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId={() => edits.manualModels[id] ?? "", value => edits.manualModels[id] = value} {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement {modelApi} protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId={() => edits.manualModels[id] ?? "", value => edits.manualModels[id] = value} {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}

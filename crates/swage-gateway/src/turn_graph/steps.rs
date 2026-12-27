@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{ActiveGraph, execution::StepInvocation};
-use crate::plugin::slot::{ServingTurn, slot_for_plugin, slot_variant};
+use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
 
 /// What one step's record says beside its invocation.
@@ -44,6 +44,9 @@ pub(crate) struct StepRecord<'a> {
     pub site: &'a str,
     pub implementation: Option<&'a str>,
     pub fallback: Option<&'a str>,
+    /// The location an added step was drawn at, where a trial can put one
+    /// plugin in another's place there.
+    pub location: Option<&'a str>,
     /// The value the step was given, where the record keeps it beside what
     /// the step returned.
     pub input: Option<&'a Value>,
@@ -180,6 +183,7 @@ pub(crate) async fn record_step(
         "step": call.step,
         "implementation": record.implementation,
         "fallback": record.fallback,
+        "location": record.location,
         "outcome": outcome,
         "failure": failure.as_ref().map(ToString::to_string),
         "failure_action": action,
@@ -598,6 +602,7 @@ impl StepRunner {
     ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
+        let mut location = None;
         let secrets = StepSecrets::mask(&self.state, input);
         let given = secrets.masked().clone();
         let input = given.clone();
@@ -613,10 +618,11 @@ impl StepRunner {
                     Some(self.topic_id),
                 )
                 .await;
-                fallback = draw.refusal;
-                match slot_for_plugin(&self.state, &draw.name, &self.context, Some(self.topic_id)) {
+                fallback.clone_from(&draw.refusal);
+                match slot_for_draw(&self.state, &draw, &self.context, Some(self.topic_id)) {
                     Ok(mut slot) => {
                         implementation = Some(format!("plugin {}", slot.plugin));
+                        location = slot.stands_at().map(str::to_owned);
                         slot.use_provider(&self.state, &self.provider);
                         slot.serve_turn(&self.serving);
                         slot.transform(call.step.function_name(), &input)
@@ -681,6 +687,7 @@ impl StepRunner {
             site: self.site,
             implementation,
             fallback,
+            location,
             input: given,
             failures: self.failures.clone(),
             cancellation: self.serving.cancellation().cloned(),
@@ -745,6 +752,7 @@ struct OwnedStepRecord {
     site: &'static str,
     implementation: Option<String>,
     fallback: Option<String>,
+    location: Option<String>,
     input: Value,
     failures: Option<Arc<StepFailurePolicy>>,
     cancellation: Option<CancellationToken>,
@@ -781,6 +789,7 @@ impl OwnedStepRecord {
                 site: self.site,
                 implementation: self.implementation.as_deref(),
                 fallback: self.fallback.as_deref(),
+                location: self.location.as_deref(),
                 input: Some(&self.input),
                 failures: self.failures.as_deref(),
                 cancellation: self.cancellation.as_ref(),
@@ -831,6 +840,7 @@ mod tests {
                 site: "tool_dispatch",
                 implementation: None,
                 fallback: None,
+                location: None,
                 input: None,
                 failures: None,
                 cancellation: None,
@@ -891,6 +901,7 @@ mod tests {
                     site: "model_call",
                     implementation: None,
                     fallback: None,
+                    location: None,
                     input: None,
                     failures: Some(&policy),
                     cancellation: Some(&cancellation),
