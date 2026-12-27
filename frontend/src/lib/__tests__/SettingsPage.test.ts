@@ -3629,6 +3629,7 @@ describe("SettingsPage", () => {
     live.tools.bundles = { reading: ["file_read", "url_fetch"] };
     live.tools.deny = ["browser_*"];
     live.tools.require_approval = ["looking"];
+    live.tools.allow = ["looking"];
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
     revision.set(1);
     await flushUi();

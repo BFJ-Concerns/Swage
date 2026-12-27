@@ -89,6 +89,7 @@
         // already present at the destination belongs there independently.
         for (const list of ["allow", "deny"] as const) {
           const independent = original !== removed && savedTools?.[list].includes(removed);
+          if (independent && original && !savedTools?.[list].includes(original)) continue;
           const keep = independent || (!undo && (/[*?[]/.test(removed) || toolNames.has(removed)));
           settings.tools[list] = renamedRules(settings.tools[list], removed, to, keep);
         }
