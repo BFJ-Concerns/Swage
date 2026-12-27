@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use swage_storage::{
-    ScheduleCreator, ScheduleRunState, ScriptFollowUp, SessionStore, Storage, TopicStore,
+    ScheduleCreator, ScheduleRunState, ScriptFollowUp, SessionPolicy, SessionStore, Storage,
+    TopicStore,
 };
 use tokio::sync::Notify;
 use wire::RunDeliveryStatus::{Failed, Sent, Uncertain, Waiting};
 
-use super::super::script::tests::{Fixture, fixture, request, to_address};
+use super::super::script::tests::{Fixture, fixture, reader, request, to_address};
 use super::*;
 use crate::channel_gateway::DeliveryRoutingRequest;
 use crate::config_change::{AgentCaller, RouteCaller};
@@ -395,4 +396,37 @@ async fn an_answer_about_a_run_says_what_it_sent_and_whether_its_session_is_ther
         .unwrap();
     assert_eq!(statuses(&sent), [Sent]);
     assert!(sent.session_deleted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_deletion_of_an_agent_is_told_of_though_no_run_saw_it_restored() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let restore = async || {
+        crate::service::upsert_agent_definition(state, reader(), "test", None)
+            .await
+            .unwrap()
+    };
+    let delete = async || {
+        crate::service::delete_agent_definition(state, "reader", None, "test", None)
+            .await
+            .unwrap()
+    };
+    restore().await;
+    let mut as_reader = request("true", ScriptFollowUp::DeliverOutput);
+    as_reader.session = SessionPolicy::Fresh {
+        topic_id: None,
+        agent_id: "reader".into(),
+    };
+    let id = crate::schedule::create_schedule(state, as_reader, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    delete().await;
+    assert_eq!(fixture.run(id).await.deliveries.len(), 1);
+    assert_eq!(fixture.run(id).await.deliveries.len(), 0);
+    restore().await;
+    delete().await;
+    assert_eq!(fixture.run(id).await.deliveries.len(), 1);
+    assert_eq!(fixture.run(id).await.deliveries.len(), 0);
 }
