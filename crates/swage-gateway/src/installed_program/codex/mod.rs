@@ -588,7 +588,7 @@ impl<'a> Codex<'a> {
             .ok_or_else(|| Failure::Failed("it named no conversation".to_owned()))?
             .to_owned();
         if task.conversation.is_none() {
-            client.note_started(&id);
+            client.note_started(&id, opened.clone());
         }
         let events = client.subscribe_thread(&id);
         Ok(Thread {
@@ -609,6 +609,13 @@ impl<'a> Codex<'a> {
     /// Codex adds the instructions to the thread only where they have.
     fn begin(&self, task: &Task<'_>, thread: &Thread) -> turns::Starting {
         let effort = task.effort.map(|effort| Value::from(effort.as_str()));
+        // The level Codex is set up to give the thread's model. What it says
+        // of a thread it goes on with is the level of the turn before.
+        let set_up = thread
+            .client
+            .started_with(&thread.id)
+            .filter(|started| started["model"] == task.model)
+            .map(|started| started["reasoningEffort"].clone());
         let mut params = json!({
             "threadId": thread.id,
             "input": [{"type": "text", "text": task.prompt}],
@@ -621,13 +628,10 @@ impl<'a> Codex<'a> {
                 "mode": "default",
                 "settings": {
                     "model": task.model,
-                    // This one outranks the turn's own `effort`, so it holds
-                    // the thread's where the turn has none, unless that is
-                    // another model's.
-                    "reasoning_effort": effort.clone().or_else(|| {
-                        (thread.opened["model"] == task.model)
-                            .then(|| thread.opened["reasoningEffort"].clone())
-                    }),
+                    // This one outranks the turn's own `effort`, and stays
+                    // with the thread until another is given: none has Codex
+                    // give the model its own.
+                    "reasoning_effort": effort.clone().or(set_up),
                     "developer_instructions": (!task.instructions.is_empty())
                         .then_some(task.instructions),
                 },

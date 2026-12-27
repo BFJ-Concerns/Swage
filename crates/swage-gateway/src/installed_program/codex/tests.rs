@@ -150,6 +150,8 @@ struct Scripted {
     /// The Codex thread that served the turn before this one, and how it was
     /// opened.
     kept_thread: Option<(String, String)>,
+    /// What Codex answered as it started that thread.
+    started_with: Value,
     /// Whether the app server serving the turn is the one that started the
     /// kept thread.
     same_server: bool,
@@ -248,6 +250,7 @@ impl Scripted {
             grants_change_at_a_question: false,
             context: Vec::new(),
             kept_thread: None,
+            started_with: Value::Null,
             same_server: true,
             starts: None,
         }
@@ -307,7 +310,7 @@ impl Scripted {
         let client =
             AppServerClient::new(client_write, client_read, std::time::Duration::from_secs(2));
         if let Some(codex_thread) = started.filter(|_| self.same_server) {
-            client.note_started(&codex_thread);
+            client.note_started(&codex_thread, self.started_with);
         }
         state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
             swage_codex::AppServerConfig::codex("/tmp/swage-codex-scenario".into()),
@@ -3352,6 +3355,38 @@ async fn a_model_changed_mid_conversation_answers_the_next_turn() {
         event,
         AgentEvent::RuntimeModelServed { model, .. } if model.model_id == "fake-codex"
     )));
+}
+
+/// Codex answers for a thread it goes on with with the effort of the turn
+/// before, chosen for that turn alone. One that chooses none is run at the
+/// level Codex is set up with, or at the model's own.
+#[tokio::test]
+async fn an_effort_chosen_for_one_turn_does_not_stay_for_the_next() {
+    let first = Scripted::new(json!({"keepOpen":true,"steps":[
+        opening(),
+        turn_sending(successful_turn_notifications()),
+    ]}))
+    .run()
+    .await;
+    let kept = {
+        let db = first.storage.db.lock().await;
+        db.program_conversations.values().next().cloned().unwrap()
+    };
+    for set_up in [Value::Null, json!("low")] {
+        let mut turn = turn_sending(successful_turn_notifications());
+        turn["receive"]["params"] = json!({
+            "collaborationMode":{"settings":{"reasoning_effort":set_up}}
+        });
+        let ran = Scripted {
+            kept_thread: Some((kept.id.clone(), kept.setup.clone())),
+            started_with: json!({"model":"fake-codex","reasoningEffort":set_up}),
+            // The thread is answered for at "high".
+            ..Scripted::new(json!({"keepOpen":true,"steps":[resumed_as("fake-codex"), turn]}))
+        }
+        .run()
+        .await;
+        ran.result.as_ref().expect("the turn completes");
+    }
 }
 
 /// A Codex thread that starts part-way through a conversation is told what

@@ -1474,7 +1474,10 @@ whole gateway, spoken to over stdio (`swage-codex`). A changed `command` or
 and leaves the former to the turns on it and to a sign-in begun with it, for up
 to fifteen minutes, since only the process that began one can finish it.
 `turn/start` names the model and carries the instructions on every turn, because
-`thread/resume` ignores both on a thread Codex has loaded. In its terms:
+`thread/resume` ignores both on a thread Codex has loaded. It carries the turn's
+effort too, and where the turn has none, the one Codex answered `thread/start`
+with, or null: Codex keeps the last effort it was given, and answers
+`thread/resume` with that. In its terms:
 
 - `item/tool/call` runs one of the session's tools as a native call does,
   questions included. Tools under `require_approval` are offered.

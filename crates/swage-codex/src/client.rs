@@ -64,8 +64,9 @@ struct Routes {
     /// announces no such thread; it names the turn being worked for on each
     /// turn the thread starts.
     workers: HashMap<String, String>,
-    /// The threads started over this connection.
-    started: HashSet<String>,
+    /// The threads started over this connection, each with what the server
+    /// answered as it started it.
+    started: HashMap<String, Value>,
     /// The turns the server has said began, or ended.
     announced: HashSet<String>,
     /// The sign-ins begun over this connection and not finished, with when
@@ -302,15 +303,23 @@ impl AppServerClient {
     }
 
     /// Remember that `thread_id` was started over this connection, with what
-    /// only a start can ask for.
-    pub fn note_started(&self, thread_id: &str) {
-        lock(&self.routes).started.insert(thread_id.to_owned());
+    /// only a start can ask for, and what the server `answered` to that.
+    pub fn note_started(&self, thread_id: &str, answered: Value) {
+        lock(&self.routes)
+            .started
+            .insert(thread_id.to_owned(), answered);
     }
 
     /// Whether `thread_id` was started over this connection, so by the app
     /// server that is still running.
     pub fn has_started(&self, thread_id: &str) -> bool {
-        lock(&self.routes).started.contains(thread_id)
+        lock(&self.routes).started.contains_key(thread_id)
+    }
+
+    /// What the server answered as it started `thread_id` over this
+    /// connection.
+    pub fn started_with(&self, thread_id: &str) -> Option<Value> {
+        lock(&self.routes).started.get(thread_id).cloned()
     }
 
     /// Whether the server has said that the turn `turn_id` began. It answers
