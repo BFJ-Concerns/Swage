@@ -3098,7 +3098,7 @@ describe("SettingsPage", () => {
     expect(offered.textContent).toContain("Stands for url_fetch, file_read.");
   });
 
-  it("keeps the bundle as read for conflict detection when a refresh races a rename", async () => {
+  it.each(["members", "destination"])("keeps the bundle as read when its %s changed during a rename", async (conflict) => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
@@ -3110,7 +3110,9 @@ describe("SettingsPage", () => {
     name.value = "looking";
     name.dispatchEvent(new Event("change", { bubbles: true }));
     const live = emptySettings();
-    live.tools.bundles = { reading: ["file_read", "url_fetch"] };
+    live.tools.bundles = conflict === "members"
+      ? { reading: ["file_read", "url_fetch"] }
+      : { reading: ["file_read"], looking: ["url_fetch"] };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
     revision.set(1);
     await flushUi();

@@ -451,16 +451,17 @@
   }
 
   // A removal (including the old name in a rename) takes the whole
-  // bundle. A refresh must not tell the gateway we saw members added
-  // meanwhile. Keep the original tools reading for its conflict check.
+  // bundle. Keep the original reading for the gateway's conflict check
+  // if someone changed its members or took the new name meanwhile.
   function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): SettingsResponse {
-    for (const [name, members] of Object.entries(read.tools.bundles)) {
-      if (!Object.hasOwn(draft.tools.bundles, name)
-        && requestKey(live.tools.bundles[name]) !== requestKey(members)) {
-        return { ...live, tools: read.tools };
-      }
-    }
-    return live;
+    const original = read.tools.bundles;
+    const edited = draft.tools.bundles;
+    const current = live.tools.bundles;
+    const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
+    if (!removed.length) return live;
+    const changed = removed.some(name => requestKey(current[name]) !== requestKey(original[name]));
+    const taken = Object.keys(edited).some(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name));
+    return changed || taken ? { ...live, tools: read.tools } : live;
   }
 
   // Take the live value of each runtime setting the draft leaves as the
