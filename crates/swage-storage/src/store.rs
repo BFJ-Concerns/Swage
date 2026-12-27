@@ -381,11 +381,23 @@ pub trait ChannelLinkStore: Send + Sync {
     ) -> Result<bool, StorageError>;
 }
 
+/// Explain what remains unsent, or return None if everything arrived.
+pub type DeliveryProblem = fn(Vec<DeliveryRecord>) -> Option<String>;
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,
+    ) -> Result<DeliveryRecord, StorageError> {
+        self.record_delivery_attempt(delivery, None).await
+    }
+    /// When retrying a run that failed only on delivery, settle its state
+    /// and explanation in the same transaction as each new attempt.
+    async fn record_delivery_attempt(
+        &self,
+        delivery: NewDeliveryRecord,
+        problem: Option<DeliveryProblem>,
     ) -> Result<DeliveryRecord, StorageError>;
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError>;
     async fn list_delivery_records_by_session(
@@ -2047,11 +2059,6 @@ pub trait ScheduleStore: Send + Sync {
         update: ScheduleRunUpdate,
     ) -> Result<(), StorageError>;
 
-    /// End as completed a run that failed only because its output did not
-    /// arrive, now that it has, and drop what the failure said. A run in any
-    /// other state is left alone.
-    async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError>;
-
     /// A topic definition this schedule used was deleted. A global
     /// namesake cannot stand in for it.
     async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError>;
@@ -3053,9 +3060,10 @@ mod tests {
 
     #[async_trait]
     impl DeliveryStore for StubStorage {
-        async fn create_delivery_record(
+        async fn record_delivery_attempt(
             &self,
             _: NewDeliveryRecord,
+            _: Option<crate::store::DeliveryProblem>,
         ) -> Result<DeliveryRecord, StorageError> {
             unimplemented!()
         }
@@ -4490,9 +4498,6 @@ mod tests {
             _: Uuid,
             _: ScheduleRunUpdate,
         ) -> Result<(), StorageError> {
-            unimplemented!()
-        }
-        async fn complete_delivered_run(&self, _: Uuid) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {

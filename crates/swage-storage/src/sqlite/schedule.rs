@@ -736,18 +736,6 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
-    async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE schedule_runs SET state = 'completed', error_message = NULL
-                 WHERE id = ?1 AND state = 'failed'",
-                params![id.to_string()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
@@ -1355,7 +1343,24 @@ mod tests {
         );
 
         for id in &runs {
-            storage.complete_delivered_run(*id).await.unwrap();
+            storage
+                .record_delivery_attempt(
+                    NewDeliveryRecord {
+                        session_id: None,
+                        run_id: Some(*id),
+                        turn_id: None,
+                        target: serde_json::json!({ "kind": "local_storage" }),
+                        content: "said".into(),
+                        status: "sent".into(),
+                        error: None,
+                    },
+                    Some(|records| {
+                        assert_eq!(records.last().unwrap().status, "sent");
+                        None
+                    }),
+                )
+                .await
+                .unwrap();
         }
         let delivered = storage.get_schedule_run(runs[1]).await.unwrap().unwrap();
         assert_eq!(delivered.state, ScheduleRunState::Completed);

@@ -736,7 +736,7 @@ pub async fn deliver_to_targets(
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
-    let report = deliver_and_record(state, session_id, attribution, targets, content).await;
+    let report = deliver_and_record(state, session_id, attribution, targets, content, None).await;
     // Keep the original error for callers that need the cause of a failed send.
     report
         .delivery_failure
@@ -759,6 +759,7 @@ pub(crate) async fn deliver_and_record(
     attribution: DeliveryAttribution,
     targets: &[DeliveryTarget],
     content: &str,
+    problem: Option<swage_storage::store::DeliveryProblem>,
 ) -> DeliveryReport {
     let session_id = session_id.into();
     let mut report = DeliveryReport::default();
@@ -786,8 +787,8 @@ pub(crate) async fn deliver_and_record(
             attribution,
             target.clone(),
             content.to_string(),
-            status,
-            delivery_error,
+            (status, delivery_error),
+            problem,
         )
         .await
         {
@@ -1011,23 +1012,26 @@ async fn record_delivery(
     attribution: DeliveryAttribution,
     target: DeliveryTarget,
     content: String,
-    status: &str,
-    error: Option<String>,
+    (status, error): (&str, Option<String>),
+    problem: Option<swage_storage::store::DeliveryProblem>,
 ) -> Result<(), GatewayError> {
     let target_json = serde_json::to_value(&target).map_err(|error| {
         GatewayError::ValidationError(format!("failed to serialise delivery target: {error}"))
     })?;
     state
         .storage
-        .create_delivery_record(NewDeliveryRecord {
-            session_id,
-            run_id: attribution.run_id(),
-            turn_id: attribution.turn_id,
-            target: target_json,
-            content,
-            status: status.to_string(),
-            error,
-        })
+        .record_delivery_attempt(
+            NewDeliveryRecord {
+                session_id,
+                run_id: attribution.run_id(),
+                turn_id: attribution.turn_id,
+                target: target_json,
+                content,
+                status: status.to_string(),
+                error,
+            },
+            problem,
+        )
         .await?;
     Ok(())
 }
@@ -1942,8 +1946,8 @@ mod tests {
                 DeliveryAttribution::default(),
                 target.clone(),
                 format!("{status} payload"),
-                status,
-                error,
+                (status, error),
+                None,
             )
             .await
             .expect("record delivery status");

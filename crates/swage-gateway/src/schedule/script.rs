@@ -527,6 +527,7 @@ pub(super) async fn deliver(
         },
         &targets,
         text,
+        None,
     )
     .await)
 }

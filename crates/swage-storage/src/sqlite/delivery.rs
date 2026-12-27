@@ -115,9 +115,10 @@ fn run_records(
 
 #[async_trait]
 impl DeliveryStore for SqliteStorage {
-    async fn create_delivery_record(
+    async fn record_delivery_attempt(
         &self,
         delivery: NewDeliveryRecord,
+        problem: Option<crate::store::DeliveryProblem>,
     ) -> Result<DeliveryRecord, StorageError> {
         self.with_conn(move |conn| {
             let Some(run_id) = delivery.run_id.filter(|_| matches!(delivery.status.as_str(), "sent" | "failed")) else {
@@ -153,6 +154,16 @@ impl DeliveryStore for SqliteStorage {
                         if failed { delivery.content.as_str() } else { "" },
                         if failed { "failed" } else { "missing_receipt" },
                         reason, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if let Some(problem) = problem {
+                let id = run_id.to_string();
+                let remaining = problem(run_records(&tx, "run_id = ?1", &id)?);
+                tx.execute(
+                    "UPDATE schedule_runs SET error_message = ?2,
+                     state = CASE WHEN ?2 IS NULL THEN 'completed' ELSE 'failed' END
+                     WHERE id = ?1 AND state = 'failed'",
+                    params![id, remaining],
                 )?;
             }
             tx.commit()?;

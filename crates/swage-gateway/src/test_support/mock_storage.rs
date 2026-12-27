@@ -2303,16 +2303,6 @@ impl ScheduleStore for MockStorage {
         Ok(())
     }
 
-    async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError> {
-        if let Some(run) = self.db.lock().await.schedule_runs.get_mut(&id)
-            && run.state == ScheduleRunState::Failed
-        {
-            run.state = ScheduleRunState::Completed;
-            run.error_message = None;
-        }
-        Ok(())
-    }
-
     async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
         // This store does not support deleting agent definitions.
         Ok(false)
@@ -4907,9 +4897,10 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
-    async fn create_delivery_record(
+    async fn record_delivery_attempt(
         &self,
         delivery: swage_storage::NewDeliveryRecord,
+        _: Option<swage_storage::store::DeliveryProblem>,
     ) -> Result<swage_storage::DeliveryRecord, StorageError> {
         Ok(swage_storage::DeliveryRecord {
             id: Uuid::new_v4(),

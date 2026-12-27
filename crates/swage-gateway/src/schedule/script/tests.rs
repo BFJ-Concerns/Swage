@@ -2030,6 +2030,119 @@ async fn responding_webhook(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leaves() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let (first, a, calls_a) = responding_webhook(vec![429, 200]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post({
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    if index == 0 {
+                        return StatusCode::TOO_MANY_REQUESTS;
+                    }
+                    started.notify_one();
+                    release.notified().await;
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+    let b = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut routing = to_address(first.clone());
+    routing
+        .explicit_targets
+        .extend(to_address(second.clone()).explicit_targets);
+    let mut req = request("echo report", ScriptFollowUp::DeliverOutput);
+    req.routing = Some(routing);
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let schedule = fixture.storage.get_schedule(id).await.unwrap().unwrap();
+    let run_id = fixture.run(id).await.id;
+    let before = fixture
+        .storage
+        .get_schedule_run(run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = tokio::spawn({
+        let state = state.clone();
+        async move { crate::schedule::send_run_again(&state, id, run_id, RouteCaller::PERSON).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .unwrap();
+    let opening = async || {
+        crate::schedule::previous_run_outcome(state, &schedule, Uuid::new_v4())
+            .await
+            .unwrap()
+    };
+    let check_partial = async || {
+        let history = crate::schedule::list_schedule_runs(state, id)
+            .await
+            .unwrap();
+        let run = &history.runs[0];
+        assert_eq!(run.deliveries[0].status, wire::RunDeliveryStatus::Sent);
+        assert_eq!(run.deliveries[1].status, wire::RunDeliveryStatus::Failed);
+        let words = run.error_message.as_deref().unwrap();
+        assert!(
+            !words.contains(&first) && words.contains(&second),
+            "{words}"
+        );
+        assert_eq!(opening().await, format!("The previous run failed: {words}"));
+        // History may already have read the run when the retry advanced.
+        let mixed = crate::schedule::run_with_deliveries(state, before.clone())
+            .await
+            .unwrap();
+        assert_eq!(mixed.error_message, run.error_message);
+    };
+    check_partial().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    check_partial().await;
+    let competing = crate::schedule::send_run_again(state, id, run_id, RouteCaller::PERSON)
+        .await
+        .unwrap_err();
+    assert!(competing.to_string().contains("already sending"));
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while opening().await.trim() != "report" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let done = crate::schedule::run_with_deliveries(state, before)
+        .await
+        .unwrap();
+    assert_eq!(done.state, ScheduleRunState::Completed);
+    assert_eq!(done.error_message, None);
+    assert_eq!(*calls_a.lock().unwrap(), ["report"; 2]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    a.abort();
+    b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_retry_updates_the_history_and_the_next_brief_from_the_latest_attempts() {
     let fixture = fixture(0, |_| {}).await;
     let state = &fixture.state;

@@ -880,8 +880,8 @@ pub async fn list_schedule_runs(
     let mut still_there = std::collections::HashMap::new();
     let mut listed = Vec::with_capacity(runs.len());
     for run in runs {
-        let mut run = map_run(run);
-        run.deliveries = run_deliveries(sent.remove(&run.id).unwrap_or_default());
+        let records = sent.remove(&run.id).unwrap_or_default();
+        let mut run = map_run_with_deliveries(run, records);
         if let Some(session_id) = run.session_id {
             let there = match still_there.get(&session_id) {
                 Some(there) => *there,
@@ -965,8 +965,8 @@ pub(crate) async fn stop_script(
 }
 
 /// Claim the run before reading its outstanding deliveries. Keep only
-/// the membership across awaits, so other runs can still send. Dropping
-/// the request releases its claim even on cancellation or a store error.
+/// the membership across awaits, so other runs can still send. The task
+/// holds the claim until it has accounted for the last response.
 struct RetryingRun<'a> {
     state: &'a AppState,
     id: Uuid,
@@ -1003,6 +1003,20 @@ impl Drop for RetryingRun<'_> {
 /// done its work and is recorded as completed. Answers with the run as it
 /// stands, and with why where a destination still could not be reached.
 pub(crate) async fn send_run_again(
+    state: &AppState,
+    schedule_id: Uuid,
+    run_id: Uuid,
+    caller: RouteCaller,
+) -> Result<wire::ScheduleRun, GatewayError> {
+    // As with Run now, a disconnected caller must not abandon an
+    // in-flight send before its response has been recorded.
+    let state = state.clone();
+    tokio::spawn(async move { retry_deliveries(&state, schedule_id, run_id, caller).await })
+        .await
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
+}
+
+async fn retry_deliveries(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
@@ -1045,6 +1059,9 @@ pub(crate) async fn send_run_again(
         ),
     )
     .await;
+    // Sending a failure notice cannot undo the script or agent failure.
+    let settle = only_its_delivery_failed(&run)
+        .then_some(delivery_problem_from_records as swage_storage::store::DeliveryProblem);
     let mut reached = false;
     let mut recording_failed = false;
     for (target, attempt) in unsent {
@@ -1060,8 +1077,10 @@ pub(crate) async fn send_run_again(
             },
             std::slice::from_ref(&target),
             &attempt.content,
+            settle,
         )
         .await;
+        notify_schedules_changed(state);
         reached |= report.external_sent;
         recording_failed |= report.recording_failure.is_some();
     }
@@ -1073,23 +1092,6 @@ pub(crate) async fn send_run_again(
     if reached || problem.is_none() {
         state.storage.record_schedule_notice_sent(run_id).await?;
     }
-    if only_its_delivery_failed(&run) {
-        if let Some(message) = &problem {
-            state
-                .storage
-                .update_schedule_run(
-                    run_id,
-                    ScheduleRunUpdate {
-                        error_message: Some(message.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-        } else {
-            state.storage.complete_delivered_run(run_id).await?;
-        }
-    }
-    notify_schedules_changed(state);
     if let Some(message) = problem {
         return Err(GatewayError::DeliveryFailed(message));
     }
@@ -2136,10 +2138,19 @@ async fn current_delivery_problem(
     state: &AppState,
     run_id: Uuid,
 ) -> Result<Option<String>, GatewayError> {
-    let attempts = run_deliveries(state.storage.list_delivery_records_by_run(run_id).await?);
+    Ok(delivery_problem_from_records(
+        state.storage.list_delivery_records_by_run(run_id).await?,
+    ))
+}
+
+fn delivery_problem_from_records(records: Vec<swage_storage::DeliveryRecord>) -> Option<String> {
+    delivery_problem(&run_deliveries(records))
+}
+
+fn delivery_problem(attempts: &[wire::RunDelivery]) -> Option<String> {
     let mut problems = Vec::new();
     let mut webhook = 0;
-    for delivery in &attempts {
+    for delivery in attempts {
         let target = &delivery.target;
         if matches!(target, DeliveryTarget::Webhook { .. }) {
             webhook += 1;
@@ -2185,7 +2196,7 @@ async fn current_delivery_problem(
             problems.push(format!("{destination}: {reason}."));
         }
     }
-    Ok((!problems.is_empty()).then(|| problems.join(" ")))
+    (!problems.is_empty()).then(|| problems.join(" "))
 }
 
 async fn check_delivery(
@@ -2581,6 +2592,7 @@ async fn deliver_run_output(
         },
         &targets,
         output_text,
+        None,
     )
     .await)
 }
@@ -3528,11 +3540,27 @@ async fn run_with_deliveries(
     state: &AppState,
     run: ScheduleRun,
 ) -> Result<wire::ScheduleRun, GatewayError> {
-    let deliveries = run_deliveries(state.storage.list_delivery_records_by_run(run.id).await?);
-    Ok(wire::ScheduleRun {
+    let records = state.storage.list_delivery_records_by_run(run.id).await?;
+    Ok(map_run_with_deliveries(run, records))
+}
+
+fn map_run_with_deliveries(
+    mut run: ScheduleRun,
+    records: Vec<swage_storage::DeliveryRecord>,
+) -> wire::ScheduleRun {
+    let deliveries = run_deliveries(records);
+    // A retry can advance between the run and delivery reads. Show the
+    // explanation and state belonging to the receipts we actually show.
+    if only_its_delivery_failed(&run) && !deliveries.is_empty() {
+        run.error_message = delivery_problem(&deliveries);
+        if run.error_message.is_none() {
+            run.state = ScheduleRunState::Completed;
+        }
+    }
+    wire::ScheduleRun {
         deliveries,
         ..map_run(run)
-    })
+    }
 }
 
 /// A run's record masks a secret stored after its script was saved, which the
