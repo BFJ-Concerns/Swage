@@ -22,6 +22,7 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     // A new or missing name always needs checking. For names still
     // present, include both ends of each possible transfer of a tool.
+    let mut removed_memberships = BTreeSet::new();
     let mut losses: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     for (name, members) in read {
         let next = edited.get(name);
@@ -30,6 +31,7 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
         }
         if next.is_none() {
             names.insert(name.clone());
+            removed_memberships.insert(BTreeSet::from_iter(members));
         }
         for tool in members {
             if next.is_none_or(|tools| !tools.contains(tool)) {
@@ -42,7 +44,12 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
         if prior == Some(members) {
             continue;
         }
-        if prior.is_none() {
+        // A smaller bundle can take over a name without bringing it
+        // any new tools. Compare whole sets too, including an empty one.
+        if prior.is_none()
+            || (!removed_memberships.is_empty()
+                && removed_memberships.contains(&BTreeSet::from_iter(members)))
+        {
             names.insert(name.clone());
         }
         for tool in members {

@@ -636,3 +636,84 @@ async fn a_membership_edit_cannot_restore_a_bundle_removed_in_the_file() {
     std::fs::write(global_config_path(home.path()), "[tools.bundles]\n").unwrap();
     refused(&state, edit, "review", "removed").await;
 }
+
+const OVERLAPPING: &str = "[tools.bundles]\nreading=['file_read','shell']\nwriting=['file_read']\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smaller_bundle_cannot_take_the_name_of_a_scoped_rule() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, OVERLAPPING);
+    for dir in [
+        "topics/orchard",
+        "topics/orchard/agents/coder",
+        "general",
+        "general/agents/coder",
+    ] {
+        let directory = home.path().join(dir);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("config.toml");
+        for rule in ["deny", "allow", "require_approval"] {
+            std::fs::write(&file, format!("[tools]\n{rule}=['reading']")).unwrap();
+            // After a refused removal, rename writing to reading. It brings
+            // no new tool to reading, but the rule would stop covering shell.
+            let removal = bundle_draft(&state, &[("writing", &["file_read"])]);
+            refused(&state, removal, rule, "reading").await;
+            let edit = bundle_draft(&state, &[("reading", &["file_read"])]);
+            let location = format!("tools.{rule} rule in {}", file.display());
+            refused(&state, edit, &location, "reading").await;
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smaller_bundle_cannot_take_the_name_of_an_installation_rule() {
+    let home = SwageHomeGuard::new();
+    let file = global_config_path(home.path());
+    let path = file.display().to_string();
+    for (rule, page) in [
+        ("deny", "Settings → Tools"),
+        ("allow", "Settings → Tools"),
+        ("require_approval", "Settings → Security"),
+    ] {
+        let with_rule = format!("[tools]\n{rule}=['reading']\n{OVERLAPPING}");
+        let both = with_rule.as_str();
+        for (running, stored, source) in [
+            (both, both, path.as_str()),
+            (both, OVERLAPPING, page),
+            (OVERLAPPING, both, path.as_str()),
+        ] {
+            let state = state_from_file(&home, running);
+            std::fs::write(&file, stored).unwrap();
+            let edit = bundle_draft(&state, &[("reading", &["file_read"])]);
+            let location = format!("tools.{rule} rule in {source}");
+            refused(&state, edit, &location, "reading").await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_a_bundle_with_a_subset_checks_for_concurrent_edits() {
+    for running in [false, true] {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, OVERLAPPING);
+        let stale = bundle_draft(&state, &[("reading", &["file_read"])]);
+        if running {
+            let change = bundle_draft(
+                &state,
+                &[
+                    ("reading", &["file_read", "shell", "url_fetch"]),
+                    ("writing", &["file_read"]),
+                ],
+            );
+            save_settings(&state, change).await.unwrap();
+        } else {
+            std::fs::write(
+                global_config_path(home.path()),
+                OVERLAPPING.replace("'shell'", "'shell','url_fetch'"),
+            )
+            .unwrap();
+        }
+        refused(&state, stale, "reading", "changed").await;
+    }
+}
