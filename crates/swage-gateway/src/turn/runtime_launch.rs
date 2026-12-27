@@ -321,7 +321,7 @@ pub(super) async fn launch_turn_runtime(
         admission,
     } = launch;
     let dispatcher = tools_offered(config, dispatcher, report_json);
-    let provider = crate::startup::conversation_completion_provider(state, config).await;
+    let provider = crate::startup::turn_provider(state, config, session_id, prepared_turn_id).await;
     let mut agent_config = agent_config;
     let runs_installed_program = config.default_provider_protocol().runs_installed_program();
     if !runs_installed_program {
@@ -341,7 +341,9 @@ pub(super) async fn launch_turn_runtime(
         .request_judge(Arc::new(crate::request_judge::GatewayRequestJudge::new(
             state.clone(),
         )))
-        .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
+        .delegation_handler(Arc::new(
+            GatewayDelegationHandler::new(state.clone()).with_stop(admission.authority_stop()),
+        ))
         .failure_explanation(Arc::new(failure_wording.clone()))
         .interruption(Arc::clone(&state.turn_interruption))
         .restart_completing_turn(Arc::clone(&state.restart_completing_turn))

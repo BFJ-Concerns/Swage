@@ -391,6 +391,7 @@ fn entry_summary(entry: LibraryEntry, scopes: &[swage_storage::Topic]) -> Librar
             .and_then(|scope| scope.client_topic_id())
             .or_else(|| origin.is_none().then_some(entry.origin_topic_id)),
         origin_topic_deleted: origin.is_none(),
+        created_at: entry.created_at,
         updated_at: entry.updated_at,
     }
 }

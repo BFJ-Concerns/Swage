@@ -557,6 +557,7 @@ impl TurnQueueStore for SqliteStorage {
                     ],
                 )?;
                 messages.push(Message {
+                    workflow_run_id: None,
                     id: message_id,
                     client_id: item.client_id,
                     thread_id,

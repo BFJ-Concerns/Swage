@@ -1932,13 +1932,33 @@ async fn selected_model_provider_now(
     }
     create_provider_with_retry(
         config,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
         &state.storage,
         Some((state, false)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
+}
+
+/// Resolve a provider once the turn exists. An automatic check made by
+/// resolution needs the turn's session and the work that started the turn.
+pub(crate) async fn turn_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+    session_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+    COMPLETION_ATTRIBUTION
+        .scope(
+            CompletionAttribution {
+                session_id,
+                turn_id: Some(turn_id),
+            },
+            conversation_completion_provider(state, config),
+        )
+        .await
 }
 
 /// The completion provider for a conversation. An installed program runs
@@ -2058,7 +2078,7 @@ pub(crate) async fn unretried_provider(
     let provider_config = resolve_provider_config(
         route.endpoint,
         route.model,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
     )
     .await?;
     let judgement = crate::provider_credential_exposure::judge(

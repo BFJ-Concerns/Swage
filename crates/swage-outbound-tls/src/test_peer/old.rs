@@ -9,7 +9,8 @@ use openssl::dsa::Dsa;
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
-use openssl::pkey::{PKey, PKeyRef, Private};
+use openssl::pkey::{Id, PKey, PKeyRef, Private};
+use openssl::pkey_ctx::PkeyCtx;
 use openssl::rsa::Rsa;
 use openssl::ssl::{Ssl, SslContext, SslMethod, SslOptions, SslVersion};
 use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
@@ -18,10 +19,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_openssl::SslStream;
 
+// Each made with `openssl dhparam`, which takes seconds to find one.
+const FIELD_OF_1008_BITS: &[u8] = b"-----BEGIN DH PARAMETERS-----
+MIGIAn8As/P2XjaHDgryowcAfGGK6uI8w/q6D7cyTi7/z8KiMw8fI6uodPeMuCAM
+3mv971lrLlCaV/aouDIGOsAT9gUOYdSCnxozi48ZNLuTM2Tgv4eQVZf/XMWJVckK
+SNUkQCG5xSQVTM8z0eGtFQGjrrsKwlq+BzbSCZW4T9H6KR+fAgECAgIArw==
+-----END DH PARAMETERS-----";
+const FIELD_OF_1000_BITS: &[u8] = b"-----BEGIN DH PARAMETERS-----
+MIGHAn4A7uVKnqp09fStK0lXTtOaItc5yflWCE/sLVbpKf7fem9ViDYtCkzgj5fS
+QeT74FWhF9JWQHO0lxAAz11ceDA1b/+V+BFRFtjwDJHte5m+dM71hnp8rOKZDhil
+9DYn5nk0OUkuIRaOGu9iixG6zU9eqWokTgq6WgsKvPCWaXcCAQICAgCv
+-----END DH PARAMETERS-----";
+const FIELD_OF_768_BITS: &[u8] = b"-----BEGIN DH PARAMETERS-----
+MGoCYQDSgbkcyNubaVlJiHXRVtPxybK3NDQu9lnfkIfJmj6/78lJXdJnbIofIQCd
+cNSYXqPko7aHtseeVuUGe0AMJID71zqrBHv82cegxZhWcZtWHGwovKqmTYjaYQbX
+IYLwYR8CAQICAgCW
+-----END DH PARAMETERS-----";
+
 /// The key an old peer proves itself with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OldKey {
     Rsa(u32),
+    /// For RSASSA-PSS alone, of 2048 bits.
+    RsaPss,
     P256,
     /// 1024 bits.
     Dsa,
@@ -41,14 +61,18 @@ pub enum OldHash {
 pub struct OldPeer {
     pub oldest: SslVersion,
     pub newest: SslVersion,
-    /// In OpenSSL's names.
+    /// In OpenSSL's names, those of TLS 1.2 and older.
     pub suites: &'static str,
+    /// The suites of TLS 1.3, in OpenSSL's names.
+    pub tls13_suites: &'static str,
     /// Whether it chooses by its own order of `suites` or by the client's.
     pub chooses: bool,
     pub key: OldKey,
     pub certificate_hash: OldHash,
     /// The groups it knows by name, in OpenSSL's names.
     pub groups: &'static str,
+    /// The length of the finite field of its own: 2048, 1008, 1000 or 768.
+    pub finite_field: u32,
     /// The hosts its certificate names.
     pub host: &'static str,
 }
@@ -59,10 +83,12 @@ impl Default for OldPeer {
             oldest: SslVersion::TLS1_2,
             newest: SslVersion::TLS1_2,
             suites: "ALL",
+            tls13_suites: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256",
             chooses: true,
             key: OldKey::Rsa(2048),
             certificate_hash: OldHash::Sha256,
             groups: "P-256:P-384",
+            finite_field: 2048,
             host: "localhost",
         }
     }
@@ -75,6 +101,15 @@ impl OldPeer {
             oldest: SslVersion::TLS1,
             newest: SslVersion::TLS1,
             ..Self::default()
+        }
+    }
+
+    /// A peer that has nothing better than RC4, which no current system
+    /// accepts, in TLS 1.0.
+    pub fn rc4() -> Self {
+        Self {
+            suites: "RC4-SHA",
+            ..Self::tls10()
         }
     }
 }
@@ -184,6 +219,12 @@ fn context(peer: &OldPeer) -> (SslContext, Vec<u8>) {
     let root = certificate(None, &root_key, &root_key, MessageDigest::sha256());
     let key = match peer.key {
         OldKey::Rsa(bits) => PKey::from_rsa(Rsa::generate(bits).expect("an RSA key")),
+        OldKey::RsaPss => {
+            let mut context = PkeyCtx::new_id(Id::RSA_PSS).expect("an RSASSA-PSS key's context");
+            context.keygen_init().expect("a key to be made");
+            context.set_rsa_keygen_bits(2048).expect("its length");
+            context.keygen()
+        }
         OldKey::P256 => {
             let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("P-256");
             PKey::from_ec_key(EcKey::generate(&group).expect("an EC key"))
@@ -214,7 +255,17 @@ fn context(peer: &OldPeer) -> (SslContext, Vec<u8>) {
     context.set_groups_list(peer.groups).expect("the groups");
     context.set_cipher_list(peer.suites).expect("the suites");
     context
-        .set_tmp_dh(&Dh::get_2048_256().expect("a finite field"))
+        .set_ciphersuites(peer.tls13_suites)
+        .expect("the TLS 1.3 suites");
+    let finite_field = match peer.finite_field {
+        2048 => Dh::get_2048_256(),
+        1008 => Dh::params_from_pem(FIELD_OF_1008_BITS),
+        1000 => Dh::params_from_pem(FIELD_OF_1000_BITS),
+        768 => Dh::params_from_pem(FIELD_OF_768_BITS),
+        other => panic!("no finite field of {other} bits is at hand"),
+    };
+    context
+        .set_tmp_dh(&finite_field.expect("a finite field"))
         .expect("the finite field");
     context.set_certificate(&leaf).expect("the certificate");
     context.set_private_key(&key).expect("its key");

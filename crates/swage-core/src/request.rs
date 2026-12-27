@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use swage_protocol::provider::{
-    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenUsage,
+    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenCount, TokenUsage,
 };
 
 use crate::message::ChatMessage;
@@ -232,8 +232,9 @@ pub enum StreamChunk {
     /// adapter that produced it is the one that sends it back.
     NativeReasoning(crate::message::NativeReasoning),
     /// Tokens the provider has reported for the request. A stream may send
-    /// several; each adds to the ones before, so their sum is the request's
-    /// total. They come before the terminal chunk (`Done`, `Error` or
+    /// several. Apply each with [`TokenUsage::add`] in order so a retracted
+    /// count starts afresh while other counts continue to accumulate.
+    /// They come before the terminal chunk (`Done`, `Error` or
     /// `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
     /// or `ProviderRedirected`), which ends the caller's read. An adapter may send
     /// them as the provider reports them or only at the end, and a retry or
@@ -442,13 +443,10 @@ pub struct CompletionRequest {
 pub struct CompletionResponse {
     /// Generated text content.
     pub content: String,
-    /// Number of tokens in the input prompt.
-    pub input_tokens: u32,
-    /// Number of tokens in the generated output.
-    pub output_tokens: u32,
-    /// Whether the provider reported token counts. When it did not, the two
-    /// counts above are zero placeholders, not zero spend.
-    pub usage_reported: bool,
+    /// Totals the provider reported for this response, if any. These can
+    /// repeat counts already observed while the request was in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// The provider's own explanation for stopping, including any reported
@@ -498,13 +496,10 @@ pub struct ToolCompletionRequest {
 pub struct ToolCompletionResponse {
     /// Generated text content (may be empty when the model only issues tool calls).
     pub content: String,
-    /// Number of tokens in the input prompt.
-    pub input_tokens: u32,
-    /// Number of tokens in the generated output.
-    pub output_tokens: u32,
-    /// Whether the provider reported token counts. When it did not, the two
-    /// counts above are zero placeholders, not zero spend.
-    pub usage_reported: bool,
+    /// Totals the provider reported for this response, if any. These can
+    /// repeat counts already observed while the request was in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// Estimated cost in USD, if the provider reports it.
@@ -806,9 +801,7 @@ mod tests {
     fn completion_response_roundtrips_through_json() {
         let response = CompletionResponse {
             content: "Hello back!".into(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
@@ -820,8 +813,7 @@ mod tests {
         let restored: CompletionResponse = serde_json::from_str(&json).unwrap();
 
         assert_eq!(restored.content, "Hello back!");
-        assert_eq!(restored.input_tokens, 10);
-        assert_eq!(restored.output_tokens, 5);
+        assert_eq!(restored.usage, response.usage);
         assert_eq!(restored.finish_reason, FinishReason::Stop);
         assert_eq!(restored.cost, Some(0.001));
     }
@@ -830,9 +822,7 @@ mod tests {
     fn completion_response_without_cost() {
         let response = CompletionResponse {
             content: "answer".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
@@ -883,9 +873,7 @@ mod tests {
     fn tool_completion_response_roundtrips_through_json() {
         let response = ToolCompletionResponse {
             content: String::new(),
-            input_tokens: 50,
-            output_tokens: 20,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(50, 20)),
             finish_reason: FinishReason::ToolUse,
             cost: None,
             tool_calls: vec![ToolCall {

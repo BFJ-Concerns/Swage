@@ -224,16 +224,20 @@ met with it.
 
 ### Older servers
 
-A server with nothing newer than TLS 1.2 and its older algorithms (RSA or
-finite-field Diffie-Hellman key exchange, CBC cipher suites, SHA-1
-signatures) connects with nothing to set, as it does for the programs on a
-current Windows, Debian or Ubuntu. Swage asks for its usual algorithms first
-and for the older ones only when a server has none of those, so a server that
-is brought up to date is met on its new algorithms from the next connection.
+Swage connects with nothing to set to any server that a current Windows,
+Debian or Ubuntu would connect to for the programs it runs. That includes one
+with nothing newer than TLS 1.0 or 1.1, and one with only older algorithms:
+RSA or finite-field Diffie-Hellman key exchange, AES-CCM or CBC cipher suites,
+or SHA-1 signatures. Swage asks for its usual algorithms first and for the
+older ones only when a server has none of those, so a server that is brought
+up to date is met on its new algorithms from the next connection. Someone on
+the network between can stop a connection from being made, but can't bring a
+server down to an older TLS version than the newest it has.
 
-A server too old even for those systems, such as one that has only TLS 1.0 or
-1.1, is refused, and the error says what it offers. You can have Swage connect
-to it all the same:
+A server too old even for those systems is refused, and the error says what it
+offers. That is one whose only cipher suites use RC4, for instance, or whose
+key is an RSA one shorter than 1024 bits. You can have Swage connect to it all
+the same:
 
 1. Open **Settings → Tools** and find **Old servers**.
 2. Add the server on a line of its own, as `printer.example`, or as
@@ -252,6 +256,9 @@ For `swage run` or a device whose gateway is behind such a server, add it to
 [connections]
 old_servers = ["gateway.example:8443"]
 ```
+
+A device that is already running takes up a change to that file within a few
+seconds.
 
 A server is refused whatever you add if it has only SSL 3.0 or older, or only
 cipher suites that use single DES, are export-grade, encrypt nothing or check
@@ -1968,7 +1975,18 @@ new delivery; an edit by hand keeps the one the module has.
 Open the surface in the surfaces pane. On a document module, click
 **Edit**, change the text and click **Save**. If the module changed while
 you were editing, the pane shows the current version. Review it, then
-choose **Keep the current version** or **Replace it with my edit**.
+choose **Keep current version** or **Replace with my edit**.
+
+What you are writing in the pane stays with what you wrote it for until you
+save it or cancel it: a module you are editing, a note, a surface's new name
+and the form that saves it to the library belong to their surface, and the
+title of a new surface to its session. Open another surface or another
+session, close the pane or go to the library, and it is there when you come
+back. A save that fails says so beside what you typed and leaves it in its
+box. If the module or the note you were writing for is removed meanwhile,
+your text is shown at the head of the surface: an edit can be added as a
+new module, and any of it discarded. All of this is kept in the open page,
+so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes
 the module and its notes from the surface. Their content remains in the
@@ -2017,13 +2035,23 @@ which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
 The web UI shows the catalogue on the **Library** page, reachable from the
-surfaces pane of any session and at `/library`.
+surfaces pane of any session and at `/library`. Opened from a session, its
+address names that session (`/library?session={id}`), so **Back to
+session** returns there after a reload as well.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
-description and its tags. The entry stays the one it was, with the content
-it saved, and surfaces already started from it are not changed; an agent
-makes the same change through the `surface` tool when asked to. The audit
+description and its tags: each tag it has is shown with a control that
+takes it off, and a field adds more, separated by commas. Several entries
+can be open for change at once, and what you have typed for each stays
+until you save it or cancel it, through a look at the session and back as
+well; a reload starts without it. A change that is refused says so in its
+own form, and one whose entry somebody removed meanwhile is shown at the
+head of the page to read and discard. The entry stays the one it was, with
+the content it saved and the day it was saved, which is the date the
+Library page and a topic's page show, and surfaces already started from it
+are not changed; an agent makes the same change through the `surface` tool
+when asked to. The audit
 trail records a `surface_library_entry_updated` event holding what the
 entry had before. A save, change or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
@@ -2172,6 +2200,11 @@ which topic new codes link chats to, and the chat talks to **Assistant** there.
 
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
+
+While Swage cannot read the bot's messages, the page gives Telegram's status as
+`degraded` and says why under **Problem**: that Telegram refused the bot's
+token, say, or could not be reached, and at which address. Swage keeps trying,
+and the problem goes once it succeeds.
 
 ## Delivery targets
 
@@ -2848,11 +2881,12 @@ the secret and the page (see
 
 **Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
 workflows the session can start by name), `workflow_hold` (list and answer
-the decision holds runs wait on), `workflow_save` (save a script), `workflow_run_status` (list the
-topic's runs that have not ended with the events each is waiting on, or read
-one run in any state), and `workflow_run_account` (read a run's terminal
-account — see
-[Workflow engine — Terminal account](workflow-engine.md#terminal-account)).
+decisions runs wait on), and `workflow_save` (save a script).
+`workflow_run_status` lists open runs and what they are waiting for, or
+reads one run in any state. Each worker has a short activity record. Giving
+its `id` as `worker_id` alongside `run_id` retrieves that worker's
+instructions and result. `workflow_run_account` reads the
+[terminal account](workflow-engine.md#terminal-account).
 `workflow_run_status` and `workflow_run_account` are scoped to the caller's
 session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
@@ -3822,9 +3856,10 @@ as one of several variants at a location is named by that location alone,
 so that a conversation is not told which variant serves it; the record
 names the plugin. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
-fails with the reason shown in the conversation — a `veto` reason as the
-wrapper wrote it — and `swage.complete` hands the plugin that asked a
-`ProviderError` carrying it.
+fails with the reason shown in the conversation — a `veto` reason in the
+wrapper's own words, after which wrapper and plugin gave it, or after the
+location where variants can stand at it — and `swage.complete` hands the
+plugin that asked a `ProviderError` carrying it.
 
 Every event of a wrapped call is recorded against the plugin with the
 call's id, the wrapper and revision, the provider, the address and the

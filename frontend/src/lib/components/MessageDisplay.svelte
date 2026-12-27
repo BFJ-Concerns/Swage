@@ -115,6 +115,7 @@
   import { unscopedWebActions, type WebActions } from "../web-actions";
   import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
+  import WorkflowRunStanding from "./WorkflowRunStanding.svelte";
 
   // What the person opened stays open when a reply's record replaces the
   // running reply and its calls are drawn again from the record.
@@ -414,13 +415,20 @@
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
+  // The causes whose own words say what to do next: no connection was made,
+  // the provider refused the key, or a plugin stopped the call. The gateway
+  // writes each for a person (`ProviderError` in swage-core).
+  function plainCause(detail: string): string | undefined {
+    return detail.match(/(?:^|: )((?:the connection (?:to \S+ )?(?:could not be \w+|was not made)|provider \S+ refused the key|the call to provider \S+ was stopped)\b.*?)(?: for url \(\S+\))?$/s)?.[1];
+  }
+
   function errorSummary(detail: string, model?: string | null, interrupted = false): string {
     if (interrupted) return detail;
     if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
-    let reportedCause: string | undefined;
+    let reportedCause = plainCause(detail);
     const jsonStart = detail.indexOf("{");
-    if (jsonStart >= 0) {
+    if (!reportedCause && jsonStart >= 0) {
       try {
         const body = JSON.parse(detail.slice(jsonStart));
         if (typeof body?.error?.message === "string" && !body.error.message.includes("{")) reportedCause = body.error.message;
@@ -491,7 +499,15 @@
   };
 
   function turnEnding(message: (typeof messages)[number]): string | undefined {
-    return message.role === "assistant" ? TURN_ENDINGS[message.turn_state ?? ""] : undefined;
+    if (message.role !== "assistant") return undefined;
+    return stopAccount(message) ?? TURN_ENDINGS[message.turn_state ?? ""];
+  }
+
+  // What stopped a turn, where its record says, such as a change to the
+  // conversation's permissions. It is said where the stop is said, in place
+  // of the bare account, and never as a failure: the turn did as it was told.
+  function stopAccount(message: (typeof messages)[number]): string | undefined {
+    return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
   // A recorded message as it is drawn: its passages and calls in the order
@@ -868,6 +884,11 @@
             {/if}
           {/each}
         {/if}
+        {#if message.workflow_run_id}
+          {#key message.workflow_run_id}
+            <WorkflowRunStanding runId={message.workflow_run_id} notice />
+          {/key}
+        {/if}
         {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
@@ -885,7 +906,7 @@
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
             <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
-              {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
+              {message.turn_state === "cancelled" ? stopAccount(message) ?? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
         {/if}
@@ -894,7 +915,7 @@
             <p class="turn-note">{notice}</p>
           {/if}
         {/each}
-        {#if message.failure_message && isLastTurnMessage(message)}
+        {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
@@ -1120,7 +1141,7 @@
       </span>
       <span class="plate-text">
         <span class="plate-title">{openableTitle(result)}</span>
-        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}</span>
+        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}{#if result.workflowRunId}<WorkflowRunStanding runId={result.workflowRunId} />{/if}</span>
       </span>
       <span class="plate-open" aria-hidden="true"><Icon name="external" size={0.85} /></span>
     </a>

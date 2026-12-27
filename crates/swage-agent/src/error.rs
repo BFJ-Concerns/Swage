@@ -242,7 +242,7 @@ mod tests {
         });
         assert_eq!(
             err.to_string(),
-            "LLM provider failed: authentication failed for provider anthropic"
+            "LLM provider failed: provider anthropic refused the key it was sent, or wants one and was sent none"
         );
     }
 

@@ -128,57 +128,69 @@ pub struct OperatorSearchResult {
 }
 
 pub async fn operator_history(state: &AppState) -> Result<OperatorHistoryResponse, GatewayError> {
-    let events = state.storage.list_audit_events().await?;
-    let mut configuration_changes = Vec::new();
-    let mut variant_selections = Vec::new();
+    let config_events = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            event_kind: Some("configuration_change".into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    let variant_events = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            event_kind: Some("variant_selected".into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    let mut configuration_changes = Vec::with_capacity(config_events.len());
+    let mut variant_selections = Vec::with_capacity(variant_events.len());
 
-    for event in events {
-        match event.event_kind.as_str() {
-            "configuration_change" => {
-                configuration_changes.push(ConfigurationHistoryEvent {
-                    resource_kind: event.entity_kind,
-                    resource_id: event.entity_id,
-                    action: metadata_string(&event.metadata, "action")?,
-                    source: metadata_string(&event.metadata, "source")?,
-                    session_id: event.session_id,
-                    prior_state: metadata_value(&event.metadata, "prior_state")?,
-                    new_state: metadata_value(&event.metadata, "new_state")?,
-                    changes: serde_json::from_value(metadata_value(&event.metadata, "changes")?)
-                        .map_err(|error| {
-                            GatewayError::ConfigError(format!(
-                                "audit event {} has unreadable changes: {error}",
-                                event.id
-                            ))
-                        })?,
-                    id: event.id,
-                    recorded_at: event.created_at,
-                });
-            }
-            "variant_selected" => {
-                let turn_id = event
-                    .metadata
-                    .get("turn_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(Uuid::parse_str)
-                    .transpose()
-                    .map_err(|error| {
-                        GatewayError::ConfigError(format!(
-                            "audit event {} has an invalid turn_id: {error}",
-                            event.id
-                        ))
-                    })?;
-                variant_selections.push(VariantSelectionHistoryEvent {
-                    id: event.id,
-                    location_id: event.entity_id,
-                    variant: metadata_string(&event.metadata, "variant")?,
-                    reason: metadata_string(&event.metadata, "reason")?,
-                    turn_id,
-                    session_id: event.session_id,
-                    recorded_at: event.created_at,
-                });
-            }
-            _ => {}
-        }
+    for event in config_events {
+        configuration_changes.push(ConfigurationHistoryEvent {
+            resource_kind: event.entity_kind,
+            resource_id: event.entity_id,
+            action: metadata_string(&event.metadata, "action")?,
+            source: metadata_string(&event.metadata, "source")?,
+            session_id: event.session_id,
+            prior_state: metadata_value(&event.metadata, "prior_state")?,
+            new_state: metadata_value(&event.metadata, "new_state")?,
+            changes: serde_json::from_value(metadata_value(&event.metadata, "changes")?).map_err(
+                |error| {
+                    GatewayError::ConfigError(format!(
+                        "audit event {} has unreadable changes: {error}",
+                        event.id
+                    ))
+                },
+            )?,
+            id: event.id,
+            recorded_at: event.created_at,
+        });
+    }
+
+    for event in variant_events {
+        let turn_id = event
+            .metadata
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str)
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|error| {
+                GatewayError::ConfigError(format!(
+                    "audit event {} has an invalid turn_id: {error}",
+                    event.id
+                ))
+            })?;
+        variant_selections.push(VariantSelectionHistoryEvent {
+            id: event.id,
+            location_id: event.entity_id,
+            variant: metadata_string(&event.metadata, "variant")?,
+            reason: metadata_string(&event.metadata, "reason")?,
+            turn_id,
+            session_id: event.session_id,
+            recorded_at: event.created_at,
+        });
     }
 
     configuration_changes.sort_by_key(|entry| std::cmp::Reverse(entry.recorded_at));
@@ -475,35 +487,35 @@ pub async fn operator_usage(
     state: &AppState,
     query: OperatorUsageQuery,
 ) -> Result<OperatorUsageResponse, GatewayError> {
-    let run = match (query.run_kind, query.run_id) {
-        (Some(kind @ (RunKind::UserTurn | RunKind::DelegatedTurn)), Some(run_id)) => {
-            turn_usage(state, run_id).await?.map(|usage| RunUsage {
+    let run = if let (Some(kind), Some(id)) = (query.run_kind, query.run_id) {
+        let turn_id = match kind {
+            RunKind::UserTurn | RunKind::DelegatedTurn => Some(id),
+            RunKind::ScheduleRun => state
+                .storage
+                .get_schedule_run(id)
+                .await?
+                .and_then(|run| run.turn_id),
+        };
+        if let Some(turn_id) = turn_id
+            && let Some(turn) = state.storage.get_turn(turn_id).await?
+        {
+            Some(RunUsage {
                 kind,
-                id: run_id.to_string(),
-                session_id: usage.0,
-                input_tokens: usage.1,
-                output_tokens: usage.2,
-                cost_microcents: usage.3,
+                id: id.to_string(),
+                session_id: state
+                    .storage
+                    .get(turn.thread_id)
+                    .await?
+                    .map(|thread| thread.session_id),
+                input_tokens: turn.input_tokens.unwrap_or(0),
+                output_tokens: turn.output_tokens.unwrap_or(0),
+                cost_microcents: turn.cost_microcents,
             })
+        } else {
+            None
         }
-        (Some(kind @ RunKind::ScheduleRun), Some(run_id)) => {
-            if let Some(run) = state.storage.get_schedule_run(run_id).await? {
-                match run.turn_id {
-                    Some(turn_id) => turn_usage(state, turn_id).await?.map(|usage| RunUsage {
-                        kind,
-                        id: run_id.to_string(),
-                        session_id: usage.0,
-                        input_tokens: usage.1,
-                        output_tokens: usage.2,
-                        cost_microcents: usage.3,
-                    }),
-                    None => None,
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
+    } else {
+        None
     };
 
     let session = match query.session_id {
@@ -523,30 +535,38 @@ pub async fn operator_usage(
     })
 }
 
-async fn session_usage(state: &AppState, session_id: Uuid) -> Result<UsageAggregate, GatewayError> {
-    let mut aggregate = UsageAggregate {
-        scope: "session".into(),
-        id: session_id.to_string(),
+fn empty_usage(scope: &str, id: Uuid) -> UsageAggregate {
+    UsageAggregate {
+        scope: scope.into(),
+        id: id.to_string(),
         run_count: 0,
         input_tokens: 0,
         output_tokens: 0,
-        cost_microcents: 0,
-    };
+        cost_microcents: Some(0),
+    }
+}
 
+fn include_turn(aggregate: &mut UsageAggregate, turn: &swage_storage::Turn) {
+    aggregate.run_count += 1;
+    aggregate.input_tokens += turn.input_tokens.unwrap_or(0);
+    aggregate.output_tokens += turn.output_tokens.unwrap_or(0);
+    aggregate.cost_microcents = aggregate
+        .cost_microcents
+        .zip(turn.cost_microcents)
+        .and_then(|(total, cost)| total.checked_add(cost));
+}
+
+async fn session_usage(state: &AppState, session_id: Uuid) -> Result<UsageAggregate, GatewayError> {
+    let mut aggregate = empty_usage("session", session_id);
     for thread in state.storage.list_by_session(session_id).await? {
         for turn in state.storage.list_turns_by_thread(thread.id).await? {
-            if turn.input_tokens.is_some()
-                || turn.output_tokens.is_some()
-                || turn.cost_microcents.is_some()
-            {
-                aggregate.run_count += 1;
+            // A fork copies the turn's cost for inspection, but sent no
+            // new request. Count the execution only in its original thread.
+            if turn.branch_source_turn_id.is_none() {
+                include_turn(&mut aggregate, &turn);
             }
-            aggregate.input_tokens += turn.input_tokens.unwrap_or(0);
-            aggregate.output_tokens += turn.output_tokens.unwrap_or(0);
-            aggregate.cost_microcents += turn.cost_microcents.unwrap_or(0);
         }
     }
-
     Ok(aggregate)
 }
 
@@ -554,48 +574,15 @@ async fn schedule_usage(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<UsageAggregate, GatewayError> {
-    let mut aggregate = UsageAggregate {
-        scope: "schedule".into(),
-        id: schedule_id.to_string(),
-        run_count: 0,
-        input_tokens: 0,
-        output_tokens: 0,
-        cost_microcents: 0,
-    };
-
+    let mut aggregate = empty_usage("schedule", schedule_id);
     for run in state.storage.list_schedule_runs(schedule_id).await? {
         if let Some(turn_id) = run.turn_id
-            && let Some((_session_id, input_tokens, output_tokens, cost_microcents)) =
-                turn_usage(state, turn_id).await?
+            && let Some(turn) = state.storage.get_turn(turn_id).await?
         {
-            aggregate.run_count += 1;
-            aggregate.input_tokens += input_tokens;
-            aggregate.output_tokens += output_tokens;
-            aggregate.cost_microcents += cost_microcents;
+            include_turn(&mut aggregate, &turn);
         }
     }
-
     Ok(aggregate)
-}
-
-async fn turn_usage(
-    state: &AppState,
-    turn_id: Uuid,
-) -> Result<Option<(Option<Uuid>, i64, i64, i64)>, GatewayError> {
-    let Some(turn) = state.storage.get_turn(turn_id).await? else {
-        return Ok(None);
-    };
-    let session_id = state
-        .storage
-        .get(turn.thread_id)
-        .await?
-        .map(|thread| thread.session_id);
-    Ok(Some((
-        session_id,
-        turn.input_tokens.unwrap_or(0),
-        turn.output_tokens.unwrap_or(0),
-        turn.cost_microcents.unwrap_or(0),
-    )))
 }
 
 fn matches_kind(filter: Option<&str>, kind: &str) -> bool {

@@ -20,6 +20,7 @@ pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
         StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 2)),
@@ -80,9 +81,7 @@ impl LlmProvider for MockProvider {
         }
         Ok(CompletionResponse {
             content: "Compacted history".to_string(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

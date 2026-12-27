@@ -309,11 +309,29 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
         unimplemented!()
     }
-    async fn create_workflow_run(
+    async fn create_workflow_run_for_turn(
         &self,
         _: swage_storage::NewWorkflowRun,
+        _: Option<Uuid>,
     ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
         unimplemented!()
+    }
+    async fn pending_workflow_notices(
+        &self,
+        _: Option<Uuid>,
+        _: Option<Uuid>,
+    ) -> Result<Vec<swage_storage::model::WorkflowNotice>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn append_workflow_notice(
+        &self,
+        _: Uuid,
+        _: swage_storage::model::AppendMessage,
+    ) -> Result<swage_storage::model::Message, StorageError> {
+        unimplemented!()
+    }
+    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+        Ok(None)
     }
     async fn get_workflow_run(
         &self,
@@ -3078,6 +3096,7 @@ impl ThreadStore for MockStorage {
         }
         for message in messages_to_copy {
             db.messages.push(swage_storage::Message {
+                workflow_run_id: message.workflow_run_id,
                 id: Uuid::new_v4(),
                 thread_id: branch.child_thread_id,
                 turn_id: message
@@ -3623,11 +3642,16 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError> {
         self.update_tokens_count.fetch_add(1, Ordering::SeqCst);
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.input_tokens = Some(input);
-            t.output_tokens = Some(output);
+            t.input_tokens = input;
+            t.output_tokens = output;
         }
         Ok(())
     }
@@ -4081,6 +4105,7 @@ impl MessageStore for MockStorage {
             .max()
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
+            workflow_run_id: None,
             client_id: message.client_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -5164,21 +5189,50 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         filter: swage_storage::ModelCallFilter,
     ) -> Result<swage_storage::ModelCallPage, StorageError> {
-        let mut calls: Vec<swage_storage::ModelCallRecord> = self
-            .db
-            .lock()
-            .await
+        let db = self.db.lock().await;
+        let mut calls: Vec<swage_storage::ModelCallRecord> = db
             .model_calls
             .iter()
             .filter(|call| match (&filter.sessions, call.session_id) {
-                (Some(sessions), Some(session)) => sessions.contains(&session),
+                (Some(sessions), Some(session)) => {
+                    sessions.contains(&session)
+                        || db
+                            .audit_events
+                            .iter()
+                            .any(|event| match event.event_kind.as_str() {
+                                swage_storage::model::MODEL_CALL_CAUSE_EVENT => {
+                                    event.entity_id == call.id
+                                        && event.session_id.is_some_and(|id| sessions.contains(&id))
+                                }
+                                crate::work_behind::EVENT_KIND
+                                    if event.entity_kind == crate::work_behind::TURN =>
+                                {
+                                    event.session_id == Some(session)
+                                        && call
+                                            .call
+                                            .turn_id
+                                            .is_some_and(|id| id.to_string() == event.entity_id)
+                                        && event.metadata["sessions"].as_array().is_some_and(
+                                            |parents| {
+                                                sessions.iter().any(|id| {
+                                                    parents.contains(&serde_json::json!(id))
+                                                })
+                                            },
+                                        )
+                                }
+                                _ => false,
+                            })
+                }
                 (None, None) => true,
                 _ => false,
             })
             .cloned()
             .collect();
-        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> u64 {
-            calls.iter().filter_map(|recorded| of(&recorded.call)).sum()
+        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> Option<u64> {
+            calls
+                .iter()
+                .filter_map(|recorded| of(&recorded.call))
+                .reduce(|acc, value| acc + value)
         };
         let totals = swage_storage::ModelCallTotals {
             calls: calls.len() as u64,

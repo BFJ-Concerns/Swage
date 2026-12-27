@@ -1,8 +1,9 @@
 //! The handshake with a server too old for rustls.
 //!
 //! rustls speaks TLS 1.2 and 1.3 with an ephemeral elliptic-curve or
-//! post-quantum key exchange and an AEAD cipher, and nothing older. A server
-//! that offers only what came before is spoken to here, with OpenSSL.
+//! post-quantum key exchange and an AES-GCM or ChaCha20 cipher, and nothing
+//! else. A server that offers only what came before, or an algorithm rustls
+//! passes over, is spoken to here, with OpenSSL.
 //!
 //! # What is offered
 //!
@@ -10,11 +11,17 @@
 //! order, and lists the old algorithms after it. TLS authenticates the
 //! ClientHello along with the rest of the handshake, so a server that has
 //! something stronger and is asked here chooses it, and nobody between the
-//! two can take it out of the list unseen. [`Terms`] says how far the list
-//! goes:
+//! two can take it out of the list unseen. The same holds of the version: one
+//! hello offers every version from TLS 1.0 to 1.3, and no later one is sent
+//! that offers fewer, so a server that has TLS 1.2 is never asked for 1.0.
+//! [`Terms`] says how far the list goes:
 //!
 //! - [`Terms::CurrentSystems`]: what at least one current mainstream operating
-//!   system accepts by default for the programs that run on it;
+//!   system accepts by default for the programs that run on it, each version
+//!   and algorithm taken by itself;
+//! - [`Terms::CurrentSystemsWithoutFiniteFields`]: the same without
+//!   finite-field Diffie-Hellman, for a server that exchanged too short a key
+//!   that way and may have another;
 //! - [`Terms::Anything`]: whatever this OpenSSL speaks, for a server a person
 //!   has allowed.
 //!
@@ -62,12 +69,20 @@ use crate::peer_trust::Roots;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Terms {
     CurrentSystems,
+    CurrentSystemsWithoutFiniteFields,
     Anything,
 }
 
 /// The TLS 1.3 suites, as rustls orders them ([`crate::provider`]).
-const TLS13_SUITES: &str =
-    "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256";
+const STRONG_TLS13_SUITES: [&str; 3] = [
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_CHACHA20_POLY1305_SHA256",
+];
+
+/// The other TLS 1.3 suite a current system accepts by default: Debian 13, for
+/// a program that uses GnuTLS.
+const OLDER_TLS13_SUITE: &str = "TLS_AES_128_CCM_SHA256";
 
 /// The TLS 1.2 suites rustls speaks, in OpenSSL's names and rustls's order.
 const STRONG_SUITES: [&str; 6] = [
@@ -79,32 +94,50 @@ const STRONG_SUITES: [&str; 6] = [
     "ECDHE-RSA-CHACHA20-POLY1305",
 ];
 
-/// The older suites a current system accepts by default, strongest first:
-/// those Windows 11 enables, and those OpenSSL enables as Debian and Ubuntu
-/// ship it. Forward secrecy comes before the RSA key exchange, and within each
-/// an AEAD cipher before CBC and SHA-384 before shorter hashes.
+/// The older suites a current system accepts by default, those Swage would
+/// sooner have first: those Windows 11 enables, those OpenSSL enables as Debian
+/// and Ubuntu ship it, and those GnuTLS enables as Debian ships it.
+///
+/// A server that follows the client's order takes the first it has, so the
+/// order is Swage's choice of key exchange and hash:
+///
+/// 1. forward secrecy with SHA-384, on an elliptic curve before in a finite
+///    field;
+/// 2. forward secrecy with a shorter hash, on a curve, which may be P-384,
+///    before in a finite field, whose length is the server's to choose;
+/// 3. the RSA key exchange, SHA-384 first. A server that has SHA-384 there
+///    alone is met on 2, as a session without forward secrecy can be read by
+///    whoever later has the server's key.
+///
+/// Within each an AEAD cipher comes before CBC.
 ///
 /// Windows: <https://learn.microsoft.com/windows/win32/secauthn/tls-cipher-suites-in-windows-11>;
-/// Debian 13 and Ubuntu 26.04: `openssl ciphers -v DEFAULT`. Each as it stood
-/// on 2026-12-26.
-const OLDER_SUITES: [&str; 22] = [
-    "DHE-RSA-AES256-GCM-SHA384",
-    "DHE-RSA-AES128-GCM-SHA256",
-    "DHE-RSA-CHACHA20-POLY1305",
+/// Debian 13 and Ubuntu 26.04: `openssl ciphers -v DEFAULT`; Debian 13:
+/// `gnutls-cli --priority NORMAL -l`. Each as it stood on 2026-12-26.
+const OLDER_SUITES: [&str; 28] = [
     "ECDHE-ECDSA-AES256-SHA384",
     "ECDHE-RSA-AES256-SHA384",
+    "DHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-AES256-CCM",
+    "ECDHE-ECDSA-AES128-CCM",
     "ECDHE-ECDSA-AES128-SHA256",
     "ECDHE-RSA-AES128-SHA256",
-    "DHE-RSA-AES256-SHA256",
-    "DHE-RSA-AES128-SHA256",
     "ECDHE-ECDSA-AES256-SHA",
     "ECDHE-RSA-AES256-SHA",
     "ECDHE-ECDSA-AES128-SHA",
     "ECDHE-RSA-AES128-SHA",
+    "DHE-RSA-AES128-GCM-SHA256",
+    "DHE-RSA-CHACHA20-POLY1305",
+    "DHE-RSA-AES256-CCM",
+    "DHE-RSA-AES128-CCM",
+    "DHE-RSA-AES256-SHA256",
+    "DHE-RSA-AES128-SHA256",
     "DHE-RSA-AES256-SHA",
     "DHE-RSA-AES128-SHA",
     "AES256-GCM-SHA384",
     "AES128-GCM-SHA256",
+    "AES256-CCM",
+    "AES128-CCM",
     "AES256-SHA256",
     "AES128-SHA256",
     "AES256-SHA",
@@ -127,27 +160,34 @@ const GROUPS: &str =
 /// and it is met there. Another, with a field of its own, may follow the RFC
 /// and pass over its finite-field suites for a client that names any field it
 /// does not know, and settle on the RSA key exchange.
-const NAMED_FIELDS: &str = "?ffdhe4096:?ffdhe3072:?ffdhe2048";
+const NAMED_FIELDS: &str = "?ffdhe8192:?ffdhe6144:?ffdhe4096:?ffdhe3072:?ffdhe2048";
 
 /// The curves a server a person allows may have in place of those.
 const OLDER_GROUPS: &str =
     "?brainpoolP512r1:?brainpoolP384r1:?brainpoolP256r1:?P-224:?P-192:?secp256k1";
 
 /// The signatures the server is asked for: post-quantum, then P-384 and
-/// P-521, then the rest by the length of their hash, SHA-1 last.
+/// P-521, then the rest by the length of their hash, SHA-1 last. A server
+/// whose key is for RSASSA-PSS alone signs with an `rsa_pss_pss` one.
 const SIGNATURES: &str = "?mldsa87:?mldsa65:?mldsa44:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:\
-     rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pkcs1_sha512:rsa_pkcs1_sha384:ed25519:\
-     ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ed448:ECDSA+SHA1:RSA+SHA1";
+     rsa_pss_rsae_sha512:rsa_pss_pss_sha512:rsa_pss_rsae_sha384:rsa_pss_pss_sha384:\
+     rsa_pkcs1_sha512:rsa_pkcs1_sha384:ed25519:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:\
+     rsa_pss_pss_sha256:rsa_pkcs1_sha256:ed448:ECDSA+SHA1:RSA+SHA1";
 
 /// The signatures only a server a person allows may use.
 const OLDER_SIGNATURES: &str = "?ECDSA+SHA224:?RSA+SHA224:?DSA+SHA256:?DSA+SHA224:?DSA+SHA1";
 
-/// The shortest RSA or finite-field key a current system accepts by default:
-/// Windows takes a certificate with one from a company's own authority.
+/// The shortest RSA key a current system accepts by default: Windows takes a
+/// certificate with one from a company's own authority, and Debian 13 one from
+/// any, for a program that uses GnuTLS.
 ///
 /// <https://learn.microsoft.com/windows/whats-new/deprecated-features>, read
-/// on 2026-12-26.
-const SHORTEST_KEY: u32 = 1024;
+/// on 2026-12-26; Debian by its `wget`, tried that day.
+const SHORTEST_RSA_KEY: u32 = 1024;
+/// The shortest finite field a current system accepts by default: Debian 13's
+/// `wget`, which uses GnuTLS, connected to a server with one of 1008 bits and
+/// refused one of 1007, tried on 2026-12-26.
+const SHORTEST_FINITE_FIELD: u32 = 1008;
 /// The shortest RSA key rustls accepts.
 const SHORTEST_STRONG_RSA_KEY: u32 = 2048;
 
@@ -155,6 +195,7 @@ const SHORTEST_STRONG_RSA_KEY: u32 = 2048;
 pub(crate) struct OldWays {
     trust: PeerTrust,
     current_systems: OnceLock<Result<SslContext, String>>,
+    without_finite_fields: OnceLock<Result<SslContext, String>>,
     anything: OnceLock<Result<SslContext, String>>,
 }
 
@@ -163,6 +204,7 @@ impl OldWays {
         Self {
             trust,
             current_systems: OnceLock::new(),
+            without_finite_fields: OnceLock::new(),
             anything: OnceLock::new(),
         }
     }
@@ -170,6 +212,7 @@ impl OldWays {
     fn context(&self, terms: Terms) -> Result<&SslContext, OldWaysError> {
         let made = match terms {
             Terms::CurrentSystems => &self.current_systems,
+            Terms::CurrentSystemsWithoutFiniteFields => &self.without_finite_fields,
             Terms::Anything => &self.anything,
         };
         made.get_or_init(|| context(&self.trust, terms).map_err(|error| error.to_string()))
@@ -238,10 +281,9 @@ fn context(trust: &PeerTrust, terms: Terms) -> Result<SslContext, ErrorStack> {
     // OpenSSL's levels allow a SHA-1 signature only where they allow
     // everything.
     context.set_security_level(0);
-    context.set_min_proto_version(match terms {
-        Terms::CurrentSystems => Some(SslVersion::TLS1_2),
-        Terms::Anything => None,
-    })?;
+    // `Session` judges the length of a finite field too.
+    peer::accept_keys_of_any_length(&mut context);
+    context.set_min_proto_version(Some(SslVersion::TLS1))?;
     let mut options = SslOptions::ALL
         | SslOptions::NO_COMPRESSION
         | SslOptions::NO_RENEGOTIATION
@@ -254,15 +296,18 @@ fn context(trust: &PeerTrust, terms: Terms) -> Result<SslContext, ErrorStack> {
     context.set_session_cache_mode(SslSessionCacheMode::OFF);
 
     let mut suites = [STRONG_SUITES.as_slice(), OLDER_SUITES.as_slice()].concat();
+    if terms == Terms::CurrentSystemsWithoutFiniteFields {
+        suites.retain(|suite| !suite.starts_with("DHE-"));
+    }
     let mut groups = GROUPS.to_owned();
     let mut signatures = SIGNATURES.to_owned();
     if terms == Terms::Anything {
-        peer::accept_keys_of_any_length(&mut context);
         suites.push(EVERY_SUITE);
         groups = format!("{groups}:{NAMED_FIELDS}:{OLDER_GROUPS}");
         signatures = format!("{signatures}:{OLDER_SIGNATURES}");
     }
-    context.set_ciphersuites(TLS13_SUITES)?;
+    let tls13_suites = [STRONG_TLS13_SUITES.as_slice(), &[OLDER_TLS13_SUITE]].concat();
+    context.set_ciphersuites(&tls13_suites.join(":"))?;
     context.set_cipher_list(&suites.join(":"))?;
     context.set_groups_list(&groups)?;
     context.set_sigalgs_list(&signatures)?;
@@ -348,6 +393,8 @@ pub struct Session {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
     Rsa(u32),
+    /// An RSA key for RSASSA-PSS alone, which rustls does not know.
+    RsaPss(u32),
     FiniteField(u32),
     Dsa(u32),
     /// On a curve rustls knows, or a post-quantum one.
@@ -369,7 +416,8 @@ enum Hash {
 impl Key {
     fn of(key: &PKeyRef<Public>) -> Self {
         match key.id() {
-            Id::RSA | Id::RSA_PSS => Self::Rsa(key.bits()),
+            Id::RSA => Self::Rsa(key.bits()),
+            Id::RSA_PSS => Self::RsaPss(key.bits()),
             Id::DH | Id::DHX => Self::FiniteField(key.bits()),
             Id::DSA => Self::Dsa(key.bits()),
             Id::X448 | Id::ED448 => Self::Curve448,
@@ -413,7 +461,8 @@ impl Session {
         };
         let suite = ssl.current_cipher()?;
         let chain: Vec<&X509Ref> = ssl.verified_chain()?.iter().collect();
-        let strong_suite = version == Version::Tls13 || STRONG_SUITES.contains(&suite.name());
+        let strong_suite =
+            STRONG_TLS13_SUITES.contains(&suite.name()) || STRONG_SUITES.contains(&suite.name());
         let exchanged = peer::exchanged_key(ssl);
         Some(Self {
             version,
@@ -448,7 +497,9 @@ impl Session {
                 })
                 .collect(),
             strong_suite,
-            suite_of_a_current_system: strong_suite || OLDER_SUITES.contains(&suite.name()),
+            suite_of_a_current_system: strong_suite
+                || suite.name() == OLDER_TLS13_SUITE
+                || OLDER_SUITES.contains(&suite.name()),
         })
     }
 
@@ -466,8 +517,18 @@ impl Session {
                 .all(|key| match key {
                     Key::Rsa(bits) => *bits >= SHORTEST_STRONG_RSA_KEY,
                     Key::Strong => true,
-                    Key::Curve448 | Key::OtherCurve(_) | Key::Dsa(_) | Key::FiniteField(_) => false,
+                    Key::RsaPss(_)
+                    | Key::Curve448
+                    | Key::OtherCurve(_)
+                    | Key::Dsa(_)
+                    | Key::FiniteField(_) => false,
                 }))
+    }
+
+    /// Whether the server exchanged a finite-field key shorter than any
+    /// current system accepts.
+    pub(crate) fn has_short_finite_field(&self) -> bool {
+        matches!(self.exchanged, Some(Key::FiniteField(bits)) if bits < SHORTEST_FINITE_FIELD)
     }
 
     /// What of this session no current system accepts by default, in words
@@ -475,15 +536,14 @@ impl Session {
     /// all.
     pub(crate) fn beyond_current(&self) -> Vec<String> {
         let mut beyond = Vec::new();
-        if self.version < Version::Tls12 {
-            beyond.push(self.version.to_string());
-        }
         if !self.suite_of_a_current_system {
             beyond.push(format!("the {} cipher suite", self.cipher_suite));
         }
         let refused = |key: &Key| match key {
-            Key::Rsa(bits) if *bits < SHORTEST_KEY => Some(format!("a {bits}-bit RSA key")),
-            Key::FiniteField(bits) if *bits < SHORTEST_KEY => {
+            Key::Rsa(bits) | Key::RsaPss(bits) if *bits < SHORTEST_RSA_KEY => {
+                Some(format!("a {bits}-bit RSA key"))
+            }
+            Key::FiniteField(bits) if *bits < SHORTEST_FINITE_FIELD => {
                 Some(format!("a {bits}-bit Diffie-Hellman key"))
             }
             Key::OtherCurve(name) => Some(format!("the {name} elliptic curve")),
@@ -526,6 +586,8 @@ pub(crate) mod peer {
     const NID_FFDHE2048: c_int = 1126;
     const NID_FFDHE3072: c_int = 1127;
     const NID_FFDHE4096: c_int = 1128;
+    const NID_FFDHE6144: c_int = 1129;
+    const NID_FFDHE8192: c_int = 1130;
     /// Marks a group's own code point, where OpenSSL has no NID for it.
     const GROUP_WITHOUT_NID: c_long = 0x0100_0000;
 
@@ -555,8 +617,8 @@ pub(crate) mod peer {
         1
     }
 
-    /// Take a finite field of any length too: OpenSSL refuses one under 1024
-    /// bits at every security level, and older servers have 768 and 512.
+    /// Take a finite field of any length: OpenSSL refuses one under 1024 bits
+    /// at every security level, and older servers have 1008, 768 and 512.
     pub(crate) fn accept_keys_of_any_length(context: &mut SslContextBuilder) {
         // SAFETY: the context is live, and the callback has the type
         // <openssl/ssl.h> gives it and reads nothing it is handed.
@@ -624,6 +686,8 @@ pub(crate) mod peer {
             (Nid::from_raw(NID_FFDHE2048), NamedGroup::FFDHE2048),
             (Nid::from_raw(NID_FFDHE3072), NamedGroup::FFDHE3072),
             (Nid::from_raw(NID_FFDHE4096), NamedGroup::FFDHE4096),
+            (Nid::from_raw(NID_FFDHE6144), NamedGroup::FFDHE6144),
+            (Nid::from_raw(NID_FFDHE8192), NamedGroup::FFDHE8192),
         ]
         .into_iter()
         .find_map(|(nid, name)| (nid == group).then_some(name))

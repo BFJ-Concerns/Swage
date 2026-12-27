@@ -1046,8 +1046,8 @@
     }
   }
 
-  function navigate(path: string): void {
-    router.navigate(path);
+  function navigate(path: string, options?: { replace?: boolean }): void {
+    router.navigate(path, options);
   }
 
   // ---------------------------------------------------------------------------

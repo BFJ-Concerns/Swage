@@ -604,9 +604,7 @@ mod tests {
     fn ok_response() -> CompletionResponse {
         CompletionResponse {
             content: "ok".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -1082,7 +1080,10 @@ mod tests {
     async fn streamed_permanent_rejections_do_not_open_the_circuit() {
         let rejection = || {
             vec![StreamChunk::Error {
-                message: "authentication failed for provider house".into(),
+                message: ProviderError::Auth {
+                    provider: "house".into(),
+                }
+                .to_string(),
             }]
         };
         let mock = MockStreamProvider::new(vec![rejection(), rejection(), vec![delta(), done()]]);
@@ -1091,7 +1092,7 @@ mod tests {
         for _ in 0..2 {
             let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
             assert!(matches!(chunks.as_slice(), [StreamChunk::Error { message }]
-                if message.starts_with("authentication failed")));
+                if message.ends_with(swage_core::KEY_REFUSED)));
         }
         let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
         assert!(

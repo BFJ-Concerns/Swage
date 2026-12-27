@@ -239,7 +239,7 @@ declare_section! {
     section tools as ToolPermissionConfig / PartialToolPermissionConfig {
         /// Tool names, bundle names, or `*` for every tool.
         allow: Vec<String> = vec!["*".into()],
-        /// Tool names or patterns withheld even when allowed.
+        /// Tool names, bundles or patterns withheld even when allowed.
         deny: Vec<String> = Vec::new(),
         /// Bundle name to the tool names it stands for.
         bundles: BTreeMap<String, Vec<String>> = default_tool_bundles(),

@@ -1364,6 +1364,32 @@ pub struct PromptCacheObservation {
     pub stated_lifetime_seconds: Option<u64>,
 }
 
+/// A session that also caused one completion. Look up these events by
+/// `(session_id, event_kind)` alone. This kind always names a completion,
+/// and filtering on `entity_kind` too can make SQLite scan every completion.
+/// Union their `entity_id` values with direct `model_calls.event_id` values
+/// before paging or summing. No other work of either session is shared.
+pub const MODEL_CALL_CAUSE_EVENT: &str = "model_call_cause";
+
+impl NewAuditEvent {
+    /// Kept beside the completion in the same transaction. The first
+    /// session already owns the completion and its single model_calls row.
+    /// Both foreign keys cascade on deletion, so a surviving cause must
+    /// take ownership before the owning session is deleted.
+    #[must_use]
+    pub fn model_call_cause(completion: Uuid, session: Uuid) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session),
+            entity_kind: "completion".into(),
+            entity_id: completion.to_string(),
+            event_kind: MODEL_CALL_CAUSE_EVENT.into(),
+            summary: "This conversation also caused the model call".into(),
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
 /// A read of the model calls the record holds, newest first: those recorded
 /// under any of `sessions`, or with `sessions` absent those recorded under
 /// no session. `before` is the cursor the previous page handed back, and
@@ -1415,10 +1441,10 @@ pub struct ModelCallRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCallTotals {
     pub calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// A page of model calls with the totals of every call the read covers.
@@ -1902,6 +1928,8 @@ pub enum QueuedMessageRefusal {
 /// that the full conversation history can be reconstructed in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     pub id: Uuid,
     /// The submitting client's correlation ID, preserved on branch copies.
     pub client_id: Option<Uuid>,
@@ -3323,6 +3351,16 @@ pub struct WorkflowCatalogueScope {
     pub agent_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkflowNotice {
+    pub thread_id: Uuid,
+    pub run_id: Uuid,
+    pub state: String,
+    /// A notice of continuing work belongs to the cancelled turn. A later
+    /// ending stands on its own.
+    pub stopped_turn: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub id: Uuid,
@@ -3480,6 +3518,8 @@ pub struct WorkflowRunHoldRecord {
     pub answer_agent_id: Option<String>,
     pub answer_session_id: Option<Uuid>,
     pub answer_turn_id: Option<Uuid>,
+    /// What the answerer said beside the verdict, where they said anything.
+    pub answer_note: Option<String>,
     pub raised_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
 }
@@ -3519,11 +3559,15 @@ pub struct NewWorkflowRunHoldRejection {
     pub source_turn_id: Option<Uuid>,
 }
 
-/// Attribution for an answer, derived by the gateway from the answering
-/// session — never accepted as a parameter.
+/// An answer to a hold: the verdict, anything the answerer said beside it,
+/// and who answered. The attribution is derived by the gateway from the
+/// answering session — never accepted as a parameter.
 #[derive(Clone, Debug)]
 pub struct WorkflowRunHoldAnswer {
     pub verdict: String,
+    /// What the answerer said beside the verdict. It reaches the script with
+    /// the verdict and decides nothing about whether the answer is accepted.
+    pub note: Option<String>,
     pub surface: String,
     pub agent_id: Option<String>,
     pub session_id: Option<Uuid>,
@@ -4035,6 +4079,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             turn_id: Some(Uuid::new_v4()),
             agent_id: "agent-1".to_string(),
@@ -4063,6 +4108,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             origin: MessageOrigin::User,
             agent_id: "agent-1".to_string(),
