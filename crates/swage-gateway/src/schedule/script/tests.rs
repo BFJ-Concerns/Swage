@@ -1874,3 +1874,132 @@ async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() 
     assert_eq!(resent.deliveries[0].status, wire::RunDeliveryStatus::Sent);
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_receipt_does_not_mean_the_destination_refused_the_output() {
+    let fixture = fixture(2, |_| {}).await;
+    let state = &fixture.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let routing = to_address(format!("http://{}/", listener.local_addr().unwrap()));
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(body["content"].as_str().unwrap().to_owned())
+                    .unwrap()
+            }
+        }),
+    );
+
+    fixture
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_receipt BEFORE INSERT ON delivery_records
+         WHEN NEW.status = 'sent' BEGIN SELECT RAISE(ABORT, 'receipt rejected'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let create = async |mut req: wire::CreateScheduleRequest| {
+        req.routing = Some(routing.clone());
+        crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+            .await
+            .unwrap()
+            .id
+    };
+    let check = |message: &str| {
+        assert!(message.contains("accepted the message"), "{message}");
+        assert!(message.contains("record is incomplete"), "{message}");
+        assert!(
+            !message.contains("could not send") && !message.contains("can be sent again"),
+            "{message}"
+        );
+    };
+    let id = create(request("echo report", ScriptFollowUp::DeliverOutput)).await;
+    let failed = fixture.run(id).await;
+    assert_eq!(failed.deliveries[0].status, wire::RunDeliveryStatus::Failed);
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let scripted = fixture.run(id).await;
+    check(scripted.error_message.as_deref().unwrap());
+    assert_eq!(received.try_recv().unwrap().trim(), "report");
+    assert!(scripted.deliveries.is_empty());
+    assert_eq!(scripted.output_text.unwrap().trim(), "report");
+
+    assert!(
+        crate::schedule::get_schedule_wire(state, id)
+            .await
+            .unwrap()
+            .undelivered
+            .is_none()
+    );
+    let again =
+        async || crate::schedule::send_run_again(state, id, failed.id, RouteCaller::PERSON).await;
+    check(&again().await.unwrap_err().to_string());
+    assert_eq!(received.try_recv().unwrap().trim(), "report");
+    check(
+        fixture
+            .storage
+            .get_schedule_run(failed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .error_message
+            .as_deref()
+            .unwrap(),
+    );
+    assert!(
+        again()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("nothing was sent again")
+    );
+    assert!(received.try_recv().is_err());
+
+    let mut req = request("true", ScriptFollowUp::WakeAgent);
+    req.script = None;
+    let direct = fixture.run(create(req.clone()).await).await;
+    check(direct.error_message.as_deref().unwrap());
+    assert_eq!(received.try_recv().unwrap(), direct.output_text.unwrap());
+    let session_id = direct.session_id.unwrap();
+    req.session = SessionPolicy::Continuation { session_id };
+    let id = create(req).await;
+    state
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let pending = fixture.run(id).await;
+    assert_eq!(pending.state, ScheduleRunState::Pending);
+    state.vacate_session(session_id).await;
+    crate::turn_queue::drain_queue(state, session_id)
+        .await
+        .unwrap();
+    let queued = fixture
+        .storage
+        .get_schedule_run(pending.id)
+        .await
+        .unwrap()
+        .unwrap();
+    check(queued.error_message.as_deref().unwrap());
+    assert_eq!(received.try_recv().unwrap(), queued.output_text.unwrap());
+
+    let id = create(request("exit 1", ScriptFollowUp::DeliverOutput)).await;
+    fixture.run(id).await;
+    fixture.run(id).await;
+    assert!(received.try_recv().unwrap().contains("failed"));
+    assert!(received.try_recv().is_err());
+    let id = fixture
+        .schedule("echo report", ScriptFollowUp::DeliverOutput)
+        .await;
+    let local = fixture.run(id).await.error_message.unwrap();
+    assert!(
+        local.contains("could not save") && !local.contains("accepted"),
+        "{local}"
+    );
+    server.abort();
+}

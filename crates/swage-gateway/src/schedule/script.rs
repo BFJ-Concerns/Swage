@@ -513,9 +513,9 @@ pub(super) async fn deliver(
     schedule: &Schedule,
     run_id: Uuid,
     text: &str,
-) -> Result<(), GatewayError> {
+) -> Result<super::DeliveryReport, GatewayError> {
     let targets = super::schedule_targets(schedule)?;
-    crate::channel_gateway::deliver_to_targets(
+    Ok(crate::channel_gateway::deliver_and_record(
         state,
         super::continued_session(&schedule.session_policy),
         DeliveryAttribution {
@@ -528,7 +528,7 @@ pub(super) async fn deliver(
         &targets,
         text,
     )
-    .await
+    .await)
 }
 
 fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {

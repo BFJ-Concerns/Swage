@@ -736,22 +736,47 @@ pub async fn deliver_to_targets(
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
+    let report = deliver_and_record(state, session_id, attribution, targets, content).await;
+    // Keep the original error for callers that need the cause of a failed send.
+    report
+        .delivery_failure
+        .or(report.recording_failure)
+        .map_or(Ok(()), Err)
+}
+
+/// An external destination can accept the output even when the gateway
+/// cannot keep the receipt. For the local log the write itself is delivery.
+#[derive(Default)]
+pub(crate) struct DeliveryReport {
+    pub delivery_failure: Option<GatewayError>,
+    pub recording_failure: Option<GatewayError>,
+    pub external_sent: bool,
+    pub local_write_failed: bool,
+}
+
+pub(crate) async fn deliver_and_record(
+    state: &AppState,
+    session_id: impl Into<Option<Uuid>>,
+    attribution: DeliveryAttribution,
+    targets: &[DeliveryTarget],
+    content: &str,
+) -> DeliveryReport {
     let session_id = session_id.into();
-    let mut delivery_failure: Option<GatewayError> = None;
-    let mut recording_failure: Option<GatewayError> = None;
+    let mut report = DeliveryReport::default();
     for target in targets {
         let (status, delivery_error) =
             match deliver_to_target(state, session_id, &attribution, target, content).await {
-                Ok(DeliveryOutcome::Sent) => ("sent", None),
+                Ok(DeliveryOutcome::Sent) => {
+                    report.external_sent |= *target != DeliveryTarget::LocalStorage;
+                    ("sent", None)
+                }
                 Ok(DeliveryOutcome::NotSent) => (
                     "not_sent",
                     Some("development channel target is a deliberate no-op".to_string()),
                 ),
                 Err(error) => {
                     let error_text = reason_words(&error);
-                    if delivery_failure.is_none() {
-                        delivery_failure = Some(error);
-                    }
+                    report.delivery_failure.get_or_insert(error);
                     ("failed", Some(error_text))
                 }
             };
@@ -771,23 +796,14 @@ pub async fn deliver_to_targets(
                 ?session_id,
                 run_id = ?attribution.run_id(),
                 turn_id = ?attribution.turn_id,
-                ?target,
                 error = %record_error,
                 "failed to record delivery attempt"
             );
-            if recording_failure.is_none() {
-                recording_failure = Some(record_error);
-            }
+            report.local_write_failed |= *target == DeliveryTarget::LocalStorage;
+            report.recording_failure.get_or_insert(record_error);
         }
     }
-
-    // A recording failure is returned rather than silently losing audit data.
-    // When both operations fail, the delivery failure wins because it is the
-    // operational cause; the recording failure is still emitted above.
-    match (delivery_failure, recording_failure) {
-        (Some(error), _) | (None, Some(error)) => Err(error),
-        (None, None) => Ok(()),
-    }
+    report
 }
 
 /// What produced the output being delivered: a scheduled run (with its

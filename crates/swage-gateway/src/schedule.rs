@@ -37,8 +37,8 @@ use swage_storage::{
 };
 
 use crate::channel_gateway::{
-    DeliveryRoutingRequest, DeliveryTarget, deliver_to_targets, latest_attempts, reason_words,
-    resolve_delivery_targets, run_deliveries,
+    DeliveryReport, DeliveryRoutingRequest, DeliveryTarget, deliver_and_record, latest_attempts,
+    reason_words, resolve_delivery_targets, run_deliveries,
 };
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
@@ -990,7 +990,7 @@ pub(crate) async fn send_run_again(
         .collect();
     if unsent.is_empty() {
         return Err(GatewayError::ValidationError(
-            "Nothing this run sent is still waiting to arrive, so nothing was sent again.".into(),
+            "No failed delivery is on record to retry, so nothing was sent again.".into(),
         ));
     }
     record_act(
@@ -999,13 +999,17 @@ pub(crate) async fn send_run_again(
         &schedule,
         &run,
         "send_schedule_output_again",
-        format!("{} sent a schedule's output again", caller.author()),
+        format!(
+            "{} asked to send a schedule's output again",
+            caller.author()
+        ),
     )
     .await;
     let mut reached = false;
-    let mut still_unsent = Vec::new();
+    let mut problems = Vec::new();
+    let mut missing_receipt = false;
     for (target, attempt) in unsent {
-        let sent = deliver_to_targets(
+        let report = deliver_and_record(
             state,
             attempt.session_id,
             crate::channel_gateway::DeliveryAttribution {
@@ -1019,24 +1023,34 @@ pub(crate) async fn send_run_again(
             &attempt.content,
         )
         .await;
-        if let Err(error) = sent {
-            still_unsent.push(reason_words(&error));
-        } else if target != DeliveryTarget::LocalStorage {
-            reached = true;
+        reached |= report.external_sent;
+        missing_receipt |= report.recording_failure.is_some();
+        if let Some(problem) = delivery_problem(&report) {
+            problems.push(problem);
         }
     }
-    if reached || still_unsent.is_empty() {
+    if reached || problems.is_empty() {
         state.storage.record_schedule_notice_sent(run_id).await?;
     }
-    if still_unsent.is_empty() && only_its_delivery_failed(&run) {
-        state.storage.complete_delivered_run(run_id).await?;
+    if only_its_delivery_failed(&run) {
+        if problems.is_empty() {
+            state.storage.complete_delivered_run(run_id).await?;
+        } else if missing_receipt {
+            state
+                .storage
+                .update_schedule_run(
+                    run_id,
+                    ScheduleRunUpdate {
+                        error_message: Some(problems.join(" ")),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
     }
     notify_schedules_changed(state);
-    if !still_unsent.is_empty() {
-        return Err(GatewayError::DeliveryFailed(format!(
-            "It could not be sent: {}.",
-            still_unsent.join("; ")
-        )));
+    if !problems.is_empty() {
+        return Err(GatewayError::DeliveryFailed(problems.join(" ")));
     }
     run_with_deliveries(state, fetch_run(state, run_id).await?).await
 }
@@ -2057,10 +2071,9 @@ async fn run_body(
 
     // Delivery runs after a successful turn: a failure here still fails the
     // run, but the output the turn produced is preserved on the row.
-    deliver_run_output(state, schedule, run.id, session_id, turn_id, &output)
-        .await
-        .map_err(|error| RunFailure {
-            message: unsent_words(&error),
+    check_delivery(deliver_run_output(state, schedule, run.id, session_id, turn_id, &output).await)
+        .map_err(|message| RunFailure {
+            message,
             output: Some(output.clone()),
             delivery_attempted: true,
         })?;
@@ -2068,13 +2081,41 @@ async fn run_body(
     Ok(RunOutcome::Completed { output })
 }
 
-/// Why a run that did its work failed, and that the work is not lost.
-fn unsent_words(error: &GatewayError) -> String {
-    format!(
-        "This run could not send its output: {}. What it was to send is kept, and can be sent \
-         again.",
+/// Only a recorded failure can be retried. A missing receipt does not
+/// mean the destination refused the output.
+fn delivery_problem(report: &DeliveryReport) -> Option<String> {
+    if report.recording_failure.is_some() {
+        let mut words = String::new();
+        if report.external_sent {
+            words.push_str("An external destination accepted the message. ");
+        }
+        if report.local_write_failed {
+            words.push_str("The gateway could not save the message in its own log. ");
+        }
+        if let Some(error) = &report.delivery_failure {
+            words.push_str(&format!("A delivery failed: {}. ", reason_words(error)));
+        }
+        words.push_str(
+            "The delivery record is incomplete. Check the destination before sending again.",
+        );
+        return Some(words);
+    }
+    let error = report.delivery_failure.as_ref()?;
+    if report.external_sent {
+        return Some(format!(
+            "Some destinations accepted the message. Another delivery failed: {}. Send again retries only failed deliveries.",
+            reason_words(error)
+        ));
+    }
+    Some(format!(
+        "This run could not send its output: {}. What it was to send is kept, and can be sent again.",
         reason_words(error)
-    )
+    ))
+}
+
+fn check_delivery(report: Result<DeliveryReport, GatewayError>) -> Result<(), String> {
+    let report = report.map_err(|error| reason_words(&error))?;
+    delivery_problem(&report).map_or(Ok(()), Err)
 }
 
 /// A queued brief may have waited through deletion of its agent. Refuse
@@ -2182,18 +2223,12 @@ async fn tell_of_trouble(
         return Ok(false);
     }
     state.storage.begin_schedule_notice(run_id, trouble).await?;
-    let reached = match script::deliver(state, schedule, run_id, notice).await {
-        Ok(()) => true,
-        Err(error) => {
-            // The attempt is on the delivery record; the run fails for the
-            // trouble's own reason, not for this one.
-            tracing::warn!(schedule_id = %schedule.id, %run_id, %error, "word of a schedule's trouble was not sent everywhere");
-            let records = state.storage.list_delivery_records_by_run(run_id).await?;
-            latest_attempts(records).iter().any(|(target, attempt)| {
-                attempt.status == "sent" && *target != DeliveryTarget::LocalStorage
-            })
-        }
-    };
+    let report = script::deliver(state, schedule, run_id, notice).await?;
+    let problem = delivery_problem(&report);
+    if let Some(problem) = &problem {
+        tracing::warn!(schedule_id = %schedule.id, %run_id, %problem, "schedule notice delivery problem");
+    }
+    let reached = report.external_sent || problem.is_none();
     if reached {
         state.storage.record_schedule_notice_sent(run_id).await?;
     }
@@ -2217,13 +2252,13 @@ async fn finish_scripted_job(
         .await?;
         return Ok(RunOutcome::Completed { output });
     }
-    script::deliver(state, schedule, run_id, &output)
-        .await
-        .map_err(|error| RunFailure {
-            message: unsent_words(&error),
+    check_delivery(script::deliver(state, schedule, run_id, &output).await).map_err(|message| {
+        RunFailure {
+            message,
             output: Some(output.clone()),
             delivery_attempted: true,
-        })?;
+        }
+    })?;
     Ok(RunOutcome::Completed { output })
 }
 
@@ -2289,30 +2324,24 @@ pub(crate) async fn settle_queued_run(
         )
         .await?;
     } else {
-        match deliver_run_output(
-            state,
-            &schedule,
-            run_id,
-            run.session_id
-                .ok_or_else(|| GatewayError::ValidationError("queued run has no session".into()))?,
-            turn.id,
-            &output,
-        )
-        .await
-        {
+        match check_delivery(
+            deliver_run_output(
+                state,
+                &schedule,
+                run_id,
+                run.session_id.ok_or_else(|| {
+                    GatewayError::ValidationError("queued run has no session".into())
+                })?,
+                turn.id,
+                &output,
+            )
+            .await,
+        ) {
             Ok(()) => {
                 complete_run(state, run_id, output).await?;
             }
             Err(error) => {
-                fail_run(
-                    state,
-                    &schedule,
-                    run_id,
-                    unsent_words(&error),
-                    Some(output),
-                    true,
-                )
-                .await?;
+                fail_run(state, &schedule, run_id, error, Some(output), true).await?;
             }
         }
     }
@@ -2444,9 +2473,9 @@ async fn deliver_run_output(
     session_id: Uuid,
     turn_id: Uuid,
     output_text: &str,
-) -> Result<(), GatewayError> {
+) -> Result<DeliveryReport, GatewayError> {
     let targets = schedule_targets(schedule)?;
-    deliver_to_targets(
+    Ok(deliver_and_record(
         state,
         session_id,
         crate::channel_gateway::DeliveryAttribution {
@@ -2459,7 +2488,7 @@ async fn deliver_run_output(
         &targets,
         output_text,
     )
-    .await
+    .await)
 }
 
 /// Where a schedule's stored routing sends what its runs produce.

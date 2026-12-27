@@ -310,6 +310,14 @@ CREATE TABLE channel_cursors (
     PRIMARY KEY (integration, account)
 );
 
+-- If an external destination accepted a message but its receipt could
+-- not be kept, an older failure must not offer to send it again.
+CREATE TABLE schedule_delivery_gaps (
+    run_id TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
+    target_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, target_json)
+);
+
 CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,

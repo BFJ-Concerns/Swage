@@ -98,8 +98,26 @@ impl DeliveryStore for SqliteStorage {
         &self,
         delivery: NewDeliveryRecord,
     ) -> Result<DeliveryRecord, StorageError> {
-        self.with_conn(move |conn| insert_delivery_record(conn, delivery))
-            .await
+        self.with_conn(move |conn| {
+            let accepted = delivery
+                .run_id
+                .filter(|_| delivery.status == "sent" && delivery.target["kind"] != "local_storage")
+                .map(|id| (id, delivery.target.to_string()));
+            let result = insert_delivery_record(conn, delivery);
+            if result.is_err()
+                && let Some((run_id, target)) = accepted
+            {
+                // Keep the failure visible to the caller. If the store can
+                // still take a short marker, prevent a duplicate retry.
+                conn.execute(
+                    "INSERT OR IGNORE INTO schedule_delivery_gaps (run_id, target_json)
+                     SELECT id, ?2 FROM schedule_runs WHERE id = ?1",
+                    params![run_id.to_string(), target],
+                )?;
+            }
+            result
+        })
+        .await
     }
 
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -141,6 +159,8 @@ impl DeliveryStore for SqliteStorage {
                 "SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at
                  FROM delivery_records
                  WHERE run_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM schedule_delivery_gaps g
+                                   WHERE g.run_id = ?1 AND g.target_json = delivery_records.target_json)
                  ORDER BY delivered_at ASC, rowid ASC",
             )?;
             let rows = stmt.query_map(params![run_id.to_string()], row_to_delivery)?;
@@ -178,10 +198,14 @@ impl DeliveryStore for SqliteStorage {
                  WHERE run_id = (
                      SELECT run.id FROM schedule_runs AS run
                      WHERE run.schedule_id = ?1
-                       AND EXISTS (
+                       AND (EXISTS (
                            SELECT 1 FROM delivery_records AS sent
                            WHERE sent.run_id = run.id AND sent.status <> 'not_delivered')
+                         OR EXISTS (SELECT 1 FROM schedule_delivery_gaps g WHERE g.run_id = run.id))
                      ORDER BY run.created_at DESC LIMIT 1)
+                   AND NOT EXISTS (SELECT 1 FROM schedule_delivery_gaps g
+                                   WHERE g.run_id = delivery_records.run_id
+                                     AND g.target_json = delivery_records.target_json)
                  ORDER BY delivered_at ASC, rowid ASC",
             )?;
             let rows = stmt.query_map(params![schedule_id.to_string()], row_to_delivery)?;
