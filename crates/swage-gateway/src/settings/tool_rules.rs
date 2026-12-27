@@ -20,8 +20,10 @@ type Bundles = BTreeMap<String, Vec<String>>;
 /// Independent membership edits can still merge in place.
 fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    // A new or missing name always needs checking. For names still
-    // present, include both ends of each possible transfer of a tool.
+    // A whole bundle can move without the destination gaining a tool.
+    // Keep the previous members of every changed name, since another
+    // bundle may take the source name in the same save.
+    let mut previous_bundles: BTreeMap<BTreeSet<&String>, Vec<&String>> = BTreeMap::new();
     let mut losses: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     for (name, members) in read {
         let next = edited.get(name);
@@ -31,6 +33,10 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
         if next.is_none() {
             names.insert(name.clone());
         }
+        previous_bundles
+            .entry(BTreeSet::from_iter(members))
+            .or_default()
+            .push(name);
         for tool in members {
             if next.is_none_or(|tools| !tools.contains(tool)) {
                 losses.entry(tool).or_default().push(name);
@@ -45,12 +51,16 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
         if prior.is_none() {
             names.insert(name.clone());
         }
-        for tool in members {
-            if prior.is_none_or(|tools| !tools.contains(tool))
-                && let Some(sources) = losses.get(tool.as_str())
-            {
+        let whole = previous_bundles.get(&BTreeSet::from_iter(members));
+        let gains = members
+            .iter()
+            .filter(|tool| prior.is_none_or(|tools| !tools.contains(tool)))
+            .filter_map(|tool| losses.get(tool.as_str()));
+        // Check both ends of a move. A reordered list can match itself.
+        for source in whole.into_iter().chain(gains).flatten() {
+            if *source != name {
                 names.insert(name.clone());
-                names.extend(sources.iter().copied().cloned());
+                names.insert((*source).clone());
             }
         }
     }
@@ -63,6 +73,15 @@ pub(super) fn check_bundle_edits(
     edited: &Bundles,
     held: &Bundles,
 ) -> Result<(), ApiError> {
+    // A membership edit needs a bundle to apply to. Replaying the
+    // whole list against a missing name would undo a deletion or rename.
+    for (name, members) in read {
+        if edited.get(name).is_some_and(|draft| draft != members) && !held.contains_key(name) {
+            return Err(ApiError::conflict(format!(
+                "Bundle '{name}' was removed or renamed. Nothing was saved. Check which bundle should hold these tools."
+            )));
+        }
+    }
     for name in affected_bundles(read, edited) {
         if read.get(&name) != held.get(&name) {
             return Err(ApiError::conflict(format!(
@@ -92,11 +111,11 @@ pub(super) async fn check_tool_rules(
             )));
         }
     }
+    check_bundle_edits(&before.bundles, &next.bundles, &file.bundles)?;
     let names = affected_bundles(&before.bundles, &next.bundles);
     if names.is_empty() {
         return Ok(None);
     }
-    check_bundle_edits(&before.bundles, &next.bundles, &file.bundles)?;
     let catalogue = state.plugins.hold_installs().await;
     let tools = choices::rule_tool_names(state).await?;
     let root = &state.config_root;

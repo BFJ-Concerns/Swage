@@ -6,7 +6,9 @@
 -->
 <script lang="ts">
   import "./settings/controls.css";
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
+  import { providerKeyChoice, type KeyReviewReason } from "./settings/provider-endpoint";
+  import { ROW_EDITS, type RowEdits } from "./settings/row-edits";
   import { ApiError } from "../api/error";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
   import type { SettingsChoicesResponse } from "../settings-choices";
@@ -97,14 +99,33 @@
   let metadataDrafts = $state<Record<string, string>>({});
   // Unfinished or invalid provider base URL text, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
-  // Which half of the connection changed elsewhere during this edit.
-  let keysAwaitingReview = $state<Record<string, "address" | "key">>({});
+  const rowLabels = { providers: "Provider", models: "Model", generation_presets: "Preset", bundles: "Bundle" };
+  type Group = keyof typeof rowLabels;
+  type Conflict = { group: Group; id: string };
+  let conflicts = $state<Conflict[]>([]);
+  const edits = $state<RowEdits>({
+    efforts: {}, manualModels: {}, bundleNames: {},
+    bundleHeld: name => conflicts.some(row => row.group === "bundles" && row.id === name),
+    discardBundle: name => discardHeld("bundles", name),
+  });
+  setContext(ROW_EDITS, edits);
+  const unfinishedRows = $derived(Object.keys(edits.efforts).length > 0 || Object.values(edits.manualModels).some(Boolean));
+  const heldPresets = $derived(new Set(conflicts.filter(row => row.group === "generation_presets").map(row => row.id)));
+  const heldProviders = $derived(new Set(conflicts.filter(row => row.group === "providers").map(row => row.id)));
+
+  // Why this connection needs confirmation before it can save.
+  let keysAwaitingReview = $state<Record<string, KeyReviewReason>>({});
   function reviewKey(id: string, use: boolean): void {
     if (!settings || !saved) return;
+    if (!use && !saved.providers[id]) {
+      settleDraft({ group: "providers", id }, false);
+      return;
+    }
     if (!use) {
       // Restoring only the key would send it to any address edited here.
       Object.assign(settings.providers[id], connection(saved.providers[id]));
       delete baseUrlDrafts[id];
+      delete settings.providers[id].keyBeforePaste;
     }
     delete keysAwaitingReview[id];
   }
@@ -113,7 +134,7 @@
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
   let unreadableNumbers = $state({});
-  const refusedEditsShown = $derived(Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
+  const refusedEditsShown = $derived(unfinishedRows || conflicts.length > 0 || Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
   // text typed in it, when the person leaves it or presses Enter. Until then
@@ -352,11 +373,12 @@
 
   type Providers = SettingsResponse["providers"];
   function credential(provider?: Providers[string]) {
-    return {
-      api_key_secret_ref: provider?.api_key_secret_ref,
-      api_key_env: provider?.api_key_env,
-      api_key: provider?.api_key,
-    };
+    return { ...providerKeyChoice(provider), api_key: provider?.api_key };
+  }
+
+  function destinationChanged(before: Providers[string], row: Providers[string]): boolean {
+    return (before.base_url ?? null) !== (row.base_url ?? null) || before.protocol !== row.protocol
+      || (before.adapter ?? null) !== (row.adapter ?? null);
   }
 
   function connection(provider: Providers[string]) {
@@ -386,6 +408,7 @@
   function providersForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["providers"] {
     const providers: SettingsPayload["providers"] = {};
     for (const [id, provider] of Object.entries(current.providers)) {
+      if (keysAwaitingReview[id] && !last.providers[id]) continue;
       providers[id] = {
         display_name: provider.display_name,
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
@@ -400,6 +423,7 @@
 
   // Refused fields are sent as they stood at the last save.
   function saveRequest(current: SettingsResponse, last: SettingsResponse): SettingsPayload {
+    current = sendable(current, last);
     const refused = fieldRefusals(current, last);
     const presets = presetsForSave(current, last);
     return JSON.parse(JSON.stringify({
@@ -446,7 +470,9 @@
     const next = { ...current } as Record<string, unknown>;
     const fields = original as Record<string, unknown>;
     for (const key of Object.keys(original)) {
-      if (!Object.hasOwn(edited, key)) delete next[key];
+      // A withheld connection can have an explicit undefined for a
+      // field the draft omitted. Neither is a deletion of a returned null.
+      if (!Object.hasOwn(edited, key) && fields[key] !== undefined) delete next[key];
     }
     const table = (value: unknown): value is object =>
       value !== null && typeof value === "object" && !Array.isArray(value);
@@ -469,7 +495,8 @@
         next[key] = [...combined];
         continue;
       }
-      next[key] = key !== "metadata" && table(value) && table(before) && table(live)
+      // A model's effort control and its levels or budget are one choice.
+      next[key] = key !== "metadata" && key !== "effort" && table(value) && table(before) && table(live)
         ? adoptFields(value, before, live, field) : value;
     }
     return next;
@@ -500,24 +527,25 @@
   // from another window. Keep the pair out of autosave in either order.
   function adoptProviders(draft: Providers, baseline: Providers, live: Providers): Providers {
     const rows = adoptRows(draft, baseline, live);
-    for (const id of Object.keys(keysAwaitingReview)) {
-      if (!rows[id]) delete keysAwaitingReview[id];
-    }
     for (const [id, edited] of Object.entries(draft)) {
       const before = baseline[id];
       const current = live[id];
+      if (heldProviders.has(id)) {
+        // Freeze the last choice before this provider disappeared. A
+        // later row under the same name belongs to another connection.
+        if (edited.api_key) edited.keyBeforePaste ??= providerKeyChoice(before);
+        continue;
+      }
       if (!before || !current || !rows[id]) continue;
-      const destinationChanged = (row: Providers[string]) =>
-        before.base_url !== row.base_url || before.protocol !== row.protocol || before.adapter !== row.adapter;
       const localKey = requestKey(credential(edited)) !== requestKey(credential(before));
       const incomingKey = (current.api_key_secret_ref || current.api_key_env) && (
         current.api_key_secret_ref !== before.api_key_secret_ref || current.api_key_env !== before.api_key_env
         || current.key_updated_at !== before.key_updated_at
       );
       // A focused field has not put its address on the row yet.
-      const moving = destinationChanged(edited) || id in baseUrlDrafts;
+      const moving = destinationChanged(before, edited) || id in baseUrlDrafts;
       if (localKey) Object.assign(rows[id], credential(edited));
-      if (localKey && destinationChanged(current)) keysAwaitingReview[id] = "address";
+      if (localKey && destinationChanged(before, current)) keysAwaitingReview[id] = "address";
       else if (moving && incomingKey) keysAwaitingReview[id] = "key";
     }
     return rows;
@@ -592,25 +620,169 @@
     return { ...sent, runtime_baseline: JSON.parse(JSON.stringify(baseline)) as SettingsPayload["runtime_baseline"] };
   }
 
-  // A draft the page refuses is held apart from its row, by the row's
-  // name. Once another client has removed the row there is no field left
-  // to correct or clear the draft in, so it goes with the row, and the
-  // page says so in place of reporting an unsaved change for good.
-  function dropDraftsOfRemovedRows(draft: SettingsResponse): void {
-    const orphaned = (drafts: Record<string, string>, rows: Record<string, unknown>) => Object.keys(drafts).filter((id) => !(id in rows));
-    const withoutRows = (drafts: Record<string, string>, gone: string[]) => Object.fromEntries(Object.entries(drafts).filter(([id]) => !gone.includes(id)));
-    const presets = orphaned(metadataDrafts, draft.generation_presets);
-    const providers = orphaned(baseUrlDrafts, draft.providers);
-    if (presets.length === 0 && providers.length === 0) return;
-    metadataDrafts = withoutRows(metadataDrafts, presets);
-    baseUrlDrafts = withoutRows(baseUrlDrafts, providers);
-    const dropped = [
-      ...presets.map((id) => `the metadata typed for preset ${id}`),
-      ...providers.map((id) => `the address typed for provider ${id}`),
-    ];
-    saveSucceeded = false;
-    status = `Dropped ${dropped.join(" and ")}: ${dropped.length === 1 ? "it was" : "they were"} removed somewhere else while this page was open.`;
+  function rowsOf(page: SettingsResponse, group: Group): Record<string, object> {
+    return group === "bundles" ? page.tools.bundles : page[group];
   }
+
+  // Keep the draft in its own editor. Never turn an edit into a creation
+  // or a creation into an overwrite just because the reading changed.
+  function keepRowDrafts(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, adopt: () => void): void {
+    // A model's editor lives inside its provider. Keep that editor
+    // available when both rows disappeared together.
+    const editingModel = (id: string) => !!edits.efforts[id] || untakenField?.dataset.model === id;
+    const editingBundle = untakenField?.closest<HTMLElement>("[data-bundle]")?.dataset.bundle;
+    const parents = new Set(Object.entries(draft.models)
+      .filter(([id, model]) => !live.models[id] && (editingModel(id) || requestKey(model) !== requestKey(read.models[id])))
+      .map(([, model]) => model.provider_id));
+    const held: Conflict[] = [];
+    const restore: (() => void)[] = [];
+    for (const group of Object.keys(rowLabels) as Group[]) {
+      const before = rowsOf(read, group);
+      const current = rowsOf(live, group);
+      const outstanding = new Set(conflicts.filter(row => row.group === group).map(row => row.id));
+      for (const [id, value] of Object.entries(rowsOf(draft, group))) {
+        if (!outstanding.has(id)) {
+          if (Object.hasOwn(before, id) === Object.hasOwn(current, id)) continue;
+          const typing = (group === "providers" && (id in baseUrlDrafts || keysAwaitingReview[id] || edits.manualModels[id] || parents.has(id)))
+            || (group === "models" && editingModel(id))
+            || (group === "bundles" && editingBundle === id)
+            || (group === "generation_presets" && (id in metadataDrafts || untakenField?.dataset.preset === id));
+          if (!typing && requestKey(value) === requestKey(before[id])) continue;
+        }
+        held.push({ group, id });
+        restore.push(() => { rowsOf(draft, group)[id] = value; });
+      }
+    }
+    conflicts = held;
+    adopt();
+    for (const putBack of restore) putBack();
+  }
+
+  function takeSavedRow(page: SettingsResponse, last: SettingsResponse, { group, id }: Conflict): void {
+    const target = rowsOf(page, group);
+    const current = rowsOf(last, group);
+    if (Object.hasOwn(current, id)) target[id] = $state.snapshot(current[id]);
+    else delete target[id];
+
+    // A reference picked from the draft must not start using different
+    // parameters or tools just because another row took the same name.
+    if (group === "generation_presets") {
+      for (const [key, model] of Object.entries(page.models)) {
+        if (model.generation_preset === id) {
+          page.models[key] = { ...model, generation_preset: last.models[key]?.generation_preset };
+        }
+      }
+    }
+    if (group === "bundles") {
+      for (const list of ["allow", "deny"] as const) {
+        const rules = page.tools[list];
+        const index = last.tools[list].indexOf(id);
+        if (rules.includes(id) === (index >= 0)) continue;
+        const kept = rules.filter(name => name !== id);
+        if (index >= 0) kept.splice(index, 0, id);
+        page.tools[list] = kept;
+      }
+    }
+  }
+
+  // Use the gateway's actual rows for both the request and the copy we
+  // compare its reply with. A different edit can save while these wait.
+  function sendable(current: SettingsResponse, last: SettingsResponse): SettingsResponse {
+    if (!conflicts.length && !Object.keys(keysAwaitingReview).length) return current;
+    const page = {
+      ...current, models: { ...current.models }, providers: { ...current.providers },
+      generation_presets: { ...current.generation_presets },
+      tools: { ...current.tools, bundles: { ...current.tools.bundles } },
+    };
+    for (const row of conflicts) takeSavedRow(page, last, row);
+    // Adding a model to a held provider must not attach it to another
+    // provider of the same name, or change the default before it saves.
+    const waiting = (id: string) => heldProviders.has(id) || (!!keysAwaitingReview[id] && !last.providers[id]);
+    for (const id of new Set([...Object.keys(current.models), ...Object.keys(last.models)])) {
+      if (waiting(current.models[id]?.provider_id) || waiting(last.models[id]?.provider_id)) {
+        takeSavedRow(page, last, { group: "models", id });
+      }
+    }
+    const heldModel = (id: string) => waiting(current.models[id]?.provider_id)
+      || conflicts.some(row => row.group === "models" && row.id === id);
+    if (waiting(current.default_provider) || heldModel(current.default_model)) {
+      page.default_provider = last.default_provider;
+      page.default_model = last.default_model;
+      page.default_model_automatic = last.default_model_automatic;
+    }
+    if (current.light_model && heldModel(current.light_model)) page.light_model = last.light_model;
+    return page;
+  }
+
+  // Stop an ordinary removal before it changes related rows or defaults.
+  function discardHeld(group: Group, id: string): boolean {
+    const row = conflicts.find(row => row.group === group && row.id === id);
+    if (!row) return false;
+    settleDraft(row, false);
+    return true;
+  }
+
+  function settleDraft(row: Conflict, keep: boolean): void {
+    if (!settings || !saved) return;
+    const { group, id } = row;
+    if (keep && group === "providers") {
+      const draft = settings.providers[id];
+      const current = saved.providers[id];
+      // The replacement can name the same stored key after its value
+      // changed. Reusing the draft address then needs a fresh decision,
+      // even if that key is still hidden behind a paste.
+      const reference = draft.keyBeforePaste?.api_key_secret_ref ?? draft.api_key_secret_ref;
+      if (reference && current?.api_key_secret_ref === reference
+        && (destinationChanged(current, draft) || id in baseUrlDrafts)) {
+        if (!current.key_updated_at || !draft.key_updated_at) keysAwaitingReview[id] = "unknown-version";
+        else if (current.key_updated_at !== draft.key_updated_at) keysAwaitingReview[id] = "key";
+      }
+    }
+    if (!keep) {
+      const draft = settings;
+      const discardingModel = (key: string) => group === "models" ? key === id
+        : group === "providers" && draft.models[key]?.provider_id === id;
+      if (discardingModel(settings.default_model) || (group === "providers" && settings.default_provider === id)) {
+        settings.default_provider = saved.default_provider;
+        settings.default_model = saved.default_model;
+        settings.default_model_automatic = saved.default_model_automatic;
+      }
+      if (settings.light_model && discardingModel(settings.light_model)) settings.light_model = saved.light_model;
+      takeSavedRow(settings, saved, row);
+      if (group === "generation_presets") delete metadataDrafts[id];
+      if (group === "models") delete edits.efforts[id];
+      if (group === "providers") {
+        delete baseUrlDrafts[id];
+        delete keysAwaitingReview[id];
+        delete edits.manualModels[id];
+        // Model changes made under this draft must not follow its name
+        // onto a different provider when the draft is discarded.
+        const children = new Set([...Object.keys(settings.models), ...Object.keys(saved.models)]);
+        for (const key of children) {
+          if (!discardingModel(key) && saved.models[key]?.provider_id !== id) continue;
+          delete edits.efforts[key];
+          takeSavedRow(settings, saved, { group: "models", id: key });
+          conflicts = conflicts.filter(other => other.group !== "models" || other.id !== key);
+        }
+      }
+      if (group === "bundles") {
+        bundleNames.delete(id);
+        delete edits.bundleNames[id];
+      }
+    }
+    conflicts = conflicts.filter(other => other.group !== group || other.id !== id);
+  }
+
+  // Clean up edits when a local removal also takes its children.
+  $effect.pre(() => {
+    if (!settings || !saved) return;
+    for (const id of Object.keys(edits.efforts)) if (!settings.models[id]) delete edits.efforts[id];
+    for (const id of Object.keys(keysAwaitingReview)) if (!settings.providers[id]) delete keysAwaitingReview[id];
+    for (const id of Object.keys(edits.manualModels)) if (!settings.providers[id]) delete edits.manualModels[id];
+    for (const row of conflicts) {
+      if (!rowsOf(settings, row.group)[row.id]) settleDraft(row, false);
+    }
+  });
 
   let readSettingsRevision = 0;
   let readings = $state(0);
@@ -627,7 +799,7 @@
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       const draft = settings;
       live = keepBundleReading(draft, baseline, live);
-      keepTypedText(() => {
+      keepTypedText(() => keepRowDrafts(draft, baseline, live, () => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
         adoptRuntime(draft, baseline, live);
@@ -635,8 +807,7 @@
         draft.restart_required = live.restart_required;
         draft.listed_model_counts = live.listed_model_counts;
         draft.agent_set_addresses = live.agent_set_addresses;
-        dropDraftsOfRemovedRows(draft);
-      });
+      }));
       saved = live;
       readings += 1;
       const previous = JSON.parse(savedRequest) as SettingsPayload;
@@ -664,12 +835,15 @@
     // what was typed while the save was out would then look like what was
     // sent, and the answer would be put over it.
     const sentNames = new Map(bundleNames);
-    const sentCopy = $state.snapshot(settings) as SettingsResponse;
+    const sentCopy = $state.snapshot(sendable(settings, saved)) as SettingsResponse;
     const sentProviders = sentCopy.providers;
     // A withheld edit is still pending when this save comes back.
     for (const [id, provider] of Object.entries(sentProviders)) {
-      if (keysAwaitingReview[id] || id in baseUrlDrafts) {
+      if (keysAwaitingReview[id] && !saved.providers[id]) {
+        delete sentProviders[id];
+      } else if (keysAwaitingReview[id] || id in baseUrlDrafts) {
         Object.assign(provider, connectionForSave(id, provider, saved.providers[id]));
+        delete provider.keyBeforePaste;
       }
     }
     const sentRuntime = runtimeSections(sentCopy);
@@ -707,7 +881,8 @@
         }
       }
       const draft = settings;
-      keepTypedText(() => {
+      const read = { ...sentCopy, models: request.models, generation_presets: request.generation_presets };
+      keepTypedText(() => keepRowDrafts(draft, read, answer, () => {
         draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
         adoptCatalogue(draft, request, answer);
         acceptBundleRenames(bundleNames, sentNames, sentCopy.tools, draft.tools);
@@ -716,7 +891,7 @@
         draft.listed_model_counts = answer.listed_model_counts;
         draft.agent_set_addresses = answer.agent_set_addresses;
         draft.can_restart = answer.can_restart;
-      });
+      }));
       stored.providers = providersForSave(answer, answer);
       adoptCatalogue(stored, request, answer);
       Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
@@ -727,7 +902,6 @@
         ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
         : tab === "logins" ? "Settings saved." : "Saved. Changes apply to new turns.";
       saveSucceeded = true;
-      dropDraftsOfRemovedRows(draft);
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.is("conflict")) {
@@ -882,6 +1056,28 @@
     {#if editsGatewaySettings && settings}
       <div class="save-dock">
         {@render saveStatus()}
+        {#each conflicts as row}
+          {@const label = rowLabels[row.group]}
+          {@const taken = saved && Object.hasOwn(rowsOf(saved, row.group), row.id)}
+          {@const parent = row.group === "models" && settings.models[row.id]?.provider_id}
+          {@const renaming = row.group === "bundles" && edits.bundleNames[row.id] !== undefined && edits.bundleNames[row.id].trim() !== row.id}
+          {@const editingEffort = row.group === "models" && edits.efforts[row.id]}
+          {@const needsProvider = parent && (heldProviders.has(parent) || !saved?.providers[parent])}
+          {@const withModels = row.group === "providers" && !taken && Object.values(settings.models).some(model => model.provider_id === row.id)}
+          <div class="notice warning draft-conflict" role="alert">
+            <span>{label} “{row.id}” was {taken ? "added" : "removed"} elsewhere.
+              Your draft is still here and won’t save until you choose.
+              {#if needsProvider}Save provider “{parent}” first.{/if}
+              {#if editingEffort}Apply or cancel the effort control in Providers first.{/if}
+              {#if renaming}Check the new name in Tools before saving.{/if}</span>
+            {#if !renaming}
+              <button type="button" class="btn small" disabled={isPersisting || !!needsProvider || !!editingEffort} onclick={() => settleDraft(row, true)}>
+                {taken ? "Replace saved" : "Restore"} {label.toLowerCase()}
+              </button>
+            {/if}
+            <button type="button" class="btn small" disabled={isPersisting} onclick={() => settleDraft(row, false)}>{withModels ? "Discard provider and model drafts" : "Discard my draft"}</button>
+          </div>
+        {/each}
         {#if failedSave}{@render errorNotice()}{/if}
       </div>
     {/if}
@@ -957,13 +1153,13 @@
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
-        {keysAwaitingReview} onreviewkey={reviewKey}
+        {heldProviders} {discardHeld} {keysAwaitingReview} onreviewkey={reviewKey}
         {restarting}
         onrestart={() => void restart()}
       />
       {/key}
     {:else if tab === "generation" && settings}
-      <GenerationSettingsPanel bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
+      <GenerationSettingsPanel {heldPresets} {discardHeld} bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}
       {@render choicesNotice()}
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
@@ -1079,6 +1275,14 @@
 
   .save-dock .notice {
     flex: 1 1 24rem;
+  }
+
+  .draft-conflict {
+    flex-wrap: wrap;
+  }
+
+  .draft-conflict > span:first-child {
+    flex: 1 1 18rem;
   }
 
   .save-state {

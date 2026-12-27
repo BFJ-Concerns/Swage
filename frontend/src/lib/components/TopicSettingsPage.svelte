@@ -245,7 +245,7 @@
   $effect(() => {
     const held = topic?.tags ?? [];
     untrack(() => {
-      if (!savingTags && tagsFilled && !sameTags(held, tagsRead) && sameTags(tagsTyped(tagsDraft), tagsRead)) fillTags(held);
+      if (!savingTags && tagsFilled && !sameTags(held, tagsRead) && tagsDraft === tagsRead.join(", ")) fillTags(held);
     });
   });
   $effect(() => {
