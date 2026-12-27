@@ -3575,6 +3575,19 @@ describe("SettingsPage", () => {
     expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], reading: ["file_edit"] });
   });
 
+  it("leaves a name held by an approval rule free of a new bundle", async () => {
+    const initial = emptySettings();
+    initial.tools.require_approval = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("shell");
+    expect(document.body.textContent).toContain("An approval rule already names shell");
+    addBundle("reading");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: [] });
+  });
+
   it("restores the saved tools when undoing a pending bundle removal", async () => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };

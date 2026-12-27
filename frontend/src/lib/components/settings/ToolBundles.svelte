@@ -86,9 +86,9 @@
           return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
         }
       }
-      if (waitingForYes.includes(name)) {
-        return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
-      }
+    }
+    if (waitingForYes.includes(name)) {
+      return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
