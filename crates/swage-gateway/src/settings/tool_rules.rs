@@ -20,9 +20,10 @@ type Bundles = BTreeMap<String, Vec<String>>;
 /// Independent membership edits can still merge in place.
 fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    // A new or missing name always needs checking. For names still
-    // present, include both ends of each possible transfer of a tool.
-    let mut removed_memberships = BTreeSet::new();
+    // A whole bundle can move without the destination gaining a tool.
+    // Keep the previous members of every changed name, since another
+    // bundle may take the source name in the same save.
+    let mut previous_bundles: BTreeMap<BTreeSet<&String>, Vec<&String>> = BTreeMap::new();
     let mut losses: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     for (name, members) in read {
         let next = edited.get(name);
@@ -31,8 +32,11 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
         }
         if next.is_none() {
             names.insert(name.clone());
-            removed_memberships.insert(BTreeSet::from_iter(members));
         }
+        previous_bundles
+            .entry(BTreeSet::from_iter(members))
+            .or_default()
+            .push(name);
         for tool in members {
             if next.is_none_or(|tools| !tools.contains(tool)) {
                 losses.entry(tool).or_default().push(name);
@@ -44,20 +48,19 @@ fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
         if prior == Some(members) {
             continue;
         }
-        // A smaller bundle can take over a name without bringing it
-        // any new tools. Compare whole sets too, including an empty one.
-        if prior.is_none()
-            || (!removed_memberships.is_empty()
-                && removed_memberships.contains(&BTreeSet::from_iter(members)))
-        {
+        if prior.is_none() {
             names.insert(name.clone());
         }
-        for tool in members {
-            if prior.is_none_or(|tools| !tools.contains(tool))
-                && let Some(sources) = losses.get(tool.as_str())
-            {
+        let whole = previous_bundles.get(&BTreeSet::from_iter(members));
+        let gains = members
+            .iter()
+            .filter(|tool| prior.is_none_or(|tools| !tools.contains(tool)))
+            .filter_map(|tool| losses.get(tool.as_str()));
+        // Check both ends of a move. A reordered list can match itself.
+        for source in whole.into_iter().chain(gains).flatten() {
+            if *source != name {
                 names.insert(name.clone());
-                names.extend(sources.iter().copied().cloned());
+                names.insert((*source).clone());
             }
         }
     }
