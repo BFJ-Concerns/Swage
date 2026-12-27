@@ -2652,6 +2652,174 @@ describe("SettingsPage", () => {
     expect(document.querySelector('[aria-label="Tool ' + list + ' rules"]')?.textContent).not.toContain("reading");
   });
 
+  it.each(["levels", "budget", "other name"])("keeps unfinished model %s when a refresh removes the row", async field => {
+    const key = "proxy:MixedCase-Model";
+    const initial = configuredProvider();
+    initial.models[key].aliases = ["first", "other"];
+    if (field === "budget") initial.providers.proxy.protocol = "google";
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    openModelSettings(key);
+    const alias = () => document.querySelector<HTMLInputElement>('[aria-label^="Another name for"]')!;
+    const level = (name: string) => document.querySelector<HTMLInputElement>('fieldset input[value="' + name + '"]')!;
+    const limits = () => document.querySelectorAll<HTMLInputElement>('.effort-control input[type="number"]');
+    if (field === "other name") keyIn(alias(), "still typing");
+    else {
+      flushSync(() => buttonNamed("Change supported effort").click());
+      choose(modelSetting(key, "Reasoning control"), field);
+      await flushUi();
+      if (field === "levels") {
+        level("low").click();
+        level("high").click();
+      } else {
+        type(limits()[0], "64");
+        type(limits()[1], "1024");
+      }
+    }
+    const gone = structuredClone(initial);
+    gone.models = {};
+    gone.default_model = "";
+    await refresh(gone);
+    expect(document.body.textContent).toContain('Model “' + key + '” was removed');
+    expect(saveState()).toBe("Changes not saved yet");
+    if (field === "other name") {
+      expect(alias().value).toBe("still typing");
+      alias().dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      if (field === "levels") expect([level("low").checked, level("high").checked]).toEqual([true, true]);
+      else expect([...limits()].map(input => input.value)).toEqual(["64", "1024"]);
+      buttonNamed("Apply effort control").click();
+    }
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Restore model").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[key];
+    if (field === "other name") expect(sent.aliases).toEqual(["first", "still typing"]);
+    else if (field === "levels") expect(sent.capabilities?.effort).toMatchObject({ control: "levels", levels: ["low", "high"] });
+    else expect(sent.capabilities?.effort).toMatchObject({ control: "budget", min_tokens: 64, max_tokens: 1024 });
+  });
+
+  it("keeps the open effort editor when a save reply removes the whole provider", async () => {
+    const key = "proxy:MixedCase-Model";
+    await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    openModelSettings(key);
+    let answer!: (live: SettingsResponse) => void;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    flushSync(() => buttonNamed("Change supported effort").click());
+    choose(modelSetting(key, "Reasoning control"), "levels");
+    await flushUi();
+    document.querySelector<HTMLInputElement>('fieldset input[value="low"]')!.click();
+    answer(emptySettings());
+    await flushUi();
+    expect(document.body.textContent).toContain("Provider “proxy” was removed");
+    expect(buttonNamed("Restore model").disabled).toBe(true);
+    expect(document.querySelector<HTMLInputElement>('fieldset input[value="low"]')?.checked).toBe(true);
+    buttonNamed("Discard provider and model drafts").click();
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it("keeps a manual model ID still being entered if its provider disappears", async () => {
+    const refresh = await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    const input = () => document.querySelector<HTMLInputElement>("#proxy-manual-model")!;
+    keyIn(input(), "my-model");
+    await refresh(emptySettings());
+    expect(document.body.textContent).toContain("Provider “proxy” was removed");
+    expect(input().value).toBe("my-model");
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it.each(["name", "tool"])("keeps a bundle %s being typed when the bundle disappears", async field => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    const input = () => field === "name"
+      ? document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]')!
+      : finder("Add to Tools in reading");
+    const text = field === "name" ? "looking" : "file_read";
+    keyIn(input(), text);
+    await refresh(emptySettings());
+    expect(document.body.textContent).toContain("Bundle “reading” was removed");
+    expect(input().value).toBe(text);
+    vi.useFakeTimers();
+    input().dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed(field === "name" ? "Save as looking" : "Restore bundle").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual(
+      field === "name" ? { looking: ["shell"] } : { reading: ["shell", "file_read"] });
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it("keeps a bundle rename through a save reply and leaves the replacement and its rules alone", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    const save = vi.mocked(settingsApi.saveSettings);
+    let answer!: (live: SettingsResponse) => void;
+    save.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    const name = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]')!;
+    keyIn(name, "looking");
+    const gone = emptySettings();
+    gone.tools.deny = ["browser_*"];
+    answer(gone);
+    await flushUi();
+    expect(document.body.textContent).toContain("Bundle “reading” was removed");
+    const other = structuredClone(gone);
+    other.tools.bundles = { reading: ["web_search"] };
+    other.tools.allow = ["reading"];
+    await refresh(other);
+    save.mockClear();
+    vi.useFakeTimers();
+    expect(name.value).toBe("looking");
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save).not.toHaveBeenCalled();
+    buttonNamed("Save as looking").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["web_search"], looking: ["shell"] }, allow: ["reading"], deny: ["browser_*"],
+    });
+  });
+
+  it("discards choices of a held model for default and light work", async () => {
+    const initial = configuredProvider();
+    const id = initial.default_model;
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    openModelSettings(id);
+    type(nameField(id), "my name");
+    const gone = configuredProvider();
+    gone.models = { other: { ...gone.models[id], model_id: "other" } };
+    gone.default_model = "other";
+    await refresh(gone);
+    const other = structuredClone(gone);
+    other.models[id] = { ...initial.models[id], aliases: ["their name"] };
+    await refresh(other);
+    vi.useFakeTimers();
+    choose(document.querySelector<HTMLSelectElement>("#default-model")!, id);
+    choose(document.querySelector<HTMLSelectElement>("#light-model")!, id);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Discard my draft").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLSelectElement>("#default-model")!.value).toBe("other");
+    expect(document.querySelector<HTMLSelectElement>("#light-model")!.value).toBe("");
+  });
+
   it("deletes only my draft when another preset has taken its name", async () => {
     const live = emptySettings();
     live.generation_presets["preset-1"] = { max_tokens: 73, temperature: null, stop_sequences: [] };

@@ -6,7 +6,8 @@
 -->
 <script lang="ts">
   import "./settings/controls.css";
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
+  import { ROW_EDITS, type RowEdits } from "./settings/row-edits";
   import { ApiError } from "../api/error";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
   import type { SettingsChoicesResponse } from "../settings-choices";
@@ -100,6 +101,13 @@
   type Group = keyof typeof rowLabels;
   type Conflict = { group: Group; id: string };
   let conflicts = $state<Conflict[]>([]);
+  const edits = $state<RowEdits>({
+    efforts: {}, manualModels: {}, bundleNames: {},
+    bundleHeld: name => conflicts.some(row => row.group === "bundles" && row.id === name),
+    discardBundle: name => discardHeld("bundles", name),
+  });
+  setContext(ROW_EDITS, edits);
+  const unfinishedRows = $derived(Object.keys(edits.efforts).length > 0 || Object.values(edits.manualModels).some(Boolean));
   const heldPresets = $derived(new Set(conflicts.filter(row => row.group === "generation_presets").map(row => row.id)));
   const heldProviders = $derived(new Set(conflicts.filter(row => row.group === "providers").map(row => row.id)));
 
@@ -124,7 +132,7 @@
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
   let unreadableNumbers = $state({});
-  const refusedEditsShown = $derived(conflicts.length > 0 || Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
+  const refusedEditsShown = $derived(unfinishedRows || conflicts.length > 0 || Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
   // text typed in it, when the person leaves it or presses Enter. Until then
@@ -616,8 +624,10 @@
   function keepRowDrafts(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, adopt: () => void): void {
     // A model's editor lives inside its provider. Keep that editor
     // available when both rows disappeared together.
+    const editingModel = (id: string) => !!edits.efforts[id] || untakenField?.dataset.model === id;
+    const editingBundle = untakenField?.closest<HTMLElement>("[data-bundle]")?.dataset.bundle;
     const parents = new Set(Object.entries(draft.models)
-      .filter(([id, model]) => !live.models[id] && requestKey(model) !== requestKey(read.models[id]))
+      .filter(([id, model]) => !live.models[id] && (editingModel(id) || requestKey(model) !== requestKey(read.models[id])))
       .map(([, model]) => model.provider_id));
     const held: Conflict[] = [];
     const restore: (() => void)[] = [];
@@ -628,7 +638,9 @@
       for (const [id, value] of Object.entries(rowsOf(draft, group))) {
         if (!outstanding.has(id)) {
           if (Object.hasOwn(before, id) === Object.hasOwn(current, id)) continue;
-          const typing = (group === "providers" && (id in baseUrlDrafts || keysAwaitingReview[id] || parents.has(id)))
+          const typing = (group === "providers" && (id in baseUrlDrafts || keysAwaitingReview[id] || edits.manualModels[id] || parents.has(id)))
+            || (group === "models" && editingModel(id))
+            || (group === "bundles" && editingBundle === id)
             || (group === "generation_presets" && (id in metadataDrafts || untakenField?.dataset.preset === id));
           if (!typing && requestKey(value) === requestKey(before[id])) continue;
         }
@@ -720,27 +732,34 @@
       if (settings.light_model && discardingModel(settings.light_model)) settings.light_model = saved.light_model;
       takeSavedRow(settings, saved, row);
       if (group === "generation_presets") delete metadataDrafts[id];
+      if (group === "models") delete edits.efforts[id];
       if (group === "providers") {
         delete baseUrlDrafts[id];
         delete keysAwaitingReview[id];
+        delete edits.manualModels[id];
         // Model changes made under this draft must not follow its name
         // onto a different provider when the draft is discarded.
         const children = new Set([...Object.keys(settings.models), ...Object.keys(saved.models)]);
         for (const key of children) {
           if (!discardingModel(key) && saved.models[key]?.provider_id !== id) continue;
+          delete edits.efforts[key];
           takeSavedRow(settings, saved, { group: "models", id: key });
           conflicts = conflicts.filter(other => other.group !== "models" || other.id !== key);
         }
       }
-      if (group === "bundles") bundleNames.delete(id);
+      if (group === "bundles") {
+        bundleNames.delete(id);
+        delete edits.bundleNames[id];
+      }
     }
     conflicts = conflicts.filter(other => other.group !== group || other.id !== id);
   }
 
-  // A bundle can also leave its old name by being renamed. A provider
-  // removal can take its models with it.
+  // Clean up edits when a local removal also takes its children.
   $effect.pre(() => {
     if (!settings || !saved) return;
+    for (const id of Object.keys(edits.efforts)) if (!settings.models[id]) delete edits.efforts[id];
+    for (const id of Object.keys(edits.manualModels)) if (!settings.providers[id]) delete edits.manualModels[id];
     for (const row of conflicts) {
       if (!rowsOf(settings, row.group)[row.id]) settleDraft(row, false);
     }
@@ -1015,15 +1034,21 @@
           {@const label = rowLabels[row.group]}
           {@const taken = saved && Object.hasOwn(rowsOf(saved, row.group), row.id)}
           {@const parent = row.group === "models" && settings.models[row.id]?.provider_id}
+          {@const renaming = row.group === "bundles" && edits.bundleNames[row.id] !== undefined && edits.bundleNames[row.id].trim() !== row.id}
+          {@const editingEffort = row.group === "models" && edits.efforts[row.id]}
           {@const needsProvider = parent && (heldProviders.has(parent) || !saved?.providers[parent])}
           {@const withModels = row.group === "providers" && !taken && Object.values(settings.models).some(model => model.provider_id === row.id)}
           <div class="notice warning draft-conflict" role="alert">
             <span>{label} “{row.id}” was {taken ? "added" : "removed"} elsewhere.
               Your draft is still here and won’t save until you choose.
-              {#if needsProvider}Save provider “{parent}” first.{/if}</span>
-            <button type="button" class="btn small" disabled={isPersisting || !!needsProvider} onclick={() => settleDraft(row, true)}>
-              {taken ? "Replace saved" : "Restore"} {label.toLowerCase()}
-            </button>
+              {#if needsProvider}Save provider “{parent}” first.{/if}
+              {#if editingEffort}Apply or cancel the effort control in Providers first.{/if}
+              {#if renaming}Check the new name in Tools before saving.{/if}</span>
+            {#if !renaming}
+              <button type="button" class="btn small" disabled={isPersisting || !!needsProvider || !!editingEffort} onclick={() => settleDraft(row, true)}>
+                {taken ? "Replace saved" : "Restore"} {label.toLowerCase()}
+              </button>
+            {/if}
             <button type="button" class="btn small" disabled={isPersisting} onclick={() => settleDraft(row, false)}>{withModels ? "Discard provider and model drafts" : "Discard my draft"}</button>
           </div>
         {/each}
