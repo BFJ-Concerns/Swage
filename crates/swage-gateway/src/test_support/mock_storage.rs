@@ -4973,10 +4973,31 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
-    async fn record_delivery_attempt(
+    async fn begin_schedule_deliveries(
+        &self,
+        _: swage_storage::NewScheduleDeliveries,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn record_schedule_send(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn settle_schedule_delivery(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+        _: Option<swage_storage::store::DeliveryProblem>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn create_delivery_record(
         &self,
         delivery: swage_storage::NewDeliveryRecord,
-        _: Option<swage_storage::store::DeliveryProblem>,
     ) -> Result<swage_storage::DeliveryRecord, StorageError> {
         Ok(swage_storage::DeliveryRecord {
             id: Uuid::new_v4(),
@@ -5004,24 +5025,24 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         Ok(Vec::new())
     }
 
-    async fn list_delivery_records_by_run(
+    async fn list_run_deliveries(
         &self,
         _run_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 
-    async fn list_delivery_records_by_schedule(
+    async fn list_schedule_deliveries(
         &self,
         _schedule_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 
     async fn list_latest_schedule_deliveries(
         &self,
         _schedule_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 }
