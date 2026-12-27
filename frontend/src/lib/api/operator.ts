@@ -6,6 +6,7 @@ import type { ModelCallCursor } from "../protocol/ModelCallCursor";
 import type { ModelCallListResponse } from "../protocol/ModelCallListResponse";
 import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
+import type { SendRunAgainRequest } from "../protocol/SendRunAgainRequest";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
 import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
 import { gatewayRequestInit } from "../protocol/client";
@@ -130,9 +131,10 @@ export async function stopScheduleScript(scheduleId: string): Promise<void> {
   await request(`/api/schedules/${scheduleId}/script/stop`, "POST");
 }
 
-/** Send again what a run could not send, to each destination it did not reach. */
-export async function sendScheduleRunAgain(scheduleId: string, runId: string): Promise<void> {
-  await request(`/api/schedules/${scheduleId}/runs/${runId}/send`, "POST");
+/** Send again what a run could not send: to the one destination at a position, or to each marked as next. */
+export async function sendScheduleRunAgain(scheduleId: string, runId: string, destination?: number): Promise<void> {
+  const body: SendRunAgainRequest = { destination };
+  await request(`/api/schedules/${scheduleId}/runs/${runId}/send`, "POST", body);
 }
 
 export async function pauseSchedule(scheduleId: string): Promise<void> {

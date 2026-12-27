@@ -210,6 +210,7 @@ pub struct ClientSurface {
     orientation_find: knowledge::OrientationFindResponse,
     create_schedule_request: schedule::CreateScheduleRequest,
     update_schedule_request: schedule::UpdateScheduleRequest,
+    send_run_again_request: schedule::SendRunAgainRequest,
     schedule: schedule::Schedule,
     schedule_list: schedule::ScheduleListResponse,
     schedule_run: schedule::ScheduleRun,

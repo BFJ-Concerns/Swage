@@ -25,7 +25,11 @@ pub struct ChannelInboundResponse {
     pub queued: Option<crate::client::conversation::QueuedMessageView>,
     pub session_id: Uuid,
     pub delivered_to: Vec<DeliveryTarget>,
+    /// What was sent: the agent's answer, or word that none came and why.
+    /// Empty where nothing was sent yet, as for a queued message.
     pub response: String,
+    /// Whether `response` is the agent's answer.
+    pub answered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

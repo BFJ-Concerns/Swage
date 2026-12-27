@@ -94,7 +94,11 @@ export function deliveryWords(delivery: RunDelivery, addresses: string[] = []): 
   if (delivery.status === "sent") return `Sent to ${to}`;
   if (delivery.status === "not_sent") return `Not sent to ${to}, which takes no messages`;
   if (delivery.status === "sending") return `Being sent to ${to}`;
-  if (delivery.status === "waiting") return `Not sent to ${to} yet`;
+  if (delivery.status === "waiting") {
+    return delivery.partly_received
+      ? `Only the first part was sent to ${to}. Send again sends the rest.`
+      : `Not sent to ${to} yet`;
+  }
   if (delivery.status === "uncertain") {
     return `May have reached ${to}${problemWords(delivery)} Check there before sending it again.${partWords(delivery)}`;
   }
@@ -106,6 +110,21 @@ export function canSendAgain({ status }: RunDelivery): boolean {
   return status === "failed" || status === "waiting" || status === "uncertain";
 }
 
+/**
+ * Where Send again goes when a run lacks more than one destination, and which
+ * it leaves; null when there is nothing to choose between.
+ */
+export function sendAgainWords(deliveries: RunDelivery[], addresses: string[] = []): string | null {
+  const lacking = deliveries.filter(canSendAgain);
+  if (lacking.length < 2 || !lacking.some((one) => one.next_to_send)) return null;
+  const named = (next: boolean) =>
+    new Intl.ListFormat("en-GB").format(
+      lacking.filter((one) => Boolean(one.next_to_send) === next).map(({ target }) => destinationWords(target, addresses)),
+    );
+  const left = named(false);
+  return `Send again goes to ${named(true)}.${left ? ` It leaves out ${left}, which may have it already, until nothing else is left to send.` : ""}`;
+}
+
 /** What a schedule last sent that did not arrive or may not have, and why; null when all of it did. */
 export function undeliveredWords(schedule: Schedule): string | null {
   const missed = schedule.undelivered?.deliveries ?? [];
@@ -114,7 +133,11 @@ export function undeliveredWords(schedule: Schedule): string | null {
   return missed
     .map((delivery) => {
       const to = destinationWords(delivery.target, addresses);
-      if (delivery.status === "waiting") return `What it last had to send has not been sent to ${to} yet.`;
+      if (delivery.status === "waiting") {
+        return delivery.partly_received
+          ? `Only the first part of what it last had to send has reached ${to}.`
+          : `What it last had to send has not been sent to ${to} yet.`;
+      }
       const reached = delivery.status === "uncertain" ? "may not have reached" : "did not reach";
       return `What it last sent ${reached} ${to}${problemWords(delivery)}`;
     })

@@ -10326,9 +10326,19 @@
           "format": "date-time",
           "type": "string"
         },
+        "next_to_send": {
+          "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+          "type": "boolean"
+        },
         "partly_received": {
           "description": "Whether the first part of a long message arrived and the rest has\nnot. Sending it again goes on from there.",
           "type": "boolean"
+        },
+        "position": {
+          "description": "The destination's place in the order the run sends in, which names it\nwhen the run is sent again to it alone.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "problem": {
           "description": "Why it was not sent, or why nobody can know, where that is so.",
@@ -10345,6 +10355,7 @@
         }
       },
       "required": [
+        "position",
         "target",
         "status",
         "at"
@@ -12086,6 +12097,22 @@
         "kind",
         "payload"
       ],
+      "type": "object"
+    },
+    "SendRunAgainRequest": {
+      "description": "Which of a run's destinations to send its output to again.",
+      "properties": {
+        "destination": {
+          "default": null,
+          "description": "The one destination, by its delivery's `position`, whatever else is\noutstanding. With none named, it goes to each marked `next_to_send`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "ServerEvent": {
@@ -21022,6 +21049,9 @@
     "send_message": {
       "$ref": "#/$defs/SendMessageRequest"
     },
+    "send_run_again_request": {
+      "$ref": "#/$defs/SendRunAgainRequest"
+    },
     "server_event": {
       "$ref": "#/$defs/ServerEvent"
     },
@@ -21379,6 +21409,7 @@
     "orientation_find",
     "create_schedule_request",
     "update_schedule_request",
+    "send_run_again_request",
     "schedule",
     "schedule_list",
     "schedule_run",
