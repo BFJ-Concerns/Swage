@@ -156,6 +156,16 @@ impl TurnAccess {
         policy
     }
 
+    /// Whether an answer the person gave before opens the folder `wanted` to
+    /// the turn.
+    async fn remembers(&self, wanted: &Resource) -> bool {
+        let (policy, _) = self.given().await;
+        policy.remembered_locations.iter().any(|(path, access)| {
+            path_text(&sandbox_path(path))
+                .is_some_and(|path| Resource::folder(path, *access).covers(wanted))
+        })
+    }
+
     /// The folders the turn took or was allowed since it began.
     pub(crate) fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
         self.taken()
@@ -179,7 +189,7 @@ impl TurnAccess {
         needs: &[Resource],
         call: NamingCall<'_>,
     ) -> Result<LoginsOfOneCall<'_>, ToolError> {
-        let mut of_this_call = LoginsOfOneCall::none(self);
+        let mut of_this_call = LoginsOfOneCall::begin(self);
         if needs.is_empty() {
             return Ok(of_this_call);
         }
@@ -224,11 +234,13 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(self.refused(call, lacks, &access).await);
             }
-            // A remembered folder is already in the policy. A second copy
-            // here would keep it open after the person forgot the answer.
+            // A remembered folder is already in the policy, except that of a
+            // worker with a directory of its own. A second copy here would
+            // keep it open after the person forgot the answer.
             if let Decision::Allowed(scope, _) = decision
                 && !scope.is_once()
                 && matches!(resource.item, ResourceItem::Folder { .. })
+                && self.remembers(&resource).await
             {
                 continue;
             }

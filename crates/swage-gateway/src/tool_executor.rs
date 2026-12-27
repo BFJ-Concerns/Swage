@@ -719,18 +719,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         });
         if let Some(access) = runs_programs {
             gateway_ctx.program_environment = access.login_environment();
-            let own = of_this_call
-                .as_ref()
-                .and_then(|logins| logins.environment());
-            if let Some(own) = own {
-                gateway_ctx.call_environment = vec![own];
-            }
+            gateway_ctx.call_environment = of_this_call
+                .iter()
+                .map(|logins| logins.environment())
+                .collect();
         }
         let started = chrono::Utc::now();
         let mut result = self
             .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
-        drop(of_this_call);
+        let call = of_this_call.map(|logins| logins.id());
         if let Some(access) = runs_programs {
             if self.call_policy.is_some_and(|policy| policy.sandboxed) {
                 access.explain(tool, &mut result).await;
@@ -738,7 +736,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             if let Some(sandbox) = &self.turn_sandbox {
                 crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox, started).await;
             }
-            access.explain_logins(tool, &mut result).await;
+            if let Some(call) = call {
+                access.explain_logins(call, tool, &mut result).await;
+            }
         }
         crate::tool::result_images::save_result_images(
             &mut result,

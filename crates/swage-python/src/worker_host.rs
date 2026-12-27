@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -271,7 +271,7 @@ impl PythonWorkerRuntime {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = WorkerProcess {
             child: ChildProcessManager::spawn(command).map_err(|error| {
                 PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
@@ -280,6 +280,8 @@ impl PythonWorkerRuntime {
             reaped: false,
             own: Vec::new(),
         };
+
+        let errors = child.child.take_stderr().map(StartupErrors::read_from);
 
         if !sandboxed {
             let stdin = match child.child.take_stdin() {
@@ -342,12 +344,22 @@ impl PythonWorkerRuntime {
             }),
             Err(error) => {
                 child.end().await;
+                let said = match errors {
+                    Some(errors) => errors.said().await,
+                    None => String::new(),
+                };
                 Err(match error {
                     // No program had been given to it yet.
-                    PythonWorkerError::Ended => PythonWorkerError::SpawnFailed(
-                        "the interpreter ended before it was ready".into(),
-                    ),
-                    error => error,
+                    PythonWorkerError::Ended => PythonWorkerError::SpawnFailed(match &*said {
+                        "" => "the interpreter ended before it was ready".into(),
+                        said => format!("the interpreter ended before it was ready: {said}"),
+                    }),
+                    error => {
+                        if !said.is_empty() {
+                            tracing::warn!(%error, %said, "a Python worker did not start");
+                        }
+                        error
+                    }
                 })
             }
         }
@@ -1247,6 +1259,40 @@ fn worker_python_startup_args(runtime: &ResolvedPythonRuntime) -> &'static [&'st
         &["-B", "-S", "-u", "-"]
     } else {
         &["-I", "-B", "-S", "-u", "-"]
+    }
+}
+
+/// The start of what a worker writes to its error output, where the
+/// interpreter or the sandbox launcher says why one did not start. All of it
+/// is read, so that nothing in the worker is held up writing there.
+struct StartupErrors {
+    start: Arc<Mutex<Vec<u8>>>,
+    reading: JoinHandle<()>,
+}
+
+impl StartupErrors {
+    const KEPT: usize = 4096;
+
+    fn read_from(mut output: tokio::process::ChildStderr) -> Self {
+        let start = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&start);
+        let reading = tokio::spawn(async move {
+            let mut buffer = [0; 1024];
+            while let Ok(read @ 1..) = output.read(&mut buffer).await {
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = Self::KEPT - kept.len();
+                kept.extend_from_slice(&buffer[..read.min(room)]);
+            }
+        });
+        Self { start, reading }
+    }
+
+    /// What it said, once the worker has ended. Something it started may hold
+    /// the output open after it.
+    async fn said(self) -> String {
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.reading).await;
+        let start = self.start.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&start).trim().to_owned()
     }
 }
 
@@ -2311,7 +2357,13 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             "exec {} -c 'import os, socket\nsocket.socket(socket.AF_UNIX).connect(os.environ[\"SWAGE_PYTHON_WORKER_SOCKET\"])'",
             python.display()
         );
-        for (name, ends) in [("at-once", "exit 3"), ("connected", connects.as_str())] {
+        for (name, ends) in [
+            (
+                "at-once",
+                "echo 'no permissions to create a namespace' >&2; exit 3",
+            ),
+            ("connected", connects.as_str()),
+        ] {
             let script = temp_dir.path().join(name);
             fs::write(&script, format!("#!/bin/sh\n{ends}\n")).unwrap();
             fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2320,6 +2372,11 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             let error = runtime.spawn_ready_worker(false).await.err().unwrap();
             assert!(
                 error.to_string().contains("ended before it was ready"),
+                "{name}: {error}"
+            );
+            assert_eq!(
+                error.to_string().contains("no permissions to create"),
+                name == "at-once",
                 "{name}: {error}"
             );
             assert!(started.elapsed() < Duration::from_secs(20), "{name}");
