@@ -8,12 +8,27 @@ import type { SettingsChoicesResponse } from "./protocol/SettingsChoicesResponse
 
 export type { SettingsCatalogue, SettingsChoice, SettingsChoicesResponse };
 
+/** Distinguish a catalogue still to arrive from one known to be empty. */
+function catalogueChoices(
+  offered: SettingsChoicesResponse | null | undefined,
+  catalogue: SettingsCatalogue,
+): SettingsChoice[] | undefined {
+  return offered?.catalogues.find((entry) => entry.catalogue === catalogue)?.choices;
+}
+
+export function choiceValues(
+  offered: SettingsChoicesResponse | null | undefined,
+  catalogue: SettingsCatalogue,
+): string[] | undefined {
+  return catalogueChoices(offered, catalogue)?.map(choice => choice.value);
+}
+
 /** What `catalogue` offers; nothing until the catalogues have been read. */
 export function choicesOf(
   offered: SettingsChoicesResponse | null | undefined,
   catalogue: SettingsCatalogue,
 ): SettingsChoice[] {
-  return offered?.catalogues.find((entry) => entry.catalogue === catalogue)?.choices ?? [];
+  return catalogueChoices(offered, catalogue) ?? [];
 }
 
 /** What a choice is called on the page. */

@@ -11,8 +11,7 @@
   import { offeredModelKeys } from "./settings/offered-models";
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
-  import { fetchSettingsChoices } from "../api/settings";
-  import type { SettingsChoicesResponse } from "../settings-choices";
+  import { choiceValues, type SettingsChoicesResponse } from "../settings-choices";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
   import type { PluginPlacement } from "../protocol/PluginPlacement";
   import type { SettingsResponse } from "../protocol/SettingsResponse";
@@ -25,9 +24,12 @@
   interface Props {
     topicId: string | null;
     models?: SettingsResponse["models"];
+    choices?: SettingsChoicesResponse | null;
+    choicesProblem?: string | null;
+    readChoices?: () => void;
   }
 
-  let { topicId, models = {} }: Props = $props();
+  let { topicId, models = {}, choices = null, choicesProblem, readChoices }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -42,29 +44,10 @@
   let bindingError = $state<{ plugin: string; message: string } | null>(null);
   let loadGeneration = 0;
 
-  const modelKeys = $derived(offeredModelKeys(models));
-  // What the installation offers for a settings field chosen from one of
-  // its catalogues. It is read each time the plugin list is, since a plugin
-  // installed or enabled brings tools of its own, and only while some plugin
-  // has such a field. A reading that fails leaves the fields offering what
-  // the last one held, and they say so.
-  let choices = $state<SettingsChoicesResponse | null>(null);
-  let choicesProblem = $state<string | null>(null);
-  let choicesReading = 0;
-  function readChoices(): void {
-    const reading = ++choicesReading;
-    void fetchSettingsChoices().then((offered) => {
-      if (reading !== choicesReading) return;
-      choices = offered;
-      choicesProblem = null;
-    }).catch((err: unknown) => {
-      if (reading !== choicesReading) return;
-      choicesProblem = err instanceof Error ? err.message : "The gateway did not answer.";
-    });
-  }
+  const modelKeys = $derived(choiceValues(choices, "offered_model")?.sort() ?? offeredModelKeys(models));
   /** Whether a plugin has a settings field chosen from what the installation offers. */
   function choosesFromCatalogue(plugin: PluginSummary): boolean {
-    return plugin.provides.settings_sections?.some((section) => Object.values(section.fields).some((field) => field.selector)) ?? false;
+    return plugin.provides.settings_sections?.some((section) => section.varies_by === "model" || Object.values(section.fields).some((field) => field.selector)) ?? false;
   }
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
 
@@ -99,7 +82,6 @@
   /** Show a list read from the gateway, keeping the selection on a plugin it holds. */
   function show(loaded: PluginSummary[]) {
     plugins = loaded;
-    if (loaded.some(choosesFromCatalogue)) readChoices();
     if (!loaded.some((plugin) => plugin.name === selectedName)) {
       selectedName = loaded[0]?.name ?? "";
     }
@@ -119,6 +101,7 @@
    * plugin — still shows, and the panel says the rest may be out of date.
    */
   async function reload(updated?: PluginSummary) {
+    readChoices?.();
     const generation = ++loadGeneration;
     try {
       const loaded = await listPlugins();

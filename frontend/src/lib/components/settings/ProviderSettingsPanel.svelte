@@ -71,19 +71,20 @@
   // Whether the saved keys have been read: until they have, a key not among
   // them may yet be there.
   let secretsReading = $state<"reading" | "failed" | "read">("reading");
-  let secretsRequested = false;
+  let secretsReadAt = -1;
   let secretsRequest = 0;
 
-  // SettingsPage replaces savedProviders after each successful save. Read
-  // missing records then, rather than reacting to unsaved credential edits.
+  // New keys need not be in use yet. Read on each external refresh and
+  // when a local save returns a reference we have not seen.
   $effect(() => {
     const savedIds = Object.keys(savedProviders);
+    const reading = readings;
     untrack(() => {
       const hasMissingCredential = savedIds.some((id) => {
         const reference = settings.providers[id]?.api_key_secret_ref;
         return reference && !secrets.some((secret) => secret.reference === reference);
       });
-      if (!secretsRequested || hasMissingCredential) void loadSecrets();
+      if (reading !== secretsReadAt || hasMissingCredential) void loadSecrets();
     });
   });
 
@@ -102,7 +103,7 @@
   }
 
   async function loadSecrets(): Promise<void> {
-    secretsRequested = true;
+    secretsReadAt = readings;
     secretsReading = "reading";
     const request = ++secretsRequest;
     try {
@@ -152,10 +153,13 @@
   // The adapters and what stands around every provider call come from one
   // reading of the installed plugins; where it fails, both are unknown and
   // the panel says so with a way to read again.
+  let pluginRequest = 0;
   async function loadPluginListing(): Promise<void> {
+    const request = ++pluginRequest;
     adapterListing = "loading";
     try {
       const listing = await readPluginListing();
+      if (request !== pluginRequest) return;
       const choices = new Map<string, ProviderAdapterChoice>();
       for (const plugin of listing.plugins) {
         for (const provider of plugin.provides.providers ?? []) {
@@ -172,8 +176,8 @@
       providerCalls = listing.provider_calls;
       adapterListing = "loaded";
     } catch {
+      if (request !== pluginRequest) return;
       adapters = [];
-      providerCalls = null;
       adapterListing = "failed";
     }
   }
@@ -184,6 +188,7 @@
   // gateway, whoever restarted it, is asked again.
   $effect(() => {
     void gatewayRun;
+    void readings;
     untrack(() => void loadPluginListing());
   });
   // Every provider's section starts closed, and a closed section's listing
@@ -483,7 +488,7 @@
   }
 
   function commitEndpointProvider(kind: ProviderKindDefinition, draft: EndpointDraft): string | null {
-    if (kind.id === "Plugin" && !draft.adapter) {
+    if (kind.id === "Plugin" && !adapters.some(({ value }) => value === draft.adapter)) {
       return "Choose an adapter for this endpoint.";
     }
     const baseUrl = draft.baseUrl.trim();
@@ -600,7 +605,7 @@
       {@const provider = settings.providers[id]}
       <ProviderConfiguration
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
-        context={settings.context}
+        context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         {deviceCode} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}

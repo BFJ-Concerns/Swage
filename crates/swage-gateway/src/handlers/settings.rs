@@ -51,7 +51,7 @@ pub async fn change_settings(
     caller: RouteCaller,
     Json(request): Json<swage_protocol::client::settings::SettingsChangeRequest>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    let settings = crate::settings::apply_settings_change(
+    let settings = crate::settings::apply_settings_change_expecting(
         &state,
         caller.config_change(),
         if caller.agent().is_some() {
@@ -60,6 +60,7 @@ pub async fn change_settings(
             crate::settings::ChangeMadeBy::Person
         },
         request.change,
+        request.expecting,
     )
     .await?;
     Ok(Json(told_to(caller, settings)))

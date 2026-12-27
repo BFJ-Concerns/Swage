@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
 import type { ModelAnswer } from "../protocol/ModelAnswer";
 import type { ModelAnswers } from "../protocol/ModelAnswers";
 import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
@@ -332,6 +333,7 @@ describe("SettingsPage", () => {
   });
 
   afterEach(() => {
+    savedInstallSecurity.set(null);
     if (component) unmount(component);
     component = undefined;
     document.body.innerHTML = "";
@@ -1479,6 +1481,37 @@ describe("SettingsPage", () => {
     }));
   });
 
+  it("updates available provider keys and plugin adapters on each settings reading", async () => {
+    const revision = writable(0);
+    const live = fromStore(revision);
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    const key = () => document.querySelector<HTMLSelectElement>('select[aria-label="Use another saved key for Homelab proxy"]');
+    expect(document.body.textContent).not.toContain("Plugin adapter");
+    const managed_backend = { status: "ready" as const, detail: "", key_source: null };
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{
+      id: "chosen", name: "Added key", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider",
+      backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
+    }], problems: [], managed_backend });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
+    revision.set(1);
+    await flushUi();
+    expect(buttonContaining("Plugin adapter")).toBeDefined();
+    expect(key()?.textContent).toContain("Added key");
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [], problems: [], managed_backend });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([]));
+    revision.set(2);
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Plugin adapter");
+    expect(key()?.textContent ?? "").not.toContain("Added key");
+  });
+
   it("adds a provider served by the installed plugin adapter chosen for it", async () => {
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([
       pluginWithProviders("catalogue-provider", ["catalogue"]),
@@ -1653,6 +1686,32 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
+  it("keeps local wrapper removals and moves alongside a new remote revision and addition", async () => {
+    const wrap = (name: string) => ({ plugin: name, wrapper: name, revision: 1 });
+    const [a, b, c, d] = ["a", "b", "c", "d"].map(wrap);
+    const newer = { ...a, revision: 2 };
+    const file = "provider-calls.toml";
+    const remote = { file, saved: [newer, d, b, c], restart_required: true, offered: [newer, b, c, d] };
+    vi.mocked(settingsApi.fetchProviderWrappers)
+      .mockResolvedValueOnce({ file, saved: [a, b, c], restart_required: false, offered: [a, b, c] })
+      .mockResolvedValue(remote);
+    vi.mocked(settingsApi.saveProviderWrappers)
+      .mockRejectedValueOnce(new Error("The saved list changed."))
+      .mockResolvedValue({ ...remote, saved: [c, d, newer] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove b · b"]')!.click();
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('[aria-label="Move c · c up"]')!.click();
+    await flushUi();
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([c, a], [a, b, c]);
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([c, d, newer], remote.saved);
+  });
+
   it("follows a save and a restart made elsewhere, and says when the list it changed has moved on", async () => {
     const attested = { plugin: "attested-calls", wrapper: "attested", revision: 2 };
     const sealed = { plugin: "sealed-calls", wrapper: "sealed", revision: 3 };
@@ -1676,17 +1735,23 @@ describe("SettingsPage", () => {
     await flushUi();
 
     // Another page places a wrapper while this one's change is unsaved.
-    read([attested], true);
+    const fresh = { plugin: "fresh-calls", wrapper: "fresh", revision: 1 };
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValue({ file, saved: [attested], restart_required: true, offered: [attested, sealed, fresh] });
     revision.update((count) => count + 1);
     await flushUi();
     expect(placement.textContent).toContain("Restart Swage to apply it");
+    expect(choices.textContent).toContain("fresh · fresh-calls");
     expect(saved()).toEqual(["sealed · sealed-calls · revision 3"]);
     vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(new Error("Nothing was saved: the saved list has changed."));
     buttonNamed("Save").click();
     await flushUi();
     expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([sealed], []);
     expect(placement.textContent).toContain("Nothing was saved: the saved list has changed.");
-    expect(saved()).toEqual(["attested · attested-calls · revision 2"]);
+    expect(saved()).toEqual(["attested · attested-calls · revision 2", "sealed · sealed-calls · revision 3"]);
+    vi.mocked(settingsApi.saveProviderWrappers).mockResolvedValueOnce({ file, saved: [attested, sealed], restart_required: true, offered: [attested, sealed] });
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([attested, sealed], [attested]);
 
     // And restarts Swage, which this page hears of as it reconnects.
     read([attested], false);
@@ -1806,6 +1871,71 @@ describe("SettingsPage", () => {
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.sessions).toEqual({ archive_after_days: 30, max_delegation_depth: 6 });
     expect(payload).not.toHaveProperty("judge");
+  });
+
+  it("sends an edited section with the section as the page read it, so the gateway changes only what was edited", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    edit("Maximum delegation depth", "6");
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.sessions).toEqual({ ...emptySettings().sessions, max_delegation_depth: 6 });
+    // The reading names the edited section alone: a section left out is kept whole.
+    expect(payload.runtime_baseline).toEqual({ sessions: emptySettings().sessions });
+  });
+
+  it("keeps a number being typed when an agent changes that setting, and saves it once the field is left", async () => {
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "tools", topicId: null, get settingsRevision() { return revisionValue.current; } },
+    });
+    await flushUi();
+    const limit = field("Shell command time limit in seconds");
+    // Typed, and the field not yet left: the page has not been given the number.
+    keyIn(limit, "45");
+    const live = emptySettings();
+    live.tools.shell_timeout_secs = 120;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    expect(limit.value, "what was typed stays in the field").toBe("45");
+    expect(saveState()).toBe("Changes not saved yet");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+
+    limit.dispatchEvent(new Event("focusout", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.tools?.shell_timeout_secs).toBe(45);
+    expect(payload.runtime_baseline?.tools?.shell_timeout_secs, "measured against the agent's value").toBe(120);
+  });
+
+  it("keeps what is typed into the search address while a save is out, and saves it", async () => {
+    const configured = emptySettings();
+    configured.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configured);
+    const answer = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    let release!: () => void;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce((payload) => new Promise((resolve) => {
+      release = () => resolve(answer(payload));
+    }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    const address = field("Search base URL");
+    keyIn(address, "https://search.example.org/first");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.search?.base_url).toBe("https://search.example.org/first");
+
+    // The person goes on typing before the gateway has answered.
+    keyIn(address, "https://search.example.org/first/and-more");
+    release();
+    await flushUi();
+    expect(field("Search base URL").value).toBe("https://search.example.org/first/and-more");
+    await vi.waitFor(() => expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2), { timeout: 15_000 });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].tools?.search?.base_url).toBe("https://search.example.org/first/and-more");
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
   });
 
   it("keeps an unsaved edit when an agent changes another setting", async () => {
@@ -2295,6 +2425,40 @@ describe("SettingsPage", () => {
 
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
+  });
+
+  it.each(["refresh", "save reply"])("keeps the primary name first through a %s", async (when) => {
+    const id = "proxy:MixedCase-Model";
+    const initial = configuredProvider("stored");
+    initial.models[id].aliases = ["mixed", "mm", "quick"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(id);
+    const live = configuredProvider("stored");
+    live.models[id].aliases = ["mixed", "mm", "quicker"];
+    let finish!: (response: SettingsResponse) => void;
+    if (when === "save reply") {
+      vi.mocked(settingsApi.saveSettings).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      type(nameField(id), "first edit");
+      await waitForSaveCall();
+      vi.mocked(settingsApi.saveSettings).mockClear();
+      live.models[id].aliases[0] = "first edit";
+    }
+    type(nameField(id), "renamed");
+    if (when === "refresh") {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.set(1);
+    } else finish(live);
+    await flushUi();
+    expect(nameField(id).value).toBe("renamed");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[id].aliases).toEqual(["renamed", "mm", "quick"]);
   });
 
   it("takes a model's name away when its field is emptied, and shows and removes the other names it answers to", async () => {
@@ -2798,11 +2962,13 @@ describe("SettingsPage", () => {
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockImplementation(async (overrides) => {
-      reading.overrides = JSON.parse(JSON.stringify(overrides));
+      Object.assign(reading.overrides, JSON.parse(JSON.stringify(overrides)));
       // An override left unset (absent or null) leaves the effective value.
       const set = Object.fromEntries(Object.entries(reading.overrides).filter(([, value]) => value != null));
       reading.effective = { ...reading.effective, ...set };
-      return JSON.parse(JSON.stringify(reading));
+      const value = JSON.parse(JSON.stringify(reading));
+      savedInstallSecurity.set({ asked: securityRequestOrder(), value });
+      return value;
     });
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });
     await flushUi();
@@ -2823,6 +2989,7 @@ describe("SettingsPage", () => {
     await flushUi(); buttonNamed("Save security settings").click(); await flushUi();
     expect(settingsApi.saveInstallSecuritySettings).toHaveBeenLastCalledWith({
       sandbox_enabled: false, access_gate: "warn",
+      list_baseline: { require_approval: [] },
       require_approval: [{ tool: "shell", timeout: 42, timeout_policy: null }],
     });
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -2831,8 +2998,7 @@ describe("SettingsPage", () => {
     buttonNamed("Add tool").click(); await flushUi();
     document.querySelector<HTMLButtonElement>('[aria-label="Remove file_write approval"]')!.click();
     await flushUi(); buttonNamed("Save security settings").click(); await flushUi();
-    expect(vi.mocked(settingsApi.saveInstallSecuritySettings).mock.calls.at(-1)![0].require_approval)
-      .toEqual([{ tool: "shell", timeout: 42, timeout_policy: null }]);
+    expect(settingsApi.saveInstallSecuritySettings).toHaveBeenLastCalledWith({});
     unmount(component);
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });
     await flushUi();
@@ -2862,6 +3028,44 @@ describe("SettingsPage", () => {
     expect(timeout.validity.rangeOverflow).toBe(true);
     buttonNamed("Save security settings").click(); await flushUi();
     expect(settingsApi.saveInstallSecuritySettings).not.toHaveBeenCalled();
+  });
+
+  it("keeps other clients' list additions and removals before autosave", async () => {
+    const initial = emptySettings();
+    initial.tools.allow = [];
+    initial.tools.bundles = { reading: ["shell"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
+      { value: "shell", description: "Run a command.", group: "Built in" },
+      { value: "file_read", description: "Read a file.", group: "Built in" },
+    ] }] });
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    pick("Add to Tool allow rules", "shell");
+    pick("Add to Tool deny rules", "browser_*");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Accepted image reference schemes", "http");
+    const servers = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Old servers"]')!;
+    servers.value = "local.test";
+    servers.dispatchEvent(new Event("input", { bubbles: true }));
+    const live = emptySettings();
+    live.tools.allow = ["file_read"];
+    live.tools.deny = ["file_edit"];
+    live.tools.bundles = { reading: ["shell", "url_fetch"] };
+    live.attachments.accepted_schemes = ["https"];
+    live.connections.old_servers = ["remote.test"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    await waitForSaveCall();
+    const [sent] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(sent.tools?.allow).toEqual(["file_read", "shell"]);
+    expect(sent.tools?.deny).toEqual(["file_edit", "browser_*"]);
+    expect(sent.tools?.bundles).toEqual({ reading: ["shell", "url_fetch", "file_read"] });
+    expect(sent.attachments?.accepted_schemes).toEqual(["https", "http"]);
+    expect(sent.connections?.old_servers).toEqual(["remote.test", "local.test"]);
   });
 
   it("builds a tool bundle from a name and the tools picked for it, and offers it to the allow rules", async () => {
@@ -3681,6 +3885,57 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].generation_presets.warm)
       .toMatchObject({ max_tokens: 200, metadata: { tier: "saved" } });
     expect(metadata.value).toBe("2e");
+  });
+
+  it.each([0, 1])("keeps unreadable preset field %i through a concurrent change", async (index) => {
+    const revision = writable(0);
+    const live = fromStore(revision);
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 256, temperature: 1, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "generation", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    const input = document.querySelectorAll<HTMLInputElement>('input[type="number"]')[index];
+    input.value = "";
+    Object.defineProperty(input, "validity", { configurable: true, value: { badInput: true } });
+    const writes = vi.spyOn(input, "value", "set");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const changed = configuredProvider();
+    changed.generation_presets = { warm: { max_tokens: 512, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(changed);
+    revision.set(1);
+    await flushUi();
+    expect(writes).not.toHaveBeenCalled();
+    input.dispatchEvent(new Event("focusout", { bubbles: true }));
+    await flushUi();
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(saveState()).toBe("Changes not saved yet");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("leaves a preset's token limit alone when what was typed is not a number", async () => {
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    const limit = document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    // What a browser reports of text such as 2e: bad input, with no value to read.
+    Object.defineProperty(limit, "validity", { configurable: true, value: { badInput: true } });
+    limit.dispatchEvent(new Event("input", { bubbles: true }));
+    limit.dispatchEvent(new Event("change", { bubbles: true }));
+    await flushUi();
+    expect(limit.closest(".val")?.querySelector('[role="alert"]')?.textContent).toBe("That is not a number, so the limit stays as it was.");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await flushUi();
+    expect(settingsApi.saveSettings, "the limit is not cleared").not.toHaveBeenCalled();
+    expect(saveState()).toBe("Changes not saved yet");
+    Object.defineProperty(limit, "validity", { configurable: true, value: { badInput: false } });
+    limit.dispatchEvent(new Event("change", { bubbles: true }));
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
   });
 
   it("clears a deleted saved preset binding while its draft replacement is withheld", async () => {

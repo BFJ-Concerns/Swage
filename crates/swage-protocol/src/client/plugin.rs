@@ -169,7 +169,8 @@ pub struct PluginSettingsSectionValues {
     pub overridden: Option<bool>,
 }
 
-/// All declared fields, or null to return a catalogue key to its default.
+/// With a baseline, the fields edited. Without one, all declared fields.
+/// Null returns a catalogue key to its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(untagged)]
 pub enum PluginSettingsEdit {
@@ -183,6 +184,10 @@ pub enum PluginSettingsEdit {
 pub struct SavePluginSettingsSection {
     pub revision: u32,
     pub values: PluginSettingsEdit,
+    /// The reading the form edited. Unchanged fields follow the current section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub baseline: Option<PluginSettingsSectionValues>,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.

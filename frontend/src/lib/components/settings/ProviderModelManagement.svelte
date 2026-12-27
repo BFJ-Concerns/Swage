@@ -23,6 +23,7 @@
 
   interface Props {
     context: SettingsResponse["context"];
+    lightModel?: string;
     protocol: ProviderProtocol;
     providerId: string;
     providerName: string;
@@ -63,7 +64,7 @@
     nameRefusal: (modelKey: string, name: string) => string | null;
   }
 
-  let { context, protocol, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, checkEndpoint, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
+  let { context, lightModel, protocol, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, checkEndpoint, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name, catalogue key or a name the person gave. */
   let query = $state("");
@@ -79,17 +80,18 @@
   const shownModels = $derived(showAll ? matchingModels : matchingModels.slice(0, FIRST_ROWS));
   const offeredCount = $derived(models.filter(([, model]) => model.offered !== false).length);
 
-  // A diagnosis assignment names a catalogue key or one of its aliases.
+  // Light work names a catalogue key. Diagnosis can also name an alias.
   // The gateway refuses the whole save if that model is switched off.
   const allRequired = $derived.by(() => {
-    const required = new Map<string, string>();
+    const required = new Map<string, string[]>();
     for (const [key, model] of models) {
       if (model.offered === false) continue;
       const names = (name?: string | null) => name && (key === name || model.aliases.includes(name));
       const roles = [];
+      if (key === lightModel) roles.push("Light work");
       if (names(context.diagnosis_reader_model)) roles.push("diagnosis reader");
       if (names(context.diagnosis_synthesis_model)) roles.push("diagnosis synthesiser");
-      if (roles.length) required.set(key, roles.join(" and "));
+      if (roles.length) required.set(key, roles);
     }
     return required;
   });
@@ -241,7 +243,7 @@
 
   function fact(model: ModelSettings, field: ModelAnswer): string {
     const own = model.capabilities?.[field];
-    const found = model.found?.[field] ?? model.answers?.[field];
+    const found = (model.found ?? model.answers)?.[field];
     if (own == null && (!found || found.source === "not_known")) return "Unknown";
     const answer = own ?? found?.answer;
     const words = answerWords[field];
@@ -252,7 +254,7 @@
   }
 
   function effortFact(model: ModelSettings, choices: EffortChoices): string {
-    const found = model.found?.effort ?? model.answers?.effort;
+    const found = (model.found ?? model.answers)?.effort;
     const source = model.capabilities?.effort ? "Your setting" : found ? answerSourceWords[found.source] : null;
     if (!source) return "Unknown";
     const levels = choices.levels.filter(level => level !== "off").map(level => effortLabels[level]);
@@ -376,8 +378,13 @@
 
   {#if requiredModels.size}
     <p class="models-lead" id={`${providerId}-required-models`}>
-      Kept on: {Array.from(requiredModels, ([key, role]) => `${key} (${role})`).join(", ")}.
-      To switch one off, change or clear its assignment in the configuration file’s <code>[context]</code> section.
+      Kept on: {Array.from(requiredModels, ([key, role]) => `${key} (${role.join(" and ")})`).join(", ")}.
+      {#if lightModel && requiredModels.has(lightModel)}
+        To switch off the Light work model, change or clear Light work above.
+      {/if}
+      {#if [...requiredModels.values()].some(roles => roles.some(role => role !== "Light work"))}
+        To switch off a diagnosis model, change or clear its assignment in the configuration file’s <code>[context]</code> section.
+      {/if}
     </p>
   {/if}
 
@@ -398,7 +405,7 @@
             disabled={requiredModels.has(modelKey)}
             aria-describedby={requiredModels.has(modelKey) ? `${providerId}-required-models` : undefined}
             aria-label={`Offer ${modelKey}`}
-            title={requiredModels.get(modelKey) ?? (isDefault ? "Offered wherever a model is chosen. Switching the default off makes another offered model the default." : "Offered wherever a model is chosen.")}
+            title={requiredModels.get(modelKey)?.join(" and ") ?? (isDefault ? "Offered wherever a model is chosen. Switching the default off makes another offered model the default." : "Offered wherever a model is chosen.")}
             onclick={() => { model.offered = !offered; }}
           ></button>
           <div class="model-main">

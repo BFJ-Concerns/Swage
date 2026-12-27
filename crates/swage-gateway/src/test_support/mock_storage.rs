@@ -1345,7 +1345,7 @@ impl TopicStore for MockStorage {
         name: Option<String>,
         description: Option<String>,
         slug: Option<TopicSlug>,
-        tags: Option<Vec<String>>,
+        tags: Option<swage_storage::store::TopicTags>,
     ) -> Result<Topic, StorageError> {
         let mut db = self.db.lock().await;
         match db.topics.get_mut(&id) {
@@ -1364,7 +1364,7 @@ impl TopicStore for MockStorage {
                     p.slug = s;
                 }
                 if let Some(t) = tags {
-                    p.tags = t;
+                    p.tags = t.apply(std::mem::take(&mut p.tags));
                 }
                 p.updated_at = chrono::Utc::now();
                 Ok(p.clone())
