@@ -934,7 +934,8 @@
         {@const oneOff = passedOneShot(schedule)}
         {@const busy = busyId === schedule.id}
         {@const runs = runsById[schedule.id] ?? []}
-        {@const runAddresses = webAddresses([...scheduleDestinations(schedule), ...runs.flatMap((run) => (run.deliveries ?? []).map(({ target }) => target))])}
+        {@const currentTargets = scheduleDestinations(schedule)}
+        {@const currentAddresses = webAddresses(currentTargets)}
         {@const lastScript = schedule.last_script_run}
         {@const trouble = scriptTrouble(schedule)}
         {@const name = scheduleName(schedule)}
@@ -1071,6 +1072,7 @@
           {#if openRunsId === schedule.id}
             <ol class="runs" aria-label={`Runs of “${name}”, newest first`}>
               {#each runs as run (run.id)}
+                {@const runAddresses = webAddresses((run.deliveries ?? []).map(({ target }) => target))}
                 {@const reply = run.state === "completed" || run.state === "failed" ? (run.output_text ?? "").trim() : ""}
                 {@const outcome = run.state === "completed" ? "" : runOutcomeWords(run)}
                 <li class="run" id={`schedule-run-${run.id}`}>
@@ -1098,10 +1100,14 @@
                     <div class="run-reply prose-tables">{@html renderReply(reply)}</div>
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
-                    <p class="run-check" class:failed={delivery.status === "failed"}>
+                    {@const target = delivery.target}
+                    <p class="run-check" class:failed={delivery.status === "failed" || delivery.status === "missing_receipt"}>
                       {deliveryWords(delivery, runAddresses)}
-                      {#if delivery.status === "failed" && !scheduleDestinations(schedule).some((target) => targetKey(target) === targetKey(delivery.target))}
-                        Removed from this schedule. Send again will still send here.
+                      {#if !currentTargets.some((item) => targetKey(item) === targetKey(target))}
+                        Removed from this schedule.
+                        {#if delivery.status === "failed"}Send again will still send here.{/if}
+                      {:else if target.kind === "webhook" && currentAddresses.indexOf(target.url) !== runAddresses.indexOf(target.url)}
+                        Now web address {currentAddresses.indexOf(target.url) + 1} on the schedule.
                       {/if}
                     </p>
                   {/each}

@@ -276,6 +276,9 @@ impl ScheduleRunState {
 #[serde(rename_all = "snake_case")]
 pub enum RunDeliveryStatus {
     Sent,
+    /// The destination accepted the message, but its receipt is incomplete.
+    /// It must not be retried.
+    MissingReceipt,
     /// The destination takes deliveries and sends none, as the development
     /// channels do.
     NotSent,

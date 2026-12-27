@@ -3,4 +3,4 @@
 /**
  * How an attempt to send something to a destination went.
  */
-export type RunDeliveryStatus = "sent" | "not_sent" | "failed";
+export type RunDeliveryStatus = "sent" | "missing_receipt" | "not_sent" | "failed";

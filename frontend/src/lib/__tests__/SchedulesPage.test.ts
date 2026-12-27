@@ -1117,7 +1117,8 @@ describe("SchedulesPage", () => {
     const [local, run] = item.querySelectorAll("ol li");
     expect(local.textContent).toContain("Sent to the gateway’s own log");
     for (const label of labels) expect(run.textContent).toContain(label);
-    expect(run.textContent).toContain("Could not be sent to hooks.example (web address 2)");
+    expect(run.textContent).toContain("Could not be sent to hooks.example (web address 1)");
+    expect(run.textContent).toContain("Now web address 2 on the schedule.");
     expect(item.textContent).not.toContain("private-");
     buttonIn(item, "Edit")!.click();
     await flushUi();
@@ -1141,6 +1142,42 @@ describe("SchedulesPage", () => {
     buttonContaining("New schedule").click();
     await flushUi();
     expect(document.querySelector('form a[href="/settings/channels"]')?.textContent).toBe("Link one");
+  });
+
+  it("keeps each run’s web address numbers when the first destination is removed", async () => {
+    const removed = { kind: "webhook", url: "https://hooks.example/private-a" } as const;
+    const kept = { kind: "webhook", url: "https://hooks.example/private-b" } as const;
+    const failed = { target: kept, status: "failed", problem: "Status 429", at: RUN.created_at } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [kept], store_local_output: false },
+      undelivered: { run_id: RUN.id, deliveries: [failed] },
+    }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
+      { ...RUN, id: "gap", state: "failed", deliveries: [
+        { target: removed, status: "missing_receipt", at: RUN.created_at }, failed,
+      ] },
+      { ...RUN, state: "failed", error_message: "Web address 2 refused the message.", deliveries: [
+        { target: removed, status: "sent", at: RUN.created_at }, failed,
+      ] },
+      { ...RUN, id: "later", deliveries: [{ target: kept, status: "sent", at: RUN.created_at }] },
+    ] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [later, run, gap] = item.querySelectorAll("ol li");
+    expect(later.textContent).toContain("Sent to hooks.example (web address 1)");
+    expect(run.textContent).toContain("Web address 2 refused the message.");
+    expect(run.textContent).toContain("Sent to hooks.example (web address 1)");
+    expect(run.textContent).not.toContain("Send again will still send here");
+    expect(gap.textContent).toContain("hooks.example (web address 1) accepted the message");
+    for (const row of [run, gap]) {
+      expect(row.textContent).toContain("Removed from this schedule.");
+      expect(row.textContent).toContain("Could not be sent to hooks.example (web address 2)");
+      expect(row.textContent).toContain("Now web address 1 on the schedule.");
+    }
+    expect(item.textContent).not.toContain("private-");
   });
 
   it("says that output did not arrive, on the schedule and its run, and sends it again", async () => {

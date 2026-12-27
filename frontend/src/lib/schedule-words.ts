@@ -73,7 +73,7 @@ export function scheduleDestinations(schedule: Schedule): DeliveryTarget[] {
   return [...new Map(targets.map((target) => [targetKey(target), target])).values()];
 }
 
-/** Number addresses in the order shown in Edit. Paths and queries can contain keys. */
+/** Use the order of the schedule for Edit and the order of each run for its history. Paths and queries can contain keys. */
 export function webAddresses(targets: DeliveryTarget[]): string[] {
   return [...new Set(targets.flatMap((target) => target.kind === "webhook" ? [target.url] : []))];
 }
@@ -91,6 +91,7 @@ export function destinationWords(target: DeliveryTarget, addresses: string[] = [
 export function deliveryWords(delivery: RunDelivery, addresses: string[] = []): string {
   const to = destinationWords(delivery.target, addresses);
   if (delivery.status === "sent") return `Sent to ${to}`;
+  if (delivery.status === "missing_receipt") return `${to} accepted the message, but the receipt is incomplete.`;
   if (delivery.status === "not_sent") return `Not sent to ${to}, which takes no messages`;
   return `Could not be sent to ${to}${problemWords(delivery)}`;
 }

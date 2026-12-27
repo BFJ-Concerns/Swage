@@ -1928,7 +1928,10 @@ async fn a_missing_receipt_does_not_mean_the_destination_refused_the_output() {
     let scripted = fixture.run(id).await;
     check(scripted.error_message.as_deref().unwrap());
     assert_eq!(received.try_recv().unwrap().trim(), "report");
-    assert!(scripted.deliveries.is_empty());
+    assert_eq!(
+        scripted.deliveries[0].status,
+        wire::RunDeliveryStatus::MissingReceipt
+    );
     assert_eq!(scripted.output_text.unwrap().trim(), "report");
 
     assert!(
@@ -2196,7 +2199,11 @@ async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_with
     let history = crate::schedule::list_schedule_runs(state, id)
         .await
         .unwrap();
-    assert_eq!(history.runs[0].deliveries.len(), 1);
+    assert_eq!(history.runs[0].deliveries.len(), 2);
+    assert_eq!(
+        history.runs[0].deliveries[1].status,
+        wire::RunDeliveryStatus::MissingReceipt
+    );
     assert!(
         history.runs[0].deliveries[0]
             .problem
@@ -2228,4 +2235,90 @@ async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_with
     assert_eq!(*calls_b.lock().unwrap(), ["report"; 2]);
     a.abort();
     b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_keeps_the_runs_web_address_numbers_when_the_first_address_is_removed() {
+    use crate::channel_gateway::DeliveryTarget;
+    use axum::http::StatusCode;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let original = format!("{base}/private-a");
+    let kept = format!("{base}/private-b");
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serving = ready.clone();
+    let app = axum::Router::new()
+        .route(
+            "/private-a",
+            axum::routing::post(move || {
+                let serving = serving.clone();
+                async move {
+                    if serving.load(std::sync::atomic::Ordering::SeqCst) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        )
+        .route(
+            "/private-b",
+            axum::routing::post(|| async { StatusCode::TOO_MANY_REQUESTS }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut routing = to_address(original.clone());
+    routing
+        .explicit_targets
+        .extend(to_address(kept.clone()).explicit_targets);
+    let mut req = request("echo report", ScriptFollowUp::DeliverOutput);
+    req.routing = Some(routing);
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let run = fixture.run(id).await;
+    assert_eq!(run.deliveries.len(), 2);
+    crate::schedule::update_schedule(
+        state,
+        id,
+        wire::UpdateScheduleRequest {
+            routing: Some(to_address(kept.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON)
+        .await
+        .unwrap_err();
+    let history = crate::schedule::list_schedule_runs(state, id)
+        .await
+        .unwrap();
+    let retried = &history.runs[0];
+    let words = retried.error_message.as_deref().unwrap();
+    assert!(
+        words.contains("Web address 2") && words.contains("status 429"),
+        "{words}"
+    );
+    assert!(
+        !words.contains("Web address 1") && !words.contains("private-"),
+        "{words}"
+    );
+    assert_eq!(
+        retried.deliveries[0].target,
+        DeliveryTarget::Webhook { url: original }
+    );
+    assert_eq!(retried.deliveries[0].status, wire::RunDeliveryStatus::Sent);
+    assert_eq!(
+        retried.deliveries[1].target,
+        DeliveryTarget::Webhook { url: kept }
+    );
+    assert_eq!(
+        retried.deliveries[1].status,
+        wire::RunDeliveryStatus::Failed
+    );
+    server.abort();
 }

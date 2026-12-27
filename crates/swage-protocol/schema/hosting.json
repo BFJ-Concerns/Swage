@@ -2989,6 +2989,11 @@
           "type": "string"
         },
         {
+          "const": "missing_receipt",
+          "description": "The destination accepted the message, but its receipt is incomplete.\nIt must not be retried.",
+          "type": "string"
+        },
+        {
           "const": "not_sent",
           "description": "The destination takes deliveries and sends none, as the development\nchannels do.",
           "type": "string"

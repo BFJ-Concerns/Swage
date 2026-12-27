@@ -2096,14 +2096,15 @@ async fn current_delivery_problem(
     state: &AppState,
     run_id: Uuid,
 ) -> Result<Option<String>, GatewayError> {
-    let attempts = latest_attempts(state.storage.list_delivery_records_by_run(run_id).await?);
+    let attempts = run_deliveries(state.storage.list_delivery_records_by_run(run_id).await?);
     let mut problems = Vec::new();
     let mut webhook = 0;
-    for (target, record) in &attempts {
+    for delivery in &attempts {
+        let target = &delivery.target;
         if matches!(target, DeliveryTarget::Webhook { .. }) {
             webhook += 1;
         }
-        if record.status == "sent" {
+        if delivery.status == wire::RunDeliveryStatus::Sent {
             continue;
         }
         let destination = match target {
@@ -2124,20 +2125,20 @@ async fn current_delivery_problem(
                 format!("Web address {webhook} ({origin})")
             }
         };
-        if record.status == "missing_receipt" {
+        if delivery.status == wire::RunDeliveryStatus::MissingReceipt {
             problems.push(format!(
                 "{destination} accepted the message. {INCOMPLETE_DELIVERY}"
             ));
             continue;
         }
-        let reason = record
-            .error
+        let reason = delivery
+            .problem
             .as_deref()
             .unwrap_or("No reason was recorded")
             .trim_end_matches('.');
         if attempts.len() == 1
             && matches!(target, DeliveryTarget::Webhook { .. })
-            && record.status == "failed"
+            && delivery.status == wire::RunDeliveryStatus::Failed
         {
             problems.push(format!("This run could not send its output: {reason}. What it was to send is kept, and can be sent again."));
         } else {

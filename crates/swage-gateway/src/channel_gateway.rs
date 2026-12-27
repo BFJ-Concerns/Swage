@@ -881,13 +881,11 @@ pub(crate) fn latest_attempts(
 pub(crate) fn run_deliveries(records: Vec<DeliveryRecord>) -> Vec<RunDelivery> {
     latest_attempts(records)
         .into_iter()
-        // An acceptance without a receipt is explained on the run.
-        // It must not offer to send the message again.
-        .filter(|(_, record)| record.status != "missing_receipt")
         .map(|(target, record)| RunDelivery {
             target,
             status: match record.status.as_str() {
                 "sent" => RunDeliveryStatus::Sent,
+                "missing_receipt" => RunDeliveryStatus::MissingReceipt,
                 "not_sent" => RunDeliveryStatus::NotSent,
                 _ => RunDeliveryStatus::Failed,
             },
