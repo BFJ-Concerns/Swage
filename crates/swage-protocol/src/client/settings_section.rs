@@ -250,7 +250,8 @@ macro_rules! settings_section {
             pub fn write_changes(&mut self, before: &$name, after: &$name) {
                 $(if before.$field != after.$field {
                     <$ty as $crate::client::settings_section::SettingsField>::write_change(
-                        &mut self.$field, &before.$field, &after.$field);
+                        &mut self.$field, &before.$field, &after.$field,
+                        stringify!($field), || $default);
                 })+
                 $(self.$group.write_changes(&before.$group, &after.$group);)*
             }
@@ -275,7 +276,7 @@ macro_rules! settings_section {
             fn into_layer(self) -> Self::Layer { self.into() }
             fn merge(base: Self::Layer, child: Self::Layer) -> Self::Layer { base.overlay(child) }
             fn resolve(layer: Self::Layer, base: Self) -> Self { layer.resolve_over(base) }
-            fn write_change(file: &mut Option<Self::Layer>, before: &Self, after: &Self) {
+            fn write_change(file: &mut Option<Self::Layer>, before: &Self, after: &Self, _: &str, _: impl FnOnce() -> Self) {
                 file.get_or_insert_with(Default::default).write_changes(before, after);
             }
 

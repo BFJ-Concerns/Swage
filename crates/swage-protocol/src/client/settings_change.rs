@@ -18,6 +18,15 @@ pub fn name_without_a_setting(change: &Map<String, Value>) -> Option<Vec<String>
     unknown_in_object(&DOCUMENT, &DOCUMENT, change)
 }
 
+/// Runtime settings edited by membership. A bundle's name is arbitrary,
+/// so its members use the enclosing field's name. Other lists are values.
+pub fn edits_members(field: &str) -> bool {
+    matches!(
+        field,
+        "allow" | "deny" | "bundles" | "allow_hosts" | "old_servers" | "accepted_schemes"
+    )
+}
+
 /// Carry the additions and removals of a runtime picker onto the list
 /// held now. Keep its order and append new choices in the order picked.
 pub fn edited_choices<T: Clone + PartialEq>(read: &[T], edited: &[T], held: &[T]) -> Vec<T> {

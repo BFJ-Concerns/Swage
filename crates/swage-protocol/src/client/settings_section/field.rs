@@ -20,7 +20,14 @@ pub trait SettingsField: Sized + Clone + PartialEq {
     /// is written whole. A type whose file layer can be sparse writes only
     /// what changed, so that whatever else the file says there, loaded or
     /// not yet, stays as it is.
-    fn write_change(file: &mut Option<Self::Layer>, _before: &Self, after: &Self) {
+    /// An absent collection stands for its declared default at next start.
+    fn write_change(
+        file: &mut Option<Self::Layer>,
+        _before: &Self,
+        after: &Self,
+        _field: &str,
+        _default: impl FnOnce() -> Self,
+    ) {
         *file = Some(after.clone().into_layer());
     }
 
@@ -111,12 +118,20 @@ impl<T: SettingsField + Default> SettingsField for Option<T> {
     fn resolve(layer: Self::Layer, base: Self) -> Self {
         layer.map(|layer| T::resolve(layer, base.unwrap_or_default()))
     }
-    fn write_change(file: &mut Option<Self::Layer>, before: &Self, after: &Self) {
+    fn write_change(
+        file: &mut Option<Self::Layer>,
+        before: &Self,
+        after: &Self,
+        field: &str,
+        default: impl FnOnce() -> Self,
+    ) {
         *file = Some(match (before, after) {
             // Set before and after: the change is one within the value.
             (Some(before), Some(after)) => {
                 let mut held = file.take().flatten();
-                T::write_change(&mut held, before, after);
+                T::write_change(&mut held, before, after, field, || {
+                    default().unwrap_or_default()
+                });
                 held
             }
             _ => after.clone().map(T::into_layer),
@@ -136,11 +151,19 @@ impl<T: Clone + PartialEq> SettingsField for Vec<T> {
     fn resolve(layer: Self, _: Self) -> Self {
         layer
     }
-    fn write_change(file: &mut Option<Self>, before: &Self, after: &Self) {
-        let held = file.as_ref().unwrap_or(before);
-        *file = Some(crate::client::settings_change::edited_choices(
-            before, after, held,
-        ));
+    fn write_change(
+        file: &mut Option<Self>,
+        before: &Self,
+        after: &Self,
+        field: &str,
+        default: impl FnOnce() -> Self,
+    ) {
+        *file = Some(if crate::client::settings_change::edits_members(field) {
+            let held = file.take().unwrap_or_else(default);
+            crate::client::settings_change::edited_choices(before, after, &held)
+        } else {
+            after.clone()
+        });
     }
 }
 
@@ -169,14 +192,14 @@ macro_rules! named_fields {
                     })
                     .collect()
             }
-            fn write_change(file: &mut Option<Self::Layer>, before: &Self, after: &Self) {
-                // A file that names no entry leaves the defaults standing,
-                // and one entry written there would stand in place of them
-                // all: the whole is written.
-                let Some(entries) = file.as_mut() else {
-                    *file = Some(after.clone().into_layer());
-                    return;
-                };
+            fn write_change(
+                file: &mut Option<Self::Layer>,
+                before: &Self,
+                after: &Self,
+                field: &str,
+                default: impl FnOnce() -> Self,
+            ) {
+                let entries = file.get_or_insert_with(|| default().into_layer());
                 entries.retain(|name, _| after.contains_key(name) || !before.contains_key(name));
                 for (name, value) in after {
                     if before.get(name) != Some(value) {
@@ -185,6 +208,8 @@ macro_rules! named_fields {
                             &mut held,
                             before.get(name).unwrap_or(&T::default()),
                             value,
+                            field,
+                            T::default,
                         );
                         if let Some(updated) = held {
                             entries.insert(name.clone(), updated);

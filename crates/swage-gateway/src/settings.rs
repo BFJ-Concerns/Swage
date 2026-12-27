@@ -1478,23 +1478,36 @@ fn apply_runtime_edits(
 /// are alike: each field of an object that differs, a `null` for one
 /// `edited` no longer holds, and list edits applied to the running list.
 fn edits_between(read: &Value, edited: &Value, running: &Value) -> Option<Value> {
+    field_edits(&[], read, edited, running)
+}
+
+fn field_edits(path: &[&str], read: &Value, edited: &Value, running: &Value) -> Option<Value> {
+    use swage_protocol::client::settings_change::{edited_choices, edits_members};
     if read == edited {
         return None;
     }
-    if let (Value::Array(items), Value::Array(held)) = (edited, running) {
+    // Only a top-level bundles table contains tool lists. Other maps
+    // can have arbitrary keys, including a target agent called bundles.
+    let members = match path {
+        [name] => edits_members(name),
+        ["bundles", _] | ["browser", "allow_hosts"] => true,
+        _ => false,
+    };
+    if members && let (Value::Array(items), Value::Array(held)) = (edited, running) {
         let original = read.as_array().map(Vec::as_slice).unwrap_or_default();
-        return Some(Value::Array(
-            swage_protocol::client::settings_change::edited_choices(original, items, held),
-        ));
+        return Some(Value::Array(edited_choices(original, items, held)));
     }
     let (Value::Object(read), Value::Object(edited)) = (read, edited) else {
         return Some(edited.clone());
     };
     let mut patch = serde_json::Map::new();
     for (key, value) in edited {
-        if let Some(edit) =
-            edits_between(read.get(key).unwrap_or(&Value::Null), value, &running[key])
-        {
+        if let Some(edit) = field_edits(
+            &[path, &[key.as_str()]].concat(),
+            read.get(key).unwrap_or(&Value::Null),
+            value,
+            &running[key],
+        ) {
             patch.insert(key.clone(), edit);
         }
     }
@@ -5961,6 +5974,15 @@ max_tokens = 256
 
     #[test]
     fn runtime_lists_keep_other_edits_in_memory_and_on_disk() {
+        let browser = |hosts: &[&str]| json!({"browser":{"allow_hosts":hosts}});
+        assert_eq!(
+            edits_between(
+                &browser(&[]),
+                &browser(&["new.test"]),
+                &browser(&["remote.test"])
+            ),
+            Some(browser(&["remote.test", "new.test"]))
+        );
         let read = json!({"allow":["shell","file_read"],"bundles":{"reading":["shell"]}});
         let edited =
             json!({"allow":["file_read","file_edit"],"bundles":{"reading":["shell","file_read"]}});
@@ -5990,6 +6012,94 @@ max_tokens = 256
         let stored = serde_json::to_value(file).unwrap();
         assert_eq!(stored["tools"]["allow"], expected["allow"]);
         assert_eq!(stored["tools"]["bundles"], expected["bundles"]);
+    }
+
+    #[test]
+    fn absent_lists_and_tables_start_from_their_declared_defaults() {
+        let defaults = swage_config::ResolvedConfig::default().runtime;
+        for removed in [true, false] {
+            let mut before = defaults.clone();
+            if removed {
+                before.connections.old_servers = vec!["old.test".into()];
+                before.tools.browser.allow_hosts = vec!["old.test".into()];
+                before.attachments.accepted_schemes = vec!["old".into()];
+                let rules = &mut before.tools.permissions;
+                rules.allow = vec!["old".into()];
+                rules.deny = vec!["old".into()];
+                rules.bundles.insert("reading".into(), vec!["old".into()]);
+                rules.bundles.insert("gone".into(), vec!["old".into()]);
+                rules
+                    .bundles
+                    .insert("scheduling".into(), vec!["old".into()]);
+            }
+            let mut after = before.clone();
+            after.connections.old_servers.push("new.test".into());
+            after.tools.browser.allow_hosts.push("new.test".into());
+            after.attachments.accepted_schemes.push("new".into());
+            let rules = &mut after.tools.permissions;
+            rules.allow.push("new".into());
+            rules.deny.push("new".into());
+            for name in ["reading", "scheduling"] {
+                rules
+                    .bundles
+                    .entry(name.into())
+                    .or_default()
+                    .push("new".into());
+            }
+            let mut file = swage_config::PartialConfig::default();
+            file.runtime.write_changes(&before, &after);
+            let stored: swage_config::PartialConfig =
+                toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
+            assert_eq!(
+                stored.runtime.connections.unwrap().resolve().old_servers,
+                ["new.test"]
+            );
+            assert_eq!(
+                stored
+                    .runtime
+                    .attachments
+                    .unwrap()
+                    .resolve()
+                    .accepted_schemes,
+                ["https", "data", "new"]
+            );
+            let tools = stored.runtime.tools.unwrap().resolve();
+            assert_eq!(tools.browser.allow_hosts, ["new.test"]);
+            let saved = tools.permissions;
+            assert_eq!(saved.allow, ["*", "new"]);
+            assert_eq!(saved.deny, ["new"]);
+            assert_eq!(saved.bundles["reading"], ["new"]);
+            assert!(!saved.bundles.contains_key("gone"));
+            assert_eq!(
+                saved.bundles["scheduling"],
+                ["schedule", "wake_me_later", "new"]
+            );
+            assert!(saved.bundles.contains_key("browsing"));
+        }
+    }
+
+    #[test]
+    fn context_lists_are_replaced_as_one_value() {
+        let read = json!({"alternatives":["first"], "allowed_fields":["old"]});
+        let edited = json!({"alternatives":["second","first"], "allowed_fields":["new"]});
+        let held = json!({"alternatives":["remote"], "allowed_fields":["remote"]});
+        assert_eq!(edits_between(&read, &edited, &held), Some(edited));
+        let target = |entry: &str| json!({"context_transfer":{"targets":{"bundles":{"allowed_fields":[entry]}}}});
+        assert_eq!(
+            edits_between(&target("old"), &target("new"), &target("remote")),
+            Some(target("new"))
+        );
+        let mut file: swage_config::PartialConfig =
+            serde_json::from_value(json!({"context":{"alternatives":["remote"]}})).unwrap();
+        let mut before = swage_config::ResolvedConfig::default().runtime;
+        before.context.alternatives = vec!["first".into()];
+        let mut after = before.clone();
+        after.context.alternatives.insert(0, "second".into());
+        file.runtime.write_changes(&before, &after);
+        assert_eq!(
+            file.runtime.context.unwrap().resolve().alternatives,
+            after.context.alternatives
+        );
     }
 
     #[test]

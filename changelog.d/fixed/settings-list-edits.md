@@ -1,3 +1,4 @@
-- Changing one entry in a Settings list keeps changes to other entries
-  made on another page or in the configuration file. This includes tool
-  rules and bundles, old servers and accepted image reference schemes.
+- When you add or remove a tool rule, bundle member, browser host,
+  old server or image reference scheme, Settings keeps changes to
+  other entries made elsewhere. Removing the setting by hand restores
+  its defaults for the next start, even if you then add an entry.
