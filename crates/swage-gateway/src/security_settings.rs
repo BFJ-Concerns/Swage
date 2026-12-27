@@ -1532,7 +1532,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_explicit_choice_equal_to_the_running_check_survives_restart() {
         let (state, _, root) = fixture().await;
         let path = root.path().join("config.toml");
@@ -1563,7 +1563,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn list_edits_preserve_different_running_and_pending_entries_until_reset() {
         use serde_json::json;
         let (state, _, root) = fixture().await;
@@ -1603,7 +1603,7 @@ mod tests {
         assert!(reset.effective.require_approval.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn editing_a_timeout_cannot_undo_another_edit_to_the_rule() {
         use serde_json::json;
         let (state, _, root) = fixture().await;

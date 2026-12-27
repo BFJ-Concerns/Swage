@@ -4687,7 +4687,7 @@ provider_id = "local"
 model_id = "two"
 "#;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_keeps_the_default_rows_effective_id_when_the_default_or_id_changes() {
         for change_default in [true, false] {
             let home = SwageHomeGuard::new();
@@ -4714,7 +4714,7 @@ model_id = "two"
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_checks_pending_aliases_and_keys_but_allows_existing_shared_names() {
         let home = SwageHomeGuard::new();
         let state = state_from_file(&home, CATALOGUE);
@@ -4754,7 +4754,7 @@ model_id = "two"
         assert_eq!(loaded.models.entries["first"].context_window, Some(4096));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_checks_scoped_defaults_against_pending_provider_edits() {
         let home = SwageHomeGuard::new();
         let state = state_from_file(&home, CATALOGUE);
@@ -4790,7 +4790,7 @@ model_id = "two"
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_settles_an_automatic_default_when_the_running_choice_is_absent() {
         let home = SwageHomeGuard::new();
         let state = state_from_file(&home, CATALOGUE);
