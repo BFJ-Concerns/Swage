@@ -836,7 +836,8 @@ async fn a_relays_findings_are_kept_for_the_upstream_that_answered() {
     assert_eq!(checked.through, ["Fire Works"]);
     assert_eq!(found(checked.reads_images), Some(true));
     let listings = gateway.state.active_config().models.listings;
-    let kept = &listings.checks["local"].models["chat"];
+    let kept = &listings.checks["local"].models["chat"].findings
+        [&swage_config::model_listing::CheckApi::Native];
     assert!(kept.upstreams.contains_key("Fire Works"));
     assert!(kept.found.is_empty());
     let last = endpoint.asked.lock().unwrap().last().unwrap().1.clone();

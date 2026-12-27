@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::model::{
-    CheckedCapabilities, ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, OpenAiApi,
-    Protocol, ProviderCatalogConfig, ProviderEndpointConfig, Sourced,
+    Checked, CheckedCapabilities, ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig,
+    OpenAiApi, Protocol, ProviderCatalogConfig, ProviderEndpointConfig, Sourced,
 };
 
 /// The file, beside the global `config.toml`, that holds every provider's
@@ -103,12 +103,39 @@ pub struct ProviderChecks {
     pub models: BTreeMap<String, CheckedModel>,
 }
 
-/// What checks of one model found. A relay may hand the same model id to
-/// more than one upstream provider, and what is found of the model through
-/// one says nothing of it through another, so each upstream the relay
-/// named keeps its own findings.
+/// API discovery belongs to the endpoint. Every other answer belongs to
+/// the API the model was asked over, even when the same relay answers both.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CheckedModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<Checked<OpenAiApi>>,
+    #[serde(default)]
+    pub findings: BTreeMap<CheckApi, ApiFindings>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckApi {
+    ChatCompletions,
+    Responses,
+    /// The protocol itself specifies the only API.
+    Native,
+}
+
+impl From<Option<OpenAiApi>> for CheckApi {
+    fn from(api: Option<OpenAiApi>) -> Self {
+        match api {
+            Some(OpenAiApi::ChatCompletions) => Self::ChatCompletions,
+            Some(OpenAiApi::Responses) => Self::Responses,
+            None => Self::Native,
+        }
+    }
+}
+
+/// A relay can hand one model to several upstream providers. Each keeps
+/// its own findings, separate from those the endpoint answered directly.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ApiFindings {
     /// What was found where the endpoint named no upstream provider.
     #[serde(default, skip_serializing_if = "CheckedCapabilities::is_empty")]
     pub found: CheckedCapabilities,
@@ -292,30 +319,19 @@ impl ModelListings {
             .get(provider_id)
             .filter(|checks| checks.endpoint == ListingEndpoint::of(provider))
             .and_then(|checks| checks.models.get(model_id));
-        let answered = model.and_then(|model| model.found.api);
+        let answered = model.and_then(|model| model.api);
         let api = provider.settled_api(answered);
         let spoken = match provider.protocol {
             Protocol::OpenAi => Some(api.map_or(OpenAiApi::ChatCompletions, |api| api.value)),
             Protocol::OpenAiResponses => Some(OpenAiApi::Responses),
             _ => None,
         };
-        let Some(model) = model else {
-            return (CheckedCapabilities::default(), api);
+        let mut found = match model.and_then(|model| model.findings.get(&spoken.into())) {
+            None => CheckedCapabilities::default(),
+            Some(on_api) if on_api.upstreams.is_empty() => on_api.found.clone(),
+            Some(on_api) => CheckedCapabilities::agreed(&on_api.upstreams),
         };
-        let upstreams = model
-            .upstreams
-            .iter()
-            .filter(|(_, found)| found.asked_over == spoken);
-        // A relay may name upstreams on one API and answer directly on
-        // another. Only the current API's upstreams can displace its answer.
-        let mut upstreams = upstreams.peekable();
-        if upstreams.peek().is_none() {
-            return (model.found.clone().holding_over(spoken), api);
-        }
-        let found = CheckedCapabilities {
-            api: answered,
-            ..CheckedCapabilities::agreed(upstreams)
-        };
+        found.api = answered;
         (found, api)
     }
 
@@ -331,7 +347,7 @@ impl ModelListings {
         provider: &ProviderEndpointConfig,
         model_id: &str,
         upstream: Option<&str>,
-        found: CheckedCapabilities,
+        mut found: CheckedCapabilities,
     ) -> bool {
         let endpoint = ListingEndpoint::of(provider);
         let before = self.checks.get(provider_id).cloned();
@@ -349,11 +365,15 @@ impl ModelListings {
             };
         }
         let model = checks.models.entry(model_id.to_owned()).or_default();
-        match upstream {
-            Some(upstream) => model.upstreams.entry(upstream.to_owned()).or_default(),
-            None => &mut model.found,
+        model.api = Checked::newest(model.api, found.api.take());
+        if !found.is_empty() {
+            let on_api = model.findings.entry(found.asked_over.into()).or_default();
+            match upstream {
+                Some(upstream) => on_api.upstreams.entry(upstream.to_owned()).or_default(),
+                None => &mut on_api.found,
+            }
+            .take_from(found);
         }
-        .take_from(found);
         before.as_ref() != self.checks.get(provider_id)
     }
 }
@@ -711,7 +731,7 @@ mod tests {
             dropped(Some(false)),
         );
 
-        let kept = &listings.checks["local"].models["alpha"];
+        let kept = &listings.checks["local"].models["alpha"].findings[&CheckApi::ChatCompletions];
         assert_eq!(kept.upstreams["one"], dropped(Some(true)));
         assert_eq!(kept.upstreams["two"], dropped(Some(false)));
         assert!(
@@ -769,8 +789,55 @@ mod tests {
         };
         record(&mut listings, "one", over_responses);
         let (found, _) = listings.found_of("local", &endpoint, "alpha");
-        assert_eq!(found.supports_tools.unwrap().answer, Some(false));
-        assert_eq!(found.through, ["two"]);
+        // Both upstreams still serve Chat. Only one was asked about tools there.
+        assert_eq!(found.supports_tools.unwrap().answer, None);
+        assert_eq!(found.through, ["one", "two"]);
+        let mut responses = endpoint.clone();
+        responses.api = Some(OpenAiApi::Responses);
+        let (found, _) = listings.found_of("local", &responses, "alpha");
+        assert_eq!(found.through, ["one"]);
+        assert_eq!(found.drops_earlier_reasoning.unwrap().answer, Some(false));
+    }
+
+    #[test]
+    fn both_apis_keep_their_own_answers_across_reload_and_rechecks() {
+        for upstream in [None, Some("same relay")] {
+            let mut listings = ModelListings::default();
+            let mut endpoint = provider("http://a/v1");
+            for (round, (api, answer)) in [
+                (OpenAiApi::ChatCompletions, true),
+                (OpenAiApi::Responses, false),
+                (OpenAiApi::ChatCompletions, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                endpoint.api = Some(api);
+                let finding = CheckedCapabilities {
+                    asked_over: Some(api),
+                    reads_images: Some(Checked {
+                        answer: Some(answer),
+                        failed: false,
+                        checked_at: chrono::DateTime::UNIX_EPOCH,
+                    }),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", upstream, finding);
+                listings = serde_json::from_str(&listings.to_json()).unwrap();
+                for (known, expected) in [
+                    (OpenAiApi::ChatCompletions, true),
+                    (OpenAiApi::Responses, false),
+                ] {
+                    let mut selected = endpoint.clone();
+                    selected.api = Some(known);
+                    if round == 0 && known != api {
+                        continue;
+                    }
+                    let (found, _) = listings.found_of("local", &selected, "alpha");
+                    assert_eq!(found.reads_images.unwrap().answer, Some(expected));
+                }
+            }
+        }
     }
 
     /// What was asked over one of OpenAI's APIs says nothing of the model

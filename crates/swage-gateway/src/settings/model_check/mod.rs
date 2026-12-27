@@ -289,7 +289,12 @@ mod tests {
         assert_eq!(settings.models["local:chat"].checked, found);
 
         let saved = ModelListings::load(home.path()).unwrap();
-        assert_eq!(saved.checks["local"].models["chat"].found, found);
+        assert_eq!(
+            saved
+                .found_of("local", &config.providers.entries["local"], "chat")
+                .0,
+            found
+        );
 
         assert!(keep(&state, drops_earlier_reasoning(None)).await);
         let settings = crate::settings::load_settings(&state).await.unwrap();
