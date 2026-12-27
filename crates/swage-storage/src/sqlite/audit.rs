@@ -149,6 +149,12 @@ fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecor
 /// turn's own token counts. The events are reached by session and kind
 /// (`idx_audit_events_session_kind`), so a session's other events, which
 /// can be thousands, are not read.
+///
+/// A turn that ran in a conversation outside `sessions` is among them where
+/// one of theirs set it going, as its listed calls are. It is found by the
+/// links kept for that (`session_call_links.sql`), and its event by the turn
+/// (`idx_audit_events_entity`): in that order, which the `CROSS JOIN` holds
+/// SQLite to, since the other way round reads the events of every turn.
 fn program_turn_calls_sql(sessions: usize) -> String {
     // `told` is each turn with what the program reported of its calls, a
     // call it reported no usage for left out. A call the gateway made in
@@ -158,15 +164,31 @@ fn program_turn_calls_sql(sessions: usize) -> String {
     // its model wrote is taken only where its count of what the model read
     // is that of those calls: a count kept of one call of several would be
     // read as the turn's otherwise.
+    let ids = (1..=sessions)
+        .map(|n| format!("?{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "WITH ran(turn_id, program, provider_id) AS (
+        "WITH found(turn_id, program, provider_id) AS (
              SELECT entity_id,
-                    MAX(json_extract(metadata_json, '$.program')),
-                    MAX(json_extract(metadata_json, '$.provider_id'))
+                    json_extract(metadata_json, '$.program'),
+                    json_extract(metadata_json, '$.provider_id')
                FROM audit_events
-              WHERE session_id IN ({})
+              WHERE session_id IN ({ids})
                 AND event_kind = '{INSTALLED_PROGRAM_TURN_EVENT}'
-              GROUP BY entity_id
+             UNION ALL
+             SELECT event.entity_id,
+                    json_extract(event.metadata_json, '$.program'),
+                    json_extract(event.metadata_json, '$.provider_id')
+               FROM call_links AS link
+              CROSS JOIN audit_events AS event
+                 ON event.entity_kind = 'turn'
+                AND event.entity_id = link.child
+                AND event.event_kind = '{INSTALLED_PROGRAM_TURN_EVENT}'
+              WHERE link.parent IN ({ids}) AND link.kind = 'turn'
+         ),
+         ran(turn_id, program, provider_id) AS (
+             SELECT turn_id, MAX(program), MAX(provider_id) FROM found GROUP BY turn_id
          ),
          told(turn_id, program, provider_id, calls, input, cache_read, cache_write) AS (
              SELECT ran.turn_id, ran.program, ran.provider_id,
@@ -185,8 +207,7 @@ fn program_turn_calls_sql(sessions: usize) -> String {
            FROM told
            LEFT JOIN turns ON turns.id = told.turn_id AND turns.input_tokens = told.input
           GROUP BY told.program, told.provider_id
-          ORDER BY told.program, told.provider_id",
-        vec!["?"; sessions].join(", ")
+          ORDER BY told.program, told.provider_id"
     )
 }
 
@@ -1811,6 +1832,55 @@ mod tests {
         );
     }
 
+    /// A turn that another conversation's work set going in a program is that
+    /// conversation's too, as a listed call of it would be. The turns the
+    /// continued conversation ran for itself are not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_program_turn_set_going_elsewhere_is_counted_for_the_work_that_set_it_going() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let sender = session(&storage).await;
+        let continued = session(&storage).await;
+        let (set_going, its_own) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let event = |turn: uuid::Uuid, kind: &str, metadata| NewAuditEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: Some(continued),
+            entity_kind: "turn".into(),
+            entity_id: turn.to_string(),
+            event_kind: kind.into(),
+            summary: String::new(),
+            metadata,
+        };
+        storage
+            .create_audit_event(event(
+                set_going,
+                "work_behind",
+                serde_json::json!({ "sessions": [sender] }),
+            ))
+            .await
+            .unwrap();
+        for turn in [set_going, its_own] {
+            storage
+                .create_audit_event(event(
+                    turn,
+                    INSTALLED_PROGRAM_TURN_EVENT,
+                    serde_json::json!({ "program": "Codex", "provider_id": "plan" }),
+                ))
+                .await
+                .unwrap();
+        }
+        for (sessions, turns) in [
+            (vec![sender], 1),
+            (vec![continued], 2),
+            (vec![sender, continued], 2),
+        ] {
+            let listed = storage.list_program_turn_calls(sessions).await.unwrap();
+            assert_eq!(
+                listed.iter().map(|program| program.turns).sum::<u64>(),
+                turns
+            );
+        }
+    }
+
     /// Neither read behind a list of model calls walks a session's events:
     /// the calls are read from what is kept beside their events, and the
     /// turns an installed program ran are reached by session and kind.
@@ -1843,14 +1913,16 @@ mod tests {
         assert!(!events.is_empty(), "{programs:?}");
         for step in events {
             assert!(
-                step.contains("idx_audit_events_session_kind (session_id=? AND event_kind=?)"),
+                step.contains("idx_audit_events_session_kind (session_id=? AND event_kind=?)")
+                    || step.contains("idx_audit_events_entity (entity_kind=? AND entity_id=?)"),
                 "{programs:?}"
             );
         }
         // What is scanned is the turns found, never a table.
         for step in &programs {
             assert!(
-                ["SCAN ran", "SCAN told"].contains(&step.as_str()) || !step.starts_with("SCAN"),
+                ["SCAN found", "SCAN ran", "SCAN told"].contains(&step.as_str())
+                    || !step.starts_with("SCAN"),
                 "{programs:?}"
             );
         }
