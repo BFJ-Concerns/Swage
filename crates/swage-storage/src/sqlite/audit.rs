@@ -103,7 +103,7 @@ pub(super) fn insert_audit_event_at(
 /// [`row_to_model_call`] takes them.
 const MODEL_CALL_COLUMNS: &str = "event_id, session_id, ended_at, turn_id, purpose, model, outcome,
     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens,
-    cache_verdict, cost_usd, duration_ms";
+    cache_verdict, cost_usd, duration_ms, sent";
 
 fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecord> {
     let session_id: Option<String> = row.get(1)?;
@@ -135,6 +135,7 @@ fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecor
             cache_verdict: cache_verdict.and_then(|verdict| parse_verdict(&verdict).ok()),
             cost_usd: row.get(13)?,
             duration_ms: count(14)?,
+            sent: row.get(15)?,
         },
     })
 }
@@ -205,7 +206,7 @@ fn insert_model_call(
     conn.execute(
         &format!(
             "INSERT INTO model_calls ({MODEL_CALL_COLUMNS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             event.id,
@@ -223,6 +224,7 @@ fn insert_model_call(
             call.cache_verdict.map(verdict_text),
             call.cost_usd,
             stored_count(call.duration_ms),
+            call.sent,
         ],
     )
     .map(drop)
@@ -573,6 +575,21 @@ impl AuditStore for SqliteStorage {
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(ModelCallPage { calls, totals })
+        })
+        .await
+    }
+
+    async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError> {
+        self.with_conn(|conn| {
+            conn.prepare(&format!(
+                "SELECT {MODEL_CALL_COLUMNS} FROM model_calls WHERE turn_id IN (
+                     SELECT id FROM turns
+                     WHERE NOT cost_settled AND cost_microcents IS NULL
+                       AND state NOT IN ('pending', 'processing', 'awaiting_approval', 'delegating')
+                 )"
+            ))?
+            .query_map([], |row| Ok(row_to_model_call(row)?.call))?
+            .collect()
         })
         .await
     }

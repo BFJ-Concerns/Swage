@@ -330,6 +330,9 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<swage_storage::model::Message, StorageError> {
         unimplemented!()
     }
+    async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
+        Ok(Vec::new())
+    }
     async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
         Ok(None)
     }
@@ -859,12 +862,14 @@ impl InMemoryDb {
             input_tokens: parent.input_tokens.filter(|_| keeps_turn_outcome),
             output_tokens: parent.output_tokens.filter(|_| keeps_turn_outcome),
             cost_microcents: parent.cost_microcents.filter(|_| keeps_turn_outcome),
+            known_cost_microcents: parent.known_cost_microcents.filter(|_| keeps_turn_outcome),
             structured_output: parent.structured_output.filter(|_| keeps_turn_outcome),
             // A branch copy has no parent delegation or execution of its own.
             parent_turn_id: None,
             delegated_input_tokens: None,
             delegated_output_tokens: None,
             execution_isolation: None,
+            provider_failure: parent.provider_failure.filter(|_| keeps_turn_outcome),
             failure_message: parent.failure_message.filter(|_| keeps_turn_outcome),
             attribution: Default::default(),
             resume_delegation: false,
@@ -3422,6 +3427,7 @@ impl MockStorage {
             input_tokens: None,
             output_tokens: None,
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: None,
             parent_turn_id: turn.parent_turn_id,
             created_at: chrono::Utc::now(),
@@ -3430,6 +3436,7 @@ impl MockStorage {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution,
@@ -3690,6 +3697,12 @@ impl TurnStore for MockStorage {
         } else {
             if let Some(reason) = ending.reason() {
                 self.record_turn_failure_message(turn_id, reason).await?;
+                if let swage_storage::model::TurnEnding::ProviderFailed { failure, .. } = &ending
+                    && let Some(turn) = self.db.lock().await.turns.get_mut(&turn_id)
+                    && turn.failure_message.as_deref() == Some(reason)
+                {
+                    turn.provider_failure = Some(failure.clone());
+                }
             }
             self.update_turn_state(turn_id, ending.state()).await?;
             ending.state()
@@ -3745,9 +3758,14 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+    async fn update_cost(
+        &self,
+        id: Uuid,
+        cost: swage_storage::TurnCost,
+    ) -> Result<(), StorageError> {
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.cost_microcents = Some(cost);
+            t.cost_microcents = cost.total();
+            t.known_cost_microcents = cost.known_microcents;
         }
         Ok(())
     }
@@ -4962,10 +4980,31 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
-    async fn record_delivery_attempt(
+    async fn begin_schedule_deliveries(
+        &self,
+        _: swage_storage::NewScheduleDeliveries,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn record_schedule_send(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn settle_schedule_delivery(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+        _: Option<swage_storage::store::DeliveryProblem>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn create_delivery_record(
         &self,
         delivery: swage_storage::NewDeliveryRecord,
-        _: Option<swage_storage::store::DeliveryProblem>,
     ) -> Result<swage_storage::DeliveryRecord, StorageError> {
         Ok(swage_storage::DeliveryRecord {
             id: Uuid::new_v4(),
@@ -4993,24 +5032,24 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         Ok(Vec::new())
     }
 
-    async fn list_delivery_records_by_run(
+    async fn list_run_deliveries(
         &self,
         _run_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 
-    async fn list_delivery_records_by_schedule(
+    async fn list_schedule_deliveries(
         &self,
         _schedule_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 
     async fn list_latest_schedule_deliveries(
         &self,
         _schedule_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 }
@@ -5294,6 +5333,12 @@ impl swage_storage::store::AuditStore for MockStorage {
                 call,
             });
         Ok(())
+    }
+
+    async fn list_calls_of_unsettled_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::NewModelCall>, StorageError> {
+        Ok(Vec::new())
     }
 
     async fn list_model_calls(

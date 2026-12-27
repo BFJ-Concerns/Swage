@@ -82,16 +82,23 @@ describe("runDecisions", () => {
       taken("verify-1", { verdict: "land" }),
       taken("verify-2", { verdict: "ship" }),
       taken("verify-2", { verdict: "land", note: 7 }),
-      taken("verify-2", { verdict: "land", note: null }),
       taken("verify-2", { verdict: "land", note: false }),
       taken("verify-2", { verdict: "land", note: [] }),
       taken("verify-2", { verdict: "land", note: {} }),
     ];
     expect(runDecisions(detail("parked", journal))[0].state).toBe("open");
-    for (const payload of [{ verdict: "park" }, { verdict: "park", note: "" }]) {
+    for (const payload of [{ verdict: "park" }, { verdict: "park", note: "" }, { verdict: "park", note: null }]) {
       expect(runDecisions(detail("parked", [...journal, taken("verify-2", payload)]))[0])
         .toMatchObject({ state: "answered", verdict: "park", note: null });
     }
+  });
+
+  it("reads a finding choice whose note is null as one without a note", () => {
+    const dispositions = [{ finding: 0, disposition: "fix", note: null }];
+    const [decision] = runDecisions(detail("running", [asked("verify-1"), taken("verify-1", { verdict: "park", dispositions })]));
+    expect(decision.dispositions).toEqual(dispositions);
+    const [none] = runDecisions(detail("running", [asked("verify-1"), taken("verify-1", { verdict: "park", dispositions: null })]));
+    expect(none).toMatchObject({ state: "answered", dispositions: [] });
   });
 
   it("leaves out a question that names no nonce or no answers, and one the script did not post", () => {

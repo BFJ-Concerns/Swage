@@ -10,7 +10,7 @@
   import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
   import { providerAddresses } from "../../protocol/provider-addresses";
-  import { providerBaseUrlError } from "./provider-endpoint";
+  import { providerBaseUrlError, type KeyReviewReason } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
@@ -27,7 +27,9 @@
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
-    keysAwaitingReview: Record<string, "address" | "key">;
+    heldProviders: ReadonlySet<string>;
+    discardHeld: (group: "providers" | "models", id: string) => boolean;
+    keysAwaitingReview: Record<string, KeyReviewReason>;
     onreviewkey: (id: string, use: boolean) => void;
     // Unfinished or invalid Base URL text, held by the page.
     baseUrlDrafts?: Record<string, string>;
@@ -49,7 +51,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
-    keysAwaitingReview, onreviewkey,
+    heldProviders, discardHeld, keysAwaitingReview, onreviewkey,
     baseUrlDrafts = $bindable({}),
     gatewayRun,
     readings = 0,
@@ -62,6 +64,7 @@
     count?: number;
     note?: string;
     refused?: boolean;
+    keyUnavailable?: string;
     error?: string;
   }
   let listings = $state<Record<string, Listing>>({});
@@ -155,8 +158,10 @@
   // read.
   let providerCalls = $state<ProviderCallPlacement | null>(null);
   // The adapters and what stands around every provider call come from one
-  // reading of the installed plugins; where it fails, both are unknown and
-  // the panel says so with a way to read again.
+  // reading of the installed plugins; where it fails, the adapters are
+  // unknown and what stands around the calls is as it was last read, or
+  // unknown where it never was, and the panel says so with a way to read
+  // again.
   let pluginRequest = 0;
   async function loadPluginListing(): Promise<void> {
     const request = ++pluginRequest;
@@ -242,7 +247,7 @@
     const provider = settings.providers[id];
     const saved = savedProviders[id];
     if (!provider) return false;
-    if (provider.api_key?.trim()) return true;
+    if (heldProviders.has(id) || keysAwaitingReview[id] || provider.api_key?.trim()) return true;
     if (saved) return discoveryFields(provider) !== discoveryFields(saved);
     return Boolean(provider.api_key_secret_ref || provider.api_key_env || endpointHasCredentials(provider.base_url));
   }
@@ -340,7 +345,9 @@
     } catch (err) {
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
-      if (err instanceof ApiError && err.is("provider_refused_key")) {
+      if (err instanceof ApiError && err.is("provider_key_unavailable")) {
+        listings[id].keyUnavailable = reason;
+      } else if (err instanceof ApiError && err.is("provider_refused_key")) {
         if (hasKey(provider)) listings[id].refused = true;
         else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
       } else if (hasKey(provider)) listings[id].error = reason;
@@ -520,6 +527,7 @@
   }
 
   function removeProvider(id: string): void {
+    if (discardHeld("providers", id)) return;
     const { [id]: _dropped, ...drafts } = baseUrlDrafts;
     baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
@@ -581,7 +589,7 @@
   }
 
   function removeModel(id: string): void {
-
+    if (discardHeld("models", id)) return;
     delete settings.models[id];
     // Removing the default leaves the choice to Swage, which settles it
     // from what is still offered.
@@ -611,8 +619,9 @@
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        savedProvider={savedProviders[id]} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
+        savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} reviewReason={keysAwaitingReview[id]} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
         {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
@@ -623,7 +632,9 @@
     {/each}
     <ProviderCreation kinds={offeredKinds} {adapters} hasProviders={providerIds.length > 0} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
     {#if adapterListing === "failed"}
-      <p class="setting-note" role="status">Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable. <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
+      <!-- The listing says what the page can show, never what is running:
+           a plugin that wraps provider calls goes on wrapping them. -->
+      <p class="setting-note" role="status">Could not load installed plugins, so this page cannot offer plugin adapters. {providerCalls ? "The plugins shown below as wrapping provider calls are as this page last read them, and may have changed since." : "Nor can it tell which plugins provider calls pass through: any that were wrapping them still are."} <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
     {/if}
   </section>
 

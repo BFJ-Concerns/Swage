@@ -410,7 +410,7 @@ left) and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
-completion can carry a session ID with no turn ID. **What it returned**
+completion can carry a session ID with no turn ID. **Output**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
@@ -468,8 +468,9 @@ are still kept.
 ### A schedule whose agent is gone
 
 `refuse_missing_agent` (`schedule.rs`) looks for the agent a run would use as the
-run begins and again after its gate. Where no agent has that id, the run fails
-before a session opens, with an `error_message` that names the agent and what to
+run begins and again after its gate. Where no agent has that id, or the
+schedule ran as a topic's own agent that was deleted while a global one has the
+same id (`requires_topic_agent`), the run fails before a session opens, with an `error_message` that names the agent and what to
 do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
 Creating a schedule for an agent that does not exist answers `validation_error`.
 `Schedule.agent_missing` says so on a list, including for a finished one-off
@@ -559,7 +560,7 @@ The inspector panel displays:
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, added steps (`steps`) with `placed_by`, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
-| Declared omissions | `declared_omissions` is non-empty | Element and reason |
+| Omitted from context | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -718,9 +719,10 @@ closed.
   `request_recorded` frame names its `client_id`, sent as soon as storage
   holds the message and its attachments on an admitted turn, once a turn
   followed continuously from the live queue drain replies to it, or once
-  the record shows it on a turn that has ended. After a reconnect, an
-  answer can cover just the other inputs in the batch, so the page checks
-  each held message by client id. A turn that ends in any way
+  the record shows it on a turn that has ended. A branch copy carries
+  the client id without the turn and cannot confirm delivery. After a
+  reconnect, an answer can cover just the other inputs in the batch, so
+  the page checks each held message by client id. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
@@ -731,16 +733,19 @@ closed.
   its attachments because a plugin may still refuse it: `message_refused`
   gives it back, and so does an idle record that lacks it where nobody was
   connected to be told. `retry_of` is preserved across refusals and
-  resends. `page` names the open page that sent it. Another page takes it up
-  only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
+  resends. `page` names the open page responsible for a socket write.
+  Every page checks queued and refused messages against the record.
+  A write still on its way passes to another page once the sender is
+  gone, which `frontend/src/lib/open-pages.ts` tells by
   the browser's locks, or by asking over a `BroadcastChannel` where the page
   is served over plain HTTP and has none. Silence may mean the page is
   frozen. Both waiting and written messages from a silent page are checked
   against the record and shown as uncertain if absent. A message is not
-  called missing while the record names it in `arriving`, or its `view` is
-  still the page that sent it. In either case, or when a running turn
-  prevents a decision about a missing message, the record is read again
-  after two seconds, as it is if the read fails. Notices are tracked per
+  called missing while the record names it in `arriving`, or while a
+  frame may still be on its way from the page named by `view`. In either
+  case, or when a running turn prevents a decision about a missing
+  message, the record is read again after two seconds, as it is if the
+  read fails. Notices are tracked per
   message and thread. On load, startup verifies kept sends per conversation
   in the background so one slow read never blocks the page. Each is looked
   for by `client_id` in its thread's record before it can be offered back.
@@ -931,10 +936,11 @@ key, else the first offered key in sort order. A save that names another
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
 a saved provider's section is opened in Settings (a closed one is not
-asked), on **Read listing**, and
+asked), on **Refresh models**, and
 by `settings`' `discover_provider_models`
-(`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read, and 502 `provider_refused_key` where its
+(`POST /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
+where the configured key could not be read locally, 502 `provider_error`
+where the provider cannot be read, and 502 `provider_refused_key` where its
 endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
 reason or an `INVALID_ARGUMENT` whose message names the API key, or its
 adapter reported an authentication failure; an `openrouter` provider with a
@@ -1073,7 +1079,8 @@ the shared one. **Use another saved
 key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
 with `provider_refused_key` is said at the key field (**Key refused**) while
 the provider has a key, and beside the models as a key not yet entered
-while it has none.
+while it has none. A local failure to read the configured key
+(`provider_key_unavailable`) appears at the key field as **Key unavailable**.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -1106,7 +1113,7 @@ respectively). The **OpenAI** kind defaults to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
 without being added (key `<provider>/<model>`), less any the listing says
-cannot answer chat; **Read listing** reads it
+cannot answer chat; **Refresh models** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row opens with a switch (`role="switch"`,
 no visible label, accessible name `Offer <key>`) that withholds the model
@@ -2082,15 +2089,31 @@ target kinds:
 alongside any explicit targets, so the output is always retained locally
 when set.
 
-`ScheduleRun.deliveries` gives the latest attempt at each destination of a run
-(`RunDelivery`: `target`, `status` one of `sent`, `not_sent` and `failed`,
-`problem`, `at`), read from the run's delivery records. `Schedule.undelivered`
-names the latest run that tried to send anything if delivery still failed
-at a destination on the current schedule. A run keeps its original targets.
-`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content again to
-each destination whose latest attempt failed and answers with the run. It
-answers `delivery_failed` where one still could not be reached, and
-`validation_error` where nothing is waiting. A run that failed only because its
+`ScheduleRun.deliveries` gives what each destination of a run has received
+(`RunDelivery`: `target`, `status`, `problem`, `at`, and `partly_received` where
+a long Telegram message stopped part-way). One row for each destination is
+written to `schedule_deliveries` with the content before anything is sent, and
+kept as the sending goes (`schedule/delivery.rs`). `status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | Not sent yet |
+| `sending` | On its way |
+| `sent` | Received |
+| `not_sent` | The destination takes no messages |
+| `failed` | Refused, or never reached |
+| `uncertain` | Sent with no answer to say whether it arrived: the connection broke or timed out, a proxy answered 504, or the gateway stopped first |
+
+`Schedule.undelivered` names the latest run that tried to send anything if a
+destination on the current schedule is `waiting`, `failed` or `uncertain`. A run
+keeps its original targets.
+`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content to
+each `waiting` or `failed` destination, going on from the last part received,
+and answers with the run. An `uncertain` destination is sent to only by a
+request made when nothing else is left. It
+answers `delivery_failed` where one still lacks the output or may, and
+`validation_error` where nothing is left to send. Stopping the agent that asked
+lets the destination in hand finish and begins no other. A run that failed only because its
 output could not be sent becomes `completed` once all of it has arrived. The
 `schedule` tool's `list` answers with `linked_chats`, each with a `target` that
 can be given in `routing` as it stands.
@@ -2463,6 +2486,7 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
@@ -2923,7 +2947,11 @@ one part. Calls appear on assistant
 messages, including a partial reply. If the turn has no assistant message,
 the last message carries the calls after its text. The last message
 carries `failure_message` when present, including the reason a required
-step failed. `step_failure_notices` carries reasons
+step failed. For a key or connection failure or a call stopped by a
+wrapper, the live `turn_failed` event and that message also carry
+`provider_failure`. Its `cause`, `model` and optional `provider_id` give
+the heading and link to provider settings independently of the full
+diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
@@ -3348,6 +3376,32 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
+A page showing a JavaScript dialog (`alert`, `confirm`, `prompt` or the
+`beforeunload` question) answers nothing else until the dialog is answered, so
+the call that met it returns at once with the dialog as its snapshot: an
+`alertdialog` with the dialog's message, a `button` for each answer and, for a
+`prompt`, a `textbox`, each with a `ref`. `click` and `type` on those refs
+answer it, with the effect and the approval those actions always have; `submit`
+on the `textbox` accepts. The result is the page after the answer, or its next
+dialog. Until then `browser_navigate` and any other action are refused before
+they run; `browser_snapshot` returns the dialog again, and `browser_hand_over`
+gives it to the person with the page. An address opened from a page that asks
+whether to be left opens once its `Leave` is clicked. The call's audit event
+holds the dialog under `message_box`. The address shown with a dialog is
+the document's own. An empty window or inline frame with an inherited
+site names that site. A window's document requests go through the opener's
+site decision in `watch_browser`. Showing or answering a dialog requires
+a fresh check of its site and is refused if the site is unknown.
+`browser/message_box.rs` listens for the
+dialogs of every page and of the windows it opens, for the agent and the
+person alike (`MessageBoxes`): a window's dialog holds up its opener too. A
+dialog is told of once, as it opens, so each window is held before anything in
+it runs until it is listened to (`DevToolsPipe::hold_windows`,
+`ListenedPages::listen_to_windows`). A window that cannot reach its opener
+(`noopener`, as a `target="_blank"` link opens) starts no renderer while it is
+held, so it is not held; a dialog it shows as its document first loads can go
+unheard, and holds up nothing but that window.
+
 `browser_hand_over` raises a `sign_in` question on every preset, and where
 permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
 a snapshot of the page once the person hands it back. It is refused, with
@@ -3372,8 +3426,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   waits up to 20 seconds for a view with another stamp. Frames of other
   origins and closed shadow roots are in the picture alone (`parts_missing`).
 - Inputs are pointer, wheel, key and text events, or act on a part by its
-  `reference`. A window the page opens is shown in its place, and a JavaScript
-  dialog is passed on to be answered.
+  `reference`. `text` with `into` gives that field the cursor where it has
+  lost it and checks it before each stroke. Both `text` and `fill` follow
+  the cursor to the next box of a recognised code. The first input that cannot be done ends
+  the request, and the response tells how far it got: `done` inputs, `typed`
+  characters of the `text` after them, and `stopped`, the reason in words for
+  the person. A window the page opens is shown in its place. A JavaScript
+  dialog of the page or of any of its windows takes the place of the view's
+  picture and parts, and `answer_dialog` names it by its `id`.
 - The person may open any `http` or `https` address except the gateway's own.
   Handing a page back gives its host to the session (`BrowserHost::give_site`):
   every later call of that session's opens it unasked, on every preset and
@@ -3381,8 +3441,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   host is forgotten. The address checks still apply, so a private address is
   refused unless `allow_hosts` names it.
 - Closing with `finished` hands a session's page back and allows the waiting
-  `sign_in` question. Closing without it closes the page and refuses the
-  question. A page not viewed for 30 minutes is closed without finishing.
+  `sign_in` question; with a window of the page's open or a dialog showing it
+  is refused (`validation_error`) and the page stays the person's. Where
+  handover fails after that, the question is allowed but the page closes
+  and the tool reports that the person finished without a readable page. Closing
+  without it closes the page and refuses the question. A page not viewed for
+  30 minutes is closed, and the question expires. No other answer allows the
+  question: `approved` on it is refused by every route
+  (`approval_scope::decide_approval`).
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
   `timeout_at` is null meanwhile. It runs on if the browser stops.
@@ -3390,24 +3456,30 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   (`person/field_kind.js`), asked before and after the typing, in Swage's
   isolated world of the document, which the page's scripts can neither see nor
   answer for. That world remembers a field once kept, so it stays kept whatever
-  the page makes of it. Kept: a
-  password field, one that was one earlier or that hides its text,
-  `autocomplete` of `one-time-code`, `current-password` or `new-password`, a
-  field for digits or one character with no `autocomplete` purpose, a
+  the page makes of it. Kept: a password field, one that was one earlier or
+  that hides its text, `autocomplete` of `one-time-code`, `current-password`
+  or `new-password`, a field for digits (by `type`, `inputmode` or a `pattern`
+  that takes nothing else) or one character with no `autocomplete` purpose, a
   JavaScript prompt, and anywhere a script cannot find the field, as in a
   frame of another origin. Everything else is read as the page shows it.
-- What is kept is held in memory only: each run of keys, and what the field held whenever the person left off
-  typing in it (`PersonPage::leave_off_typing`), since a correction makes the
-  value none of the runs. When the page is handed back, strings of four
-  characters or more join `SiteGate::typed_secrets`. Fields of those kinds left
-  filled are masked by element, and no screenshot is taken while one is on the
-  page (`PageSession::kept_fields`). A field the same document draws later is
-  masked where it is of those kinds and holds what was typed
-  (`keep_fields_drawn_again`).
+- What is kept is held in memory only: each run of keys, and what the field
+  held whenever the person left off typing in it
+  (`PersonPage::leave_off_typing`), since a correction makes the value none of
+  the runs. A code spread over single-character fields is held as those fields
+  have it together, worked out before each character is typed, since the last
+  may take the page away (`CursorField::boxes`). When the page is handed back,
+  strings of four characters or more join `SiteGate::typed_secrets`. Fields of
+  those kinds left filled are masked by element, and no screenshot is taken
+  while one is on the page (`PageSession::kept_fields`). A field restored
+  later, even in another document, is masked where it is of those kinds
+  and holds what was typed (`keep_fields_drawn_again`).
 - No screenshot is taken for as long as the page is open
   (`PageSession::no_pictures`) once a kept value went into a frame or a
   JavaScript prompt, is shorter than four characters, or went into fields that
-  take fewer.
+  take fewer or a recognised group of code boxes. A frame that cannot be
+  read keeps a screenshot back only on the document that was handed back.
+  After a secret the agent had entered, this applies on every later one too
+  (`SiteGate::entered_secret`).
 - What the page does to a value itself is not followed: cut, spaced, recased or
   copied to an unmarked field and corrected there, it is read. The person is
   told so beside the button that hands the page back.
@@ -3418,8 +3490,8 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   kept from the agent is recorded where the agent then reads it, in the
   tool's result and the full snapshot's file, as any page's text is.
 - `browser_page_taken` and `browser_page_returned` audit events (entity kind
-  `browser_page`) record the site's origin, whether it was finished and handed
-  back, and how long it was open.
+  `browser_page`) record the site's origin, whether it was finished, handed
+  back or left unused, and how long it was open.
 
 Chromium starts with `--restore-last-session`, which keeps cookies that name
 no end date across a restart; the saved tabs themselves are deleted first
@@ -3486,7 +3558,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring

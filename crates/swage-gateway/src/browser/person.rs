@@ -28,9 +28,9 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use page::web_address;
-pub(crate) use page::{ClosedPage, PersonPage};
+pub(crate) use page::{ClosedPage, Ending, PersonPage};
 pub(super) use page::{HiddenOnDocument, keep_fields_drawn_again};
+use page::{Leaving, web_address};
 
 use super::session_pages::PageUse;
 use super::{
@@ -131,8 +131,15 @@ impl BrowserHost {
                 return Err(PersonPageError::NothingOpen);
             }
         };
-        let page =
-            PersonPage::begin(session_id, slot, session, process, self.own_port.clone()).await;
+        let page = PersonPage::begin(
+            session_id,
+            slot,
+            session,
+            process,
+            self.own_port.clone(),
+            self.registered_secrets.current(),
+        )
+        .await;
         if let Some(address) = opens {
             page.open(address).await;
         }
@@ -193,11 +200,28 @@ impl BrowserHost {
 
     /// The person is done with a page. `finished` hands a conversation's page
     /// back to its agent, which may then read the site it is on: they gave it
-    /// that page.
+    /// that page. One that cannot be handed back as it stands stays theirs.
     pub(crate) async fn close_person_page(
         &self,
         id: Uuid,
         finished: bool,
+    ) -> Result<ClosedPage, PersonPageError> {
+        let leaving = if finished {
+            let page = self.person_page(id).await?;
+            if page.session_id.is_some() {
+                page.may_be_handed_back().await?;
+            }
+            Leaving::Finished
+        } else {
+            Leaving::NotFinished
+        };
+        self.end_person_page(id, leaving).await
+    }
+
+    async fn end_person_page(
+        &self,
+        id: Uuid,
+        leaving: Leaving,
     ) -> Result<ClosedPage, PersonPageError> {
         let page = self
             .with_person
@@ -206,7 +230,7 @@ impl BrowserHost {
             .remove(&id)
             .ok_or(PersonPageError::Closed)?;
         let given = |session_id: Uuid, host| self.give_site(&session_id.to_string(), host);
-        Ok(page.close(finished, KEPT_FOR_AGENT, given).await)
+        Ok(page.close(leaving, KEPT_FOR_AGENT, given).await)
     }
 
     /// Close the pages the person left open and has not looked at for
@@ -223,7 +247,7 @@ impl BrowserHost {
         };
         let mut closed = Vec::new();
         for id in left {
-            match self.close_person_page(id, false).await {
+            match self.end_person_page(id, Leaving::Unused).await {
                 Ok(page) => closed.push(page),
                 Err(error) => debug!(%error, "a page left open had closed already"),
             }
@@ -244,6 +268,8 @@ pub(crate) enum Taken {
 pub(crate) struct AskedPage {
     /// The origin of the page.
     pub(crate) site: String,
+    /// The site above is the page's alone when the message has none.
+    pub(crate) unknown_message_site: bool,
     /// Whether the person has it now.
     pub(crate) with_person: watch::Receiver<bool>,
     _open: PageUse,
@@ -264,24 +290,30 @@ impl BrowserTurn {
             .sessions
             .existing(&self.session_id)?
             .ok_or_else(|| refused(hand_over_definition::NO_PAGE).before_execution())?;
-        let site = page
+        let (site, unknown_message_site) = page
             .clone()
             .run(self.page_idle, async |slot| {
                 let page = slot
                     .as_ref()
                     .ok_or_else(|| refused(hand_over_definition::NO_PAGE))?;
-                let mut site = destination_of(&current_url(&page.page).await?)
+                let open = page.boxes.now();
+                let (address, unknown) = match open.as_ref().and_then(|open| open.url.as_ref()) {
+                    Some(address) => (address.clone(), false),
+                    None => (current_url(&page.page).await?, open.is_some()),
+                };
+                let mut site = destination_of(&address)
                     .ok_or_else(|| refused(hand_over_definition::NO_PAGE))?
                     .site;
                 if mask_record_text(&mut site, &self.page_secrets(page)) {
                     return Err(refused(hand_over_definition::SECRET_ADDRESS));
                 }
-                Ok(site)
+                Ok((site, unknown))
             })
             .await
             .map_err(ToolError::before_execution)?;
         Ok(AskedPage {
             site,
+            unknown_message_site,
             with_person: page.with_person(),
             _open: page,
         })
@@ -306,10 +338,14 @@ pub(crate) async fn record_taken(storage: &dyn Storage, page: &PersonPage) {
 /// Record that the person is done with a page, and what became of it.
 pub(crate) async fn record_closed(storage: &dyn Storage, page: &ClosedPage) {
     let place = place(page.site.as_deref());
-    let summary = match (&page.handed_back, page.finished) {
-        (true, _) => format!("the person handed {place} back"),
-        (false, true) => format!("the person finished with {place}, which closed"),
-        (false, false) => format!("{place} closed without the person finishing with it"),
+    let summary = match page.ending {
+        Ending::HandedBack => format!("the person handed {place} back"),
+        Ending::Finished => format!("the person finished with {place}, which closed"),
+        Ending::NotFinished => format!("the person closed {place} without finishing with it"),
+        Ending::LeftUnused => format!("{place} closed after the person left it unused"),
+        Ending::NotReturned => {
+            format!("the person finished with {place}, which closed: it could not be handed back")
+        }
     };
     record(
         storage,
@@ -319,8 +355,12 @@ pub(crate) async fn record_closed(storage: &dyn Storage, page: &ClosedPage) {
         summary,
         json!({
             "site": page.site,
-            "finished": page.finished,
-            "handed_back": page.handed_back,
+            "finished": matches!(
+                page.ending,
+                Ending::HandedBack | Ending::Finished | Ending::NotReturned
+            ),
+            "handed_back": page.ending == Ending::HandedBack,
+            "left_unused": page.ending == Ending::LeftUnused,
             "open_seconds": page.open_for.as_secs(),
         }),
     )

@@ -2469,7 +2469,7 @@ describe("a sent message, until the gateway answers for it", () => {
     conversationStore.appendOptimisticUserMessage.mockClear();
     store.reconcileWaitingSends("conv-1", "branch-1", [], []);
     store.reconcileWaitingSends("conv-1", null, [{
-      id: "request-1", client_id: clientId, role: "user", content: "Sent while connecting",
+      id: "request-1", turn_id: "turn-1", client_id: clientId, role: "user", content: "Sent while connecting",
       timestamp: "2026-12-25T00:00:00Z", turn_state: "pending",
     }], []);
     expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
@@ -2560,6 +2560,7 @@ describe("a sent message, until the gateway answers for it", () => {
     store.reconcileWaitingSends("conv-1", null, [], [], new Set(["returned"]));
     expect(store.givenBackIn).toEqual([{ clientId: "returned", conversationId: "conv-1", threadId: null }]);
 
+    const discarded = [...kept.values()];
     store.forgetSends("conv-1");
 
     const stream = store.streamFor("conv-1");
@@ -2574,6 +2575,15 @@ describe("a sent message, until the gateway answers for it", () => {
     }, "conv-1");
     expect(store.givenBackIn).toEqual([]);
     expect(kept.size).toBe(0);
+
+    // A later handover can include these same records alongside one
+    // from another tab. Only the latter still needs rescuing.
+    const inherited = { ...send, client_id: "other", page: "sender", content: "Keep this", state: "written" as const };
+    store.takeUpKeptSends([...discarded, inherited], store.keptSendChanges, "closed");
+    expect(store.adriftSends().map((item) => item.clientId)).toEqual(["other"]);
+    const rescued: string[] = [];
+    store.forgetSends("conv-1", (sends) => () => { rescued.push(...sends.map((item) => item.client_id)); });
+    expect(rescued).toEqual(["other"]);
   });
 
   it("keeps an unacknowledged first message when another turn is replayed so a following refusal is still shown", () => {
@@ -2747,6 +2757,67 @@ describe("a sent message, until the gateway answers for it", () => {
     failure_message: null, step_failure_notices: [],
   });
 
+  const fromSender = {
+    ...queuedView("seen"), conversation_id: "conv-1", page: "sender", thread_id: null,
+    timestamp: "2026-12-26T00:00:01Z", state: "written" as const,
+  };
+
+  it.each(["message_queued", "queue_restored", "queued_message_sent", "pending row"] as const)(
+    "follows another page's outstanding write once the gateway confirms it via %s", (source) => {
+      const { store, kept } = conversation(true);
+      store.takeUpKeptSends([fromSender], 0, "open");
+      const looking = () => store.sendsLookedFor("conv-1", null);
+      expect(store.reconcileWaitingSends("conv-1", null, [], [], looking(), { arriving: ["seen"] })).toBe(true);
+      expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+      expect(store.givenBackIn).toEqual([]);
+      if (source === "pending row") {
+        expect(store.reconcileWaitingSends("conv-1", null, [recordedRow("seen")], [], looking())).toBe(true);
+      } else if (source === "message_queued") {
+        store.handleServerEvent({ type: source, session_id: "conv-1", queued: queuedView("seen") }, "conv-1");
+      } else if (source === "queue_restored") {
+        store.handleServerEvent({ type: source, session_id: "conv-1", inputs: [queuedView("seen")] }, "conv-1");
+      } else {
+        store.handleServerEvent({
+          type: source, session_id: "conv-1", queued_id: "queued-1", message: recordedRow("seen"),
+        }, "conv-1");
+      }
+      expect(kept.get("seen")).toMatchObject({ state: "held", attachments: [image] });
+      store.reconcileWaitingSends("conv-1", null, [], [], looking(), { view: "sender" });
+      expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+    },
+  );
+
+  it("ignores branch copies and stale reads of other tabs' removed or delivered messages", async () => {
+    const { store, kept } = conversation(true);
+    const removed = { ...fromSender, client_id: "removed" };
+    for (const send of [fromSender, removed]) kept.set(send.client_id, send);
+    store.takeUpKeptSends([fromSender, removed], 0, "open");
+    const copy = { ...recordedRow("seen"), thread_id: "branch", turn_id: null, turn_state: null };
+    store.reconcileWaitingSends("conv-1", "branch", [copy], []);
+    const stale = store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [], stale);
+    expect(store.givenBackIn).toEqual([]);
+    expect(kept.get("seen")).toEqual(fromSender);
+    kept.delete("removed");
+    await store.syncKeptSendFromStorage("removed", async () => undefined);
+    store.reconcileWaitingSends("conv-1", null, [recordedRow("seen", "completed")], [], stale);
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView("seen"), queuedView("removed")], stale);
+    expect(kept.size).toBe(0);
+    expect(store.adriftSends()).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
+  });
+
+  it("keeps the plugin explanation when a different tab saw this sender's queue acknowledgement", async () => {
+    const { store, kept, lastSent } = conversation(true);
+    store.startTurn("Check before sending");
+    const clientId = lastSent();
+    await store.syncKeptSendFromStorage(clientId, async () => ({ ...kept.get(clientId), state: "held" }));
+    expect(store.givenBackIn).toEqual([]);
+    store.connectionReplaced("conv-1", new Set());
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], []);
+    expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+  });
+
   // A follow-up, with a picture, that the gateway has put in its queue.
   function heldFollowUp() {
     const made = conversation(true);
@@ -2831,6 +2902,18 @@ describe("a sent message, until the gateway answers for it", () => {
     },
   );
 
+  it("keeps the original through a branch copy made before admission", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    const copy = { ...recordedRow(clientId), thread_id: "branch", turn_id: null, turn_state: null };
+    store.reconcileWaitingSends("conv-1", "branch", [copy], [], store.sendsLookedFor("conv-1", "branch"));
+    expect(kept.get(clientId)?.attachments).toEqual([image]);
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "A plugin refused this.",
+    }, "conv-1");
+    expect(store.streamFor("conv-1").refusedSends[0]?.attachments).toEqual([image]);
+  });
+
   it("is held again, and not given back, where a stop returns it to the queue", () => {
     const { store, kept, clientId, drain } = heldFollowUp();
     drain();
@@ -2862,6 +2945,15 @@ describe("a sent message, until the gateway answers for it", () => {
     })]);
     // Opening the page again looks for it again, as one that was held.
     expect(kept.get(clientId)?.state).toBe("held");
+  });
+
+  it("keeps the offer made by an idle read when an older queue arrives afterwards", () => {
+    const { store, clientId } = heldFollowUp();
+    const stale = store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView(clientId)], stale);
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [queuedView(clientId)]);
+    expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
   });
 
   it("is not called lost by a record read before the gateway said that it holds it", () => {

@@ -1615,9 +1615,12 @@ describe("SettingsPage", () => {
     // shown beside it, and nothing beside one that reads nothing.
     const reads = [...placement.querySelectorAll<HTMLElement>("li li")].map((read) => read.textContent?.trim());
     expect(reads).toEqual([
-      "/v1/attestation/report — for every call",
-      "/v1/attestation/keys — kept for 5 minutes",
+      "/v1/attestation/report — before every call",
+      "/v1/attestation/keys — read once, then reused by later calls for up to 5 minutes",
     ]);
+    // Only the first is read before each call, so the heading does not say that of both.
+    expect(placement.textContent).toContain("Reads from the provider's address (without your key):");
+    expect(placement.textContent).not.toContain("before each call");
     expect(placement.querySelector('[aria-label="What attested reads from each provider"]')).not.toBeNull();
     expect(placement.querySelector('[aria-label="What sealed reads from each provider"]')).toBeNull();
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
@@ -1778,18 +1781,34 @@ describe("SettingsPage", () => {
         file: "/home/person/.swage/provider-calls.toml",
         wrappers: [{ plugin: "attested-calls", wrapper: "attested", revision: 2, problem: null }],
       }));
-    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
+    });
     await flushUi();
     expect(document.querySelector('[aria-label="Provider call wrappers"]')).toBeNull();
     const note = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("Could not load installed plugins"));
-    expect(note?.textContent).toContain("Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable.");
-    // Where the listing fails, what stands around provider calls is unknown,
-    // and the page says so rather than show nothing there.
-    expect(note?.textContent).toContain("provider call wrappers");
+    // Where the listing fails, what stands around provider calls is unknown
+    // to the page and no less in force, and the page says both.
+    expect(note?.textContent).toContain(
+      "Could not load installed plugins, so this page cannot offer plugin adapters. Nor can it tell which plugins provider calls pass through: any that were wrapping them still are.",
+    );
+    expect(note?.textContent).not.toContain("unavailable");
     buttonNamed("Reload").click();
     await flushUi();
     expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("attested · attested-calls");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(2);
+
+    // A later reading that fails leaves the earlier one on the page, said to be that.
+    vi.mocked(pluginsApi.readPluginListing).mockRejectedValueOnce(new Error("Failed to fetch"));
+    revision.update((count) => count + 1);
+    await flushUi();
+    const later = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("Could not load installed plugins"));
+    expect(later?.textContent).toContain(
+      "The plugins shown below as wrapping provider calls are as this page last read them, and may have changed since.",
+    );
+    expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("attested · attested-calls");
   });
 
   it("offers no plugin kind while no installed plugin declares an adapter", async () => {
@@ -2354,6 +2373,21 @@ describe("SettingsPage", () => {
     expect(descriptionOf(address)).toContain("Leave empty to use the provider's own address.");
   });
 
+  it("puts a missing environment variable at the key without claiming the provider refused it", async () => {
+    const { ApiError } = await import("../api/error");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    const cause = "Environment variable 'PROXY_KEY' is not set. No request was sent.";
+    vi.mocked(settingsApi.discoverModels).mockRejectedValue(new ApiError(422, "provider_key_unavailable", cause));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
+    expect(fieldError(input)?.textContent).toBe(cause);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(providerHead("proxy").textContent).toContain("Key unavailable");
+    expect(document.body.textContent).not.toContain("refused this key");
+  });
+
   it("says at the key's field that the provider refused the key, beside no banner and no stored badge", async () => {
     const { ApiError } = await import("../api/error");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
@@ -2434,6 +2468,503 @@ describe("SettingsPage", () => {
 
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
+  });
+
+  it.each(["refresh", "save reply"])("keeps a deleted model's name in a draft through a %s", async via => {
+    const initial = configuredProvider("stored");
+    const id = "proxy:MixedCase-Model";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(id);
+    const live = configuredProvider("stored");
+    live.models = {};
+    live.default_model = "";
+    const save = vi.mocked(settingsApi.saveSettings);
+    let release!: (value: SettingsResponse) => void;
+    if (via === "save reply") {
+      save.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+      await waitForSaveCall();
+      live.providers.proxy.api = "responses";
+      save.mockClear();
+    }
+    type(nameField(id), "My draft");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    if (via === "refresh") revision.set(1);
+    else release(live);
+    await flushUi();
+    expect(document.body.textContent).toContain(`Model “${id}” was removed`);
+    expect(nameField(id).value).toBe("My draft");
+    expect(save).not.toHaveBeenCalled();
+    buttonNamed("Restore model").click();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].models[id].aliases).toEqual(["My draft"]);
+  });
+
+  it("keeps the model editor when the provider and its models disappear together", async () => {
+    const id = "proxy:MixedCase-Model";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(configuredProvider("stored")).mockResolvedValue(emptySettings());
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(id);
+    type(nameField(id), "My draft");
+    revision.set(1);
+    await flushUi();
+    expect(nameField(id).value).toBe("My draft");
+    expect(buttonNamed("Restore model").disabled).toBe(true);
+    expect(document.body.textContent).toContain("Save provider “proxy” first");
+    buttonNamed("Discard provider and model drafts").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("was removed elsewhere");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  async function editingAcrossReadings(tab: "generation" | "providers" | "tools", initial: SettingsResponse) {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab, get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    return async (live: SettingsResponse) => {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.update(n => n + 1);
+      await flushUi();
+    };
+  }
+
+  it.each(["provider", "model"])("removing a held %s leaves the replacement's models and both defaults intact", async group => {
+    const key = "proxy:MixedCase-Model";
+    const refresh = await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    if (group === "provider") {
+      type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "pending");
+      await refresh(emptySettings());
+    } else {
+      openModelSettings(key);
+      type(nameField(key), "my name");
+      const gone = configuredProvider();
+      gone.models = {};
+      gone.default_model = "";
+      await refresh(gone);
+    }
+    const replacement = configuredProvider();
+    replacement.providers.proxy.base_url = "https://theirs.example";
+    if (group === "provider") {
+      replacement.models = { "proxy:theirs": { ...replacement.models[key], model_id: "theirs" } };
+      replacement.default_model = "proxy:theirs";
+    }
+    replacement.default_model_automatic = false;
+    replacement.light_model = replacement.default_model;
+    await refresh(replacement);
+    expect(buttonNamed("Replace saved " + group)).toBeTruthy();
+    vi.useFakeTimers();
+    if (group === "provider") {
+      flushSync(() => buttonNamed("Remove this provider…").click());
+      document.querySelector<HTMLButtonElement>('[aria-label^="Remove provider "]')!.click();
+    } else {
+      document.querySelector<HTMLButtonElement>(".model-settings .danger")!.click();
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(saveState()).toBe("All changes saved");
+    expect(offerSwitch(replacement.default_model)).toBeTruthy();
+    expect(document.querySelector('[aria-label^="Remove provider "]')).toBeNull();
+  });
+
+  it.each(["new", "replaced"])("deleting a %s held preset keeps the other person's binding", async origin => {
+    const key = "proxy:MixedCase-Model";
+    const initial = configuredProvider();
+    const id = origin === "new" ? "preset-1" : "fast";
+    const preset = { max_tokens: 73, temperature: null, stop_sequences: [] };
+    if (origin === "replaced") initial.generation_presets[id] = preset;
+    const refresh = await editingAcrossReadings("generation", initial);
+    if (origin === "new") flushSync(() => buttonNamed("+ New").click());
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "512");
+    if (origin === "replaced") await refresh(configuredProvider());
+    const live = configuredProvider();
+    live.generation_presets[id] = preset;
+    live.models[key].generation_preset = id;
+    await refresh(live);
+    expect(buttonNamed("Replace saved preset")).toBeTruthy();
+    vi.useFakeTimers();
+    buttonNamed("Delete").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector(".model-row .active")?.textContent).toBe(id);
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it("removing a held bundle leaves the replacement and its rules alone", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    pick("Add to Tools in reading", "file_read");
+    await refresh(emptySettings());
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["web_search"] };
+    live.tools.allow = ["reading"];
+    await refresh(live);
+    expect(buttonNamed("Replace saved bundle")).toBeTruthy();
+    vi.useFakeTimers();
+    buttonLabelled("Remove the bundle reading").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("web_search");
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it.each(["discard", "replace", "restore"])("waits for a held preset before binding a model until I %s", async action => {
+    const key = "proxy:MixedCase-Model";
+    const preset = { max_tokens: 5, temperature: null, stop_sequences: [] };
+    const initial = configuredProvider();
+    initial.generation_presets.fast = preset;
+    const refresh = await editingAcrossReadings("generation", initial);
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "512");
+    const gone = configuredProvider();
+    gone.generation_presets.previous = preset;
+    gone.models[key].generation_preset = "previous";
+    await refresh(gone);
+    if (action !== "restore") {
+      const replacement = structuredClone(gone);
+      replacement.generation_presets.fast = { ...preset, max_tokens: 999 };
+      await refresh(replacement);
+    }
+    vi.useFakeTimers();
+    const options = () => [...document.querySelectorAll<HTMLButtonElement>(".model-row button")];
+    options().find(b => b.textContent === "fast")!.click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).not.toHaveBeenCalled();
+    // An unrelated save must keep the prior binding, including in the
+    // copy used to recognise edits while the answer was outstanding.
+    buttonNamed("+ New").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save.mock.calls[0][0].models[key].generation_preset).toBe("previous");
+    expect(save.mock.calls[0][0].generation_presets.fast?.max_tokens).toBe(action === "restore" ? undefined : 999);
+    expect(document.querySelector(".model-row .active")?.textContent).toBe("fast");
+    save.mockClear();
+    buttonNamed(action === "discard" ? "Discard my draft" : action === "restore" ? "Restore preset" : "Replace saved preset").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    if (action === "discard") {
+      expect(document.querySelector(".model-row .active")?.textContent).toBe("previous");
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      expect(save.mock.calls[0][0].models[key].generation_preset).toBe("fast");
+      expect(save.mock.calls[0][0].generation_presets.fast.max_tokens).toBe(512);
+    }
+  });
+
+  it.each(["allow", "deny"])("keeps an added %s rule with the held bundle it names", async list => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    pick("Add to Tools in reading", "web_search");
+    await refresh(emptySettings());
+    const other = emptySettings();
+    other.tools.bundles = { reading: ["shell"] };
+    await refresh(other);
+    expect(buttonNamed("Replace saved bundle")).toBeTruthy();
+    vi.useFakeTimers();
+    pick("Add to Tool " + list + " rules", "reading");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Discard my draft").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector('[aria-label="Tool ' + list + ' rules"]')?.textContent).not.toContain("reading");
+  });
+
+  it.each(["levels", "budget", "other name"])("keeps unfinished model %s when a refresh removes the row", async field => {
+    const key = "proxy:MixedCase-Model";
+    const initial = configuredProvider();
+    initial.models[key].aliases = ["first", "other"];
+    if (field === "budget") initial.providers.proxy.protocol = "google";
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    openModelSettings(key);
+    const alias = () => document.querySelector<HTMLInputElement>('[aria-label^="Another name for"]')!;
+    const level = (name: string) => document.querySelector<HTMLInputElement>('fieldset input[value="' + name + '"]')!;
+    const limits = () => document.querySelectorAll<HTMLInputElement>('.effort-control input[type="number"]');
+    if (field === "other name") keyIn(alias(), "still typing");
+    else {
+      flushSync(() => buttonNamed("Change supported effort").click());
+      choose(modelSetting(key, "Reasoning control"), field);
+      await flushUi();
+      if (field === "levels") {
+        level("low").click();
+        level("high").click();
+      } else {
+        type(limits()[0], "64");
+        type(limits()[1], "1024");
+      }
+    }
+    const gone = structuredClone(initial);
+    gone.models = {};
+    gone.default_model = "";
+    await refresh(gone);
+    expect(document.body.textContent).toContain('Model “' + key + '” was removed');
+    expect(saveState()).toBe("Changes not saved yet");
+    if (field === "other name") {
+      expect(alias().value).toBe("still typing");
+      alias().dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      if (field === "levels") expect([level("low").checked, level("high").checked]).toEqual([true, true]);
+      else expect([...limits()].map(input => input.value)).toEqual(["64", "1024"]);
+      buttonNamed("Apply effort control").click();
+    }
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Restore model").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[key];
+    if (field === "other name") expect(sent.aliases).toEqual(["first", "still typing"]);
+    else if (field === "levels") expect(sent.capabilities?.effort).toMatchObject({ control: "levels", levels: ["low", "high"] });
+    else expect(sent.capabilities?.effort).toMatchObject({ control: "budget", min_tokens: 64, max_tokens: 1024 });
+  });
+
+  it("keeps the open effort editor when a save reply removes the whole provider", async () => {
+    const key = "proxy:MixedCase-Model";
+    await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    openModelSettings(key);
+    let answer!: (live: SettingsResponse) => void;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    flushSync(() => buttonNamed("Change supported effort").click());
+    choose(modelSetting(key, "Reasoning control"), "levels");
+    await flushUi();
+    document.querySelector<HTMLInputElement>('fieldset input[value="low"]')!.click();
+    answer(emptySettings());
+    await flushUi();
+    expect(document.body.textContent).toContain("Provider “proxy” was removed");
+    expect(buttonNamed("Restore model").disabled).toBe(true);
+    expect(document.querySelector<HTMLInputElement>('fieldset input[value="low"]')?.checked).toBe(true);
+    buttonNamed("Discard provider and model drafts").click();
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it("keeps a manual model ID still being entered if its provider disappears", async () => {
+    const refresh = await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    const input = () => document.querySelector<HTMLInputElement>("#proxy-manual-model")!;
+    keyIn(input(), "my-model");
+    await refresh(emptySettings());
+    expect(document.body.textContent).toContain("Provider “proxy” was removed");
+    expect(input().value).toBe("my-model");
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it.each(["name", "tool"])("keeps a bundle %s being typed when the bundle disappears", async field => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    const input = () => field === "name"
+      ? document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]')!
+      : finder("Add to Tools in reading");
+    const text = field === "name" ? "looking" : "file_read";
+    keyIn(input(), text);
+    await refresh(emptySettings());
+    expect(document.body.textContent).toContain("Bundle “reading” was removed");
+    expect(input().value).toBe(text);
+    vi.useFakeTimers();
+    input().dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed(field === "name" ? "Save as looking" : "Restore bundle").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual(
+      field === "name" ? { looking: ["shell"] } : { reading: ["shell", "file_read"] });
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it("keeps a bundle rename through a save reply and leaves the replacement and its rules alone", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    const save = vi.mocked(settingsApi.saveSettings);
+    let answer!: (live: SettingsResponse) => void;
+    save.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    const name = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]')!;
+    keyIn(name, "looking");
+    const gone = emptySettings();
+    gone.tools.deny = ["browser_*"];
+    answer(gone);
+    await flushUi();
+    expect(document.body.textContent).toContain("Bundle “reading” was removed");
+    const other = structuredClone(gone);
+    other.tools.bundles = { reading: ["web_search"] };
+    other.tools.allow = ["reading"];
+    await refresh(other);
+    save.mockClear();
+    vi.useFakeTimers();
+    expect(name.value).toBe("looking");
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save).not.toHaveBeenCalled();
+    buttonNamed("Save as looking").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["web_search"], looking: ["shell"] }, allow: ["reading"], deny: ["browser_*"],
+    });
+  });
+
+  it("discards choices of a held model for default and light work", async () => {
+    const initial = configuredProvider();
+    const id = initial.default_model;
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    openModelSettings(id);
+    type(nameField(id), "my name");
+    const gone = configuredProvider();
+    gone.models = { other: { ...gone.models[id], model_id: "other" } };
+    gone.default_model = "other";
+    await refresh(gone);
+    const other = structuredClone(gone);
+    other.models[id] = { ...initial.models[id], aliases: ["their name"] };
+    await refresh(other);
+    vi.useFakeTimers();
+    choose(document.querySelector<HTMLSelectElement>("#default-model")!, id);
+    choose(document.querySelector<HTMLSelectElement>("#light-model")!, id);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Discard my draft").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLSelectElement>("#default-model")!.value).toBe("other");
+    expect(document.querySelector<HTMLSelectElement>("#light-model")!.value).toBe("");
+  });
+
+  it("deletes only my draft when another preset has taken its name", async () => {
+    const live = emptySettings();
+    live.generation_presets["preset-1"] = { max_tokens: 73, temperature: null, stop_sequences: [] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(emptySettings()).mockResolvedValue(live);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "generation", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    flushSync(() => buttonNamed("+ New").click());
+    revision.set(1);
+    await flushUi();
+    expect(document.body.textContent).toContain("Preset “preset-1” was added");
+    buttonNamed("Delete").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("was added elsewhere");
+    buttonNamed("preset-1").click();
+    await flushUi();
+    expect(document.querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe("73");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it.each(["removed", "added"])("keeps a preset draft when its ID was %s elsewhere, even through a further save", async change => {
+    const initial = emptySettings();
+    const live = emptySettings();
+    const preset = { max_tokens: 73, temperature: null, stop_sequences: [] };
+    (change === "removed" ? initial : live).generation_presets["preset-1"] = preset;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial).mockResolvedValue(live);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "generation", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    if (change === "added") flushSync(() => buttonNamed("+ New").click());
+    const tokens = () => document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    type(tokens(), "512");
+    revision.set(1);
+    await flushUi();
+    expect(document.body.textContent).toContain(`Preset “preset-1” was ${change}`);
+    expect(tokens().value).toBe("512");
+    buttonNamed("+ New").click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.generation_presets["preset-1"]?.max_tokens).toBe(change === "added" ? 73 : undefined);
+    expect(sent.generation_presets["preset-2"]).toBeTruthy();
+    await flushUi();
+    buttonNamed("preset-1").click();
+    await flushUi();
+    expect(tokens().value).toBe("512");
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    if (change === "added") expect(tokens().value).toBe("73");
+    else expect(document.body.textContent).not.toContain("preset-1");
+  });
+
+  it("keeps a tool addition visible without recreating a bundle renamed elsewhere", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const live = emptySettings();
+    live.tools.bundles = { renamed: ["shell"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial).mockResolvedValue(live);
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
+      { value: "file_read", description: "Read a file." },
+    ] }] });
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "tools", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    pick("Add to Tools in reading", "file_read");
+    revision.set(1);
+    await flushUi();
+    expect(document.body.textContent).toContain("Bundle “reading” was removed");
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    pick("Add to Tools in renamed", "file_read");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ renamed: ["shell", "file_read"] });
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')).toBeNull();
+  });
+
+  it("keeps the effort control with the edited levels through a refresh", async () => {
+    const initial = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    initial.models[key].capabilities = { effort: { control: "levels", levels: ["high"], can_disable: false } };
+    const live = configuredProvider("stored");
+    live.models[key].capabilities = { effort: { control: "none" }, supports_tools: true };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial).mockResolvedValue(live);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(key);
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    document.querySelector<HTMLInputElement>('fieldset input[value="low"]')!.click();
+    await flushUi();
+    buttonNamed("Apply effort control").click();
+    revision.set(1);
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[key].capabilities).toEqual({
+      effort: { control: "levels", levels: ["low", "high"], can_disable: false }, supports_tools: true,
+    });
   });
 
   it.each(["refresh", "save reply"])("keeps the primary name first through a %s", async (when) => {
@@ -2870,6 +3401,288 @@ describe("SettingsPage", () => {
     expect(sent.api_key ?? "").toBe("");
     expect(sent.api_key_env).toBe(current.providers.proxy.api_key_env);
     expect(sent.api_key_secret_ref).toBe(current.providers.proxy.api_key_secret_ref);
+  });
+
+  it("keeps the selected key behind a paste when an unfinished address saves the new provider without a key", async () => {
+    offerSavedKey();
+    const store = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async payload => {
+      const answer = await store(payload);
+      // The gateway can return null for a draft's omitted adapter.
+      answer.providers.openrouter.adapter = null;
+      answer.providers.openrouter.api = null;
+      return answer;
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining("OpenRouter").click();
+    await flushUi();
+    changeKey("selection");
+    const url = document.querySelector<HTMLInputElement>("#provider-openrouter-base-url")!;
+    const key = document.querySelector<HTMLInputElement>("#provider-openrouter-key")!;
+    type(url, "not-an-address");
+    type(key, "temporary");
+    await waitForSaveCall();
+    await flushUi();
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].providers.openrouter.api_key_secret_ref).toBeFalsy();
+    expect(save.mock.calls[0][0].providers.openrouter.api_key).toBeFalsy();
+    expect(key.value).toBe("temporary");
+    type(key, "");
+    await flushUi();
+    expect(descriptionOf(key)).toContain("After saving, this provider will use the saved key");
+    save.mockClear();
+    type(url, "https://chosen.example");
+    await waitForSaveCall();
+    const sent = save.mock.calls[0][0].providers.openrouter;
+    expect(sent.api_key_secret_ref).toBe("secret:chosen");
+    expect(sent.api_key).toBeFalsy();
+  });
+
+  function providerForPaste(source: "own" | "shared" | "environment" | "none") {
+    const initial = configuredProvider(source === "own" || source === "shared" ? "stored" : source);
+    if (source === "shared") initial.providers.second = { ...initial.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [
+      { id: "existing", name: "Original key", reference: "secret:existing", material_kind: "provider_key",
+        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" },
+        status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" },
+      { id: "theirs", name: "Other key", reference: "secret:theirs", material_kind: "provider_key",
+        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" },
+        status: "active", created_at: "2026-01-02", updated_at: "2026-01-02" },
+    ], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    return initial;
+  }
+
+  for (const source of ["own", "shared", "environment"] as const) {
+    it.each(["before removal", "after removal", "under review"])(
+      `restores the ${source} key after clearing a paste made %s`, async when => {
+        const initial = providerForPaste(source);
+        const original = structuredClone(initial.providers.proxy);
+        const refresh = await editingAcrossReadings("providers", initial);
+        await openProvider("proxy");
+        const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+        if (when === "after removal") type(document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!, "https://mine.example");
+        else type(key, "temporary");
+        if (when === "under review") {
+          const moved = configuredProvider(source === "environment" ? "environment" : "stored");
+          moved.providers.proxy.base_url = "https://moved.example";
+          await refresh(moved);
+          expect(buttonNamed("Keep current key")).toBeTruthy();
+        }
+        const gone = emptySettings();
+        if (source === "shared") gone.providers.second = { ...original, display_name: "Second" };
+        await refresh(gone);
+        if (when === "after removal") type(key, "temporary");
+        type(key, "");
+        await flushUi();
+        expect(descriptionOf(key)).toContain(source === "environment" ? "PROXY_KEY" : "Original key");
+        vi.useFakeTimers();
+        buttonNamed("Restore provider").click();
+        await vi.advanceTimersByTimeAsync(1000);
+        const save = vi.mocked(settingsApi.saveSettings);
+        if (when === "under review") {
+          expect(save).not.toHaveBeenCalled();
+          buttonNamed("Apply key change to this address").click();
+          await vi.advanceTimersByTimeAsync(1000);
+        }
+        expect(save).toHaveBeenCalledTimes(1);
+        const sent = save.mock.calls[0][0].providers.proxy;
+        expect(sent.api_key_secret_ref).toBe(original.api_key_secret_ref);
+        expect(sent.api_key_env).toBe(original.api_key_env);
+        expect(sent.api_key).toBeFalsy();
+        expect(sent.base_url).toBe(when === "under review" ? "https://moved.example"
+          : when === "after removal" ? "https://mine.example" : original.base_url);
+        if (source === "shared") expect(save.mock.calls[0][0].providers.second.api_key_secret_ref).toBe("secret:existing");
+      });
+  }
+
+  it.each(["own", "shared", "environment", "none"] as const)(
+    "clearing a paste keeps the %s choice separate from a provider added under the same name", async source => {
+      const initial = providerForPaste(source);
+      const original = structuredClone(initial.providers.proxy);
+      const refresh = await editingAcrossReadings("providers", initial);
+      await openProvider("proxy");
+      const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+      type(key, "temporary");
+      await refresh(emptySettings());
+      const other = configuredProvider("stored");
+      other.providers.proxy.base_url = "https://theirs.example";
+      other.providers.proxy.api_key_secret_ref = "secret:theirs";
+      await refresh(other);
+      type(key, "");
+      await flushUi();
+      expect(document.body.textContent).toContain("The saved provider uses https://theirs.example");
+      expect(descriptionOf(key)).toContain("Other key");
+      expect(descriptionOf(key)).toContain(source === "environment" ? "PROXY_KEY" : source === "none" ? "will use no key" : "Original key");
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(1000);
+      const save = vi.mocked(settingsApi.saveSettings);
+      expect(save).not.toHaveBeenCalled();
+      buttonNamed("Replace saved provider").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(save).toHaveBeenCalledTimes(1);
+      const sent = save.mock.calls[0][0];
+      expect(sent.model_baseline?.providers.proxy).toMatchObject({
+        api_key_secret_ref: "secret:theirs", base_url: "https://theirs.example",
+      });
+      expect(sent.providers.proxy).toMatchObject({
+        base_url: original.base_url, api_key_secret_ref: original.api_key_secret_ref, api_key_env: original.api_key_env,
+      });
+      expect(JSON.stringify(sent)).not.toContain("temporary");
+      expect(JSON.stringify(sent)).not.toContain("keyBeforePaste");
+    });
+
+  it.each(["saved", "selection", "no key"])("keeps the %s choice behind a paste through a save reply that removes the provider", async source => {
+    const initial = providerForPaste("environment");
+    initial.providers.spare = { ...configuredProvider().providers.proxy, display_name: "Spare" };
+    await editingAcrossReadings("providers", initial);
+    await openProvider("proxy");
+    await openProvider("spare");
+    const save = vi.mocked(settingsApi.saveSettings);
+    let answer!: (live: SettingsResponse) => void;
+    save.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+    choose(document.querySelector<HTMLSelectElement>("#provider-spare-api")!, "responses");
+    await waitForSaveCall();
+    if (source === "selection") {
+      choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:existing");
+    } else if (source === "no key") buttonLabelled("Use no key for Homelab proxy").click();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(key, "temporary");
+    const gone = emptySettings();
+    gone.providers.spare = { ...initial.providers.spare, api: "responses" };
+    answer(gone);
+    await flushUi();
+    expect(key.value).toBe("temporary");
+    save.mockClear();
+    type(key, "");
+    vi.useFakeTimers();
+    buttonNamed("Restore provider").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      api_key_secret_ref: source === "selection" ? "secret:existing" : null,
+      api_key_env: source === "saved" ? "PROXY_KEY" : null,
+    });
+    expect(save.mock.calls[0][0].providers.proxy.api_key).toBeFalsy();
+  });
+
+  it("keeps the old choice if I replace the provider before clearing a paste still awaiting review", async () => {
+    const initial = providerForPaste("environment");
+    const moved = structuredClone(initial);
+    moved.providers.proxy.base_url = "https://moved.example";
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(key, "temporary");
+    await refresh(moved);
+    await refresh(emptySettings());
+    const other = configuredProvider("stored");
+    other.providers.proxy.api_key_secret_ref = "secret:theirs";
+    other.providers.proxy.base_url = "https://theirs.example";
+    await refresh(other);
+    vi.useFakeTimers();
+    buttonNamed("Replace saved provider").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    type(key, "");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(descriptionOf(key)).toContain("PROXY_KEY");
+    expect(document.body.textContent).toContain("https://theirs.example");
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).not.toHaveBeenCalled();
+    buttonNamed("Apply key change to this address").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      api_key_env: "PROXY_KEY", api_key_secret_ref: null, base_url: "https://moved.example",
+    });
+  });
+
+  it.each([
+    ["paste", "changed"], ["address", "changed"], ["paste", "unknown"], ["address", "unchanged"],
+  ])("checks a key under the same reference after removal (%s, %s)", async (edit, version) => {
+    const initial = providerForPaste("own");
+    if (version !== "unknown") initial.providers.proxy.key_updated_at = "2026-01-01T00:00:00Z";
+    const other = structuredClone(initial);
+    other.providers.proxy.base_url = "https://theirs.example";
+    if (version === "changed") other.providers.proxy.key_updated_at = "2026-01-02T00:00:00Z";
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    if (edit === "paste") type(key, "temporary");
+    else type(document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!, "https://mine.example");
+    await refresh(emptySettings());
+    await refresh(other);
+    if (edit === "paste") type(key, "");
+    vi.useFakeTimers();
+    buttonNamed("Replace saved provider").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const save = vi.mocked(settingsApi.saveSettings);
+    const destination = edit === "paste" ? "https://Proxy.Example/v1" : "https://mine.example";
+    if (version !== "unchanged") {
+      expect(save).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(version === "changed" ? "key changed elsewhere" : "may have changed");
+      expect(document.body.textContent).toContain("https://theirs.example");
+      expect(document.body.textContent).toContain(destination);
+      buttonNamed("Use this key at this address").click();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({ base_url: destination, api_key_secret_ref: "secret:existing" });
+    expect(save.mock.calls[0][0].model_baseline?.key_updates?.proxy).toBe(other.providers.proxy.key_updated_at);
+  });
+
+  it.each(["discard", "restore", "remove after restore"])("holds a paste when a provider disappears during key review until I %s", async action => {
+    const original = configuredProvider("environment");
+    const changed = structuredClone(original);
+    changed.providers.proxy.base_url = "https://changed.example";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(original).mockResolvedValueOnce(changed).mockResolvedValue(emptySettings());
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(key, "temporary");
+    revision.set(1);
+    await flushUi();
+    expect(buttonNamed("Keep current key")).toBeTruthy();
+    revision.set(2);
+    await flushUi();
+    expect(document.body.textContent).toContain("Provider “proxy” was removed");
+    expect(descriptionOf(key)).toContain("This provider was removed and uses no key.");
+    expect(document.body.textContent).not.toContain("Keep current key");
+    expect(key.value).toBe("temporary");
+    expect(document.body.textContent).not.toContain("temporary");
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(1000);
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).not.toHaveBeenCalled();
+    if (action === "discard") {
+      buttonNamed("Discard my draft").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(document.querySelector("#provider-proxy-key")).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      buttonNamed("Restore provider").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(save).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("https://changed.example");
+      if (action === "remove after restore") {
+        flushSync(() => buttonNamed("Remove this provider…").click());
+        document.querySelector<HTMLButtonElement>('[aria-label^="Remove provider "]')!.click();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(document.querySelector("#provider-proxy-key")).toBeNull();
+        expect(saveState()).toBe("All changes saved");
+        expect(save).not.toHaveBeenCalled();
+        return;
+      }
+      buttonNamed("Apply key change to this address").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(save.mock.calls[0][0].providers.proxy).toMatchObject({ api_key: "temporary", base_url: "https://changed.example" });
+    }
   });
 
   it.each(["cancel", "save"])("keeps the first key choice on a new provider separate from a paste across tabs (%s)", async action => {
@@ -3573,6 +4386,339 @@ describe("SettingsPage", () => {
     renameBundle("writing", "reading");
     await waitForSaveCall();
     expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], reading: ["file_edit"] });
+  });
+
+  it("restores the rules after removing a refused rename and putting the saved bundle back", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading"];
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(save.mock.calls[0][0].tools?.deny).toEqual(["looking"]);
+    pick("Add to Tool deny rules", "browser_*");
+    renameBundle("looking", "checking");
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    save.mockClear();
+    await waitForSaveCall();
+    const tools = save.mock.calls[0][0].tools;
+    expect(tools?.bundles).toEqual({ reading: ["file_read"] });
+    expect(tools?.deny).toEqual(["reading", "browser_*"]);
+    expect(tools?.allow).toEqual(["reading"]);
+  });
+
+  it("leaves a name held by an approval rule free of a new bundle", async () => {
+    const initial = emptySettings();
+    initial.tools.require_approval = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("shell");
+    expect(document.body.textContent).toContain("An approval rule already names shell");
+    addBundle("reading");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: [] });
+  });
+
+  it.each([
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "restore", taken: true },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "restore" },
+    { before: [], refreshes: [["looking"], ["reading", "looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], ["looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], [], ["reading"]], via: "undo" },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "undo with approval", taken: true },
+    { before: ["reading"], refreshes: [["shell"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading"]], via: "undo" },
+    { before: ["reading"], refreshes: [["reading", "looking"], ["reading"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["looking"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [[]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading", "looking"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading"]], via: "restore" },
+  ])("keeps allow and deny rules from $before through $refreshes and $via", async ({ before, refreshes, via, taken }) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = [...before];
+    initial.tools.deny = [...before];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    for (const [index, rules] of refreshes.entries()) {
+      const live = structuredClone(initial);
+      if (taken && index === refreshes.length - 1) live.tools.bundles.looking = ["shell"];
+      if (via === "undo with approval") live.tools.require_approval = ["reading"];
+      live.tools.allow = [...rules];
+      live.tools.deny = [...rules];
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.set(index + 1);
+      await flushUi();
+    }
+    if (via !== "restore") {
+      renameBundle("looking", "reading");
+      const restored = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]');
+      expect(restored?.value).toBe("reading");
+      if (via === "undo with approval") expect(restored?.readOnly).toBe(true);
+    } else {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle looking"]')!.click();
+      flushSync();
+      addBundle("reading");
+      buttonNamed("Restore saved bundle reading").click();
+    }
+    await flushUi();
+    expect(save).toHaveBeenCalledTimes(1);
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    const expected = refreshes.at(-1)!;
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: taken ? { reading: ["file_read"], looking: ["shell"] } : initial.tools.bundles,
+      allow: expected, deny: [...expected, "browser_*"],
+    });
+  });
+
+  it.each(["undo", "restore"])("keeps the original bundle on %s when another window takes an intermediate name", async (via) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading"];
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings)
+      .mockRejectedValueOnce(new Error("Nothing was saved."))
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    save.mockClear();
+    renameBundle("looking", "checking");
+    await waitForSaveCall();
+    const live = structuredClone(initial);
+    live.tools.bundles.looking = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    if (via === "undo") renameBundle("checking", "reading");
+    else {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+      flushSync();
+      addBundle("reading");
+      buttonNamed("Restore saved bundle reading").click();
+    }
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(document.querySelector('[aria-label="Tools in looking"]')?.textContent).toContain("shell");
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: live.tools.bundles, allow: ["reading"], deny: ["reading", "browser_*"],
+    });
+  });
+
+  it("follows a new bundle through two renames while its first save is outstanding", async () => {
+    const initial = emptySettings();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("reading");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Tool deny rules", "reading");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    renameBundle("looking", "checking");
+    const live = structuredClone(initial);
+    live.tools.bundles = { reading: ["file_read"] };
+    live.tools.deny = ["reading"];
+    pending.resolve(live);
+    await flushUi();
+    expect(save.mock.calls[1][0].tools?.deny).toEqual(["checking"]);
+    renameBundle("checking", "reading");
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(document.querySelector('[aria-label="Tool deny rules"]')?.textContent).toContain("reading");
+  });
+
+  it("keeps separate rule edits when a save answer removes one of two overlapping names", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading", "looking"];
+    initial.tools.deny = ["reading", "looking"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("writing");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    pick("Add to Tool deny rules", "browser_*");
+    const live = structuredClone(initial);
+    live.tools.bundles.writing = [];
+    live.tools.allow = ["looking"];
+    live.tools.deny = ["reading"];
+    pending.resolve(live);
+    await flushUi();
+    expect(save.mock.calls[1][0].tools?.deny).toEqual(["looking", "browser_*"]);
+    renameBundle("looking", "reading");
+    save.mockClear();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      allow: ["looking"], deny: ["reading", "browser_*"], bundles: live.tools.bundles,
+    });
+  });
+
+  it("restores after a refresh without reviving a withdrawn rule or losing separate edits", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    renameBundle("looking", "checking");
+    pick("Add to Tool deny rules", "browser_*");
+    addBundle("writing");
+    const live = structuredClone(initial);
+    live.tools.deny = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    save.mockClear();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["file_read"], writing: [] }, deny: ["shell", "browser_*"],
+    });
+  });
+
+  it.each(["remove", "undo", "rename again", "add a rule and remove", "reuse the name"])("keeps the saved rules when I %s during a rename save then restore", async (action) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["shell", "reading"];
+    if (action !== "add a rule and remove") initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    if (action === "add a rule and remove") pick("Add to Tool deny rules", "reading");
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    const remove = (name: string) => {
+      document.querySelector<HTMLButtonElement>(`button[aria-label="Remove the bundle ${name}"]`)!.click();
+      flushSync();
+    };
+    const next = action === "undo" ? "reading" : "checking";
+    const removing = action === "remove" || action === "add a rule and remove";
+    if (action === "reuse the name") {
+      remove("looking");
+      addBundle("looking");
+    } else if (removing) remove("looking");
+    else renameBundle("looking", next);
+    const live = structuredClone(initial);
+    live.tools.bundles = { looking: ["file_read"] };
+    live.tools.allow = ["shell", "looking"];
+    live.tools.deny = ["looking"];
+    expect(save.mock.calls[0][0].tools).toMatchObject({ allow: live.tools.allow, deny: live.tools.deny });
+    pending.resolve(live);
+    await flushUi();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain("Nothing was saved.");
+    if (removing) {
+      expect(save.mock.calls[1][0].tools?.bundles).toEqual({});
+      expect(save.mock.calls[1][0].tools).toMatchObject({ allow: live.tools.allow, deny: live.tools.deny });
+    }
+    if (action === "reuse the name") {
+      expect(save.mock.calls[1][0].tools).toMatchObject({ bundles: { looking: [] }, allow: live.tools.allow, deny: live.tools.deny });
+      remove("looking");
+    } else if (!removing) remove(next);
+    addBundle("looking");
+    buttonNamed("Restore saved bundle looking").click();
+    await flushUi();
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: live.tools.bundles, allow: live.tools.allow, deny: ["looking", "browser_*"],
+    });
+  });
+
+  it("restores the original rules if a rename is refused after removal", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle looking"]')!.click();
+    flushSync();
+    pending.reject(new Error("Nothing was saved."));
+    await flushUi();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["file_read"] }, deny: ["reading", "browser_*"],
+    });
+  });
+
+  it("shows other tool changes after undoing a conflicting rename", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read", "url_fetch"] };
+    live.tools.deny = ["browser_*"];
+    live.tools.require_approval = ["looking"];
+    live.tools.allow = ["looking"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    renameBundle("looking", "reading");
+    await flushUi();
+    expect(document.body.textContent).toContain("All changes saved");
+    expect(document.querySelector('[aria-label="Tool deny rules"]')?.textContent).toContain("browser_*");
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("url_fetch");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
   });
 
   it("restores the saved tools when undoing a pending bundle removal", async () => {

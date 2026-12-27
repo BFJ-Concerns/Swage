@@ -11,9 +11,11 @@ import type { ProgramTurnCalls } from "./ProgramTurnCalls";
  */
 export type ModelCallListResponse = { calls: Array<ModelCallView>,
 /**
- * The sessions the calls were made in, the asked-about session first
- * and then each session its work set going, whether or not this page
- * holds a call of it. Empty for the calls of no session.
+ * The sessions the calls are recorded under: the asked-about session
+ * first, then each session its work set going, whether or not this page
+ * holds a call of it, and then any other that a call on this page is
+ * recorded under, the asked-about session having shared in causing it.
+ * Empty for the calls of no session.
  */
 sessions: Array<ModelCallSession>,
 /**

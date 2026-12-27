@@ -703,6 +703,9 @@ pub enum ServerEvent {
     /// The identified turn ended on this error. Its recorded requests name
     /// the same turn, including requests announced after a view reconnects.
     TurnFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider_failure: Option<super::conversation::ProviderFailure>,
         turn_id: Uuid,
         code: String,
         message: String,

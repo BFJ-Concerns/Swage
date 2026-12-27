@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
+import { keepsBetweenVisits } from "../kept-in-browser";
 import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
 import * as api from "../api/conversations";
@@ -27,6 +28,7 @@ afterEach(() => {
   if (component) unmount(component);
   component = undefined;
   document.body.replaceChildren();
+  keepsBetweenVisits.set(false);
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
@@ -90,13 +92,14 @@ describe("a message that waits for its connection", () => {
   });
 
   it("says the message has not gone, and prepares no reply until it has", async () => {
+    keepsBetweenVisits.set(true);
     const { streaming, lastSent } = await openConversation(false);
     flushSync(() => streaming.startTurn("First message"));
 
     const [request] = rows("Your message");
     expect(heading(request)).toBe("You not sent yet");
     expect(request.querySelector(".waiting-note")?.textContent).toBe(
-      "Not sent yet. It will send when connected, or stay saved for you to send again if it cannot. Click Stop to cancel sending it.",
+      "Not sent yet. It will send when connected, or stay saved in this browser for you to send again if it cannot. Click Stop to cancel sending it.",
     );
     expect(rows("Assistant message")).toHaveLength(0);
     expect(document.body.textContent).not.toContain("Preparing reply");
@@ -120,8 +123,14 @@ describe("a message that waits for its connection", () => {
 
     const [waiting] = rows("Waiting message");
     expect(heading(waiting)).toBe("You not sent yet");
+    // No storage was opened here, as in a browser that offers none: the
+    // message is not said to be saved.
     expect(waiting.querySelector(".waiting-note")?.textContent).toBe(
-      "Not sent yet. It will send when connected, or stay saved for you to send again if it cannot.",
+      "Not sent yet. It will send when connected, or be given back here for you to send again if it cannot. This browser is storing nothing for Swage, so the message is lost if this page is closed or reloaded before then.",
+    );
+    flushSync(() => keepsBetweenVisits.set(true));
+    expect(waiting.querySelector(".waiting-note")?.textContent).toBe(
+      "Not sent yet. It will send when connected, or stay saved in this browser for you to send again if it cannot.",
     );
 
     flushSync(() => streaming.messagesWritten("conv-1", [lastSent()]));

@@ -2,6 +2,7 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { AssemblyReport } from "./AssemblyReport";
 import type { MessageView } from "./MessageView";
+import type { ProviderFailure } from "./ProviderFailure";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { QueuedMessageView } from "./QueuedMessageView";
 import type { ReplyActionRef } from "./ReplyActionRef";
@@ -148,7 +149,7 @@ incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: strin
 /**
  * The client id the message was sent with, when it carried one.
  */
-client_id?: string | null, code: string, message: string, } | { "type": "turn_failed", turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
+client_id?: string | null, code: string, message: string, } | { "type": "turn_failed", provider_failure?: ProviderFailure | null, turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
 /**
  * Token budget consumed by this skill's instructions in the context window.
  */

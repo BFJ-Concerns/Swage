@@ -8,6 +8,11 @@ import type { RunDeliveryStatus } from "./RunDeliveryStatus";
  */
 export type RunDelivery = { target: DeliveryTarget, status: RunDeliveryStatus,
 /**
- * Why it was not sent, where it was not.
+ * Why it was not sent, or why nobody can know, where that is so.
  */
-problem?: string | null, at: string, };
+problem?: string | null,
+/**
+ * Whether the first part of a long message arrived and the rest has
+ * not. Sending it again goes on from there.
+ */
+partly_received?: boolean, at: string, };

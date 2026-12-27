@@ -135,10 +135,48 @@ pub(super) struct CursorField {
     pub(super) kind: FieldKind,
     /// What it holds, for one that is kept from the agent and tells.
     pub(super) kept: Option<String>,
+    /// What typing at the selection will leave if the page submits at once.
+    pub(super) edited: Option<String>,
     /// The most characters it takes, for one that is kept and has a limit.
     pub(super) room: Option<usize>,
     /// Whether it is in a frame of the page, whether or not that can be read.
     pub(super) framed: bool,
+    /// The fields a code is spread over, where this is one of them.
+    pub(super) boxes: Option<Boxes>,
+}
+
+/// Fields that each hold one character of a code, in the page's order.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(super) struct Boxes {
+    pub(super) values: Vec<String>,
+    /// The one that has the cursor.
+    pub(super) at: usize,
+    /// References in order from the box the person started in.
+    pub(super) row: Vec<String>,
+}
+
+impl Boxes {
+    /// What they hold once `text` is typed on from the cursor: the page moves
+    /// it along from one to the next.
+    pub(super) fn with(mut self, text: &str) -> Self {
+        for character in text.trim().chars() {
+            let Some(value) = self.values.get_mut(self.at) else {
+                break;
+            };
+            *value = character.to_string();
+            self.at += 1;
+        }
+        self
+    }
+
+    /// The code as they hold it together.
+    pub(super) fn together(&self) -> String {
+        self.values.iter().map(|value| value.trim()).collect()
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.values.iter().all(|value| !value.trim().is_empty())
+    }
 }
 
 impl CursorField {
@@ -147,12 +185,14 @@ impl CursorField {
     pub(super) const UNTOLD: Self = Self {
         kind: FieldKind::Kept,
         kept: None,
+        edited: None,
         room: None,
         framed: true,
+        boxes: None,
     };
 }
 
-pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
+pub(super) async fn cursor_field(page: &Page, text: &str) -> Result<CursorField, CdpError> {
     let tree = page
         .execute(GetFrameTreeParams::default())
         .await?
@@ -166,13 +206,19 @@ pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
             continue;
         };
         let asked = format!("({CURSOR_FIELD})({FIELD_KIND})");
-        let field = run(page, context, asked, false).await?;
+        let mut field = run(page, context, asked, false).await?;
         if !matches!(field["kind"].as_str(), Some("elsewhere" | "frame")) {
             return Ok(CursorField {
                 kind: FieldKind::told(field.get("kind")),
+                edited: field["around"][0]
+                    .as_str()
+                    .zip(field["around"][1].as_str())
+                    .filter(|_| !text.is_empty())
+                    .map(|(before, after)| format!("{before}{text}{after}")),
                 kept: field["value"].as_str().map(str::to_owned),
                 room: room_told(&field),
                 framed,
+                boxes: serde_json::from_value(field["boxes"].take()).unwrap_or_default(),
             });
         }
     }
@@ -260,6 +306,11 @@ pub(super) enum Act<'a> {
     Press,
     Fill(&'a str),
     Choose(u32),
+    /// Tell whether the cursor is in it, and do nothing to it: [`Next::Type`]
+    /// where it is.
+    Ask,
+    /// Give it the cursor, as it stands.
+    Enter,
 }
 
 /// What is left to do once the page has taken an [`Act`].
@@ -267,10 +318,12 @@ pub(super) enum Act<'a> {
 pub(super) enum Next {
     /// Nothing.
     Done,
-    /// Type over what is selected in the field.
+    /// Type in the field, over what is selected there.
     Type,
     /// Press the key named, which uses the control as from a keyboard.
     Key(&'static str),
+    /// The cursor is somewhere else.
+    Elsewhere,
     /// The control is no longer on the page.
     Gone,
 }
@@ -285,6 +338,8 @@ pub(super) async fn act(page: &Page, reference: &str, act: Act<'_>) -> Result<Ne
         Act::Press => ("press", Value::Null),
         Act::Fill(text) => ("fill", json!(text)),
         Act::Choose(position) => ("choose", json!(position)),
+        Act::Ask => ("ask", Value::Null),
+        Act::Enter => ("enter", Value::Null),
     };
     let script = format!(
         "({USE_PART})({}, {}, {}, {value})",
@@ -296,6 +351,7 @@ pub(super) async fn act(page: &Page, reference: &str, act: Act<'_>) -> Result<Ne
     Ok(match answer.as_str() {
         Some("done") => Next::Done,
         Some("type") => Next::Type,
+        Some("elsewhere") => Next::Elsewhere,
         Some("Enter") => Next::Key("Enter"),
         Some(" ") => Next::Key(" "),
         _ => Next::Gone,
@@ -336,6 +392,21 @@ mod tests {
         for broken in ["", "7", "7-00ff", "7-00ff-", "seven-00ff-12", "7-00ff-1-2"] {
             assert!(Reference::parse(broken).is_none(), "{broken}");
         }
+    }
+
+    #[test]
+    fn a_code_is_typed_on_from_the_box_with_the_cursor() {
+        let boxes = |values: &[&str], at| Boxes {
+            values: values.iter().map(|value| (*value).to_owned()).collect(),
+            at,
+            row: Vec::new(),
+        };
+        let one = boxes(&["4", "9", "", "8"], 2).with("3");
+        assert_eq!((one.together().as_str(), one.full()), ("4938", true));
+        let part = boxes(&["", "", "", ""], 0).with("49");
+        assert_eq!((part.together().as_str(), part.full()), ("49", false));
+        // There is no box for the last.
+        assert_eq!(boxes(&["1", "2"], 1).with("34").together(), "13");
     }
 
     /// The parts as the script names them are the ones the wire carries.

@@ -170,6 +170,16 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => (workflow.topic_id, SessionRunBounds::default()),
     };
+    // The step runs for the turn that holds the session.
+    let asker = match session_id {
+        Some(session_id) => state
+            .turn_ownership
+            .session(session_id)
+            .holder()
+            .await
+            .map(crate::work_behind::Asker::Turn),
+        None => None,
+    };
     // Dropping the step stops preparation. Once the run write starts, the
     // detached task owns it through launch and returns the guard for the run.
     let stop = stop.map_or_else(CancellationToken::new, CancellationToken::child_token);
@@ -183,6 +193,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 topic_id,
                 session_id,
                 None,
+                asker,
                 workflow.script_version_id,
                 workflow.inline_identity(),
                 workflow.source.clone(),
@@ -316,6 +327,7 @@ pub(super) async fn start_run(
     topic_id: Uuid,
     dispatching_session_id: Option<Uuid>,
     starting_turn: Option<Uuid>,
+    asker: Option<crate::work_behind::Asker>,
     script_version_id: Option<Uuid>,
     inline_identity: Option<InlineWorkflowIdentity>,
     source: String,
@@ -378,7 +390,7 @@ pub(super) async fn start_run(
     // control that called is still running.
     let dispatch = match dispatching_session_id {
         Some(session_id) => {
-            Some(crate::work_behind::Dispatch::from_session(&state, session_id).await?)
+            Some(crate::work_behind::Dispatch::from_session(&state, session_id, asker).await?)
         }
         None => None,
     };
@@ -454,6 +466,7 @@ pub async fn start_inline_run(
             None,
             None,
             None,
+            None,
             request.source,
             meta.argument_schema,
             meta.task,
@@ -487,6 +500,7 @@ pub async fn start_saved_run(
         start_run(
             state,
             script.topic_id,
+            None,
             None,
             None,
             script.script_version_id,

@@ -452,7 +452,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn update_cost(&self, _id: Uuid, _cost: i64) -> Result<(), StorageError> {
+        async fn update_cost(
+            &self,
+            _id: Uuid,
+            _cost: swage_storage::TurnCost,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
 

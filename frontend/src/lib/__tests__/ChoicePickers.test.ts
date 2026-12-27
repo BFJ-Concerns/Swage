@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
 import ChoiceCombobox from "../components/choices/ChoiceCombobox.svelte";
 import ChoiceField from "../components/choices/ChoiceField.svelte";
 import ChoiceList from "../components/choices/ChoiceList.svelte";
@@ -96,6 +97,30 @@ describe("the field that finds a choice", () => {
     expect(field()).toHaveAttribute("aria-activedescendant", options()[1].id);
     press(field(), "Enter");
     expect(onpick).toHaveBeenCalledExactlyOnceWith("web_search");
+  });
+
+  it.each(["opened", "moved", "typed"] as const)("does not redirect Enter when a choice disappears (%s)", mode => {
+    const list = writable(tools);
+    const source = fromStore(list);
+    const onpick = vi.fn();
+    component = mount(ChoiceCombobox, { target: document.body, props: {
+      id: "tool", label: "Tool", get choices() { return source.current; }, onpick, allowOther: true,
+    } });
+    flushSync();
+    press(field(), "ArrowDown");
+    if (mode === "moved") press(field(), "ArrowDown");
+    if (mode === "typed") {
+      typeInto(field(), "search");
+      press(field(), "ArrowUp");
+      list.set([...tools, { value: "search" }]);
+    } else list.set([tools[2]]);
+    flushSync();
+    expect(field()).not.toHaveAttribute("aria-activedescendant");
+    expect(press(field(), "Enter").defaultPrevented).toBe(true);
+    expect(onpick).not.toHaveBeenCalled();
+    press(field(), "ArrowDown");
+    press(field(), "Enter");
+    expect(onpick).toHaveBeenCalledTimes(1);
   });
 
   it("opens on the saved voice when two voices share a label", () => {
@@ -338,7 +363,7 @@ describe("the named sets of tools", () => {
   function editor(bundles: Record<string, string[]>, waitingForYes: string[] = []) {
     const onchange = vi.fn();
     document.body.innerHTML = '<span id="bundles-label">Tool bundles</span>';
-    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, toolNames: new Set(tools.map((tool) => tool.value)), known: true, waitingForYes, onchange } });
+    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, savedBundles: bundles, savedName: name => name, tools, toolNames: new Set(tools.map((tool) => tool.value)), known: true, waitingForYes, onchange } });
     flushSync();
     return onchange;
   }

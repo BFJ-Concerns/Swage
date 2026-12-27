@@ -4,6 +4,8 @@
   picked from the tools the installation has, each with what it does.
 -->
 <script lang="ts">
+  import { getContext } from "svelte";
+  import { ROW_EDITS, type RowEdits } from "./row-edits";
   import ChoiceList from "../choices/ChoiceList.svelte";
   import type { SettingsChoice } from "../../settings-choices";
 
@@ -13,7 +15,8 @@
     labelledBy: string;
     bundles: Record<string, string[]>;
     /** A failed or pending save still owns the names in the last reading. */
-    savedBundles?: Record<string, string[]>;
+    savedName: (name: string) => string | undefined;
+    savedBundles: Record<string, string[]>;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
     toolNames: ReadonlySet<string>;
@@ -31,8 +34,9 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, savedBundles = {}, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedName, savedBundles, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
+  const edits = getContext<RowEdits | undefined>(ROW_EDITS);
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
   // Why the last name given was not taken, and for which bundle; "" is the new one.
@@ -50,10 +54,10 @@
     return Object.hasOwn(savedBundles, name) && !Object.hasOwn(bundles, name);
   }
 
-  // A rename also moves the allow and deny entries. Putting a copy
-  // back under the old name would leave those entries on the new one.
+  // Restore a removal only once the bundle is no longer in the draft,
+  // even under another name. Unrelated additions can stay in place.
   function canRestore(name: string): boolean {
-    return stillSaved(name) && names.every(key => Object.hasOwn(savedBundles, key));
+    return stillSaved(name) && !names.some(key => savedName(key) === name);
   }
 
   function restore(name: string): void {
@@ -69,7 +73,7 @@
     if (stillSaved(name)) {
       // Returning the original tools to their name undoes the rename.
       // Anything else would turn it into a membership edit in the draft.
-      const undo = renaming && !Object.hasOwn(savedBundles, renaming)
+      const undo = renaming && savedName(renaming) === name
         && bundles[renaming].length === savedBundles[name].length
         && savedBundles[name].every(tool => bundles[renaming].includes(tool));
       if (!undo) return `${name} is still a saved bundle. Save its rename or removal before reusing the name.`;
@@ -86,9 +90,11 @@
           return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
         }
       }
-      if (waitingForYes.includes(name)) {
-        return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
-      }
+    }
+    // An approval arriving during a rename already protects the saved
+    // bundle. The exact undo checked above returns it to that rule.
+    if (waitingForYes.includes(name) && !stillSaved(name)) {
+      return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
@@ -104,9 +110,20 @@
     onchange({ ...bundles, [name]: [] });
   }
 
+  // The original disappeared while the name was being typed. Saving the
+  // tools under a fresh name must leave the replacement and its rules alone.
+  function saveAs(from: string, name: string): void {
+    if (!edits?.bundleHeld(from) || nameProblem(name)) return;
+    attempted = null;
+    onchange({ ...bundles, [name]: [...bundles[from]] });
+    edits.discardBundle(from);
+  }
+
   function rename(from: string, field: HTMLInputElement): void {
+    if (edits?.bundleHeld(from)) return;
+    if (edits) delete edits.bundleNames[from];
     const to = field.value.trim();
-    if (to === from || waitingForYes.includes(from)) {
+    if (to === from || keptByApproval(from)) {
       field.value = from;
       attempted = null;
       return;
@@ -121,8 +138,18 @@
     onchange(Object.fromEntries(Object.entries(bundles).map(([name, held]) => [name === from ? to : name, held])), { from, to });
   }
 
+  // A rule learned on refresh can prevent saving a draft name, but
+  // must still let the person discard it.
+  function keptByApproval(name: string): boolean {
+    return waitingForYes.includes(name) && Object.hasOwn(savedBundles, name);
+  }
+
   function remove(name: string): void {
-    if (waitingForYes.includes(name)) return;
+    if (edits?.bundleHeld(name)) {
+      edits.discardBundle(name);
+      return;
+    }
+    if (keptByApproval(name)) return;
     attempted = null;
     onchange(Object.fromEntries(Object.entries(bundles).filter(([other]) => other !== name)));
   }
@@ -130,8 +157,12 @@
 
 <div class="bundles" role="group" aria-labelledby={labelledBy}>
   {#each names as name, index (name)}
-    {@const kept = waitingForYes.includes(name)}
-    <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
+    {@const held = edits?.bundleHeld(name)}
+    {@const kept = keptByApproval(name) && !held}
+    {@const typed = edits?.bundleNames[name] ?? name}
+    {@const copy = held && typed.trim() !== name}
+    {@const problem = copy && nameProblem(typed.trim())}
+    <div class="bundle" data-bundle={name} role="group" aria-label={`Bundle ${name}`}>
       <div class="head">
         <input
           class="input mono"
@@ -140,15 +171,23 @@
           autocapitalize="none"
           spellcheck="false"
           aria-label={`Name of the bundle ${name}`}
-          aria-invalid={refused?.bundle === name ? "true" : undefined}
-          aria-describedby={refused?.bundle === name ? `${id}-refused` : kept ? `${id}-kept-${index}` : undefined}
+          aria-invalid={problem || refused?.bundle === name ? "true" : undefined}
+          aria-describedby={problem ? `${id}-copy-${index}` : refused?.bundle === name ? `${id}-refused` : kept ? `${id}-kept-${index}` : undefined}
           readonly={kept}
           data-taken-on-leave
-          value={name}
+          value={typed}
+          oninput={event => { if (edits) edits.bundleNames[name] = event.currentTarget.value; }}
           onchange={(event) => rename(name, event.currentTarget)}
         />
         <button type="button" class="btn small" disabled={kept} aria-label={`Remove the bundle ${name}`} aria-describedby={kept ? `${id}-kept-${index}` : undefined} onclick={() => remove(name)}>Remove bundle</button>
       </div>
+      {#if copy}
+        {#if problem}<small id={`${id}-copy-${index}`} class="setting-error" role="alert">{problem}</small>
+        {:else}
+          <small>Save these tools as a new bundle. Rules for {name} stay with that name.</small>
+          <button type="button" class="btn small" onclick={() => saveAs(name, typed.trim())}>Save as {typed.trim()}</button>
+        {/if}
+      {/if}
       {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.</small>{/if}
       {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
       <ChoiceList

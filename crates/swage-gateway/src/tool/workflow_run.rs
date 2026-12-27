@@ -168,8 +168,7 @@ impl Tool for WorkflowRunTool {
                 name: self.name().into(),
                 message: "workflow gateway state is unavailable".into(),
             })?;
-        let launcher =
-            GatewayWorkflowLauncher::new(state.clone()).with_starting_turn(ctx.turn_id());
+        let launcher = GatewayWorkflowLauncher::new(state.clone()).called_by(ctx);
         let result = match (name, source) {
             (Some(name), None) => {
                 launcher

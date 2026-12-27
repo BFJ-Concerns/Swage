@@ -155,7 +155,20 @@ async fn an_inherited_approval_keeps_a_local_definition_when_the_override_is_cle
         require_approval: Some(None),
         ..Default::default()
     };
-    save_security_settings(&state, scope, reset).await.unwrap();
+    save_security_settings(&state, scope.clone(), reset)
+        .await
+        .unwrap();
+    let inherited = read_security_settings(&state, scope).await.unwrap();
+    assert!(inherited.overrides.require_approval.is_none());
+    assert_eq!(inherited.effective.require_approval, [approval("review")]);
+    let local = std::fs::read_to_string(&path)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(
+        local["tools"]["bundles"]["review"][0].as_str(),
+        Some("shell")
+    );
     std::fs::write(&path, "").unwrap();
     let error = record_relaxations_set_in_files(&state, Some(topic.id), AGENT)
         .await
@@ -327,15 +340,19 @@ async fn a_denied_tool_did_not_prompt_even_if_the_parent_allowed_it() {
     )
     .unwrap();
     turn().await.unwrap();
+    let before = security_summaries(&storage).await;
     std::fs::write(&path, "").unwrap();
     turn().await.unwrap();
     let summaries = security_summaries(&storage).await;
-    assert!(
-        summaries
-            .last()
-            .unwrap()
-            .ends_with("no check relaxed or restored"),
-        "{summaries:?}"
+    assert_reset_recorded(&before, &summaries, "topic Orchard");
+}
+
+fn assert_reset_recorded(before: &[String], after: &[String], scope: &str) {
+    assert_eq!(
+        after.strip_prefix(before),
+        Some([format!(
+            "security settings found in the configuration file for {scope}: no check relaxed or restored"
+        )].as_slice())
     );
 }
 
@@ -397,18 +414,18 @@ async fn clearing_a_rule_by_hand_can_inherit_the_same_rule_and_definition() {
         let turn = || record_relaxations_set_in_files(&state, Some(topic.id), AGENT);
         std::fs::write(&path, rule).unwrap();
         turn().await.unwrap();
+        let before = security_summaries(&storage).await;
         std::fs::write(&path, "").unwrap();
         turn()
             .await
             .expect("the same bundle still supplies the inherited rule");
         let summaries = security_summaries(&storage).await;
-        assert!(
-            summaries
-                .last()
-                .unwrap()
-                .ends_with("no check relaxed or restored"),
-            "{summaries:?}"
-        );
+        let scope = if agent {
+            "agent gateway in topic Orchard"
+        } else {
+            "topic Orchard"
+        };
+        assert_reset_recorded(&before, &summaries, scope);
         turn().await.unwrap();
         assert_eq!(security_summaries(&storage).await, summaries);
     }

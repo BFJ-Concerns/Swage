@@ -33,6 +33,7 @@ import {
   type OnTheWay,
   type RefusedSend,
   type PrepareDraft,
+  type SendingPage,
   type SendSource,
   type SendsLookedFor,
   type TrackedSend,
@@ -43,6 +44,8 @@ export {
   isKeptSend, type AdriftSend, type GivenBack, type KeptSend, type OnTheWay, type RefusedSend, type SendsLookedFor,
   type SendSource, type TrackedSend, type WaitingSend,
 };
+
+type TurnError = { code: string; message: string; provider_failure?: MessageView["provider_failure"] };
 
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
 // Fields match the `approval_required` server event so the UI can render
@@ -107,8 +110,10 @@ export interface ConversationStreamState {
   readonly parts: readonly MessagePart[];
   /** The text among `parts`. */
   readonly streamedContent: string;
+  /** The browser is saving a message that Stop can still take back. */
+  readonly savingSend?: boolean;
   readonly sendError?: string | null;
-  readonly turnError: { code: string; message: string } | null;
+  readonly turnError: TurnError | null;
   readonly turnStartedAt: string | null;
   /** The calls among `parts`. */
   readonly activeToolCalls: ToolCallView[];
@@ -143,7 +148,7 @@ export interface StreamingStore {
   readonly parts: readonly MessagePart[];
   /** The text among `parts`. */
   readonly streamedContent: string;
-  readonly turnError: { code: string; message: string } | null;
+  readonly turnError: TurnError | null;
   readonly turnStartedAt: string | null;
   // The calls among `parts`. Populated as tool_start/tool_end events arrive.
   // Cleared when the turn completes normally. Preserved (for display) when a
@@ -213,7 +218,7 @@ export interface StreamingStore {
     checkMissing?: SendsLookedFor,
     onTheWay?: OnTheWay,
   ): boolean;
-  clearUnconfirmedSend?(clientId: string): boolean;
+  clearUnconfirmedSend?(clientId: string): boolean | Promise<boolean>;
   takeRefusedSend?(conversationId: string, clientId: string, receive?: PrepareDraft): boolean | Promise<boolean>;
 }
 
@@ -359,11 +364,11 @@ export function createStreamingStore(
   /** The messages named were written to the conversation's connection. */
   messagesWritten(conversationId: string, clientIds: readonly string[]): void;
   /**
-   * Take up the sends this browser kept from a page now gone, read when
+   * Check the sends this browser kept from another page, read when
    * `keptSendChanges` was `readAt`. The next read of each thread's record
    * says whether its messages arrived, even those last saved as waiting.
    */
-  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, silent?: boolean): WaitingSend[];
+  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, sender?: SendingPage): WaitingSend[];
   /** How many changes the kept sends have seen, for `takeUpKeptSends`. */
   readonly keptSendChanges: number;
   /** Whether this page has the send `clientId` of `conversationId`. */
@@ -381,8 +386,8 @@ export function createStreamingStore(
    * When `rescue` is provided, unsent/given-back sends are handed to it
    * before being forgotten.
    */
-  forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
-  /** Every send that only its conversation's record can settle. */
+  forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => () => void): boolean | Promise<boolean>;
+  /** All sends to look for, including those still owned by other pages. */
   adriftSends(conversationId?: string): AdriftSend[];
   /** Snapshot the sends to check, across all threads when opening a conversation. */
   sendsLookedFor(conversationId: string, threadId?: string | null): SendsLookedFor;
@@ -415,8 +420,9 @@ export function createStreamingStore(
     stopRequestedState: { current: boolean };
     /** The running turn's output, in the order it arrived. */
     partsStore: Writable<MessagePart[]>;
+    saving: { current: Set<string> };
     sendError: { current: string | null };
-    turnErrorStore: Writable<{ code: string; message: string } | null>;
+    turnErrorStore: Writable<TurnError | null>;
     turnStartedAtStore: Writable<string | null>;
     providerRetryStore: Writable<ProviderRetryState | null>;
     /** Every question waiting in the conversation, oldest first: a turn's,
@@ -428,7 +434,7 @@ export function createStreamingStore(
     awaitingConnectionState: { current: ReadonlySet<string> };
     isStreamingState: { current: boolean };
     partsState: { current: MessagePart[] };
-    turnErrorState: { current: { code: string; message: string } | null };
+    turnErrorState: { current: TurnError | null };
     turnStartedAtState: { current: string | null };
     providerRetryState: { current: ProviderRetryState | null };
     pendingApprovalState: { current: PendingApproval | null };
@@ -482,7 +488,7 @@ export function createStreamingStore(
     const stopRequestedStore = writable(false);
     const partsStore = writable<MessagePart[]>([]);
     const sendError = fromStore(writable<string | null>(null));
-    const turnErrorStore = writable<{ code: string; message: string } | null>(null);
+    const turnErrorStore = writable<TurnError | null>(null);
     const turnStartedAtStore = writable<string | null>(null);
     const providerRetryStore = writable<ProviderRetryState | null>(null);
     const pendingApprovalsStore = writable<PendingApproval[]>([]);
@@ -513,6 +519,7 @@ export function createStreamingStore(
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
       partsStore,
+      saving: fromStore(writable(new Set<string>())),
       sendError,
       turnErrorStore,
       turnStartedAtStore,
@@ -635,6 +642,7 @@ export function createStreamingStore(
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
       get parts() { return stream.partsState.current; },
       get streamedContent() { return textOf(stream.partsState.current); },
+      get savingSend() { return stream.saving.current.size > 0; },
       get sendError() { return stream.sendError.current; },
       get turnError() { return stream.turnErrorState.current; },
       // A window the gateway sends nothing live, because another holds the
@@ -683,18 +691,24 @@ export function createStreamingStore(
     conversationId: string,
     messages: readonly MessageView[],
     queued: ConversationDetail["queued"],
+    asOf?: number,
   ): ReadonlySet<string> {
     const held: HeldMessage[] = [];
     const told: string[] = [];
     for (const row of queued ?? []) if (row.client_id) held.push({ clientId: row.client_id });
     for (const row of messages) {
-      if (!row.client_id) continue;
+      // Branch copies keep the original client id but have no turn.
+      // Even while a plugin is deciding, a copy can already be visible.
+      if (!row.client_id || !row.turn_id) continue;
       // A snapshot can show a provisional row just before a veto. Only
       // the live queue events let us follow that input through admission.
-      if (row.turn_id && runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
+      if (runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
       else told.push(row.client_id);
     }
-    ledger.heldByGateway(conversationId, held);
+    // Only a read known to have begun after the offer can retract it.
+    // A superseded read and the second pass for turn recovery lack that
+    // evidence. They can still confirm an answered message.
+    ledger.heldByGateway(conversationId, held, asOf ?? 0);
     ledger.accountedFor(conversationId, told);
     return new Set([...held.map(({ clientId }) => clientId), ...told]);
   }
@@ -837,6 +851,7 @@ export function createStreamingStore(
     turn_state: Parameters<ConversationStore["appendAssistantMessage"]>[0]["turn_state"],
     turn_id?: string,
     failure_message?: string,
+    provider_failure?: MessageView["provider_failure"],
   ): void {
     // The reply belongs to the thread the turn was sent on, whatever the
     // person is looking at when it completes.
@@ -851,6 +866,7 @@ export function createStreamingStore(
       ...(turn_id === undefined ? {} : { turn_id }),
       ...(parts.some((part) => part.type !== "text") ? { parts } : {}),
       ...(failure_message === undefined ? {} : { failure_message }),
+      ...(provider_failure ? { provider_failure } : {}),
     }, conversationId);
   }
 
@@ -898,9 +914,10 @@ export function createStreamingStore(
     turnId: string | undefined,
     parts: MessagePart[],
     failureMessage?: string,
+    providerFailure?: MessageView["provider_failure"],
   ): void {
     if (hasReplyOutput(parts)) {
-      pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage);
+      pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage, providerFailure);
     } else if (callsOf(get(stream.partsStore)).length === 0) {
       const skills = get(stream.partsStore).filter((part) => part.type === "skills_loaded");
       options?.conversationStore?.settleUnansweredRequest?.(
@@ -912,6 +929,7 @@ export function createStreamingStore(
           ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
           ...(stream.pendingRequest && !stream.pendingRequest.queued ? { client_id: stream.pendingRequest.message.client_id } : {}),
           ...(failureMessage ? { failure_message: failureMessage } : {}),
+          ...(providerFailure ? { provider_failure: providerFailure } : {}),
         }, conversationId,
       );
     }
@@ -923,7 +941,7 @@ export function createStreamingStore(
     messages: MessageView[],
   ): MessageView | undefined {
     if (!request) return;
-    return messages.find((message) => message.id !== undefined && message.client_id === request.message.client_id);
+    return messages.find((message) => message.turn_id && message.client_id === request.message.client_id);
   }
 
   // ---- Public interface -------------------------------------------------------
@@ -952,7 +970,7 @@ export function createStreamingStore(
       return streamView(currentStreamState()).streamedContent;
     },
 
-    get turnError(): { code: string; message: string } | null {
+    get turnError(): TurnError | null {
       return streamView(currentStreamState()).turnError;
     },
 
@@ -1116,7 +1134,7 @@ export function createStreamingStore(
             // settles only the request that names it.
             if (!ownsTurn(stream, event.turn_id)) {
               options?.conversationStore?.settleUnansweredRequest?.(
-                { turn_state: "failed", tool_calls: [], turn_id: event.turn_id, failure_message: event.message },
+                { turn_state: "failed", tool_calls: [], turn_id: event.turn_id, failure_message: event.message, provider_failure: event.provider_failure },
                 ownerId,
               );
               break;
@@ -1139,10 +1157,12 @@ export function createStreamingStore(
 
             const code = event.type === "shutdown" ? "gateway_shutdown" : event.code;
             const message = event.type === "shutdown" ? event.reason : event.message;
+            const provider_failure = event.type === "turn_failed" ? event.provider_failure : undefined;
+            const failure = { code, message, ...(provider_failure ? { provider_failure } : {}) };
             if (endedUnrecorded(ownerId, stream, event.type === "turn_failed" ? TURN_ENDED_FIRST.failed : UNCONFIRMED_SEND)) {
               // A shutdown is told by the connection, and once it is back the
               // record is read; any other ending says here what went wrong.
-              if (code !== "gateway_shutdown") stream.turnErrorStore.set({ code, message });
+              if (code !== "gateway_shutdown") stream.turnErrorStore.set(failure);
               break;
             }
             // An interruption the gateway names (a shutdown stopping a delegated
@@ -1167,11 +1187,11 @@ export function createStreamingStore(
               settleResponse(
                 ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
                 stream.runningTurnId ?? undefined, settleCalls ? parts : textAlone(parts),
-                failedSend || code === "agent_error" ? message : undefined,
+                failedSend || code === "agent_error" ? message : undefined, provider_failure,
               );
             }
             if (!(code === "gateway_shutdown" && get(stream.turnErrorStore)?.code === "gateway_shutdown")) {
-              stream.turnErrorStore.set({ code, message });
+              stream.turnErrorStore.set(failure);
             }
             setStreamActive(ownerId, stream, false);
             stream.turnStartedAtStore.set(null);
@@ -1542,14 +1562,14 @@ export function createStreamingStore(
       if (request && !recordedRequest) {
         const sent = conversationId ? unrecordedRequest(conversationId, stream) : undefined;
         const unconfirmed = !turnId && reportMissingRequest &&
-          !runningStates.has(latest?.turn_state ?? "") && !(sent && ledger.stillComing(sent, onTheWay));
+          !onTheWay?.processing && !runningStates.has(latest?.turn_state ?? "") && !(sent && ledger.stillComing(sent, onTheWay));
         const visibleMessages = options?.conversationStore?.activeConversation?.messages ?? [];
         if (unconfirmed) {
           // It did not arrive, so it is no part of the conversation: it
           // stands below it as a message to send again or clear.
           if (conversationId) {
             options?.conversationStore?.discardOptimisticRequest?.(request.message.client_id, conversationId);
-            ledger.markUnconfirmed(conversationId, new Set([request.message.client_id]), UNCONFIRMED_SEND);
+            ledger.markUnconfirmed(conversationId, new Set([request.message.client_id]), UNCONFIRMED_SEND, REFUSED_WHILE_HELD);
           }
           finishStream(conversationId, stream);
         } else if (!visibleMessages.some((row) => row.client_id === request.message.client_id)) {
@@ -1562,7 +1582,7 @@ export function createStreamingStore(
 
     reconcileWaitingSends(conversationId, threadId, messages, queued, checkMissing, onTheWay): boolean {
       const stream = streams.get(conversationId);
-      const recorded = takeInRecord(conversationId, messages, queued);
+      const recorded = takeInRecord(conversationId, messages, queued, checkMissing?.asOf);
       if (!stream) return false;
       // A message the gateway has not yet answered for is still the
       // person's latest word on its thread: a record read without it, as
@@ -1573,42 +1593,63 @@ export function createStreamingStore(
         options?.conversationStore?.appendOptimisticUserMessage(request.message, conversationId);
       }
       if (!checkMissing?.size) return false;
+      // Another page's frame can be arriving before the gateway has
+      // queued it. Look again without calling that frame missing here.
+      const arriving = onTheWay?.arriving?.some((id) => checkMissing.has(id) && !recorded.has(id)) ?? false;
       const missing = ledger.snapshotFor(conversationId).filter((send) =>
         send.thread_id === threadId &&
         checkMissing.has(send.client_id) &&
         !recorded.has(send.client_id) &&
         // The message that began the turn here is settled with that turn.
         (request?.queued || send.client_id !== request?.message.client_id));
-      // A running thread can still take a missing send. Check again even
-      // if its ending and the session update both pass before we connect.
-      if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) return missing.length > 0;
+      // A running thread can still take a missing send or lose a
+      // provisional row to a veto. Its ending and the session update
+      // can both pass before this page connects.
+      if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) {
+        return arriving || missing.length > 0 || messages.some((row) =>
+          row.turn_id && row.client_id && checkMissing.has(row.client_id) && runningStates.has(row.turn_state ?? ""));
+      }
       const lost = missing.filter((send) => !ledger.stillComing(send, onTheWay)).map((send) => send.client_id);
       ledger.markUnconfirmed(
         conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
       );
-      return lost.length < missing.length;
+      return arriving || lost.length < missing.length;
     },
 
     takeRefusedSend(conversationId, clientId, receive) {
       return ledger.takenByPerson(conversationId, clientId, receive);
     },
 
-    clearUnconfirmedSend(clientId): boolean {
+    clearUnconfirmedSend(clientId) {
       const conversationId = currentConversationId();
       if (!conversationId) return false;
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const send = ledger.get(conversationId, clientId);
       if (!send || send.state !== "unconfirmed" || send.thread_id !== threadId) return false;
-      return ledger.takenByPerson(conversationId, clientId) !== false;
+      return ledger.takenByPerson(conversationId, clientId);
     },
 
     messagesWritten(conversationId, clientIds): void {
       ledger.markWritten(conversationId, clientIds);
     },
 
-    takeUpKeptSends(kept, readAt, silent): WaitingSend[] {
+    takeUpKeptSends(kept, readAt, sender): WaitingSend[] {
       for (const send of kept) streamStateFor(send.conversation_id);
-      return ledger.takeUp(kept, NOT_SENT_AFTER_RELOAD, readAt, silent);
+      const waiting = ledger.takeUp(kept, NOT_SENT_AFTER_RELOAD, readAt, sender);
+      // A queue announcement or transcript read can precede the
+      // browser's storage notification. Keep that evidence even if
+      // the next read comes after the plugin has removed the row.
+      const active = options?.conversationStore?.activeConversation;
+      if (sender === "open" && active?.id) {
+        const ids = new Set(kept.filter((send) => send.conversation_id === active.id &&
+          (send.state === "waiting" || send.state === "written")).map((send) => send.client_id));
+        if (ids.size) takeInRecord(
+          active.id,
+          active.messages.filter((row) => row.id && row.client_id && ids.has(row.client_id)),
+          active.queued?.filter((row) => row.client_id && ids.has(row.client_id)),
+        );
+      }
+      return waiting;
     },
 
     get keptSendChanges(): number {
@@ -1627,8 +1668,8 @@ export function createStreamingStore(
       return ledger.syncFromStorage(clientId, read);
     },
 
-    forgetSends(conversationId, rescue): void {
-      ledger.conversationDeleted(conversationId, rescue);
+    forgetSends(conversationId, rescue) {
+      return ledger.conversationDeleted(conversationId, rescue);
     },
 
     adriftSends(conversationId) {
@@ -1643,7 +1684,7 @@ export function createStreamingStore(
       const stream = streams.get(conversationId);
       if (!stream || stream.runningTurnId) return false;
       const sent = unrecordedRequest(conversationId, stream);
-      return sent !== undefined && ledger.stillComing(sent, onTheWay);
+      return sent !== undefined && (Boolean(onTheWay.processing) || ledger.stillComing(sent, onTheWay));
     },
 
     keptConversationIds() {
@@ -1722,12 +1763,19 @@ export function createStreamingStore(
         if (saved) dispatch();
         return;
       }
+      // Stop can arrive before the transfer commits. Let it finish so
+      // there is still just one copy, then give that copy back locally.
+      stream.saving.current = new Set(stream.saving.current).add(clientId);
       return saved.then((ok) => {
+        const saving = new Set(stream.saving.current);
+        const withdrawn = !saving.delete(clientId);
+        stream.saving.current = saving;
         if (!ok) {
           stream.sendError.current = "Message not sent. Your browser could not save it. Free some space and try again.";
           return null;
         }
-        dispatch();
+        if (withdrawn && conversationId) ledger.refuse(conversationId, clientId, NOT_SENT_STOPPED);
+        else dispatch();
         return conversationId;
       });
     },
@@ -1736,6 +1784,7 @@ export function createStreamingStore(
       const conversationId = currentConversationId();
       if (!conversationId) return;
       const stream = streams.get(conversationId);
+      if (stream?.saving.current.size) stream.saving.current = new Set();
       if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
       // The gateway knows nothing of a message still waiting for its
       // connection, and there may be no turn beside it for the gateway to
@@ -1841,7 +1890,7 @@ export function withConversationAutoCreate(
     get streamedContent(): string {
       return base.streamedContent;
     },
-    get turnError(): { code: string; message: string } | null {
+    get turnError(): TurnError | null {
       return base.turnError;
     },
     get turnStartedAt(): string | null {

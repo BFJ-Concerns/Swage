@@ -252,6 +252,9 @@ pub enum AgentEvent {
     /// The provider explicitly refused the request.
     ProviderRefused { turn_id: Uuid },
 
+    /// A failed provider call whose cause is ready to show on the turn.
+    ProviderFailure(swage_protocol::client::conversation::ProviderFailure),
+
     /// A non-recoverable error occurred during turn processing.
     Error {
         message: String,

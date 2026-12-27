@@ -25,13 +25,18 @@ const setUpToDiffer = Boolean(workerFamily("first") && workerFamily("second")
   && workerFamily("first") !== workerFamily("second"));
 if (!setUpToDiffer)
   log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family confirm, without which nothing sheds");
-// What each reader ran on, from the calls that answered, and whether the two
-// readers' work as a whole came from two families: for whoever reads the
-// result. A shed is decided per candidate, below, and not on this.
-const staffingReport = () => ({
-  readers: Object.fromEntries(READERS.map((name) => [name, roleWork(name)])),
-  cross_family: familiesDiffer("first", "second"),
-});
+// What each reader ran on, from the calls that answered, and whether every
+// candidate given to a second reader was confirmed or refused by a second
+// family: for whoever reads the result. Candidates each reader found alone
+// were checked once, whatever the two readers ran on. A shed is decided per
+// candidate, below, and not on this.
+const staffingReport = (list) => {
+  const checked = list.filter((entry) => entry.cross_family !== null);
+  return {
+    readers: Object.fromEntries(READERS.map((name) => [name, roleWork(name)])),
+    cross_family: checked.length ? checked.every((entry) => entry.cross_family) : null,
+  };
+};
 
 // This is shedding's beat 2 (see references/shedding-workflow.md).
 // Workers must read the real code: the repo path arrives as an arg and every
@@ -65,8 +70,9 @@ const staffingReport = () => ({
 // OUTPUT (the run's result): { repo, readers, cross_family, cut_keep_list[] }. readers gives,
 // for each of the two, the model and family that answered its calls (null where more than
 // one did, none answered, or the family is not known) and how many of its calls answered;
-// cross_family says whether the two readers' answers came from two known, different
-// families over the whole run. Each entry carries the verdict
+// cross_family is true only where every candidate that went to a verifier was answered for
+// by finder and verifier from two known, different families, and null where none went to
+// one. Each entry carries the verdict
 // (shed|keep), the finder's build judgement and evidence, the family that answered as
 // finder (finder_family) and — for the built set — the
 // cross-family verifier's confirmation and evidence, the family that answered as verifier
@@ -88,7 +94,7 @@ const candidates = Array.isArray(cfg.candidates) ? cfg.candidates : [];
 if (!repo) throw new Error("grounding needs a repo path for the workers to investigate");
 if (candidates.length === 0) {
   // An empty sweep is a valid answer — nothing to ground, nothing to shed.
-  return { repo, ...staffingReport(), cut_keep_list: [] };
+  return { repo, ...staffingReport([]), cut_keep_list: [] };
 }
 
 // Load-balance the finders 50/50 so neither reader dominates the fact pool; the verifier is
@@ -207,6 +213,8 @@ phase("ground");
 const items = candidates.map((c, i) => ({ ...c, i }));
 log(`grounding ${items.length} candidate(s) against ${repo}`);
 
+// Each find that went to a verifier, by candidate, for the one that fails.
+const unverified = new Map();
 const results = await pipeline(
   items,
   // Stage 1 — FIND. Load-balanced across both readers; each candidate found by one.
@@ -265,6 +273,7 @@ const results = await pipeline(
       schema: verifySchema,
       label: `verify:${verifier}:${item.i}`,
     });
+    unverified.set(item.i, { ...prev, verifier });
     return verify.result.then((verification) => {
       // Judged on the two calls behind this one candidate: the model that
       // answered as its finder and the one that answered as its verifier. A
@@ -298,7 +307,17 @@ const results = await pipeline(
 // rejecting (an unknown option key throws UnknownAgentOptionError) — is
 // recovered by index. Keep a failed candidate on the list and flag it so
 // the main session knows it went unevaluated.
-const cut_keep_list = results.map((r, i) => {
+const cut_keep_list = results.map((slot, i) => {
+  // A verifier that failed outright gave no answer, as one that ran out of
+  // schema attempts gave none. What the finder found stands beside either.
+  const r = slot || (unverified.has(i) && {
+    ...unverified.get(i),
+    verification: null,
+    verified_by: null,
+    confirm_cross_family: false,
+    verdict: "keep",
+    reason: "the verifier failed; kept (built unconfirmed)",
+  });
   if (!r) {
     const item = items[i];
     return {
@@ -355,4 +374,4 @@ if (flagged.length) {
   log(`${flagged.length} candidate(s) carry a verifier concern about the question itself — read these before acting on the verdicts: ${flagged.map((c) => c.id).join(", ")}`);
 }
 
-return { repo, ...staffingReport(), cut_keep_list };
+return { repo, ...staffingReport(cut_keep_list), cut_keep_list };

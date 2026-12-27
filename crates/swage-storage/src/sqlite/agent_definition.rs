@@ -254,11 +254,45 @@ impl AgentDefinitionStore for SqliteStorage {
                     params![agent_id, topic.to_string()],
                 )?;
             }
+            if affected > 0 {
+                forget_agent_was_missing(&tx, &agent_id, topic_id)?;
+            }
             tx.commit()?;
             Ok(affected > 0)
         })
         .await
     }
+}
+
+/// Each time an agent goes, whoever its schedules deliver to is told once.
+/// An agent restored since the last time may have been deleted again before
+/// any run could notice that it was back.
+fn forget_agent_was_missing(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+    topic_id: Option<Uuid>,
+) -> rusqlite::Result<()> {
+    const ITS_SCHEDULES: &str = "SELECT s.id FROM schedules s
+         LEFT JOIN sessions c ON c.id = s.session_id
+         WHERE coalesce(s.agent_id, c.agent_id) = ?1
+           AND CASE WHEN ?2 IS NULL THEN NOT s.requires_topic_agent
+               ELSE coalesce(s.topic_id, c.topic_id) = ?2 END";
+    let agent = params![agent_id, topic_id.map(|id| id.to_string())];
+    tx.execute(
+        &format!(
+            "DELETE FROM schedule_notices_sent
+             WHERE trouble = 'agent_missing' AND schedule_id IN ({ITS_SCHEDULES})"
+        ),
+        agent,
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE schedule_runs SET active_notice = NULL
+             WHERE active_notice = 'agent_missing' AND schedule_id IN ({ITS_SCHEDULES})"
+        ),
+        agent,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -708,6 +708,7 @@ fn message_appended_serialises_the_recorded_view() {
                 text: "Summarise the inbox".into(),
             }],
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
         },
     };
@@ -742,6 +743,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
                 text: "Memory updated".into(),
             }],
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
         },
     };

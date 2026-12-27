@@ -210,6 +210,7 @@ async fn a_controls_invoker_shares_its_completions_and_checks_but_no_other_calls
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     }
     .into();
     // Unrelated calls under the host's own turn.

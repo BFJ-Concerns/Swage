@@ -1676,8 +1676,8 @@ fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
             continue;
         }
         let Some(current) = merged.get_mut(id) else {
-            return Err(ApiError::validation(format!(
-                "{entity} '{id}' was removed while Settings was open. Reopen Settings to edit the current catalogue."
+            return Err(ApiError::conflict(format!(
+                "{entity} '{id}' was removed while Settings was open. Check your draft against the current catalogue."
             )));
         };
         let (Value::Object(before), Value::Object(after), Value::Object(mut fields)) =
@@ -1694,8 +1694,8 @@ fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
     for (id, row) in draft {
         if !baseline.contains_key(&id) {
             if merged.contains_key(&id) {
-                return Err(ApiError::validation(format!(
-                    "{entity} '{id}' was added while Settings was open. Reopen Settings to edit the current catalogue."
+                return Err(ApiError::conflict(format!(
+                    "{entity} '{id}' was added while Settings was open. Check your draft against the current catalogue."
                 )));
             }
             merged.insert(id, row);
@@ -2821,6 +2821,10 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
     use swage_core::ProviderError;
 
     match error {
+        ProviderError::KeyUnavailable { .. } => ApiError::new(
+            swage_protocol::client::error::ErrorCode::ProviderKeyUnavailable,
+            error.to_string(),
+        ),
         ProviderError::InvalidConfig { .. }
         | ProviderError::ClientUnavailable { .. }
         | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
@@ -3434,7 +3438,7 @@ async fn discovery_credential_for_endpoint(
             let key = keys
                 .key(provider)
                 .await
-                .map_err(|error| ApiError::validation(error.to_string()))?;
+                .map_err(|error| adapter_listing_failure(&error))?;
             if key.is_some() && provider.api_key_secret_ref.is_some() {
                 crate::provider_keys::check_key_destination(state, provider)
                     .map_err(|error| ApiError::validation(error.to_string()))?;
@@ -4235,12 +4239,18 @@ mod tests {
                 "api_key_env": "SWAGE_DISCOVERY_TEST_MISSING_KEY",
             }))
             .unwrap();
-            let message = discover_models(&state, "probe".into(), None, Some(draft))
+            let error = discover_models(&state, "probe".into(), None, Some(draft))
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                swage_protocol::client::error::ErrorCode::ProviderKeyUnavailable
+            );
+            let message = error.to_string();
             assert!(
-                message.contains("SWAGE_DISCOVERY_TEST_MISSING_KEY"),
+                message.contains("SWAGE_DISCOVERY_TEST_MISSING_KEY")
+                    && message.contains("No request was sent")
+                    && !message.contains("refused"),
                 "{protocol}: {message}"
             );
         }
@@ -5020,6 +5030,22 @@ model_id = "two"
             generation_presets: stale.generation_presets.clone(),
         });
         stale
+    }
+
+    #[test]
+    fn missing_and_new_catalogue_rows_ask_the_page_to_refresh() {
+        let model = succession_settings_request(None).models["kept"].clone();
+        let original = HashMap::from([("kept".to_owned(), model.clone())]);
+        let mut changed = original.clone();
+        changed.get_mut("kept").unwrap().aliases.push("mine".into());
+        for (read, live) in [
+            (original.clone(), HashMap::new()),
+            (HashMap::new(), original),
+        ] {
+            let error = apply_catalogue_edits("Model", read, changed.clone(), &live).unwrap_err();
+            assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+            assert!(error.message().contains("kept"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

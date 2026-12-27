@@ -8,11 +8,12 @@
   import type { BrowserPageInput } from "../protocol/BrowserPageInput";
 
   interface Props {
+    address: string;
     dialog: BrowserPageDialog;
-    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
-  let { dialog, onInput }: Props = $props();
+  let { address, dialog, onInput }: Props = $props();
 
   // The buttons of each kind of message: going on, and not.
   const ANSWERS: Record<BrowserPageDialog["kind"], { accept: string; refuse: string | null }> = {
@@ -21,6 +22,10 @@
     prompt: { accept: "OK", refuse: "Cancel" },
     leaving: { accept: "Leave page", refuse: "Stay" },
   };
+  const site = $derived.by(() => {
+    const url = URL.parse(address);
+    return url && ["https:", "http:"].includes(url.protocol) ? url.origin : null;
+  });
   const answers = $derived(ANSWERS[dialog.kind]);
   const says = $derived(dialog.message || (dialog.kind === "leaving" ? "What you typed on this page may be lost." : ""));
 
@@ -32,11 +37,12 @@
 
   async function answer(accept: boolean): Promise<void> {
     answered = true;
-    await onInput({
-      kind: "answer_dialog", accept,
+    const left = await onInput({
+      kind: "answer_dialog", id: dialog.id, accept,
       text: accept && dialog.kind === "prompt" ? written ?? dialog.suggestion ?? "" : null,
     });
-    answered = false;
+    // One that was answered goes with the page's next view.
+    answered = left.length === 0;
   }
 </script>
 
@@ -44,7 +50,7 @@
   class="message float" role="alertdialog" tabindex="-1" bind:this={box}
   aria-labelledby="browser-page-message" aria-describedby="browser-page-message-says"
 >
-  <h2 id="browser-page-message">The page says</h2>
+  <h2 id="browser-page-message">{site ? `${site} says` : "Message from an unknown site"}</h2>
   <p id="browser-page-message-says">{says}</p>
   <form onsubmit={(event) => { event.preventDefault(); void answer(true); }}>
     {#if dialog.kind === "prompt"}
@@ -70,6 +76,7 @@
 
   h2 {
     font-size: var(--font-title-3);
+    overflow-wrap: anywhere;
   }
 
   p {

@@ -334,7 +334,8 @@
             }}
             aria-expanded={isExpanded}
           >
-            {isExpanded ? "Show less" : "Show full result"}
+            <!-- A result that was cut short has no full form to unfold. -->
+            {isExpanded ? "Show less" : toolCall.truncated ? "Show more" : "Show full result"}
           </button>
         {/if}
 

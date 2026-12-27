@@ -182,6 +182,22 @@ describe("destination words", () => {
     );
   });
 
+  it("says what may have arrived, what has yet to be sent and what arrived in part", () => {
+    const at = { target: TELEGRAM, at: AT };
+    const uncertain = { ...at, status: "uncertain", problem: "Swage stopped before it was answered." } as const;
+    expect(deliveryWords(uncertain)).toBe(
+      "May have reached Telegram · 42 via bot: Swage stopped before it was answered. Check there before sending it again.",
+    );
+    expect(deliveryWords({ ...at, status: "waiting" })).toBe("Not sent to Telegram · 42 via bot yet");
+    expect(deliveryWords({ ...at, status: "failed", problem: "Refused", partly_received: true })).toBe(
+      "Could not be sent to Telegram · 42 via bot: Refused. The first part arrived. Send again sends the rest.",
+    );
+    expect(undeliveredWords(makeSchedule({ undelivered: { run_id: "run-1", deliveries: [uncertain, { ...at, status: "waiting" }] } }))).toBe(
+      "What it last sent may not have reached Telegram · 42 via bot: Swage stopped before it was answered. " +
+        "What it last had to send has not been sent to Telegram · 42 via bot yet.",
+    );
+  });
+
   it("says what a schedule last sent that did not arrive", () => {
     const undelivered = {
       run_id: "run-1",
