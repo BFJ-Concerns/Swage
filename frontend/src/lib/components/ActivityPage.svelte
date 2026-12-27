@@ -535,7 +535,7 @@
                   disabled={actionBusy(`script-${schedule.id}`)}
                   onclick={() => runAction(`script-${schedule.id}`, () => stopScheduleScript(schedule.id))}
                 >
-                  <Icon name="stop" /><span>Stop the script</span>
+                  <Icon name="stop" /><span>Stop script</span>
                 </button>
               </li>
             {/each}
