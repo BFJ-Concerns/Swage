@@ -111,7 +111,7 @@ fn mask_messages(messages: &mut [MessageView], secrets: &[String]) {
     }
 }
 
-fn mask_message(message: &mut MessageView, secrets: &[String]) {
+pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);

@@ -235,6 +235,9 @@ stops a running conversation as Stop does, deletes one, switches one to
 another model or another effort, and attaches reference material to one or
 removes it. It changes no conversation's agent or permissions, and sends no
 message. An agent cannot stop or delete the conversation it is running in.
+It can also search every conversation, archived ones and branches included, by
+what was said in it or what a tool returned, and open one at the message
+found.
 
 Three tools let an agent act in your place in another conversation or in a
 workflow run, where what it does runs with that conversation's or run's agents

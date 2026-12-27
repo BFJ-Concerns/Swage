@@ -650,3 +650,164 @@ async fn search_resumes_after_newer_messages_arrive() {
         .is_err()
     );
 }
+
+/// A search that has to read a whole store of 500 MB, in made-up words: 2000
+/// short conversations and one of 1500 turns, the oldest and the longest
+/// holding a rare word each and all of them a value registered since. Timed by hand on an optimised build, with the store's
+/// directory in `SWAGE_SEARCH_STORE` so that a second run finds it built.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds a 500 MB store and times searches of it"]
+async fn how_long_searches_of_a_large_store_take() {
+    use rusqlite::params;
+    use std::{fmt::Write as _, sync::Arc, time::Instant};
+
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("SWAGE_SEARCH_STORE").expect("SWAGE_SEARCH_STORE names a directory"),
+    );
+    let path = directory.join("swage.db");
+    let built = path.exists();
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&path).unwrap());
+    if !built {
+        let mut seed = 7_u64;
+        let mut words = |count: usize| {
+            let mut text = String::new();
+            for index in 0..count {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let word = (seed >> 33) % 4096;
+                let end = if index % 12 == 11 { '\n' } else { ' ' };
+                for place in [0, 4, 8] {
+                    let syllables = b"babekilomunapisoratuvezo";
+                    let from = ((word >> place) % 12 * 2) as usize;
+                    text.push_str(std::str::from_utf8(&syllables[from..from + 2]).unwrap());
+                }
+                write!(text, "{end}").unwrap();
+            }
+            text
+        };
+        let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+            .await
+            .unwrap()
+            .id
+            .to_string();
+        storage
+            .with_conn(|conn| {
+                let write = conn.unchecked_transaction()?;
+                for conversation in 0..2001 {
+                    let id = |kind: u128, index: u128| {
+                        uuid::Uuid::from_u128(kind << 96 | conversation << 64 | index).to_string()
+                    };
+                    let at = (chrono::DateTime::UNIX_EPOCH
+                        + chrono::Duration::hours(conversation as i64))
+                    .to_rfc3339();
+                    let (session, thread) = (id(1, 0), id(2, 0));
+                    write.execute(
+                        "INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+                         VALUES (?1, ?2, 'assistant', ?3, ?3)",
+                        params![session, topic, at],
+                    )?;
+                    write.execute(
+                        "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                         VALUES (?1, ?2, 'assistant', ?3, ?3)",
+                        params![thread, session, at],
+                    )?;
+                    let turns = if conversation == 1000 { 1500 } else { 3 };
+                    for index in 0..turns {
+                        let turn = id(3, index);
+                        write.execute(
+                            "INSERT INTO turns (id, thread_id, agent_id, state, created_at)
+                             VALUES (?1, ?2, 'assistant', 'completed', ?3)",
+                            params![turn, thread, at],
+                        )?;
+                        for call in 0..4 {
+                            let mut said = words(1000);
+                            if (conversation, index, call) == (0, 0, 0) {
+                                said.push_str("quillwort");
+                            }
+                            if (conversation, index, call) == (1000, 0, 0) {
+                                said.push_str("foxglove");
+                            }
+                            if (index, call) == (0, 1) {
+                                said.push_str("made-up-stored-value-3");
+                            }
+                            let result = json!({"content": said, "exit_code": 0}).to_string();
+                            write.execute(
+                                "INSERT INTO tool_calls (id, turn_id, call_id, tool, arguments,
+                                     agent_id, result, model_result, status, position, created_at)
+                                 VALUES (?1, ?2, ?1, 'shell', '{}', 'assistant', ?3, ?3,
+                                         'success', ?4, ?5)",
+                                params![id(4, index * 4 + call), turn, result, call as i64, at],
+                            )?;
+                        }
+                        for (place, role, length) in [(0, "user", 40), (1, "assistant", 300)] {
+                            write.execute(
+                                "INSERT INTO messages (id, thread_id, turn_id, role, origin,
+                                     content, position, agent_id, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 'assistant', ?7)",
+                                params![
+                                    id(5, index * 2 + place),
+                                    thread,
+                                    turn,
+                                    role,
+                                    words(length),
+                                    (index * 2 + place) as i64,
+                                    at
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                write.commit()
+            })
+            .await
+            .unwrap();
+    }
+    println!("{} MB", std::fs::metadata(&path).unwrap().len() / 1_000_000);
+
+    let general = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+        .await
+        .unwrap();
+    let caller = swage_storage::store::SessionStore::create_session(
+        storage.as_ref(),
+        swage_storage::fixtures::new_session(general.id),
+    )
+    .await
+    .unwrap();
+    let state = crate::state::AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    state.storage.registered_secret_values().replace(
+        (0..10)
+            .map(|n| format!("made-up-stored-value-{n}"))
+            .collect(),
+    );
+    let context = context(&state, caller.id);
+    let tool = resource_tool("conversation");
+    for (text, matches) in [
+        ("quillwort", 1),
+        ("QUILLWORT", 1),
+        ("foxglove", 1),
+        ("snapdragon", 0),
+        ("exit_code\": 1", 0),
+        ("stored-value", 0),
+        ("zq", 0),
+        ("bakilo", 12),
+    ] {
+        for _ in 0..3 {
+            let started = Instant::now();
+            let page = tool
+                .execute(
+                    json!({"operation":"search_conversations","query":{"text":text}}),
+                    &context,
+                )
+                .await
+                .unwrap();
+            println!("{text:>16}: {:?}", started.elapsed());
+            assert_eq!(page["matches"].as_array().unwrap().len(), matches);
+        }
+    }
+}

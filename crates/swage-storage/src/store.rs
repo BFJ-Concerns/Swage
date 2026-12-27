@@ -1117,6 +1117,15 @@ pub trait TurnStore: Send + Sync {
 /// Messages belong to threads and may optionally reference the turn that
 /// produced them. `position` is monotonically increasing within a thread and
 /// is used to reconstruct conversation order.
+/// Text that opening a thread shows, as the store recorded it.
+#[derive(Debug, Clone, Copy)]
+pub enum RecordedText<'a> {
+    /// A message, or a person's own words where a hook rewrote them.
+    Message(&'a str),
+    /// What a tool call returned: a JSON document, or plain text.
+    ToolResult(&'a str),
+}
+
 #[async_trait]
 pub trait MessageStore: Send + Sync {
     /// Persist a new message. Returns the stored record with its assigned id.
@@ -1182,6 +1191,19 @@ pub trait MessageStore: Send + Sync {
         session_id: Uuid,
         thread_id: Uuid,
     ) -> Result<crate::model::ThreadSnapshot, StorageError>;
+
+    /// The threads, in no particular order, holding text that `wanted`
+    /// accepts. It reads the whole record of what was said and returned, and
+    /// lets waiting writes through as it goes. The text is as recorded, so a
+    /// secret registered since can stand in it.
+    async fn threads_holding(
+        &self,
+        _wanted: &(dyn for<'a> Fn(RecordedText<'a>) -> bool + Send + Sync),
+    ) -> Result<Vec<Uuid>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "searching recorded text is unsupported".into(),
+        ))
+    }
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
