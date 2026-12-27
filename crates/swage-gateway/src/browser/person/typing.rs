@@ -153,13 +153,18 @@ impl Typed {
             self.end_code();
             return;
         }
+        if let Some(edited) = &field.edited {
+            self.keep(edited);
+        }
         match &field.boxes {
             Some(boxes) => self.over_boxes(&boxes.clone().with(text)),
             None => self.end_boxes(),
         }
         self.anything |= !text.is_empty();
         // A box for each digit of a code shows the digit by itself.
-        self.unseen |= field.framed || field.room.is_some_and(|room| room < SHORTEST_SOUGHT);
+        self.unseen |= field.framed
+            || field.boxes.is_some()
+            || field.room.is_some_and(|room| room < SHORTEST_SOUGHT);
         self.changed = true;
         self.run.push_str(text);
     }
@@ -224,6 +229,11 @@ impl Typed {
     fn end_boxes(&mut self) {
         if let Some((code, _)) = self.boxed.take() {
             self.keep(&code);
+            // On Back the site may restore a digit in a box with no
+            // declared length, long after this group disappeared.
+            for digit in code.chars() {
+                self.keep(&digit.to_string());
+            }
         }
     }
 
@@ -317,6 +327,7 @@ mod tests {
     const KEPT: CursorField = CursorField {
         kind: FieldKind::Kept,
         kept: None,
+        edited: None,
         room: None,
         framed: false,
         boxes: None,

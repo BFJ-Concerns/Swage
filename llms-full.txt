@@ -5488,8 +5488,8 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   waits up to 20 seconds for a view with another stamp. Frames of other
   origins and closed shadow roots are in the picture alone (`parts_missing`).
 - Inputs are pointer, wheel, key and text events, or act on a part by its
-  `reference`. `text` with `into` types in that field and no other, giving it
-  the cursor where it has lost it. The first input that cannot be done ends
+  `reference`. `text` with `into` gives that field the cursor where it has
+  lost it and checks it before each stroke. The first input that cannot be done ends
   the request, and the response tells how far it got: `done` inputs, `typed`
   characters of the `text` after them, and `stopped`, the reason in words for
   the person. A window the page opens is shown in its place. A JavaScript
@@ -5529,15 +5529,16 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   may take the page away (`CursorField::boxes`). When the page is handed back,
   strings of four characters or more join `SiteGate::typed_secrets`. Fields of
   those kinds left filled are masked by element, and no screenshot is taken
-  while one is on the page (`PageSession::kept_fields`). A field the same
-  document draws later is masked where it is of those kinds and holds what was
-  typed (`keep_fields_drawn_again`).
+  while one is on the page (`PageSession::kept_fields`). A field restored
+  later, even in another document, is masked where it is of those kinds
+  and holds what was typed (`keep_fields_drawn_again`).
 - No screenshot is taken for as long as the page is open
   (`PageSession::no_pictures`) once a kept value went into a frame or a
   JavaScript prompt, is shorter than four characters, or went into fields that
-  take fewer. A frame that cannot be read keeps a screenshot back only on the
-  document that was handed back; after a secret the agent had entered, on every
-  later one too (`SiteGate::entered_secret`).
+  take fewer or a recognised group of code boxes. A frame that cannot be
+  read keeps a screenshot back only on the document that was handed back.
+  After a secret the agent had entered, this applies on every later one too
+  (`SiteGate::entered_secret`).
 - What the page does to a value itself is not followed: cut, spaced, recased or
   copied to an unmarked field and corrected there, it is read. The person is
   told so beside the button that hands the page back.

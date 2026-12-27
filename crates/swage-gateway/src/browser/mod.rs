@@ -795,8 +795,7 @@ struct PageSession {
     /// Fields that hold a password or a code the person typed. No picture is
     /// taken of the page while one is on it.
     kept_fields: HashSet<BackendNodeId>,
-    /// What the person hid on the document they handed back, while the page
-    /// is on it.
+    /// What the person hid, including in fields the site restores later.
     hidden: Option<person::HiddenOnDocument>,
     /// No picture is taken for as long as the page is open: something the
     /// person hid could be in one unnoticed.
@@ -3314,7 +3313,11 @@ impl PageSession {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .entered_secret;
-                let typed_secret = entered_secret || self.hidden.is_some();
+                let typed_secret = entered_secret
+                    || self
+                        .hidden
+                        .as_ref()
+                        .is_some_and(|hidden| hidden.on_original);
                 snapshot_holds_field(&snapshot.result, &self.kept_fields)
                     || snapshot_may_hold(&snapshot.result, secrets, typed_secret)
             }

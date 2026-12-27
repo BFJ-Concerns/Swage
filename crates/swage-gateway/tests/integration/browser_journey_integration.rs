@@ -3804,6 +3804,25 @@ async fn a_field_something_was_hidden_in_stays_hidden() {
     pages.host.shutdown().await;
 }
 
+/// A site's Back button restores what the person typed, even though
+/// a different document was handed back to the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_to_a_code_keeps_the_fields_masked() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let given = pages
+        .used("/restore-code", &[&fill("Pin", "428"), &press("Continue")])
+        .await;
+    let restored = click_on(&given.agent, &given.read, "Back").await;
+    assert!(restored.contains("Restored"), "{restored}");
+    assert!(!restored.contains("428"), "{restored}");
+    assert!(!pictured(&given.agent).await);
+    pages.host.shutdown().await;
+}
+
 /// The outline an agent reads leaves frames out, so a picture is where it
 /// would see what the person typed in one. It gets none, then or later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3898,6 +3917,77 @@ async fn an_agent_reads_what_the_page_itself_goes_on_showing() {
         .await
         .read;
     assert!(swapped.contains("value=\"correct-horse\""), "{swapped}");
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_draft_stops_when_the_site_moves_the_cursor() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/interrupts").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Pin").is_some()
+    })
+    .await;
+    let pin = reference(&shown, "field", "Pin");
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind":"text", "into":pin, "text":"12345"}]),
+    )
+    .await;
+    assert_eq!(got["done"], 0, "{got}");
+    assert_eq!(got["typed"], 2, "{got}");
+    assert!(got["stopped"].as_str().unwrap().contains("cursor"));
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Other").is_some_and(|field| field["focused"] == true)
+    })
+    .await;
+    assert_eq!(part(&shown, "field", "Other").unwrap()["filled"], false);
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_submitted_during_typing_stays_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let corrected = pages
+        .used(
+            "/automatic-code",
+            &[&fill("Code", "49817"), &put_right(3, "3")],
+        )
+        .await;
+    assert!(corrected.read.contains("Your code:"), "{}", corrected.read);
+    assert!(!corrected.read.contains(SITE_CODE), "{}", corrected.read);
+    let boxes = pages
+        .used(
+            "/digits?then=go&unlimited",
+            &[&|_| {
+                json!([
+                    {"kind": "pointer","phase":"down","x":20,"y":20},
+                    {"kind": "pointer","phase":"up","x":20,"y":20},
+                    {"kind": "text", "text":SITE_CODE}
+                ])
+            }],
+        )
+        .await;
+    assert!(boxes.read.contains("Your code:"), "{}", boxes.read);
+    assert!(!boxes.read.contains(SITE_CODE), "{}", boxes.read);
+    let restored = click_on(&boxes.agent, &boxes.read, "Back").await;
+    assert!(restored.contains("Restored"), "{restored}");
+    for digit in SITE_CODE.chars() {
+        assert!(
+            !restored.contains(&format!("value=\"{digit}\"")),
+            "{restored}"
+        );
+    }
+    assert!(!pictured(&boxes.agent).await);
     pages.host.shutdown().await;
 }
 
@@ -6729,6 +6819,19 @@ impl SignInSite {
             .route("/touch", get(touch_page))
             .route("/boxes", get(boxes_page))
             .route("/digits", get(digits_page))
+            .route("/restore-code", get(|| async {
+                Html(r#"<h1 id="title">Code</h1>
+                    <label>Pin <input inputmode="numeric" id="pin"></label>
+                    <button onclick="sessionStorage.pin=pin.value; location.assign('/continue')">Continue</button>
+                    <script>if(sessionStorage.pin) { pin.value=sessionStorage.pin; document.getElementById('title').textContent='Restored' }</script>"#)
+            }))
+            .route("/continue", get(|| async {
+                Html(r#"<h1>Finished</h1><button onclick="location.assign('/restore-code')">Back</button>"#)
+            }))
+            .route("/automatic-code", get(|| async {
+                Html(r#"<h1>Enter code</h1><label>Code <input inputmode="numeric"
+                    oninput="if(this.value.length===6) location.assign('/digits?code='+this.value)"></label>"#)
+            }))
             .route("/asks-for-digits", get(asks_for_digits_page))
             .route("/gives-way-to-a-frame", get(gives_way_to_a_frame_page))
             .route("/interrupts", get(interrupts_page))
@@ -6928,13 +7031,19 @@ async fn fields_page() -> Html<&'static str> {
 async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<String> {
     if let Some(code) = asked.get("code") {
         return Html(format!(
-            "<!doctype html><title>Taken</title><h1>Taken</h1><p>Your code: {code}</p>"
+            r#"<!doctype html><title>Taken</title><h1>Taken</h1><p>Your code: {code}</p>
+            <button onclick="location.assign('/digits?unlimited')">Back</button>"#
         ));
     }
+    let limit = if asked.contains_key("unlimited") {
+        ""
+    } else {
+        "maxlength=1"
+    };
     let boxes: String = (0..6)
         .map(|at| {
             format!(
-                r#"<input aria-label="Digit {}" maxlength="1" inputmode="numeric" style="left: {}px">"#,
+                r#"<input aria-label="Digit {}" {limit} inputmode="numeric" style="left: {}px">"#,
                 at + 1,
                 at * 40
             )
@@ -6950,10 +7059,18 @@ async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<Strin
         <h1>A box for each digit</h1>
         <p id="whole"></p>
         <script>
-        addEventListener("input", () => {{
+        if (sessionStorage.digits) {{
+            document.querySelectorAll("input").forEach((box, at) => box.value = sessionStorage.digits[at]);
+            whole.textContent = "Restored";
+        }}
+        addEventListener("input", (event) => {{
+            if (event.target.maxLength < 0) event.target.nextElementSibling?.focus();
             const code = Array.from(document.querySelectorAll("input"), (box) => box.value).join("");
             whole.textContent = "Your code: " + code;
-            if ({goes} && code.length === 6) location.assign("/digits?code=" + code);
+            if ({goes} && code.length === 6) {{
+                sessionStorage.digits = code;
+                location.assign("/digits?code=" + code);
+            }}
         }});
         </script>"#
     ))
@@ -7002,6 +7119,8 @@ async fn gives_way_to_a_frame_page(headers: HeaderMap) -> Html<String> {
 async fn interrupts_page() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
+        <label>Pin <input type="password" oninput="if(this.value.length===2) other.focus()"></label>
+        <label>Other <input id="other"></label>
         <title>Interrupts</title>
         <label>Name <input id="name"></label>
         <label>Town <input onfocus="this.onfocus = null; alert('In full, please')"></label>

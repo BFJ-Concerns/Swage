@@ -1883,8 +1883,10 @@ from a keyboard, with a screen reader or by voice. To type straight onto the
 picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
 checks do, is in the picture only. A phone's keyboard types in the box under
-the picture, and what you write there is for the field the box names: it goes
-to no other, even if the page moves on before you press **Send**.
+the picture. If the box names a field, **Send** puts the cursor back there.
+Swage checks the field before each keystroke and stops if the cursor has
+moved. When a website moves the cursor along a row of boxes for a code,
+type straight onto the picture or fill the boxes one at a time.
 
 If the page stops taking what you type, because it showed a message or closed
 the window for instance, Swage says so. The box under the picture gets back
@@ -1903,12 +1905,15 @@ these fields:
   wants them.
 
 It is masked in the field. Where the page's own words repeat the whole of it
-just as you typed it, that is masked too, if it is four characters or longer;
-a code that has a box for each character counts as one. So is what you typed
-in a part of the page that belongs to another website, or in a message the
-website shows, where the page's words repeat it. Swage can't see what such a
-part holds, though, so if you go back there and put a character right, the
-corrected text is not masked.
+just as you typed it, that is masked too, if it is four characters or longer.
+Swage looks for a code as a whole when it recognises a row of matching
+boxes for single characters. The same four-character rule applies to what
+you type in a message the website shows or in a part of the page that
+belongs to another website. Swage can't see what such a part holds, so if
+you go back there and put a character right, the corrected text can show.
+A site that submits a correction immediately can also repeat it before
+Swage has seen the final value, particularly in a number field that does
+not say where the cursor is.
 
 **Finish the step before you hand the page back.** Swage cannot recognise
 every password or code that the page itself goes on showing, and the agent may
@@ -1921,10 +1926,10 @@ The agent gets no picture of the page while something masked is on it. If you
 typed a password or a code, it also gets none of the page you hand back while
 a part of that page belongs to another website; once the website moves on, it
 does again. After you type a password or a code of fewer than four characters,
-one that goes in a box for each character, or one in a page set inside the
-page, it gets no picture for as long as the page stays open in its browser.
-The same goes for anything you type in a part that belongs to another website,
-or in a message the website shows.
+one in a row of boxes Swage recognises as a single code, or one in a page
+set inside the page, it gets no picture for as long as the page stays open
+in its browser. The same goes for anything you type in a part that belongs
+to another website, or in a message the website shows.
 
 Swage does not record or log your typing. The audit trail records that you
 took a page and handed it back, with the website's address and nothing else

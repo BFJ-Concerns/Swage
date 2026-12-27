@@ -135,6 +135,8 @@ pub(super) struct CursorField {
     pub(super) kind: FieldKind,
     /// What it holds, for one that is kept from the agent and tells.
     pub(super) kept: Option<String>,
+    /// What typing at the selection will leave if the page submits at once.
+    pub(super) edited: Option<String>,
     /// The most characters it takes, for one that is kept and has a limit.
     pub(super) room: Option<usize>,
     /// Whether it is in a frame of the page, whether or not that can be read.
@@ -181,13 +183,14 @@ impl CursorField {
     pub(super) const UNTOLD: Self = Self {
         kind: FieldKind::Kept,
         kept: None,
+        edited: None,
         room: None,
         framed: true,
         boxes: None,
     };
 }
 
-pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
+pub(super) async fn cursor_field(page: &Page, text: &str) -> Result<CursorField, CdpError> {
     let tree = page
         .execute(GetFrameTreeParams::default())
         .await?
@@ -205,6 +208,11 @@ pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
         if !matches!(field["kind"].as_str(), Some("elsewhere" | "frame")) {
             return Ok(CursorField {
                 kind: FieldKind::told(field.get("kind")),
+                edited: field["around"][0]
+                    .as_str()
+                    .zip(field["around"][1].as_str())
+                    .filter(|_| !text.is_empty())
+                    .map(|(before, after)| format!("{before}{text}{after}")),
                 kept: field["value"].as_str().map(str::to_owned),
                 room: room_told(&field),
                 framed,

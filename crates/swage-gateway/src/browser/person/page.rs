@@ -618,10 +618,10 @@ impl PersonPage {
                     .await?;
             }
             BrowserPageInput::Text { text, into } => {
-                if let Some(field) = into {
-                    self.give_cursor(&page, &field).await?;
+                if let Some(field) = &into {
+                    self.give_cursor(&page, field).await?;
                 }
-                self.type_text(&page, &text).await?;
+                self.type_text(&page, &text, into.as_deref()).await?;
             }
             BrowserPageInput::Press { reference } => {
                 self.use_part(&page, &reference, Act::Press).await?;
@@ -736,7 +736,7 @@ impl PersonPage {
 
     async fn key(&self, page: &Page, name: &str, modifiers: Modifiers) -> Result<(), Stopped> {
         if name.chars().count() == 1 && !modifiers.command() {
-            return self.type_text(page, name).await;
+            return self.type_text(page, name, None).await;
         }
         let key =
             typing::key(name).ok_or_else(|| refused("That key can't be sent to the page."))?;
@@ -770,12 +770,12 @@ impl PersonPage {
     }
 
     /// Type `text` where the page's cursor is.
-    async fn type_text(&self, page: &Page, text: &str) -> Result<(), Stopped> {
-        let before = self.cursor_field(page).await;
-        let ended = self.type_on(page, text, &before).await;
+    async fn type_text(&self, page: &Page, text: &str, into: Option<&str>) -> Result<(), Stopped> {
+        let before = self.cursor_field(page, text).await;
+        let ended = self.type_on(page, text, &before, into).await;
         // The page may have moved the cursor on part-way.
         if before.kind == FieldKind::Open {
-            let after = self.cursor_field(page).await;
+            let after = self.cursor_field(page, "").await;
             if after.kind == FieldKind::Kept {
                 let typed = ended
                     .as_ref()
@@ -790,13 +790,36 @@ impl PersonPage {
 
     /// Type `text` in `field`, which has the cursor, as far as the page takes
     /// it.
-    async fn type_on(&self, page: &Page, text: &str, field: &CursorField) -> Result<(), Stopped> {
+    async fn type_on(
+        &self,
+        page: &Page,
+        text: &str,
+        field: &CursorField,
+        into: Option<&str>,
+    ) -> Result<(), Stopped> {
         let strokes = Stroke::all_of(text);
         let last = strokes.len().saturating_sub(1);
         // What the boxes of a code will hold is worked out from all of it.
         self.now().typed.add(text, field);
         let mut typed = 0;
         for (at, stroke) in strokes.into_iter().enumerate() {
+            // A named draft belongs to one control. Typing straight on
+            // the picture can follow the cursor along a row of code boxes.
+            if let Some(reference) = into
+                && !matches!(
+                    self.ask_part(page, reference, Act::Ask).await,
+                    Ok(Next::Type)
+                )
+            {
+                let why = if self.boxes.now().is_some() {
+                    MESSAGE_FIRST
+                } else if self.has_closed(page).await {
+                    WINDOW_CLOSED
+                } else {
+                    CURSOR_MOVED
+                };
+                return Err(self.stopped_typing(text, typed, why));
+            }
             let length = stroke.text().chars().count();
             // Pressed and let go whatever comes between: a key left down by a
             // message is one the page takes for held.
@@ -829,17 +852,20 @@ impl PersonPage {
             else {
                 continue;
             };
-            let untaken = text.chars().count() - typed;
-            let mut now = self.now();
-            for _ in 0..untaken {
-                now.typed.rub_out();
-            }
-            return Err(Stopped {
-                typed,
-                why: refused(why),
-            });
+            return Err(self.stopped_typing(text, typed, why));
         }
         Ok(())
+    }
+
+    fn stopped_typing(&self, text: &str, typed: usize, why: &str) -> Stopped {
+        let mut now = self.now();
+        for _ in typed..text.chars().count() {
+            now.typed.rub_out();
+        }
+        Stopped {
+            typed,
+            why: refused(why),
+        }
     }
 
     /// Resolves once `page` is no longer among those the browser has open.
@@ -863,8 +889,8 @@ impl PersonPage {
             .is_ok_and(|open| open.iter().all(|one| one.target_id() != page.target_id()))
     }
 
-    async fn cursor_field(&self, page: &Page) -> CursorField {
-        self.answer(reading::cursor_field(page))
+    async fn cursor_field(&self, page: &Page, text: &str) -> CursorField {
+        self.answer(reading::cursor_field(page, text))
             .await
             .unwrap_or(CursorField::UNTOLD)
     }
@@ -877,7 +903,7 @@ impl PersonPage {
         // A page showing a message tells nothing until that is answered.
         let read = self.boxes.now().is_none() && self.now().typed.take_changed();
         let field = if read {
-            Some(self.cursor_field(page).await)
+            Some(self.cursor_field(page, "").await)
         } else {
             None
         };
@@ -924,7 +950,7 @@ impl PersonPage {
             Next::Type if !text.is_empty() => {
                 // Sent again, it takes the place of all that got there.
                 return self
-                    .type_text(page, text)
+                    .type_text(page, text, Some(reference))
                     .await
                     .map_err(|stopped| stopped.why.into());
             }
@@ -1169,6 +1195,7 @@ impl PersonPage {
 /// page may draw again.
 pub(in super::super) struct HiddenOnDocument {
     document: LoaderId,
+    pub(in super::super) on_original: bool,
     values: Vec<String>,
 }
 
@@ -1208,13 +1235,16 @@ async fn hide(session: &mut PageSession, typed: Typed) -> Result<(), CdpError> {
         }
     }
     let mut values = hidden.into_values();
-    if let Some(before) = session.hidden.take()
-        && before.document == main.loader_id
-    {
-        values.extend(before.values);
+    if let Some(before) = session.hidden.take() {
+        for value in before.values {
+            if !values.contains(&value) {
+                values.push(value);
+            }
+        }
     }
     session.hidden = Some(HiddenOnDocument {
         document: main.loader_id,
+        on_original: true,
         values,
     });
     Ok(())
@@ -1227,17 +1257,19 @@ pub(in super::super) async fn keep_fields_drawn_again(
     session: &mut PageSession,
     nodes: &[AxNode],
 ) -> Result<(), CdpError> {
-    let Some(hidden) = &session.hidden else {
+    let Some(hidden) = &mut session.hidden else {
         return Ok(());
     };
     let main = main_document(&session.page).await?;
-    if main.loader_id != hidden.document {
-        session.hidden = None;
-        return Ok(());
-    }
+    // A website's Back button may restore the fields in a new document.
+    // Keep their values for the lifetime of this page. Only the extra
+    // restriction on pictures of unreadable frames ends with the document.
+    hidden.on_original = main.loader_id == hidden.document;
     let mut again = Vec::new();
     for (field, value) in filled_fields(nodes) {
-        if session.masked_backend_nodes.contains(&field) {
+        if session.masked_backend_nodes.contains(&field)
+            || !holds_one_of(&hidden.values, &value, Some(1))
+        {
             continue;
         }
         let told = reading::field_told(&session.page, &main.id, field).await;
@@ -1287,6 +1319,8 @@ fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
 }
 
 const ANSWER_FIRST: &str = "The page is showing a message. Answer that first.";
+const CURSOR_MOVED: &str =
+    "Typing stopped because the field lost the cursor. Check the page before you send the rest.";
 const FIELD_GONE: &str =
     "The page no longer has the field this was typed for. Check the page and type it again.";
 const PART_CHANGED: &str = "That part of the page has just changed. Check the page and try again.";

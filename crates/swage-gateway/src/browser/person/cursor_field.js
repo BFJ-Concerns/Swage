@@ -33,6 +33,10 @@
 
   return {
     kind,
+    // The selection offsets and slice both count UTF-16 code units.
+    around: value && element.selectionStart != null && element.selectionStart < value.length
+      ? [value.slice(0, element.selectionStart), value.slice(element.selectionEnd)]
+      : null,
     value: typeof value === "string" ? value : null,
     room: element?.maxLength > 0 ? element.maxLength : null,
     boxes: boxes(),
