@@ -3101,8 +3101,9 @@ that run an installed program (Codex, Antigravity, Claude subscription), when
 a saved provider's section is opened in Settings (a closed one is not
 asked), on **Refresh models**, and
 by `settings`' `discover_provider_models`
-(`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read, and 502 `provider_refused_key` where its
+(`POST /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
+where the configured key could not be read locally, 502 `provider_error`
+where the provider cannot be read, and 502 `provider_refused_key` where its
 endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
 reason or an `INVALID_ARGUMENT` whose message names the API key, or its
 adapter reported an authentication failure; an `openrouter` provider with a
@@ -3241,7 +3242,8 @@ the shared one. **Use another saved
 key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
 with `provider_refused_key` is said at the key field (**Key refused**) while
 the provider has a key, and beside the models as a key not yet entered
-while it has none.
+while it has none. A local failure to read the configured key
+(`provider_key_unavailable`) appears at the key field as **Key unavailable**.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -4631,6 +4633,7 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
@@ -5089,7 +5092,11 @@ one part. Calls appear on assistant
 messages, including a partial reply. If the turn has no assistant message,
 the last message carries the calls after its text. The last message
 carries `failure_message` when present, including the reason a required
-step failed. `step_failure_notices` carries reasons
+step failed. For a key or connection failure or a call stopped by a
+wrapper, the live `turn_failed` event and that message also carry
+`provider_failure`. Its `cause`, `model` and optional `provider_id` give
+the heading and link to provider settings independently of the full
+diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers

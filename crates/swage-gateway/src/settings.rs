@@ -2821,6 +2821,10 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
     use swage_core::ProviderError;
 
     match error {
+        ProviderError::KeyUnavailable { .. } => ApiError::new(
+            swage_protocol::client::error::ErrorCode::ProviderKeyUnavailable,
+            error.to_string(),
+        ),
         ProviderError::InvalidConfig { .. }
         | ProviderError::ClientUnavailable { .. }
         | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
@@ -3434,7 +3438,7 @@ async fn discovery_credential_for_endpoint(
             let key = keys
                 .key(provider)
                 .await
-                .map_err(|error| ApiError::validation(error.to_string()))?;
+                .map_err(|error| adapter_listing_failure(&error))?;
             if key.is_some() && provider.api_key_secret_ref.is_some() {
                 crate::provider_keys::check_key_destination(state, provider)
                     .map_err(|error| ApiError::validation(error.to_string()))?;
@@ -4235,12 +4239,18 @@ mod tests {
                 "api_key_env": "SWAGE_DISCOVERY_TEST_MISSING_KEY",
             }))
             .unwrap();
-            let message = discover_models(&state, "probe".into(), None, Some(draft))
+            let error = discover_models(&state, "probe".into(), None, Some(draft))
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                swage_protocol::client::error::ErrorCode::ProviderKeyUnavailable
+            );
+            let message = error.to_string();
             assert!(
-                message.contains("SWAGE_DISCOVERY_TEST_MISSING_KEY"),
+                message.contains("SWAGE_DISCOVERY_TEST_MISSING_KEY")
+                    && message.contains("No request was sent")
+                    && !message.contains("refused"),
                 "{protocol}: {message}"
             );
         }

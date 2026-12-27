@@ -944,7 +944,11 @@ impl ResponsesProvider {
     /// A complete function call arrives whole on `response.output_item.done`, so there is no
     /// cross-chunk accumulation. `seen.tool_call` shapes the terminal finish
     /// reason.
-    fn parse_stream_event_chunks(event: &SseEvent, seen: &mut SeenOutput) -> Vec<StreamChunk> {
+    fn parse_stream_event_chunks(
+        provider: &str,
+        event: &SseEvent,
+        seen: &mut SeenOutput,
+    ) -> Vec<StreamChunk> {
         let Some(kind) = event.event_type.as_deref() else {
             return Vec::new();
         };
@@ -1058,13 +1062,17 @@ impl ResponsesProvider {
                     chunks.push(StreamChunk::Usage(usage));
                 }
                 if kind == "response.failed" {
-                    let message = response
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("response failed without a message");
-                    chunks.push(StreamChunk::Error {
-                        message: message.to_string(),
-                    });
+                    chunks.push(crate::http::stream_failure(
+                        provider,
+                        &response["error"],
+                        || {
+                            response
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("response failed without a message")
+                                .to_owned()
+                        },
+                    ));
                     return chunks;
                 }
                 let status = response.get("status").and_then(Value::as_str);
@@ -1082,16 +1090,14 @@ impl ResponsesProvider {
                 chunks
             }
             "error" => {
-                let message = serde_json::from_str::<Value>(&event.data)
-                    .ok()
-                    .and_then(|payload| {
-                        payload
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "provider stream error".to_string());
-                vec![StreamChunk::Error { message }]
+                let payload = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+                let error = payload.get("error").unwrap_or(&payload);
+                vec![crate::http::stream_failure(provider, error, || {
+                    error["message"]
+                        .as_str()
+                        .unwrap_or("provider stream error")
+                        .to_owned()
+                })]
             }
             _ => Vec::new(),
         }
@@ -1312,12 +1318,7 @@ impl LlmProvider for ResponsesProvider {
                         }
                     }
                     let mut failure = crate::http::failure_chunk(error);
-                    if let StreamChunk::Error { message } = &mut failure {
-                        *message = crate::provider::without_key(
-                            message,
-                            provider.config.api_key.as_deref(),
-                        );
-                    }
+                    crate::provider::mask_failure(&mut failure, provider.config.api_key.as_deref());
                     return departure.fail(&tx, failure);
                 }
             };
@@ -1371,18 +1372,7 @@ async fn forward_responses_stream(
                 .await;
             }
             Ok(event) if event.data == crate::http::END_OF_EVENTS => break,
-            Ok(mut event) => {
-                if event
-                    .event_type
-                    .as_deref()
-                    .is_none_or(|kind| kind.is_empty() || kind == "message")
-                {
-                    event.event_type = serde_json::from_str::<Value>(&event.data)
-                        .ok()
-                        .and_then(|payload| payload.get("type")?.as_str().map(str::to_owned));
-                }
-                event
-            }
+            Ok(event) => event.with_payload_type(),
         };
         if witness.observe(&event, &tx) {
             let snapshot = witness.snapshot();
@@ -1400,8 +1390,15 @@ async fn forward_responses_stream(
         if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
             let _ = tx.send(chunk);
         }
-        for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut seen) {
-            let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
+        for chunk in
+            ResponsesProvider::parse_stream_event_chunks(origin.provider_id(), &event, &mut seen)
+        {
+            let settles = matches!(
+                chunk,
+                StreamChunk::Done { .. }
+                    | StreamChunk::Error { .. }
+                    | StreamChunk::ProviderFailure(_)
+            );
             let Some(chunk) = output.observe(chunk) else {
                 return crate::http::end_reply(
                     &tx,
@@ -2639,6 +2636,7 @@ mod tests {
 
         let mut saw = SeenOutput::default();
         let delta = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.refusal.delta",
                 r#"{"delta":"Provider policy: no."}"#,
@@ -2649,6 +2647,7 @@ mod tests {
             matches!(&delta[..], [StreamChunk::Delta { content }] if content == "Provider policy: no.")
         );
         let completed = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.completed",
                 &serde_json::json!({ "response": { "status": "completed", "output": output } })
@@ -2714,6 +2713,7 @@ mod tests {
     fn parse_stream_output_text_delta() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event("response.output_text.delta", r#"{"delta":"Hello"}"#),
             &mut saw,
         );
@@ -2726,6 +2726,7 @@ mod tests {
     fn parse_stream_reasoning_summary_delta() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.reasoning_summary_text.delta",
                 r#"{"delta":"thinking"}"#,
@@ -2742,6 +2743,7 @@ mod tests {
     fn parse_stream_completed_function_call_item_emits_tool_use() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.output_item.done",
                 r#"{"item":{"type":"function_call","call_id":"call_1","name":"search","arguments":"{\"query\":\"rust\"}"}}"#,
@@ -2760,6 +2762,7 @@ mod tests {
     fn parse_stream_malformed_function_call_item_reports_an_error() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.output_item.done",
                 r#"{"item":{"type":"function_call","call_id":"call_1","name":"search","arguments":"{broken"}}"#,
@@ -2777,6 +2780,7 @@ mod tests {
     fn parse_stream_non_function_item_done_is_ignored() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.output_item.done",
                 r#"{"item":{"type":"message","content":[]}}"#,
@@ -2791,6 +2795,7 @@ mod tests {
     fn parse_stream_completed_emits_usage_then_done_with_stop() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.completed",
                 r#"{"response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}"#,
@@ -2813,6 +2818,7 @@ mod tests {
             ..Default::default()
         };
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.completed",
                 r#"{"response":{"status":"completed"}}"#,
@@ -2831,6 +2837,7 @@ mod tests {
     fn parse_stream_incomplete_maps_max_output_tokens_to_length() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.incomplete",
                 r#"{"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
@@ -2849,6 +2856,7 @@ mod tests {
     fn parse_stream_failed_reports_the_error() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.failed",
                 r#"{"response":{"status":"failed","error":{"message":"quota exhausted"}}}"#,
@@ -2865,6 +2873,7 @@ mod tests {
     fn parse_stream_failed_keeps_the_usage_it_reports() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event(
                 "response.failed",
                 r#"{"response":{"status":"failed","error":{"message":"server error"},"usage":{"input_tokens":17,"output_tokens":3}}}"#,
@@ -2882,6 +2891,7 @@ mod tests {
     fn parse_stream_error_event_reports_the_message() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event("error", r#"{"message":"bad request"}"#),
             &mut saw,
         );
@@ -2902,7 +2912,7 @@ mod tests {
             "response.content_part.added",
         ] {
             assert!(
-                ResponsesProvider::parse_stream_event_chunks(&event(kind, "{}"), &mut saw)
+                ResponsesProvider::parse_stream_event_chunks(ADAPTER, &event(kind, "{}"), &mut saw)
                     .is_empty(),
                 "{kind} should be ignored"
             );
@@ -2913,6 +2923,7 @@ mod tests {
     fn parse_stream_malformed_payload_reports_parse_error() {
         let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
+            ADAPTER,
             &event("response.output_text.delta", "{not-json"),
             &mut saw,
         );
@@ -2930,7 +2941,9 @@ mod tests {
             event_type: None,
             data: r#"{"delta":"x"}"#.into(),
         };
-        assert!(ResponsesProvider::parse_stream_event_chunks(&untyped, &mut saw).is_empty());
+        assert!(
+            ResponsesProvider::parse_stream_event_chunks(ADAPTER, &untyped, &mut saw).is_empty()
+        );
     }
 
     // --- Response deserialisation ---

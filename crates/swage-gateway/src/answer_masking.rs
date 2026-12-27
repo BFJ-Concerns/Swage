@@ -104,6 +104,11 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
+    if let Some(failure) = &mut message.provider_failure {
+        failure.mask(|text| {
+            mask_record_text(text, secrets);
+        });
+    }
     for notice in &mut message.step_failure_notices {
         mask_record_text(notice, secrets);
     }
@@ -336,7 +341,12 @@ mod tests {
                     text: "ret-value suffix.".into(),
                 },
             ],
-            failure_message: None,
+            failure_message: Some("Failed top-secret-value".into()),
+            provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
+                provider_id: Some("id-top-secret-value".into()),
+                model: "model-top-secret-value".into(),
+                cause: "Cannot use top-secret-value".into(),
+            }),
             step_failure_notices: vec!["Skipped top-secret-value".into()],
             timestamp: chrono::Utc::now(),
         };
@@ -345,6 +355,11 @@ mod tests {
 
         assert_eq!(message.content, "Prefix [REDACTED_SECRET] suffix.");
         assert_eq!(message.step_failure_notices, ["Skipped [REDACTED_SECRET]"]);
+        assert!(
+            !serde_json::to_string(&message)
+                .unwrap()
+                .contains("top-secret-value")
+        );
         assert_eq!(message.parts.len(), 2);
         assert!(matches!(message.parts[0], MessagePart::ToolCall { .. }));
         assert!(matches!(

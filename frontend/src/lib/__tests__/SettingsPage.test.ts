@@ -2373,6 +2373,21 @@ describe("SettingsPage", () => {
     expect(descriptionOf(address)).toContain("Leave empty to use the provider's own address.");
   });
 
+  it("puts a missing environment variable at the key without claiming the provider refused it", async () => {
+    const { ApiError } = await import("../api/error");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    const cause = "Environment variable 'PROXY_KEY' is not set. No request was sent.";
+    vi.mocked(settingsApi.discoverModels).mockRejectedValue(new ApiError(422, "provider_key_unavailable", cause));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
+    expect(fieldError(input)?.textContent).toBe(cause);
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(providerHead("proxy").textContent).toContain("Key unavailable");
+    expect(document.body.textContent).not.toContain("refused this key");
+  });
+
   it("says at the key's field that the provider refused the key, beside no banner and no stored badge", async () => {
     const { ApiError } = await import("../api/error");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
