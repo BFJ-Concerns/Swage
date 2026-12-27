@@ -88,7 +88,9 @@
         }
       }
     }
-    if (waitingForYes.includes(name)) {
+    // An approval arriving during a rename already protects the saved
+    // bundle. The exact undo checked above returns it to that rule.
+    if (waitingForYes.includes(name) && !stillSaved(name)) {
       return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;

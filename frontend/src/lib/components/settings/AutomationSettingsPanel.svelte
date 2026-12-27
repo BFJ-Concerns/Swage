@@ -6,7 +6,7 @@
 </script>
 
 <script lang="ts">
-  import { renamedRules, type BundleOrigins } from "../../bundle-renames";
+  import { bundleToolNames, keepsOwnRule, renamedRules, type BundleOrigins } from "../../bundle-renames";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import ToolBundles from "./ToolBundles.svelte";
@@ -47,7 +47,7 @@
   const tools = $derived(choicesOf(choices, "tool"));
   // A plugin that cannot serve still owns its name in existing rules.
   // Keep these names out of the picker while protecting both ends of a rename.
-  const toolNames = $derived(new Set([...tools.map((tool) => tool.value), ...(choices?.unavailable_tool_names ?? [])]));
+  const toolNames = $derived(bundleToolNames(choices));
   // A shared name selects both the tool and the bundle in a single rule.
   const ruleChoices = $derived.by(() => {
     const byName = new Map(tools.map((tool) => [tool.value, tool]));
@@ -88,7 +88,7 @@
         for (const list of ["allow", "deny"] as const) {
           const independent = original !== removed && savedTools?.[list].includes(removed);
           if (independent && original && !savedTools?.[list].includes(original)) continue;
-          const keep = independent || (!undo && (/[*?[]/.test(removed) || toolNames.has(removed)));
+          const keep = independent || (!undo && keepsOwnRule(removed, toolNames));
           const moved = renamedRules(settings.tools[list], removed, to, keep);
           const saved = savedTools?.[list];
           // Splitting one entry back into two can otherwise cause a

@@ -3617,6 +3617,13 @@ describe("SettingsPage", () => {
   });
 
   it.each([
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "restore", taken: true },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "restore" },
+    { before: [], refreshes: [["looking"], ["reading", "looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], ["looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], [], ["reading"]], via: "undo" },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "undo with approval", taken: true },
     { before: ["reading"], refreshes: [["shell"]], via: "undo" },
     { before: ["reading", "looking"], refreshes: [["reading"]], via: "undo" },
     { before: ["reading"], refreshes: [["reading", "looking"], ["reading"]], via: "undo" },
@@ -3624,7 +3631,7 @@ describe("SettingsPage", () => {
     { before: ["reading", "looking"], refreshes: [[]], via: "undo" },
     { before: ["reading", "looking"], refreshes: [["reading", "looking"]], via: "undo" },
     { before: ["reading", "looking"], refreshes: [["reading"]], via: "restore" },
-  ])("keeps allow and deny rules from $before through $refreshes and $via", async ({ before, refreshes, via }) => {
+  ])("keeps allow and deny rules from $before through $refreshes and $via", async ({ before, refreshes, via, taken }) => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };
     initial.tools.allow = [...before];
@@ -3639,14 +3646,20 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     for (const [index, rules] of refreshes.entries()) {
       const live = structuredClone(initial);
+      if (taken && index === refreshes.length - 1) live.tools.bundles.looking = ["shell"];
+      if (via === "undo with approval") live.tools.require_approval = ["reading"];
       live.tools.allow = [...rules];
       live.tools.deny = [...rules];
       vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
       revision.set(index + 1);
       await flushUi();
     }
-    if (via === "undo") renameBundle("looking", "reading");
-    else {
+    if (via !== "restore") {
+      renameBundle("looking", "reading");
+      const restored = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]');
+      expect(restored?.value).toBe("reading");
+      if (via === "undo with approval") expect(restored?.readOnly).toBe(true);
+    } else {
       document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle looking"]')!.click();
       flushSync();
       addBundle("reading");
@@ -3659,7 +3672,8 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const expected = refreshes.at(-1)!;
     expect(save.mock.calls[0][0].tools).toMatchObject({
-      bundles: initial.tools.bundles, allow: expected, deny: [...expected, "browser_*"],
+      bundles: taken ? { reading: ["file_read"], looking: ["shell"] } : initial.tools.bundles,
+      allow: expected, deny: [...expected, "browser_*"],
     });
   });
 

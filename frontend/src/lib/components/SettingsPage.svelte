@@ -13,7 +13,7 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { acceptBundleRenames, rulesUnderDraftNames, type BundleOrigins } from "../bundle-renames";
+  import { acceptBundleRenames, bundleToolNames, rulesUnderDraftNames, type BundleOrigins } from "../bundle-renames";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
@@ -564,7 +564,8 @@
   function adoptRuntime(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, baseline = runtimeSections(read)): void {
     const current = runtimeSections(live);
     if (bundleNames.size) {
-      const rules = (reading: SettingsResponse) => rulesUnderDraftNames(bundleNames, draft.tools, read.tools, reading.tools);
+      const names = bundleToolNames(choices);
+      const rules = (reading: SettingsResponse) => rulesUnderDraftNames(bundleNames, names, reading.tools);
       baseline.tools = { ...baseline.tools, ...rules(read) };
       current.tools = { ...current.tools, ...rules(live) };
     }
