@@ -78,7 +78,13 @@ impl SessionPolicy {
     }
 
     pub fn reviews_calls(&self) -> bool {
-        self.preset == PermissionPreset::Workspace && !self.skip_questions
+        let asks = match self.preset {
+            PermissionPreset::Workspace
+            | PermissionPreset::TakesWhatItNeeds
+            | PermissionPreset::UnrestrictedButAsks => true,
+            PermissionPreset::ReadOnly | PermissionPreset::Unrestricted => false,
+        };
+        asks && !self.skip_questions
     }
 
     /// Use the same grant check for dispatch and for the settings account of

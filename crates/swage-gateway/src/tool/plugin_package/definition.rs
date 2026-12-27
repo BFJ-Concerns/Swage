@@ -30,7 +30,7 @@ pub(super) const DESCRIPTION: &str = "List the installed plugins, install a plug
      secret has been granted to it. `grant_secret` grants the stored secret `secret_id` to \
      the secret the plugin asks for as `secret_name`, and the plugin's code can read its \
      value from then on; `revoke_secret` takes the grant away. You may grant only a \
-     managed secret owned by \"agent\", which is one an agent stored with `secret`, until \
+     secret owned by \"agent\", which is one an agent stored with `secret`, until \
      the person gives it a value themselves: from then it is theirs. Any other is the \
      person's to grant on the Plugins page. A grant an agent made ends when the person gives \
      the secret a value of their own, so a `granted_secret_id` that has become null may mean \
@@ -123,7 +123,7 @@ pub(super) fn parameters() -> Value {
             "secret_id": {
                 "type": "string",
                 "format": "uuid",
-                "description": "For grant_secret, the id of the stored secret to grant, as the secret tool lists it: an active managed secret owned by \"agent\", scoped global or to this plugin."
+                "description": "For grant_secret, the id of the stored secret to grant, as the secret tool lists it: an active secret owned by \"agent\", scoped global or to this plugin."
             },
             "scope": {
                 "type": "string",

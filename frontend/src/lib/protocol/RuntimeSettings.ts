@@ -6,6 +6,7 @@ import type { ContextConfig } from "./ContextConfig";
 import type { DisplayConfig } from "./DisplayConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
+import type { LoginsConfig } from "./LoginsConfig";
 import type { MemoryConfig } from "./MemoryConfig";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { PricingConfig } from "./PricingConfig";
@@ -13,4 +14,4 @@ import type { SessionsConfig } from "./SessionsConfig";
 import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type RuntimeSettings = { judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+export type RuntimeSettings = { judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, logins: LoginsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

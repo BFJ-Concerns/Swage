@@ -172,6 +172,7 @@ impl Conversation {
                 metadata: None,
                 value: Some(value.into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();

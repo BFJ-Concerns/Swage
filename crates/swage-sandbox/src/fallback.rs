@@ -221,11 +221,12 @@ impl Sandbox for FallbackSandbox {
     /// Dispatch a tool call to the sandboxed agent.
     ///
     /// A result or an error carrying this request's ID settles the call.
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<ToolCallResult, SandboxError> {
         host::execute_tool(
             &self.transport,
@@ -233,6 +234,7 @@ impl Sandbox for FallbackSandbox {
             tool_name,
             params,
             stop,
+            environment,
         )
         .await
     }

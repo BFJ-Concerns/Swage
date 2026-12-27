@@ -215,15 +215,50 @@ async fn settle(
         restore_approval_waiter(state, approval, sender);
         return Err(refused_scope());
     }
+    // Count at the answer, before writing anything. The same count travels
+    // with the waiting call and guards any longer-lived grant.
+    let login = if decision.is_approved() {
+        match login_at_answer(state, &approval.subject).await {
+            Ok(login) => login,
+            Err(error) => {
+                restore_approval_waiter(state, approval, sender);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let outcome = match decision.decision {
         ApprovalDecisionValue::Approved => ApprovalState::Approved,
         ApprovalDecisionValue::Rejected => ApprovalState::Rejected,
     };
-    let settled = match state
-        .storage
-        .update_approval_state(approval.id, outcome, decision.reason.as_deref())
-        .await
-    {
+    // An answer that cannot be kept still settles the question it was given
+    // to, for the one call that waits.
+    let (keep, unkept) = if decision.is_approved() {
+        match crate::question::answer_to_keep(state, approval, decision.scope, leaves_out).await {
+            Ok(keep) => (keep, None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let keeping = keep.is_some();
+    // The answer and the scope it was given with are one write, so that a
+    // gateway stopping here never leaves a yes with its scope forgotten.
+    let written = match keep {
+        Some(answer) => {
+            state
+                .storage
+                .approve_and_remember(approval.id, decision.reason.as_deref(), answer, login)
+                .await
+        }
+        None => state
+            .storage
+            .update_approval_state(approval.id, outcome, decision.reason.as_deref())
+            .await
+            .map(|settled| settled.then_some(false)),
+    };
+    let settled = match written {
         Ok(settled) => settled,
         Err(error) => {
             // Keep the receiver open after a failed write. A competing client
@@ -232,7 +267,7 @@ async fn settle(
             return Err(ApiError::internal(error.to_string()));
         }
     };
-    if !settled {
+    let Some(kept) = settled else {
         let current = state
             .storage
             .get_approval(approval.id)
@@ -243,20 +278,58 @@ async fn settle(
             "approval request is {}; retry the operation",
             current.state
         )));
-    }
-    // An answer to be remembered is kept before the gate hears it, so that
-    // the call it allows already runs under the turn's sandbox policy with
-    // it (`SandboxGrants::changed` in `remember_answer`). An answer that
-    // cannot be kept still settles the question it was given to.
-    let remembered = if decision.decision == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, decision.scope, leaves_out).await
-    } else {
-        Ok(())
     };
+    if let Some((_, marks)) = login
+        && let Some(waiter) = state
+            .approval_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&approval.id)
+    {
+        let _ = waiter.login_marks.set(marks);
+    }
+    // A remembered location is a grant the turn's sandbox is derived from.
+    // The sandbox hears of it before the gate does, so that the call it
+    // allows already runs under it.
+    if kept {
+        state.sandbox_grants.changed();
+    }
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
-    remembered
+    if let Some(error) = unkept {
+        return Err(error);
+    }
+    if keeping && !kept {
+        return Err(ApiError::conflict(
+            "The login changed. The answer was not kept.".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn login_at_answer(
+    state: &AppState,
+    subject: &swage_protocol::client::question::QuestionSubject,
+) -> Result<Option<(uuid::Uuid, u32)>, ApiError> {
+    use swage_protocol::client::question::QuestionSubject;
+    use swage_protocol::client::resource::ResourceItem;
+
+    let id = match subject {
+        QuestionSubject::Secret { secret_id, .. } => *secret_id,
+        QuestionSubject::Resource { resource } => match resource.item {
+            ResourceItem::Login { id: Some(id), .. } => id,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let record = state
+        .storage
+        .get_secret(id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("login", id))?;
+    Ok(Some((id, record.times_marked)))
 }
 
 /// Unactionable gates may expire only a pending row.

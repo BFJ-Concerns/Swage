@@ -7,6 +7,7 @@ import type { DisplayConfig } from "./DisplayConfig";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
+import type { LoginsConfig } from "./LoginsConfig";
 import type { MemoryConfig } from "./MemoryConfig";
 import type { ModelCatalogueBaseline } from "./ModelCatalogueBaseline";
 import type { ModelSettings } from "./ModelSettings";
@@ -50,4 +51,4 @@ model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in s
  * stays as the gateway holds it. A section the save names and this
  * does not is taken whole.
  */
-runtime_baseline?: RuntimeSettingsUpdate | null, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };
+runtime_baseline?: RuntimeSettingsUpdate | null, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, logins?: LoginsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };

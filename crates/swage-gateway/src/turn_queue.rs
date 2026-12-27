@@ -83,8 +83,7 @@ pub async fn queue_input(
     let requested_model = input.model_choice.clone();
     let options = input.retry_of.map(|id| swage_storage::QueuedTurnOptions {
         retry_of: Some(id),
-        output_schema: None,
-        compaction_focus: None,
+        ..Default::default()
     });
     queue_input_with_options(
         state,
@@ -143,17 +142,13 @@ pub(crate) async fn queue_input_with_attribution(
     schedule_run_id: Option<Uuid>,
     channel_message_ids: Vec<Uuid>,
     attendance: QueueAttendance,
-    delivery_targets: Vec<crate::channel_gateway::DeliveryTarget>,
+    delivery_targets: Vec<crate::channel_gateway::ReplyDestination>,
     found_holding: Option<Uuid>,
 ) -> Result<QueuedMessageView, GatewayError> {
     let input = NewQueuedTurnInput {
         requested_model,
         turn_options,
-        delivery_targets: delivery_targets
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
+        delivery_targets: crate::channel_gateway::stored_destinations(&delivery_targets)?,
         attended: matches!(attendance, QueueAttendance::Attended),
         own_turn: false,
         client_id: input.client_id,
@@ -192,6 +187,9 @@ pub(crate) async fn queue_arrival(
 ) -> Result<Vec<QueuedMessageView>, GatewayError> {
     let arrival = state.queue_arrivals.lock().await;
     let queued = persist.await?;
+    if queued.is_empty() {
+        return Ok(Vec::new());
+    }
     let views = publish_queued_inputs(state, session_id, &queued).await?;
     drop(arrival);
     if let Some(claim) = state
@@ -427,6 +425,7 @@ async fn drain_claimed(
             let Some(session) = state.storage.get_session(session_id).await? else {
                 return Ok(None);
             };
+            drop_stopped_continuations(state).await?;
             state
                 .storage
                 .drain_queued_turn_inputs_before_shutdown(
@@ -454,9 +453,9 @@ async fn drain_claimed(
     // Held until the chats behind the messages have been told how it went.
     let _sending = state.sends.token();
     // Read while the conversation and its chats' links are sure to be here:
-    // one deleted under the turn takes both with it. A fault is raised only
-    // once the turn, which has taken its messages, has run and been settled.
-    let destinations = reply_destinations(state, drained.turn.id, &drained.inputs).await;
+    // one deleted under the turn takes both with it, and these are then who
+    // is told so.
+    let destinations = reply_destinations(state, session_id, &drained).await;
     let batch = Box::new(drained);
     let turn = batch.turn.clone();
     let attended = batch.attended;
@@ -470,6 +469,12 @@ async fn drain_claimed(
     let request = batch.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());
     let turn_options = request.and_then(|input| input.turn_options.clone());
+    let resume_from = turn_options
+        .as_ref()
+        .and_then(|options| options.resume_turns.first().copied());
+    let continues = turn_options
+        .clone()
+        .filter(swage_storage::QueuedTurnOptions::continues_work);
     let (output_schema, compaction_focus, retry_of) = match turn_options {
         Some(options) => (
             options.output_schema,
@@ -492,6 +497,8 @@ async fn drain_claimed(
         retry_of,
         instructions: None,
         text: turn.user_input.clone().unwrap_or_default(),
+        resume_from,
+        delivery_targets: Vec::new(),
         attachments: Vec::new(),
         origin: request_origin,
         reply_request: None,
@@ -540,39 +547,29 @@ async fn drain_claimed(
             )));
         }
     };
-    let mut delivery_error = None;
-    let destinations = destinations.unwrap_or_else(|error| {
-        delivery_error = Some(error);
-        Vec::new()
-    });
     let Some(settled) = settled else {
         if state.storage.get_session(session_id).await?.is_some() {
             // An independent request stopped during admission keeps its ID in
             // the queue. Its provisional turn has no deliveries to settle.
             return Ok(None);
         }
-        let mut targets = Vec::new();
-        for (_, of_input) in destinations {
-            for target in of_input {
-                crate::channel_gateway::push_unique_target(&mut targets, target);
-            }
-        }
         crate::channel_gateway::deliver_to_targets(
             state,
             None,
             // The turn went with its conversation, so no record can name it.
             crate::channel_gateway::DeliveryAttribution::default(),
-            &targets,
+            &destinations?,
             &crate::channel_gateway::reply::Reply::conversation_deleted().text,
         )
         .await?;
         return Ok(None);
     };
+    let mut delivery_error = None;
     // Each input is settled against the turn admission recorded for it: one
     // refused took a failed turn of its own — or, the last of a batch none of
     // which passed, the batch's — while the rest ran as this one. Its
     // schedule run ends on that turn, its inbox rows are attributed to it,
-    // and its destinations are sent what came of that turn.
+    // and its destinations, as they stand now, are sent what came of that turn.
     let mut to_tell: Vec<(Turn, Vec<crate::channel_gateway::DeliveryTarget>)> = Vec::new();
     for account in state.storage.turn_input_accounts(turn.id).await? {
         let input = account.source;
@@ -596,10 +593,17 @@ async fn drain_claimed(
                 None => settled.clone(),
             }
         };
-        let targets = destinations
-            .iter()
-            .filter(|(queued_id, _)| *queued_id == input.queued_id)
-            .flat_map(|(_, targets)| targets.iter().cloned());
+        let targets = crate::channel_gateway::reply_targets(
+            state,
+            session_id,
+            account.turn_id,
+            input.clone(),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            delivery_error.get_or_insert(error);
+            Vec::new()
+        });
         let told = match to_tell.iter().position(|(turn, _)| turn.id == ended_on.id) {
             Some(index) => &mut to_tell[index].1,
             None => &mut to_tell.push_mut((ended_on.clone(), Vec::new())).1,
@@ -650,6 +654,14 @@ async fn drain_claimed(
             delivery_error.get_or_insert(error);
         }
     }
+    // A Stop of the conversation leaves its queue standing. This turn ended
+    // with work stopped elsewhere, so what waits behind it goes on.
+    if settled.state == TurnState::Cancelled
+        && let Some(options) = &continues
+        && state.storage.work_stopped(options).await?
+    {
+        spawn_drain(state.clone(), session_id);
+    }
     result?;
     if let Some(error) = delivery_error {
         return Err(error);
@@ -657,47 +669,45 @@ async fn drain_claimed(
     Ok(Some(turn.id))
 }
 
-/// Where each queued input's reply goes: the destinations it named, and
-/// those of the chats whose messages it carries.
+/// Where the replies to a batch's inputs go, as the turn begins.
 async fn reply_destinations(
     state: &AppState,
-    turn_id: Uuid,
-    inputs: &[QueuedTurnInput],
-) -> Result<Vec<(Uuid, Vec<crate::channel_gateway::DeliveryTarget>)>, GatewayError> {
-    let rows = if inputs
-        .iter()
-        .any(|input| !input.channel_message_ids.is_empty())
-    {
-        state.storage.list_channel_messages_by_turn(turn_id).await?
-    } else {
-        Vec::new()
-    };
-    let mut destinations = Vec::new();
-    for input in inputs {
-        let mut targets = Vec::new();
-        for target in &input.delivery_targets {
-            let target = serde_json::from_value(target.clone())
-                .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
+    session_id: Uuid,
+    batch: &swage_storage::DrainedTurnQueue,
+) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
+    let mut targets = Vec::new();
+    for input in &batch.inputs {
+        for target in
+            crate::channel_gateway::reply_targets(state, session_id, batch.turn.id, input.into())
+                .await?
+        {
             crate::channel_gateway::push_unique_target(&mut targets, target);
         }
-        for row in rows
-            .iter()
-            .filter(|row| input.channel_message_ids.contains(&row.id))
-        {
-            let origin = swage_storage::PendingChannelOrigin {
-                integration: row.integration.clone(),
-                account: row.account.clone(),
-                conversation: row.conversation.clone(),
-            };
-            for target in crate::channel_gateway::queued_response_targets(state, origin).await? {
-                crate::channel_gateway::push_unique_target(&mut targets, target);
-            }
-        }
-        if !targets.is_empty() {
-            destinations.push((input.id, targets));
-        }
     }
-    Ok(destinations)
+    Ok(targets)
+}
+
+/// Take out of the queues what would go on with work the person has stopped,
+/// and out of the views that show it waiting.
+pub(crate) async fn drop_stopped_continuations(
+    state: &AppState,
+) -> Result<(), swage_core::StorageError> {
+    let mut dropped: std::collections::BTreeMap<Uuid, Vec<Uuid>> = Default::default();
+    for (session_id, queued_id) in state.storage.take_stopped_continuations().await? {
+        dropped.entry(session_id).or_default().push(queued_id);
+    }
+    for (session_id, message_ids) in dropped {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::MessagesRemoved {
+                    session_id,
+                    message_ids,
+                },
+            )
+            .await;
+    }
+    Ok(())
 }
 
 /// Tell the session's views that each recorded row has replaced the queued
@@ -723,8 +733,8 @@ pub(crate) async fn announce_taken(
 }
 
 /// Keep with the queued turn what each of its inputs came from, before the
-/// turn is admitted under it: the work behind a schedule's firing and that
-/// behind a message another agent sent.
+/// turn is admitted under it: the work behind a schedule's firing, that an
+/// answer goes on from, and that behind a message another agent sent.
 pub(crate) async fn keep_origins(
     state: &AppState,
     session_id: Uuid,
@@ -746,6 +756,9 @@ pub(crate) async fn keep_origins(
         }
     }
     for input in &batch.inputs {
+        if let Some(options) = &input.turn_options {
+            crate::resumption::keep_limits(state, session_id, batch.turn.id, options).await?;
+        }
         if input.origin == MessageOrigin::Delegation {
             keep(
                 &crate::work_behind::of_continued_turn(

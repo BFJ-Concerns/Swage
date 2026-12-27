@@ -26,6 +26,7 @@ pub mod question;
 pub mod rate_limit;
 pub mod registry;
 pub mod result_images;
+pub mod run_access;
 pub mod session_policy;
 pub mod tool;
 pub mod validation;

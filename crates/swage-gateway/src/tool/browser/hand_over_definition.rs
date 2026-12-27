@@ -4,27 +4,43 @@
 //! answers while they have the page.
 
 use serde_json::{Value, json};
+use swage_tool::tool::AboutOtherTools;
 
 pub(crate) const NAME: &str = "browser_hand_over";
 
 pub(super) const DESCRIPTION: &str = "Ask the person to take a step themselves on the page this session's browser is on, wait \
      until they hand the page back, and return a snapshot of it as they left it. It is for a \
-     step that only a person can take, such as a sign-in you have no registered secret for, a \
-     code sent to their phone, or a check that a person is there. `browser_act` takes every \
-     other step, typing a registered secret included.\n\n\
+     step that needs the person: a code sent to their phone, a check that a person is there, \
+     signing in through another provider, a sign-in they would rather do themselves and not \
+     have kept, or any other sign-in you cannot get a login for. `browser_act` takes every \
+     other step, typing a stored login included. Where a password, a token or an authenticator \
+     app's setup key is enough to sign in, use `login`, which lists the logins you have and \
+     asks the person for one you lack: that login is kept and serves again with nobody there, \
+     while handing over the page needs them there now.\n\n\
      The person is asked in the conversation and shown the page as it stands, so bring the \
      page to that step first. What they type goes to the website. What they typed in a \
      password field, or in one the website marks for a code, is masked in what you read, and \
      the rest of the page is as it stands, so a password or a code that the page itself still \
-     shows may be in it. Use this in place of asking them to send one in the conversation. \
-     This browser cannot use a passkey kept on their own phone or computer: a \
-     website that asks for one has to be signed in to another way, such as with a code. A \
-     website they sign in to stays signed in for later sessions.\n\n\
+     shows may be in it. Never have them send you a password or a code in the conversation, \
+     where it would stay. This browser cannot use a passkey kept on their own phone or \
+     computer: a website that asks for one has to be signed in to another way, such as with a \
+     code. A website they sign in to stays signed in for later sessions of this browser, but no login \
+     is stored and no program is signed in.\n\n\
      The result is what `browser_navigate` returns: the snapshot, with new refs that replace \
      all earlier ones, and the page's `url` and `title`, which show where the person ended. \
      The call fails, with the step not taken, when `browser_navigate` has opened no website in \
      this session, when nobody is there to ask, and when the person declines or does not \
      answer.";
+
+/// The part of [`DESCRIPTION`] that serves only a session with the `login`
+/// tool. Without it, a password the agent lacks is a sign-in to hand over.
+pub(super) const ABOUT_LOGIN: AboutOtherTools = AboutOtherTools {
+    tools: &["login"],
+    text: " Where a password, a token or an authenticator app's setup key is enough to sign in, \
+           use `login`, which lists the logins you have and asks the person for one you lack: \
+           that login is kept and serves again with nobody there, while handing over the page \
+           needs them there now.",
+};
 
 /// What `reason` is for. The person reads it in the question they are asked,
 /// under the site's address.

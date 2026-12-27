@@ -68,6 +68,7 @@ async fn replayed_native_arguments_are_redacted_in_recorded_provider_requests() 
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -161,6 +162,7 @@ async fn inspector_snapshot_records_each_real_provider_attempt_and_redacts_its_e
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

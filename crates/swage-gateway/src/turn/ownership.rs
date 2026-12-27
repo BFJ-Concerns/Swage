@@ -203,6 +203,17 @@ impl SessionTurns {
         reason: Cow<'static, str>,
         record_stop: impl AsyncFnOnce(Uuid),
     ) -> Option<Uuid> {
+        self.stop_only(None, reason, record_stop).await
+    }
+
+    /// Stop this session's turn as `stop` does, where it is `only` or no turn
+    /// is named.
+    pub async fn stop_only(
+        &self,
+        only: Option<Uuid>,
+        reason: Cow<'static, str>,
+        record_stop: impl AsyncFnOnce(Uuid),
+    ) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
             turn_id,
@@ -214,6 +225,9 @@ impl SessionTurns {
         else {
             return None;
         };
+        if only.is_some_and(|only| only != *turn_id) {
+            return None;
+        }
         tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
         *stop_requested = Some(reason);
         stopped.cancel();
@@ -233,6 +247,24 @@ impl SessionTurns {
                 ..
             } if *running == turn_id => stop_requested.clone(),
             _ => None,
+        }
+    }
+
+    /// Whether `turn_id` holds this session and ends as stopped: a Stop of it
+    /// was accepted, or its ending is chosen and still to be written.
+    pub async fn is_stopping(&self, turn_id: Uuid) -> bool {
+        match &*self.slot.lock().await {
+            Slot::Running {
+                turn_id: running,
+                stop_requested,
+                ..
+            } => *running == turn_id && stop_requested.is_some(),
+            Slot::Ending {
+                turn_id: ending,
+                state,
+                ..
+            } => *ending == turn_id && *state == TurnState::Cancelled,
+            Slot::Available(_) => false,
         }
     }
 

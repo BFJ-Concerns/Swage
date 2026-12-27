@@ -50,6 +50,7 @@ use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
+mod access;
 mod configuration;
 mod context;
 mod context_selection;
@@ -82,6 +83,7 @@ pub(crate) use unattended_command::{
 };
 mod workspace;
 
+pub(crate) use access::{NamingCall, TurnAccess};
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
@@ -759,6 +761,8 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
+        delivery_targets,
+        resume_from,
         client_id,
         retry_of,
         instructions,
@@ -1087,12 +1091,12 @@ async fn coordinate_turn(
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
                         client_id,
+                        delivery_targets,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
-                        ..Default::default()
                     },
                 )
                 .await
@@ -1629,15 +1633,31 @@ async fn coordinate_turn(
     }
 
     if !admitted.is_empty() {
+        // Inbound hooks may have waited while the person stopped a helper.
+        let goes_on = resume_from.is_some();
+        if goes_on && crate::resumption::end_if_stopped(state, session_id, prepared_turn_id).await?
+        {
+            return Err(inbound_hooks::admission_cancelled());
+        }
         let admitted_ids: Vec<Uuid> = admitted.iter().map(|(id, _)| *id).collect();
-        inbound_hooks::admission_write(
+        let settled = inbound_hooks::admission_write(
             &cancel_token,
             state.storage.settle_queued_input(
                 prepared_turn_id,
                 swage_storage::QueuedInputAdmission::Admitted(admitted),
             ),
         )
-        .await?;
+        .await;
+        if let Err(error) = settled {
+            // The store looks again as it admits, and refuses work stopped
+            // since the look above.
+            if goes_on
+                && crate::resumption::end_if_stopped(state, session_id, prepared_turn_id).await?
+            {
+                return Err(inbound_hooks::admission_cancelled());
+            }
+            return Err(error);
+        }
         // The views show each queued row as it was sent; one the conversation
         // now records differently — the hooks rewrote it, or storage masked
         // it — is announced as stored, as a direct message's view shows it.
@@ -2725,20 +2745,33 @@ pub(crate) async fn cancel_turn_for(
 ) -> Result<Uuid, GatewayError> {
     let state = state.clone();
     let stopped = tokio::spawn(async move {
-        let recorded = reason.clone();
-        state
-            .turn_ownership
-            .session(session_id)
-            .stop(reason, async |turn_id| {
-                record_questions_stopped(&state, turn_id, &recorded).await;
-            })
-            .await
+        let turn_id = stop_turn(&state, session_id, None, reason).await?;
+        crate::resumption::stop_what_follows(&state, turn_id, None).await;
+        Some(turn_id)
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
     stopped.ok_or_else(|| {
         GatewayError::WebSocketError(format!("no active turn for session {session_id}"))
     })
+}
+
+/// Stop the turn running in a session, where it is `only` or no turn is
+/// named, and name it.
+pub(crate) async fn stop_turn(
+    state: &AppState,
+    session_id: Uuid,
+    only: Option<Uuid>,
+    reason: std::borrow::Cow<'static, str>,
+) -> Option<Uuid> {
+    let recorded = reason.clone();
+    state
+        .turn_ownership
+        .session(session_id)
+        .stop_only(only, reason, async |turn_id| {
+            record_questions_stopped(state, turn_id, &recorded).await;
+        })
+        .await
 }
 
 /// Why a question was left unanswered when the person stopped its turn.

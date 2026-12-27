@@ -69,12 +69,14 @@ impl RouteOutputLimits {
 
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
+    pub(crate) login_marks: Arc<std::sync::OnceLock<u32>>,
     pub(crate) sender: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
 impl From<oneshot::Sender<ApprovalDecision>> for ApprovalWaiter {
     fn from(sender: oneshot::Sender<ApprovalDecision>) -> Self {
         Self {
+            login_marks: Arc::default(),
             sender: Some(sender),
         }
     }
@@ -443,7 +445,7 @@ pub struct GatewayState {
     /// Runs whose output is being sent again, shared by the page and tools.
     pub(crate) sending_runs: Arc<Mutex<HashSet<Uuid>>>,
     /// Makes each session's effort changes one at a time.
-    pub(crate) effort_changes: Arc<crate::conversation_effort::EffortChanges>,
+    pub(crate) effort_changes: Arc<crate::one_at_a_time::OneAtATime<Uuid>>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub(crate) active_workflow_runs:
         Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,

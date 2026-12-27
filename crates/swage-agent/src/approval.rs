@@ -32,6 +32,9 @@ pub type ApprovalChannelRegistrar = Arc<
 /// Removes a gate's registration when its wait and storage settlement end.
 #[derive(Default)]
 pub struct ApprovalChannelRegistration {
+    /// The count when the person answered a login question, set by the
+    /// gateway before it delivers the answer. Never supplied by a client.
+    pub login_marks: Arc<std::sync::OnceLock<u32>>,
     asked: Option<Box<dyn Fn() + Send + Sync>>,
     unregister: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -39,6 +42,7 @@ pub struct ApprovalChannelRegistration {
 impl ApprovalChannelRegistration {
     pub fn new(unregister: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self {
+            login_marks: Arc::default(),
             asked: None,
             unregister: Some(Box::new(unregister)),
         }
@@ -87,7 +91,10 @@ pub(crate) enum PreToolUseOutcome {
 pub(crate) enum ApprovalGateOutcome {
     /// Human approved — proceed with tool execution. The scope is carried
     /// so the tool result can tell the model how the call was approved.
-    Approved { scope: AnswerScope },
+    Approved {
+        scope: AnswerScope,
+        login_marks: Option<u32>,
+    },
     /// Approval timed out — deliver the existing timeout feedback with an expired status.
     Expired { feedback: String },
     /// Human rejected — deliver this

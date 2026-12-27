@@ -22,6 +22,7 @@ async fn an_agent_captures_an_export_and_reads_only_its_summary() {
             metadata: None,
             value: Some("the-stored-value".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

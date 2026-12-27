@@ -4,7 +4,7 @@
 //! What a question is about, the answers it offers and what a remembered
 //! answer covers are defined once, in `swage_protocol::client::question`.
 //! Nothing here restates them, and nothing here differs by kind of question:
-//! the route that takes an answer keeps it with [`remember_answer`], and a
+//! the route that takes an answer keeps [`answer_to_keep`] of it, and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
 //!
 //! An answer an agent gave in the person's place is kept with that agent's
@@ -60,21 +60,21 @@ pub(crate) fn session_question_place(
     }
 }
 
-/// Keep an allowing answer to `approval` for the scope it was given with.
-/// `Once` keeps nothing. The answer is kept as the question's own subject,
-/// so it covers what was asked, with the access that was asked.
+/// The allowing answer to `approval` as it is kept for the scope it was given
+/// with. `Once` keeps nothing. The answer is kept as the question's own
+/// subject, so it covers what was asked, with the access that was asked.
 ///
 /// `leaves_out` is the work the answer does not apply to: empty for the
 /// person's own answer, and the answering agent's lineage for one an agent
 /// gave in their place ([`crate::stand_in::work_left_out`]).
-pub(crate) async fn remember_answer(
+pub(crate) async fn answer_to_keep(
     state: &AppState,
     approval: &ApprovalRequest,
     scope: AnswerScope,
     leaves_out: &[Uuid],
-) -> Result<(), ApiError> {
+) -> Result<Option<RememberedAnswer>, ApiError> {
     if scope.is_once() {
-        return Ok(());
+        return Ok(None);
     }
     let session_id = approval
         .session_id
@@ -85,14 +85,7 @@ pub(crate) async fn remember_answer(
             "this answer cannot be remembered for that scope here".to_string(),
         ));
     };
-    state
-        .storage
-        .remember_answer(answer.leaving_out(leaves_out.to_vec()), Some(approval.id))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    // A remembered location is a grant the turn's sandbox is derived from.
-    state.sandbox_grants.changed();
-    Ok(())
+    Ok(Some(answer.leaving_out(leaves_out.to_vec())))
 }
 
 /// The root through which a remembered answer opens `path` for `access` in
@@ -223,6 +216,7 @@ pub(crate) async fn forget_remembered_answer(
         QuestionSubject::ToolCall { .. }
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Secret { .. }
+        | QuestionSubject::Resource { .. }
         | QuestionSubject::SignIn { .. }
         | QuestionSubject::Unrestricted => {}
     }
@@ -365,6 +359,7 @@ impl SessionAnswers {
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
+                | QuestionSubject::Resource { .. }
                 | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,

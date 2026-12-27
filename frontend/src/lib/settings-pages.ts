@@ -40,7 +40,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     title: "Tools and safety",
     pages: [
       { tab: "tools", title: "Tools", summary: "Web search, available tools, approval timeouts, context limits, and legacy servers." },
-      { tab: "security", title: "Security", summary: "The sandbox, what an agent must ask before doing, and the passwords kept for websites." },
+      { tab: "security", title: "Security", summary: "The sandbox, and what an agent must ask before doing." },
+      { tab: "logins", title: "Logins", summary: "The passwords, codes and keys Swage keeps for you, and which agents may use each." },
       { tab: "recovery", title: "Recovery", summary: "Export installation records for backup or restore." },
     ],
   },

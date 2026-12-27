@@ -108,6 +108,13 @@
         {
           "description": "Host dispatches a tool invocation to the agent.",
           "properties": {
+            "environment": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "What the programs this call starts have in their environment\nbeside the sandbox's own.",
+              "type": "object"
+            },
             "kind": {
               "const": "tool_call_request",
               "type": "string"
