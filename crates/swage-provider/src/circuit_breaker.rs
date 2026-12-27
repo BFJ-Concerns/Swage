@@ -422,12 +422,8 @@ impl LlmProvider for CircuitBreakerProvider {
                     Some(chunk) => {
                         if let Some(probe) = &unsettled {
                             match &chunk {
-                                // A permanent rejection, such as a 401,
-                                // says nothing of the backend's health, as
-                                // `record_failure` has it.
-                                StreamChunk::Error { message }
-                                    if crate::retry::is_permanent_stream_error(message) =>
-                                {
+                                StreamChunk::ProviderFailure(error) => {
+                                    probe.failed(error);
                                     drop(unsettled.take());
                                 }
                                 StreamChunk::Error { message } => {
@@ -451,6 +447,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                 | StreamChunk::HeldReplyText { .. }
                                 | StreamChunk::Reasoning { .. }
                                 | StreamChunk::NativeReasoning(_)
+                                | StreamChunk::Upstream(_)
                                 | StreamChunk::Usage(_)
                                 | StreamChunk::ProviderResponseWitness(_)
                                 | StreamChunk::ProviderRetryStarted { .. }
@@ -458,6 +455,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                 | StreamChunk::ProviderAttempt(_)
                                 | StreamChunk::ProviderRequestSent { .. }
                                 | StreamChunk::ProviderRequestNotSent
+                                | StreamChunk::ProviderRequestRefused { .. }
                                 | StreamChunk::ProviderRequestHeld(_)
                                 | StreamChunk::ToolPreparing { .. }
                                 | StreamChunk::ToolUse { .. } => {}
@@ -604,9 +602,7 @@ mod tests {
     fn ok_response() -> CompletionResponse {
         CompletionResponse {
             content: "ok".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -1081,17 +1077,16 @@ mod tests {
     #[tokio::test]
     async fn streamed_permanent_rejections_do_not_open_the_circuit() {
         let rejection = || {
-            vec![StreamChunk::Error {
-                message: "authentication failed for provider house".into(),
-            }]
+            vec![StreamChunk::ProviderFailure(ProviderError::Auth {
+                provider: "office: backup".into(),
+            })]
         };
         let mock = MockStreamProvider::new(vec![rejection(), rejection(), vec![delta(), done()]]);
         let calls = mock.stream_call_count.clone();
         let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(2));
         for _ in 0..2 {
             let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
-            assert!(matches!(chunks.as_slice(), [StreamChunk::Error { message }]
-                if message.starts_with("authentication failed")));
+            assert_eq!(chunks, rejection());
         }
         let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
         assert!(

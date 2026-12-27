@@ -6,12 +6,14 @@
 -->
 <script lang="ts">
   import "./settings/controls.css";
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { ApiError } from "../api/error";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
   import type { SettingsChoicesResponse } from "../settings-choices";
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { acceptBundleRenames, bundleToolNames, rulesUnderDraftNames, type BundleOrigins } from "../bundle-renames";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
@@ -66,9 +68,12 @@
   // settings is the working copy the panels edit. A save sends the fields a
   // save takes, built from it; the answer marks what was sent as saved and
   // leaves whatever was typed meanwhile as typed. saved is the gateway's last
-  // answer: a field the page refuses is sent as it stands there.
+  // answer: a field the page refuses is sent as it stands there, and a save
+  // goes with it as the reading its edits are measured against.
   let settings = $state<SettingsResponse | null>(null);
   let saved = $state<SettingsResponse | null>(null);
+  // A refused rename can outlive the Tools tab.
+  const bundleNames: BundleOrigins = new Map();
   let savedRequest = $state("");
   let isPersisting = $state(false);
   let failedSave = $state<{ draft: string; message: string } | null>(null);
@@ -89,12 +94,25 @@
   // Preset metadata text that does not parse as JSON, by preset: held here
   // so it outlives the Generation page and counts toward what is not saved.
   let metadataDrafts = $state<Record<string, string>>({});
-  // Provider base URL text the page refuses, by provider, held the same way.
+  // Unfinished or invalid provider base URL text, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
+  // Which half of the connection changed elsewhere during this edit.
+  let keysAwaitingReview = $state<Record<string, "address" | "key">>({});
+  function reviewKey(id: string, use: boolean): void {
+    if (!settings || !saved) return;
+    if (!use) {
+      // Restoring only the key would send it to any address edited here.
+      Object.assign(settings.providers[id], connection(saved.providers[id]));
+      delete baseUrlDrafts[id];
+    }
+    delete keysAwaitingReview[id];
+  }
+
   let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
+  let unreadableNumbers = $state({});
+  const refusedEditsShown = $derived(Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
   // text typed in it, when the person leaves it or presses Enter. Until then
@@ -103,17 +121,46 @@
   // the field still in focus, since closing, reloading and Back leave no
   // field.
   let untakenField = $state<HTMLInputElement | null>(null);
+  // The field whose typed text the page put back after the gateway's
+  // values redrew it (keepTypedText).
+  let restoredField: HTMLInputElement | null = null;
   function noteFieldTyped(event: Event): void {
     const field = event.target;
     if (field instanceof HTMLInputElement && (field.type === "number" || "takenOnLeave" in field.dataset)) untakenField = field;
   }
   function noteFieldTaken(event: Event): void {
-    if (event.target === untakenField) untakenField = null;
+    const field = untakenField;
+    if (event.target !== field || !field) return;
+    untakenField = null;
+    const restored = field === restoredField;
+    restoredField = null;
+    // A browser can hold back the change event of a field whose text a
+    // script set while it was in focus. Leaving such a field still gives
+    // what was typed in it.
+    if ((restored || field.validity.badInput) && event.type === "focusout") field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  // Taking the gateway's values into the working copy redraws each field
+  // whose value they change, and a field the person is still typing in
+  // would lose what was typed, which the page has not been given yet.
+  // That text is put back once the page has redrawn. It is taken when the
+  // person leaves the field, as their change, made after the other.
+  function keepTypedText(adopt: () => void): void {
+    const field = untakenField;
+    const typed = field?.value ?? "";
+    const unreadable = field?.validity.badInput;
+    adopt();
+    if (!field || unreadable) return;
+    void tick().then(() => {
+      if (field !== untakenField || !field.isConnected || field.value === typed) return;
+      field.value = typed;
+      restoredField = field;
+    });
   }
   function takeTypedField(): void {
     const field = untakenField;
     if (!field) return;
     untakenField = null;
+    restoredField = null;
     // What leaving the field would have raised.
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
@@ -158,12 +205,16 @@
   // offer what the last one held.
   let choices = $state<SettingsChoicesResponse | null>(null);
   let choicesProblem = $state<string | null>(null);
+  let choicesCurrent = $state(false);
   let choicesReading = 0;
   function readChoices(): void {
+    if (destroyed) return;
+    choicesCurrent = false;
     const reading = ++choicesReading;
     void fetchSettingsChoices().then((offered) => {
       if (destroyed || reading !== choicesReading) return;
       choices = offered;
+      choicesCurrent = true;
       choicesProblem = null;
     }).catch((err: unknown) => {
       if (destroyed || reading !== choicesReading) return;
@@ -182,7 +233,7 @@
       settings = loaded;
       savedRequest = requestKey(saveRequest(loaded, loaded));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load settings.";
+      error = err instanceof Error ? err.message : "Could not load settings.";
     }
   });
 
@@ -296,21 +347,48 @@
     return models;
   }
 
+  type Providers = SettingsResponse["providers"];
+  function credential(provider?: Providers[string]) {
+    return {
+      api_key_secret_ref: provider?.api_key_secret_ref,
+      api_key_env: provider?.api_key_env,
+      api_key: provider?.api_key,
+    };
+  }
+
+  function connection(provider: Providers[string]) {
+    return {
+      protocol: provider.protocol,
+      base_url: provider.base_url,
+      adapter: provider.adapter,
+      api: provider.api,
+      ...credential(provider),
+    };
+  }
+
+  function connectionForSave(id: string, provider: Providers[string], last?: Providers[string]) {
+    if (keysAwaitingReview[id] && last) return connection(last);
+    const fields = connection(provider);
+    if (id in baseUrlDrafts) {
+      if (last) fields.base_url = last.base_url;
+      Object.assign(fields, credential(last));
+    } else if (fields.api_key && fields.api_key_secret_ref !== last?.api_key_secret_ref) {
+      // A new provider can keep a selection behind a paste for cancellation.
+      // Never ask the gateway to replace that selected key with the paste.
+      fields.api_key_secret_ref = null;
+    }
+    return fields;
+  }
+
   function providersForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["providers"] {
     const providers: SettingsPayload["providers"] = {};
     for (const [id, provider] of Object.entries(current.providers)) {
       providers[id] = {
         display_name: provider.display_name,
-        protocol: provider.protocol,
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        base_url: id in baseUrlDrafts && last.providers[id] ? last.providers[id].base_url : provider.base_url,
-        api_key_secret_ref: provider.api_key_secret_ref,
-        api_key_env: provider.api_key_env,
-        api_key: provider.api_key,
+        ...connectionForSave(id, provider, last.providers[id]),
         command: provider.command,
-        adapter: provider.adapter,
         state_dir: provider.state_dir,
-        api: provider.api,
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
@@ -359,6 +437,41 @@
     if ((draft.light_model ?? "") === (baseline.light_model ?? "")) draft.light_model = live.light_model ?? "";
   }
 
+  // A section can contain several independent edits inside the same
+  // table, for example changes to two different tool bundles.
+  function adoptFields(edited: object, original: object, current: object, path?: string): object {
+    const next = { ...current } as Record<string, unknown>;
+    const fields = original as Record<string, unknown>;
+    for (const key of Object.keys(original)) {
+      if (!Object.hasOwn(edited, key)) delete next[key];
+    }
+    const table = (value: unknown): value is object =>
+      value !== null && typeof value === "object" && !Array.isArray(value);
+    for (const [key, value] of Object.entries(edited)) {
+      const before = fields[key];
+      if (requestKey(value) === requestKey(before)) continue;
+      const live = next[key];
+      // Runtime pickers edit membership. Keep additions and removals
+      // made elsewhere when adopting a refresh or a save response.
+      const field = path === undefined ? undefined : path ? `${path}.${key}` : key;
+      const members = path === "tools.bundles" || field === "tools.allow" || field === "tools.deny"
+        || field === "tools.browser.allow_hosts" || field === "connections.old_servers"
+        || field === "attachments.accepted_schemes";
+      if (members && Array.isArray(value) && Array.isArray(live)
+        && (before === undefined || Array.isArray(before)) && requestKey(live) !== requestKey(before)) {
+        const original = new Set(before ?? []);
+        const local = new Set(value);
+        const combined = new Set(live.filter(item => !original.has(item) || local.has(item)));
+        for (const item of value) if (!original.has(item)) combined.add(item);
+        next[key] = [...combined];
+        continue;
+      }
+      next[key] = key !== "metadata" && table(value) && table(before) && table(live)
+        ? adoptFields(value, before, live, field) : value;
+    }
+    return next;
+  }
+
   function adoptRows<Row extends object>(
     draft: Record<string, Row>,
     baseline: Record<string, Row>,
@@ -374,35 +487,131 @@
         rows[id] = edited;
         continue;
       }
-      const fields = Object.entries(edited).filter(([key, value]) =>
-        requestKey(value) !== requestKey(original[key as keyof Row]));
-      const removed = Object.keys(original).filter(key => !(key in edited));
-      if (fields.length === 0 && removed.length === 0) continue;
-      rows[id] = { ...(rows[id] ?? original), ...Object.fromEntries(fields) };
-      for (const key of removed) Reflect.deleteProperty(rows[id], key);
+      if (requestKey(edited) === requestKey(original)) continue;
+      rows[id] = adoptFields(edited, original, rows[id] ?? original) as Row;
     }
     return rows;
   }
 
-  // Take the live value of each runtime setting the draft leaves as the
-  // baseline had it, and keep each one edited since.
-  function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
-    Object.assign(draft, adoptRows(runtimeSections(draft), baseline, runtimeSections(live)));
+  // A refresh or an unrelated save can bring either half of a connection
+  // from another window. Keep the pair out of autosave in either order.
+  function adoptProviders(draft: Providers, baseline: Providers, live: Providers): Providers {
+    const rows = adoptRows(draft, baseline, live);
+    for (const id of Object.keys(keysAwaitingReview)) {
+      if (!rows[id]) delete keysAwaitingReview[id];
+    }
+    for (const [id, edited] of Object.entries(draft)) {
+      const before = baseline[id];
+      const current = live[id];
+      if (!before || !current || !rows[id]) continue;
+      const destinationChanged = (row: Providers[string]) =>
+        before.base_url !== row.base_url || before.protocol !== row.protocol || before.adapter !== row.adapter;
+      const localKey = requestKey(credential(edited)) !== requestKey(credential(before));
+      const incomingKey = (current.api_key_secret_ref || current.api_key_env) && (
+        current.api_key_secret_ref !== before.api_key_secret_ref || current.api_key_env !== before.api_key_env
+        || current.key_updated_at !== before.key_updated_at
+      );
+      // A focused field has not put its address on the row yet.
+      const moving = destinationChanged(edited) || id in baseUrlDrafts;
+      if (localKey) Object.assign(rows[id], credential(edited));
+      if (localKey && destinationChanged(current)) keysAwaitingReview[id] = "address";
+      else if (moving && incomingKey) keysAwaitingReview[id] = "key";
+    }
+    return rows;
   }
 
-  // Leave out each runtime section nothing here changed. The gateway keeps a
-  // section a save does not name, so one an agent or another page changed
-  // since this page last read it is not sent back as it was.
-  function withoutUnchangedSections(request: SettingsPayload, last: SettingsResponse): SettingsPayload {
-    const unchanged = Object.entries(runtimeSettingsForSave(last, last, {}))
-      .filter(([section, held]) => requestKey(held) === requestKey(request[section as keyof SettingsPayload]))
-      .map(([section]) => section);
-    return Object.fromEntries(Object.entries(request).filter(([name]) => !unchanged.includes(name))) as SettingsPayload;
+  let deferredBundles = $state<SettingsResponse["tools"]["bundles"] | null>(null);
+
+  // A removal (including the old name in a rename) takes the whole
+  // bundle. Keep the original reading for the gateway's conflict check
+  // if someone changed its members or took the new name meanwhile.
+  function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): SettingsResponse {
+    const original = read.tools.bundles;
+    const edited = draft.tools.bundles;
+    const current = live.tools.bundles;
+    const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
+    const conflicts = removed.filter(name => requestKey(current[name]) !== requestKey(original[name]));
+    if (removed.length) {
+      conflicts.push(...Object.keys(edited).filter(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name)));
+    }
+    deferredBundles = conflicts.length ? current : null;
+    if (!conflicts.length) return live;
+    const bundles = { ...current };
+    for (const name of conflicts) {
+      if (Object.hasOwn(original, name)) bundles[name] = original[name];
+      else delete bundles[name];
+    }
+    return { ...live, tools: { ...live.tools, bundles } };
+  }
+
+  // Once the rename or removal is undone, show the latest membership
+  // and count it as already saved, even if no more refreshes arrive.
+  $effect.pre(() => {
+    if (!deferredBundles || !settings || !saved) return;
+    const read = saved.tools.bundles;
+    const edited = settings.tools.bundles;
+    if (Object.keys(read).some(name => !Object.hasOwn(edited, name))) return;
+    settings.tools.bundles = adoptFields(edited, read, deferredBundles, "tools.bundles") as typeof read;
+    saved.tools.bundles = deferredBundles;
+    deferredBundles = null;
+    const previous = JSON.parse(savedRequest) as SettingsPayload;
+    Object.assign(previous, runtimeSettingsForSave(saved, saved, {}));
+    savedRequest = requestKey(previous);
+  });
+
+  // Take the live value of each runtime setting the draft leaves as the
+  // baseline had it, and keep each one edited since.
+  function adoptRuntime(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, baseline = runtimeSections(read)): void {
+    const current = runtimeSections(live);
+    if (bundleNames.size) {
+      const names = bundleToolNames(choices);
+      const rules = (reading: SettingsResponse) => rulesUnderDraftNames(bundleNames, names, reading.tools);
+      baseline.tools = { ...baseline.tools, ...rules(read) };
+      current.tools = { ...current.tools, ...rules(live) };
+    }
+    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, current, ""));
+  }
+
+  // Leave out each runtime section nothing here changed, and send each of
+  // the others with the section as this page last read it. The gateway
+  // keeps a section a save does not name, and of a section sent with its
+  // reading it changes only the settings that differ from the reading. So
+  // a setting an agent, another page or another browser changed since this
+  // page read it is not sent back as it was, whether or not its section
+  // holds an edit made here.
+  function withoutUnchangedSettings(request: SettingsPayload, last: SettingsResponse): SettingsPayload {
+    const read: Record<string, unknown> = runtimeSettingsForSave(last, last, {});
+    const unchanged = Object.keys(read)
+      .filter((section) => requestKey(read[section]) === requestKey(request[section as keyof SettingsPayload]));
+    const sent = Object.fromEntries(Object.entries(request).filter(([name]) => !unchanged.includes(name))) as SettingsPayload;
+    const baseline = Object.fromEntries(Object.entries(read).filter(([section]) => !unchanged.includes(section)));
+    if (Object.keys(baseline).length === 0) return sent;
+    return { ...sent, runtime_baseline: JSON.parse(JSON.stringify(baseline)) as SettingsPayload["runtime_baseline"] };
+  }
+
+  // A draft the page refuses is held apart from its row, by the row's
+  // name. Once another client has removed the row there is no field left
+  // to correct or clear the draft in, so it goes with the row, and the
+  // page says so in place of reporting an unsaved change for good.
+  function dropDraftsOfRemovedRows(draft: SettingsResponse): void {
+    const orphaned = (drafts: Record<string, string>, rows: Record<string, unknown>) => Object.keys(drafts).filter((id) => !(id in rows));
+    const withoutRows = (drafts: Record<string, string>, gone: string[]) => Object.fromEntries(Object.entries(drafts).filter(([id]) => !gone.includes(id)));
+    const presets = orphaned(metadataDrafts, draft.generation_presets);
+    const providers = orphaned(baseUrlDrafts, draft.providers);
+    if (presets.length === 0 && providers.length === 0) return;
+    metadataDrafts = withoutRows(metadataDrafts, presets);
+    baseUrlDrafts = withoutRows(baseUrlDrafts, providers);
+    const dropped = [
+      ...presets.map((id) => `the metadata typed for preset ${id}`),
+      ...providers.map((id) => `the address typed for provider ${id}`),
+    ];
+    saveSucceeded = false;
+    status = `Dropped ${dropped.join(" and ")}: ${dropped.length === 1 ? "it was" : "they were"} removed somewhere else while this page was open.`;
   }
 
   let readSettingsRevision = 0;
   let readings = $state(0);
-  let refreshRetry: ReturnType<typeof window.setTimeout> | undefined;
+  let refreshRetry: number | undefined;
   let refreshAttempts = $state(0);
   $effect(() => {
     void refreshAttempts;
@@ -413,13 +622,18 @@
     const baseline = saved;
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
-      adoptCatalogue(settings, baseline, live);
-      settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
-      adoptRuntime(settings, runtimeSections(baseline), live);
-      settings.sandbox = live.sandbox;
-      settings.restart_required = live.restart_required;
-      settings.listed_model_counts = live.listed_model_counts;
-      settings.agent_set_addresses = live.agent_set_addresses;
+      const draft = settings;
+      live = keepBundleReading(draft, baseline, live);
+      keepTypedText(() => {
+        adoptCatalogue(draft, baseline, live);
+        draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
+        adoptRuntime(draft, baseline, live);
+        draft.sandbox = live.sandbox;
+        draft.restart_required = live.restart_required;
+        draft.listed_model_counts = live.listed_model_counts;
+        draft.agent_set_addresses = live.agent_set_addresses;
+        dropDraftsOfRemovedRows(draft);
+      });
       saved = live;
       readings += 1;
       const previous = JSON.parse(savedRequest) as SettingsPayload;
@@ -441,9 +655,22 @@
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
-    const sentProviders = $state.snapshot(settings.providers);
-    const sentRuntime = runtimeSections($state.snapshot(settings) as SettingsResponse);
-    for (const [section, sent] of Object.entries(runtimeSettingsForSave(settings, saved, refusals))) {
+    // What was sent is kept as a copy. A field bound in place, such as the
+    // web search address, changes the working copy's own object as the
+    // person types, and a record sharing that object would change with it:
+    // what was typed while the save was out would then look like what was
+    // sent, and the answer would be put over it.
+    const sentNames = new Map(bundleNames);
+    const sentCopy = $state.snapshot(settings) as SettingsResponse;
+    const sentProviders = sentCopy.providers;
+    // A withheld edit is still pending when this save comes back.
+    for (const [id, provider] of Object.entries(sentProviders)) {
+      if (keysAwaitingReview[id] || id in baseUrlDrafts) {
+        Object.assign(provider, connectionForSave(id, provider, saved.providers[id]));
+      }
+    }
+    const sentRuntime = runtimeSections(sentCopy);
+    for (const [section, sent] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {
       sentRuntime[section] = { ...sentRuntime[section], ...sent };
     }
     const sentDraft = requestKey(request);
@@ -455,9 +682,11 @@
     status = "";
     saveSucceeded = false;
     try {
-      const answer = await saveSettings({
-        ...withoutUnchangedSections(request, saved),
+      const response = await saveSettings({
+        ...withoutUnchangedSettings(request, saved),
         model_baseline: {
+          key_updates: Object.fromEntries(Object.entries(saved.providers).flatMap(([id, row]) =>
+            row.key_updated_at ? [[id, row.key_updated_at]] : [])),
           default_provider: saved.default_provider,
           providers: providersForSave(saved, saved),
           default_model: saved.default_model,
@@ -467,34 +696,44 @@
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
       });
+      const answer = keepBundleReading(settings, sentCopy, response);
       const stored: SettingsPayload = structuredClone(request);
       for (const [id, sent] of Object.entries(request.providers)) {
         if (sent.api_key?.trim() && answer.providers[id]) {
           providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
         }
       }
-      settings.providers = adoptRows(settings.providers, sentProviders, answer.providers);
+      const draft = settings;
+      keepTypedText(() => {
+        draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
+        adoptCatalogue(draft, request, answer);
+        acceptBundleRenames(bundleNames, sentNames, sentCopy.tools, draft.tools);
+        adoptRuntime(draft, sentCopy, answer, sentRuntime);
+        draft.restart_required = answer.restart_required;
+        draft.listed_model_counts = answer.listed_model_counts;
+        draft.agent_set_addresses = answer.agent_set_addresses;
+        draft.can_restart = answer.can_restart;
+      });
       stored.providers = providersForSave(answer, answer);
-      adoptCatalogue(settings, request, answer);
       adoptCatalogue(stored, request, answer);
-      adoptRuntime(settings, sentRuntime, answer);
       Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
-      settings.restart_required = answer.restart_required;
-      settings.listed_model_counts = answer.listed_model_counts;
-      settings.agent_set_addresses = answer.agent_set_addresses;
-      settings.can_restart = answer.can_restart;
       saved = answer;
       savedRequest = requestKey(stored);
       await onSettingsSaved?.();
       status = archiveDelayChanged
-        ? `Archive delay saved as ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}. Changes apply to new turns.`
-        : "Saved automatically. Changes apply to new turns.";
+        ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
+        : "Saved. Changes apply to new turns.";
       saveSucceeded = true;
+      dropDraftsOfRemovedRows(draft);
       return true;
     } catch (err) {
+      if (err instanceof ApiError && err.is("conflict")) {
+        readSettingsRevision = settingsRevision - 1;
+        refreshAttempts += 1;
+      }
       failedSave = {
         draft: sentDraft,
-        message: err instanceof Error ? err.message : "Failed to save settings.",
+        message: err instanceof Error ? err.message : "Could not save settings.",
       };
       return false;
     } finally {
@@ -538,10 +777,10 @@
       readSettingsRevision = settingsRevision - 1;
       refreshAttempts += 1;
       saveSucceeded = true;
-      status = "Swage restarted. Every saved setting is in force.";
+      status = "Swage restarted. Saved settings are now active.";
     } catch (err) {
       status = "";
-      error = err instanceof Error ? err.message : "Swage could not be restarted.";
+      error = err instanceof Error ? err.message : "Could not restart Swage.";
     } finally {
       restarting = false;
     }
@@ -606,8 +845,8 @@
 {#snippet choicesNotice()}
   {#if choicesProblem}
     <div class="notice warning" role="status">
-      <span>What this installation offers could not be read, so the fields that choose from it list {choices ? "what they last held" : "nothing"}. A name can still be typed. {choicesProblem}</span>
-      <button type="button" class="btn small" onclick={readChoices}>Try again</button>
+      <span>Could not load available options, so option lists show {choices ? "their last loaded values" : "nothing"}. You can still type a name. {choicesProblem}</span>
+      <button type="button" class="btn small" onclick={readChoices}>Reload</button>
     </div>
   {/if}
 {/snippet}
@@ -667,14 +906,14 @@
   {/if}
 
   {#if editsGatewaySettings && settings}
-    {#if status}
+    {#if status && !(saveSucceeded && refusedEditsShown)}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
       </div>
     {:else if settings.restart_required && tab !== "providers"}
       <!-- The Providers page says this beside the list it is about. -->
       <div class="notice warning">
-        <span>The saved change to what stands around provider calls takes effect when Swage restarts, which ends every running turn.</span>
+        <span>Saved changes to provider call wrappers take effect after Swage restarts (which stops running turns).</span>
         {#if settings.can_restart}
           <button type="button" class="btn small" disabled={restarting} onclick={restart}>Restart Swage</button>
         {/if}
@@ -701,30 +940,31 @@
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
+        {keysAwaitingReview} onreviewkey={reviewKey}
         {restarting}
         onrestart={() => void restart()}
       />
       {/key}
     {:else if tab === "generation" && settings}
-      <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
+      <GenerationSettingsPanel bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}
       {@render choicesNotice()}
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {bundleNames} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
-      <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
+      <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={scopeTopicId} />
     {:else if tab === "commands"}
-      <CommandsPanel topicId={scopeTopicId} />
+      <CommandsPanel topicId={scopeTopicId} {generalName} />
     {:else if tab === "skills"}
-      <SkillsPanel topicId={scopeTopicId} />
+      <SkillsPanel topicId={scopeTopicId} {generalName} />
     {:else if tab === "memory"}
       <MemoryPanel {topics} {generalName} page={memoryPage} />
     {:else if tab === "plugins"}
-      <PluginsPanel topicId={scopeTopicId} models={saved?.models} />
+      <PluginsPanel topicId={scopeTopicId} models={saved?.models} {choices} {choicesProblem} {readChoices} />
     {:else if tab === "turn-graph"}
       <TurnGraphPanel />
     {:else if tab === "channels"}

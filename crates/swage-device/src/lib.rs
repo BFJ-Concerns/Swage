@@ -522,7 +522,7 @@ mod tests {
             .expect_err("an unverifiable gateway is refused")
             .to_string();
         assert!(
-            refused.contains("invalid peer certificate") && refused.contains("UnknownIssuer"),
+            refused.contains("its certificate is not one this machine trusts"),
             "{refused}"
         );
         assert!(peer.await.is_err(), "the peer's handshake failed too");

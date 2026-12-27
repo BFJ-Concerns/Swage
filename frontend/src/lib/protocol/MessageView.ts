@@ -2,9 +2,14 @@
 import type { MessageAttachment } from "./MessageAttachment";
 import type { MessageOrigin } from "./MessageOrigin";
 import type { MessagePart } from "./MessagePart";
+import type { ProviderFailure } from "./ProviderFailure";
 import type { TurnState } from "./TurnState";
 
 export type MessageView = {
+/**
+ * The run a workflow notice links to, even if its starting call never returned.
+ */
+workflow_run_id?: string | null,
 /**
  * The message's own identity — what a branch is taken from.
  */
@@ -45,7 +50,7 @@ parts: Array<MessagePart>,
  * Why the message's turn ended without a reply, as the person was told
  * live; carried on the message that holds the turn's account.
  */
-failure_message?: string | null,
+failure_message?: string | null, provider_failure?: ProviderFailure | null,
 /**
  * The reasons of failed steps whose caller asked for them to be
  * reported. Each site falls back as it does for any failure; where that

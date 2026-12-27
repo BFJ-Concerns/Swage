@@ -25,7 +25,7 @@
   import Icon from "./Icon.svelte";
   import ToolsWithoutEffect from "./ToolsWithoutEffect.svelte";
   import { formatElapsed } from "../run-times";
-  import { cachedInputWords } from "../model-call-words";
+  import { cachedInputWords, tokensWords, turnCostWords, type TurnCostFigures } from "../model-call-words";
 
   interface Props {
     turnId: string;
@@ -55,6 +55,7 @@
   let report = $state<TurnContextReport | null>(null);
   let running = $state(false);
   let isolation = $state<TurnIsolationView | null>(null);
+  let cost = $state<TurnCostFigures>({});
   let loadState = $state<"loading" | "loaded" | "absent" | "error">("loading");
   let errorMessage = $state("");
 
@@ -70,6 +71,8 @@
     running = false;
     // A turn's ending and the last of its record are written separately,
     // so once a turn seen running has ended its record is fetched once more.
+    // What its hooks do then can still be charged to it, so its cost can come
+    // later than that.
     let sawRunning = false;
     const load = () => {
       fetchTurnContext(requestedTurnId)
@@ -78,8 +81,9 @@
           report = loaded?.report ?? null;
           running = loaded?.running ?? false;
           isolation = loaded?.isolation ?? null;
+          cost = loaded ?? {};
           loadState = loaded === null ? "absent" : "loaded";
-          if (running || sawRunning) refresh = setTimeout(load, RUNNING_REFRESH_MS);
+          if (running || sawRunning || cost.costPending) refresh = setTimeout(load, RUNNING_REFRESH_MS);
           sawRunning = running;
         })
         .catch((error: unknown) => {
@@ -341,7 +345,7 @@
       </section>
     {/if}
 
-    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
+    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null || !running}
       <section aria-label="Effective request">
         <h3>Effective request</h3>
         {#if model?.model_id}<p>Selected model: {model.model_id}</p>{/if}
@@ -359,6 +363,9 @@
         {/if}
         {#if report.budget != null}<p>Configured budget: {report.budget} tokens</p>{/if}
         {#if report.budget_remaining != null}<p>Remaining: {report.budget_remaining} tokens</p>{/if}
+        {#if !running}
+          <p>Turn cost: {turnCostWords(cost)}</p>
+        {/if}
       </section>
     {/if}
 
@@ -408,7 +415,7 @@
               <div>Ended: {attempt.ended_at_ms == null ? "In progress" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.usage}
                 {@const cached = cachedInputWords(attempt.usage.cache_read_input_tokens, attempt.usage.cache_write_input_tokens)}
-                <div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>
+                <div>Usage: {attempt.usage.input_tokens ?? "not reported"} in, {attempt.usage.output_tokens ?? "not reported"} out</div>
                 {#if cached}<div>Prompt cache: {cached}</div>{/if}
               {/if}
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}
@@ -507,9 +514,7 @@
                 <ol class="calls">
                   {#each record.calls as call}
                     <li>
-                      {call.stage} · {call.model} · {call.input_tokens != null && call.output_tokens != null
-                        ? `${call.input_tokens} in, ${call.output_tokens} out`
-                        : "usage not reported"}{call.duration_ms != null ? ` · ${formatElapsed(call.duration_ms)}` : ""}
+                      {call.stage} · {call.model} · {tokensWords(call.input_tokens, call.output_tokens) ?? "usage not reported"}{call.duration_ms != null ? ` · ${formatElapsed(call.duration_ms)}` : ""}
                       {#if call.failure_reason}<div class="error">{call.failure_reason}</div>{/if}
                       {#if call.provider_stop_reason}<div>Provider said: {call.provider_stop_reason}</div>{/if}
                       {#if call.request != null}

@@ -55,10 +55,10 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-        PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
-        ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-        SetPluginSecretBinding,
+        PluginControlPreview, PluginEnablementRequest, PluginListQuery, PluginListResponse,
+        PluginSettingsQuery, PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings,
+        ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+        SaveProviderWrappersRequest, SetPluginSecretBinding, WebActionModules,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -94,7 +94,8 @@ use super::{
     workflow::{
         AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, PostWorkflowRunEventRequest,
         PostWorkflowRunEventResponse, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunListQuery,
-        WorkflowRunListResponse, WorkflowScriptDetail, WorkflowScriptListResponse,
+        WorkflowRunListResponse, WorkflowRunStanding, WorkflowScriptDetail,
+        WorkflowScriptListResponse,
     },
 };
 
@@ -102,6 +103,7 @@ use super::{
 pub const CONVERSATION_TURNS_PATH: &str = "/api/conversations/{id}/turns";
 pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
+pub const WORKFLOW_RUN_STANDING_PATH: &str = "/api/workflow-runs/{id}/standing";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
 pub const WORKFLOW_RUN_HOLDS_PATH: &str = "/api/workflow-runs/{id}/holds";
@@ -1095,6 +1097,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_workflow_run_standing",
+            method: Method::Get,
+            path: WORKFLOW_RUN_STANDING_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the state and number of open decisions on a workflow run.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowRunStanding>(),
+            },
+        },
+        Route {
             operation_id: "post_workflow_run_event",
             method: Method::Post,
             path: WORKFLOW_RUN_EVENTS_PATH,
@@ -1330,7 +1349,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/plugins",
             path_parameters: vec![],
-            query_parameters: vec![],
+            query_parameters: query_parameters::<PluginListQuery>(),
             summary: "List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled.",
             request_optional: false,
 
@@ -1338,6 +1357,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "preview_plugin_controls",
+            method: Method::Post,
+            path: "/api/plugins/package/controls",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the browser controls a plugin package offers without installing it.",
+            request_optional: false,
+
+            request: schema::<InstallPluginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<PluginControlPreview>(),
             },
         },
         Route {
@@ -1544,6 +1578,23 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginSettingsSectionValues>(),
+            },
+        },
+        Route {
+            operation_id: "select_web_actions",
+            method: Method::Post,
+            path: "/api/conversations/{id}/web-actions",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Select and record web action replacements for this conversation.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WebActionModules>(),
             },
         },
         Route {

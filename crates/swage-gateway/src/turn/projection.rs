@@ -65,7 +65,7 @@ impl TurnFailureWording {
 
     /// A runtime's error: a provider failure names the model and the route
     /// it went by.
-    fn error(&self, message: String, provider_failure: bool) -> String {
+    pub(super) fn error(&self, message: String, provider_failure: bool) -> String {
         let model_name = &self.model_name;
         if !provider_failure || model_name.is_empty() {
             return message;
@@ -80,6 +80,7 @@ impl TurnFailureWording {
 impl swage_agent::FailureExplanation for TurnFailureWording {
     fn explain(&self, failure: &AgentEvent) -> Option<String> {
         match failure {
+            AgentEvent::ProviderFailure(failure) => Some(self.error(failure.cause.clone(), true)),
             AgentEvent::Error {
                 message,
                 provider_failure,
@@ -92,6 +93,60 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
             _ => None,
         }
     }
+}
+
+/// Price the reply at each attempt's serving model, then include the
+/// other completions the turn asked for. An unknown charge anywhere
+/// leaves the whole turn without a total.
+pub(super) fn compute_turn_cost(
+    turn_id: Uuid,
+    report_json: &serde_json::Value,
+    pricing_config: &PricingConfig,
+    fallback_model: Option<&str>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cached_input: swage_protocol::client::runtime_settings::CachedInput,
+) -> Option<i64> {
+    let attempts = report_json
+        .get("provider_attempts")
+        .and_then(serde_json::Value::as_array)
+        .filter(|attempts| !attempts.is_empty());
+    let unrecorded = || {
+        // Legacy aggregate counts cannot distinguish an omitted cache
+        // count from zero. Only rely on the counts we can establish.
+        let reported = |count| (count != 0).then_some(count);
+        let usage = swage_core::TokenUsage::reported(input_tokens, output_tokens).with_cache(
+            reported(cached_input.read),
+            reported(cached_input.written),
+            reported(cached_input.written_for_longer),
+        );
+        pricing_config.reported_cost(fallback_model?, &usage)
+    };
+    let (attempts, unrecorded) = match attempts {
+        Some(attempts) => (attempts_cost(attempts, pricing_config), None),
+        None => (None, unrecorded()),
+    };
+    crate::completion_record::turn_cost::completed(turn_id, pricing_config, attempts, unrecorded)
+}
+
+/// What the reply's recorded attempts cost together, where every one that
+/// may have been sent can be priced.
+fn attempts_cost(attempts: &[serde_json::Value], prices: &PricingConfig) -> Option<i64> {
+    use serde::Deserialize;
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    // Read just the billing fields. An attempt also contains a copy of
+    // the entire request, which can be much larger than the reply.
+    attempts.iter().try_fold(0_i64, |total, attempt| {
+        if ProviderAttemptOutcome::deserialize(attempt.get("outcome")?).ok()?
+            == ProviderAttemptOutcome::NotSent
+        {
+            return Some(total);
+        }
+        // A partial sum would present an unreported attempt as free.
+        let usage = swage_core::TokenUsage::deserialize(attempt.get("usage")?).ok()?;
+        total.checked_add(prices.reported_cost(attempt.get("model_id")?.as_str()?, &usage)?)
+    })
 }
 
 /// What the loop learned that the coordinator acts on after the agent
@@ -190,6 +245,12 @@ pub(super) async fn project_agent_events<T>(
                 | AgentEvent::ApprovalConfirmed { .. }
                 | AgentEvent::ApprovalExpired { .. }
         );
+        // Followers must see the original pieces through their own
+        // record masker. The page may already have emitted half a JSON
+        // document before it recognises a number that needs quoting.
+        if let AgentEvent::Token { content } = &event {
+            state.turn_followers.token(prepared_turn_id, content);
+        }
         let unshown = live.show(turn_id.unwrap_or(prepared_turn_id), event);
         if asks_or_answers {
             // A request waiting on the person, or its answer, changes what
@@ -481,31 +542,38 @@ pub(super) async fn project_agent_events<T>(
                     &mut record_integrity_lost,
                 )
                 .await;
-                // Estimate cost only when both token counts were reported.
-                // Input the provider's prompt cache served or wrote is
-                // priced at the model's cache prices where it has them.
-                let cost_microcents =
-                    input_tokens.zip(output_tokens).and_then(|(input, output)| {
-                        pricing_config.compute_cost_with_cache(
-                            model_name,
-                            input,
-                            output,
-                            cached_input,
-                        )
-                    });
+                let cost_microcents = compute_turn_cost(
+                    turn_id,
+                    report_json,
+                    pricing_config,
+                    Some(model_name),
+                    input_tokens,
+                    output_tokens,
+                    cached_input,
+                );
+                if let Some(cost) = cost_microcents
+                    && let Err(error) = state
+                        .storage
+                        .update_cost(turn_id, swage_storage::TurnCost::whole(cost))
+                        .await
+                {
+                    tracing::warn!(%session_id, %turn_id, %error, "failed to persist turn cost");
+                }
                 let input_unavailable_reason = input_tokens
                     .is_none()
                     .then_some("provider reported no input count");
                 let output_unavailable_reason = output_tokens
                     .is_none()
                     .then_some("provider reported no output count");
-                let cost_unavailable_reason = cost_microcents.is_none().then_some(
-                    if input_tokens.is_none() || output_tokens.is_none() {
+                let cost_unavailable_reason = cost_microcents.is_none().then(|| {
+                    if crate::completion_record::turn_cost::awaiting_hook_costs(turn_id) {
+                        "turn end hooks are still pending"
+                    } else if input_tokens.is_none() || output_tokens.is_none() {
                         "provider reported no cost and token usage is incomplete"
                     } else {
-                        "provider reported no cost and model pricing is unavailable"
-                    },
-                );
+                        "a call lacks usage or pricing needed to establish the turn cost"
+                    }
+                });
 
                 tracing::info!(
                     input_tokens,
@@ -585,10 +653,17 @@ pub(super) async fn project_agent_events<T>(
                             .to_owned(),
                 });
             }
-            AgentEvent::Error {
-                message,
-                provider_failure,
-            } => {
+            event @ (AgentEvent::Error { .. } | AgentEvent::ProviderFailure(_)) => {
+                let (message, provider_failure, notice) = match event {
+                    AgentEvent::Error {
+                        message,
+                        provider_failure,
+                    } => (message, provider_failure, None),
+                    AgentEvent::ProviderFailure(failure) => {
+                        (failure.cause.clone(), true, Some(failure))
+                    }
+                    _ => unreachable!(),
+                };
                 flush_pending_snapshot(
                     state,
                     session_id,
@@ -612,9 +687,15 @@ pub(super) async fn project_agent_events<T>(
                 )
                 .await
                 {
-                    let _ = ws_tx.send(ServerEvent::Error {
-                        code: "agent_error".to_string(),
-                        message,
+                    let code = "agent_error".to_owned();
+                    let _ = ws_tx.send(match notice {
+                        Some(failure) => ServerEvent::TurnFailed {
+                            turn_id: turn_id.unwrap_or(prepared_turn_id),
+                            provider_failure: Some(failure),
+                            code,
+                            message,
+                        },
+                        None => ServerEvent::Error { code, message },
                     });
                 }
             }

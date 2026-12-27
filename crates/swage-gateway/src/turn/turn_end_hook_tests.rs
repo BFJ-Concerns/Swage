@@ -474,6 +474,7 @@ async fn drop_registered_child(
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
+                Default::default(),
                 tokio::sync::mpsc::unbounded_channel().1,
                 started_rx,
                 None,
@@ -1025,4 +1026,335 @@ async fn deleting_a_conversation_ends_a_hook_still_running_after_its_turn() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_hook_completions_settle_the_turn_cost_after_the_reply() {
+    use swage_core::{StreamChunk, TokenUsage};
+    for (held, fails, expected) in [
+        (false, false, Some(13)),
+        (true, false, Some(13)),
+        (false, true, None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut chunks = crate::test_support::provider_witness_chunks();
+        chunks.insert(1, StreamChunk::Usage(TokenUsage::new(9, 2)));
+        let provider = if fails {
+            crate::test_support::MockProvider::with_failing_completions(chunks)
+        } else {
+            crate::test_support::MockProvider::new(chunks)
+        };
+        let (state, session_id) = priced_gateway(root.path(), Arc::new(provider)).await;
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let turn_id = crate::automated_turn::create_placeholder_turn(
+            &state,
+            session_id,
+            &session.agent_id,
+            "Run me",
+        )
+        .await
+        .unwrap();
+        let end = HeldTurnEnd::default();
+        let mut input = TurnInput::text("Run me");
+        if held {
+            input = input.with_turn_end_held(end.clone());
+        }
+        crate::automated_turn::run_placeholder_turn(&state, session_id, input, turn_id)
+            .await
+            .unwrap();
+        if held {
+            assert_eq!(
+                state
+                    .storage
+                    .get_turn(turn_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .cost_microcents,
+                None
+            );
+            let graph = state.turn_graph.served(Some(session.topic_id)).await;
+            end.tell(&state, session_id, turn_id, graph, ModelFrom::Session)
+                .await;
+        }
+        let turn = settled(&state, turn_id).await;
+        assert_eq!(turn.state, TurnState::Completed);
+        assert_eq!(turn.cost_microcents, expected, "held={held} fails={fails}");
+        assert_eq!(
+            turn.known_cost_microcents,
+            Some(expected.unwrap_or(11)),
+            "the reply's own cost is known either way"
+        );
+    }
+}
+
+/// A gateway that records its model calls and charges a microcent a token,
+/// whose `turn_end` hook asks the model something.
+async fn priced_gateway(
+    root: &std::path::Path,
+    provider: Arc<dyn LlmProvider>,
+) -> (Arc<AppState>, Uuid) {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let mut config = three_model_config();
+    for name in ["first-upstream", "mock-model"] {
+        config.runtime.pricing.models.insert(
+            name.into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+    }
+    let recording = crate::completion_record::RecordingProvider::new(
+        provider,
+        storage.clone(),
+        crate::secret::SecretManager::new(storage.clone()),
+    );
+    let (state, session_id) = gateway_for_hooks(root, Arc::new(recording), config, storage).await;
+    attach_end_hook(
+        &state,
+        root,
+        r#"await swage.complete({ messages: [{ role: "user", content: event.turnId }] });"#,
+    )
+    .await;
+    (state, session_id)
+}
+
+/// The turn, once nothing more can be charged to it.
+async fn settled(state: &AppState, turn_id: Uuid) -> swage_storage::model::Turn {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while crate::completion_record::turn_cost::pending(turn_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the turn's cost settles");
+    state.storage.get_turn(turn_id).await.unwrap().unwrap()
+}
+
+/// Begins a reply, reports what it has used and goes no further. Each other
+/// completion waits for a permit and uses two tokens.
+struct StallsMidReply {
+    replying: Notify,
+    completing: Notify,
+    completions: tokio::sync::Semaphore,
+}
+
+impl StallsMidReply {
+    fn new(completions: usize) -> Arc<Self> {
+        Arc::new(Self {
+            replying: Notify::new(),
+            completing: Notify::new(),
+            completions: tokio::sync::Semaphore::new(completions),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for StallsMidReply {
+    fn model_id(&self) -> &str {
+        "mock-model"
+    }
+
+    async fn complete(
+        &self,
+        request: swage_core::CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        self.completing.notify_one();
+        self.completions.acquire().await.unwrap().forget();
+        crate::test_support::MockProvider::new(Vec::new())
+            .complete(request)
+            .await
+    }
+
+    async fn complete_with_tools(
+        &self,
+        request: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        crate::test_support::MockProvider::new(Vec::new())
+            .complete_with_tools(request)
+            .await
+    }
+
+    fn stream(
+        &self,
+        _: swage_core::CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        use futures::StreamExt;
+        self.replying.notify_one();
+        Box::pin(
+            futures::stream::iter([
+                swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(9, 2)),
+                swage_core::StreamChunk::Delta {
+                    content: "Half an ans".into(),
+                },
+            ])
+            .chain(futures::stream::pending()),
+        )
+    }
+}
+
+async fn turn_context(
+    state: &AppState,
+    turn_id: Uuid,
+) -> swage_protocol::client::context::TurnContextResponse {
+    use axum::response::IntoResponse;
+    let response = crate::handlers::turns::get_turn_context(
+        axum::extract::State(state.clone()),
+        crate::error::Path(turn_id),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// A stopped turn is charged for the reply it had begun and for what its end
+/// hook then asks a model, and its context says the figure is still to come
+/// until the hook has finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_is_charged_for_its_reply_and_its_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = StallsMidReply::new(0);
+    let (state, session_id) = priced_gateway(root.path(), provider.clone()).await;
+    let handle = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "Hi".to_string(),
+                mpsc::unbounded_channel().0,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+        }
+    });
+    provider.replying.notified().await;
+    // The reply's own words have reached the turn once a view is shown them.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    cancel_turn(&state, session_id).await.unwrap();
+    provider.completing.notified().await;
+
+    let turn_id = only_turn(&state, session_id).await.id;
+    let context = turn_context(&state, turn_id).await;
+    assert!(!context.running);
+    assert!(context.cost_pending);
+    assert_eq!(context.cost_microcents, None);
+
+    provider.completions.add_permits(1);
+    handle.await.unwrap().unwrap();
+    let turn = settled(&state, turn_id).await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(turn.cost_microcents, Some(13));
+    let context = turn_context(&state, turn_id).await;
+    assert!(!context.cost_pending);
+    assert_eq!(context.cost_microcents, Some(13));
+}
+
+/// A turn that failed before it resolved its hooks is charged for what they
+/// do once they are told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_failed_early_is_charged_for_its_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = priced_gateway(root.path(), StallsMidReply::new(1)).await;
+    state
+        .storage
+        .set_session_metadata_key(session_id, "effort", serde_json::json!("unbounded"))
+        .await
+        .unwrap();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    let turn_id = only_turn(&state, session_id).await.id;
+    let turn = settled(&state, turn_id).await;
+    assert_eq!(turn.state, TurnState::Failed);
+    assert_eq!(turn.cost_microcents, Some(2));
+}
+
+/// A helper is charged for its end hook though its parent was stopped and
+/// waits for neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_dropped_with_its_parent_is_charged_for_its_end_hook() {
+    for child_state in [TurnState::Processing, TurnState::Completed] {
+        let root = tempfile::tempdir().unwrap();
+        let (state, session_id) = priced_gateway(root.path(), StallsMidReply::new(1)).await;
+        let (turn, _) = drop_registered_child(&state, session_id, child_state.clone()).await;
+        let turn = settled(&state, turn.id).await;
+        assert_eq!(turn.cost_microcents, Some(2), "{child_state:?}");
+    }
+}
+
+/// A turn the gateway stopped under keeps what its recorded calls are known
+/// to have cost, as part of a cost that is not known whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = priced_gateway(root.path(), StallsMidReply::new(0)).await;
+    let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    let turn = state
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("Hi".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let id = Uuid::new_v4().to_string();
+    state
+        .storage
+        .record_model_call(
+            swage_storage::NewAuditEvent {
+                id: id.clone(),
+                session_id: Some(session_id),
+                entity_kind: "completion".into(),
+                entity_id: id,
+                event_kind: "completion".into(),
+                summary: "Reply".into(),
+                metadata: serde_json::json!({}),
+            },
+            swage_storage::NewModelCall {
+                turn_id: Some(turn.id),
+                input_tokens: Some(9),
+                output_tokens: Some(2),
+                ..swage_storage::fixtures::new_model_call("mock-model", "finished")
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    crate::shutdown::recover_orphaned_turns_at_startup(&state)
+        .await
+        .unwrap();
+
+    let settle = || crate::completion_record::turn_cost::settle_after_restart(&state);
+    assert_eq!(settle().await.unwrap(), 1);
+    let turn = state.storage.get_turn(turn.id).await.unwrap().unwrap();
+    assert!(turn.state.is_terminal());
+    assert_eq!(turn.cost_microcents, None);
+    assert_eq!(turn.known_cost_microcents, Some(11));
+    assert_eq!(settle().await.unwrap(), 0, "it is settled once");
 }

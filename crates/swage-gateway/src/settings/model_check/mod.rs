@@ -25,12 +25,26 @@ mod when;
 use swage_config::CheckedCapabilities;
 
 pub use when::{ModelChecks, check_model};
-pub(crate) use when::{before_use, queue_newly_chosen};
+pub(crate) use when::{PendingChecks, before_use, queue_newly_chosen};
 
 use super::{SettingsEdit, SettingsEntity, change_catalogue};
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::state::AppState;
+
+/// Settle the selected model's API in the catalogue that all parts of
+/// this work will read. A caller that can be stopped races this future
+/// against its stop signal. The shared greeting lives on for other users.
+pub(crate) async fn prepare_selected_model(
+    state: &AppState,
+    config: &mut swage_config::ResolvedConfig,
+    sessions: Option<Vec<uuid::Uuid>>,
+) -> Result<(), swage_core::ProviderError> {
+    if let Some(found) = before_use(state, config, &config.models.default, sessions).await? {
+        *config = *found;
+    }
+    Ok(())
+}
 
 /// What one check found of one model.
 pub struct CheckFindings<'a> {
@@ -50,6 +64,22 @@ pub struct CheckFindings<'a> {
     pub found: CheckedCapabilities,
 }
 
+/// A change to the provider's choice of API also supersedes a check,
+/// although the listing at this address can still be used.
+fn same_target(
+    a: &swage_config::ProviderEndpointConfig,
+    b: &swage_config::ProviderEndpointConfig,
+) -> bool {
+    a.api == b.api && super::same_endpoint(a, b)
+}
+
+#[derive(PartialEq, Eq)]
+enum Kept {
+    Changed,
+    Unchanged,
+    Superseded,
+}
+
 /// Keep `findings`, recording the change in the audit trail. Returns
 /// whether anything held changed: findings that match what is held, that
 /// ask for no answer, or that were made on an endpoint the provider no
@@ -58,6 +88,10 @@ pub async fn keep_check_findings(
     state: &AppState,
     findings: CheckFindings<'_>,
 ) -> Result<bool, ApiError> {
+    Ok(store_findings(state, findings).await? == Kept::Changed)
+}
+
+async fn store_findings(state: &AppState, findings: CheckFindings<'_>) -> Result<Kept, ApiError> {
     let CheckFindings {
         provider_id,
         checked_on,
@@ -65,9 +99,6 @@ pub async fn keep_check_findings(
         upstream,
         found,
     } = findings;
-    if found.is_empty() {
-        return Ok(false);
-    }
     {
         // Judged under the configuration lock, against the findings as
         // saved, so that a check that found nothing new costs no save.
@@ -77,13 +108,15 @@ pub async fn keep_check_findings(
             .providers
             .entries
             .get(provider_id)
-            .is_some_and(|saved| super::same_endpoint(saved, checked_on))
+            .is_some_and(|saved| same_target(saved, checked_on))
         {
-            return Ok(false);
+            return Ok(Kept::Superseded);
         }
         let mut unchanged = active.models.listings;
-        if !unchanged.record_check(provider_id, checked_on, model_id, upstream, found.clone()) {
-            return Ok(false);
+        if found.is_empty()
+            || !unchanged.record_check(provider_id, checked_on, model_id, upstream, found.clone())
+        {
+            return Ok(Kept::Unchanged);
         }
     }
     let mut superseded = false;
@@ -99,7 +132,7 @@ pub async fn keep_check_findings(
                 .cloned()
                 .map(super::save_provider_into_endpoint_config)
                 .transpose()?;
-            if !saved.is_some_and(|saved| super::same_endpoint(&saved, checked_on)) {
+            if !saved.is_some_and(|saved| same_target(&saved, checked_on)) {
                 superseded = true;
                 return Err(ApiError::conflict(format!(
                     "provider {provider_id} changed while its model {model_id} was checked"
@@ -119,8 +152,9 @@ pub async fn keep_check_findings(
     )
     .await;
     match kept {
-        Ok(_) => Ok(changed),
-        Err(_) if superseded => Ok(false),
+        Ok(_) if changed => Ok(Kept::Changed),
+        Ok(_) => Ok(Kept::Unchanged),
+        Err(_) if superseded => Ok(Kept::Superseded),
         Err(error) => Err(error),
     }
 }
@@ -256,7 +290,12 @@ mod tests {
         assert_eq!(settings.models["local:chat"].checked, found);
 
         let saved = ModelListings::load(home.path()).unwrap();
-        assert_eq!(saved.checks["local"].models["chat"].found, found);
+        assert_eq!(
+            saved
+                .found_of("local", &config.providers.entries["local"], "chat")
+                .0,
+            found
+        );
 
         assert!(keep(&state, drops_earlier_reasoning(None)).await);
         let settings = crate::settings::load_settings(&state).await.unwrap();

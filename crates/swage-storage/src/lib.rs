@@ -2,8 +2,8 @@
 
 pub mod branch_copy;
 mod context_report;
-pub use context_report::mask_context_report;
 pub(crate) use context_report::mask_context_report_changed;
+pub use context_report::{mask_context_report, mask_succession};
 mod message_attachments;
 pub use message_attachments::mask_message_attachments;
 
@@ -35,24 +35,24 @@ pub use model::{
     NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
     NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
     NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial,
-    NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleDeliveries,
+    NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
+    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
+    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     ObservationOrigin, OrientationCard, OrientationCardLifecycle, OrientationCardLifecycleKind,
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
-    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
-    ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript,
-    ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
-    SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleDelivery,
+    ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate,
+    ScheduleScript, ScheduleStatus, ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun,
+    SecretRecord, Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin,
+    SessionPolicy, SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
     TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    VetoedMessage, WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowModelIdentity, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
@@ -76,6 +76,6 @@ pub use model::{
 // The model calls the audit record holds, as a list reads them.
 pub use model::{
     INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals,
-    NewModelCall, ProgramTurnCalls,
+    NewModelCall, ProgramTurnCalls, TurnCost,
 };
 pub use store::TurnQueueStore;

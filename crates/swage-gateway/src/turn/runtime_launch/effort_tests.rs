@@ -239,6 +239,7 @@ async fn process_turn_resolves_effort_against_the_declared_capability_and_record
                 reads_images: None,
                 effort_parameters: None,
                 supports_tools: None,
+                several_tool_calls: None,
                 short_replies: None,
                 effort_change_costs_cache: None,
             },

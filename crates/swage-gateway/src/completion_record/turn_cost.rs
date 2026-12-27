@@ -1,0 +1,341 @@
+//! What a turn cost, gathered call by call from before its context is
+//! assembled until nothing more can be charged to it.
+//!
+//! The account is held by whatever can still add to it: the turn, the hooks
+//! told of its end, and each call it has in flight ([`TurnCosts`], [`Call`]).
+//! Letting go of the last of them settles it, so what a turn was charged is
+//! kept however it ends: finished, refused, failed or stopped, with its hooks
+//! still running or a parent no longer waiting for it. A turn the gateway
+//! itself stopped under is settled as the gateway starts again, from the
+//! calls on record ([`settle_after_restart`]).
+//!
+//! A call whose price is not known never passes for a free one: the cost is
+//! then kept as what is known of it, and not as a total.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
+
+use swage_config::PricingConfig;
+use swage_protocol::hosting::ModelCallPurpose;
+use swage_storage::{TurnCost, store::Storage};
+use uuid::Uuid;
+
+use super::CompletionAccount;
+use crate::state::AppState;
+
+struct Charge {
+    model: String,
+    usage: swage_core::TokenUsage,
+    cost_usd: Option<f64>,
+    sent: bool,
+}
+
+impl Charge {
+    fn price(&self, prices: &PricingConfig) -> Option<i64> {
+        if !self.sent {
+            return Some(0);
+        }
+        crate::model_calls::price(prices, &self.model, &self.usage, self.cost_usd)
+    }
+}
+
+/// One call of the turn, which stays unpriced until it has ended.
+#[derive(Clone)]
+struct Listed {
+    reply_round: bool,
+    charge: Arc<OnceLock<Charge>>,
+}
+
+/// A call in flight, holding its turn's account open.
+pub(super) struct Call {
+    charge: Arc<OnceLock<Charge>>,
+    _account: Arc<Account>,
+}
+
+/// A reply none of whose calls are recorded, as when an installed program
+/// makes them.
+#[derive(Clone, Copy, Default)]
+enum UnrecordedReply {
+    /// None that the turn has been told of.
+    #[default]
+    None,
+    Unpriced,
+    Cost(i64),
+}
+
+#[derive(Default)]
+struct Figures {
+    calls: Vec<Listed>,
+    prices: PricingConfig,
+    /// The reply's cost by its recorded attempts, which settle before its
+    /// calls do.
+    attempts: Option<i64>,
+    unrecorded: UnrecordedReply,
+    end_hooks: bool,
+}
+
+/// A sum that remembers whether everything in it was known.
+struct Sum(TurnCost);
+
+impl Sum {
+    fn add(&mut self, cost: Option<i64>) {
+        match cost.and_then(|cost| cost.checked_add(self.0.known_microcents.unwrap_or(0))) {
+            Some(sum) => self.0.known_microcents = Some(sum),
+            None => self.0.complete = false,
+        }
+    }
+
+    fn of(costs: impl IntoIterator<Item = Option<i64>>) -> TurnCost {
+        let mut sum = Self(TurnCost {
+            known_microcents: None,
+            complete: true,
+        });
+        for cost in costs {
+            sum.add(cost);
+        }
+        if sum.0.complete {
+            // A turn that asked no model anything cost nothing.
+            sum.0.known_microcents.get_or_insert(0);
+        }
+        sum.0
+    }
+}
+
+impl Figures {
+    /// A reply attempt and its recorded call are the same request, so the
+    /// reply is counted from one or the other. Every other call, a failed
+    /// try at a summary included, is counted beside it.
+    fn cost(&self) -> TurnCost {
+        let recorded = self.calls.iter().any(|call| call.reply_round);
+        let reply = match self.attempts {
+            Some(cost) => Some(Some(cost)),
+            None if recorded => None,
+            None => match self.unrecorded {
+                UnrecordedReply::None => None,
+                UnrecordedReply::Unpriced => Some(None),
+                UnrecordedReply::Cost(cost) => Some(Some(cost)),
+            },
+        };
+        Sum::of(
+            self.calls
+                .iter()
+                .filter(|call| !call.reply_round || self.attempts.is_none())
+                .map(|call| call.charge.get()?.price(&self.prices))
+                .chain(reply),
+        )
+    }
+}
+
+struct Account {
+    turn: Uuid,
+    storage: Arc<dyn Storage>,
+    figures: Mutex<Figures>,
+}
+
+impl Account {
+    fn figures(&self) -> std::sync::MutexGuard<'_, Figures> {
+        self.figures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The open accounts, and those whose cost is being written.
+type Turns = HashMap<Uuid, Weak<Account>>;
+
+fn turns() -> std::sync::MutexGuard<'static, Turns> {
+    static ACTIVE: LazyLock<Mutex<Turns>> = LazyLock::new(Mutex::default);
+    ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn account(turn: Uuid) -> Option<Arc<Account>> {
+    turns().get(&turn)?.upgrade()
+}
+
+fn written(turn: Uuid) {
+    let mut turns = turns();
+    if turns
+        .get(&turn)
+        .is_some_and(|account| account.strong_count() == 0)
+    {
+        turns.remove(&turn);
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        let turn = self.turn;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(turn_id = %turn, "a turn's cost settled outside a runtime was not recorded");
+            written(turn);
+            return;
+        };
+        let cost = self.figures().cost();
+        let storage = Arc::clone(&self.storage);
+        super::RECORDS_BEING_WRITTEN.spawn_on(
+            async move {
+                if let Err(error) = storage.update_cost(turn, cost).await {
+                    tracing::warn!(turn_id = %turn, %error, "failed to persist turn cost");
+                }
+                written(turn);
+            },
+            &runtime,
+        );
+    }
+}
+
+/// Holds a turn's account open: something of the turn can still be charged
+/// for.
+#[derive(Clone)]
+pub(crate) struct TurnCosts {
+    _account: Arc<Account>,
+}
+
+impl TurnCosts {
+    /// Open the account of a turn that has just begun, or hold the one
+    /// already open for it.
+    pub(crate) fn watch(state: &AppState, turn: Uuid) -> Self {
+        Self::of(turn).unwrap_or_else(|| {
+            Self::open(
+                Arc::clone(&state.storage),
+                state.active_config().runtime.pricing,
+                turn,
+            )
+        })
+    }
+
+    pub(super) fn open(storage: Arc<dyn Storage>, prices: PricingConfig, turn: Uuid) -> Self {
+        let account = Arc::new(Account {
+            turn,
+            storage,
+            figures: Mutex::new(Figures {
+                prices,
+                ..Figures::default()
+            }),
+        });
+        turns().insert(turn, Arc::downgrade(&account));
+        Self { _account: account }
+    }
+
+    /// Hold the account another holder opened for `turn`.
+    pub(crate) fn of(turn: Uuid) -> Option<Self> {
+        account(turn).map(|account| Self { _account: account })
+    }
+}
+
+pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
+    let account = account(completion.attribution?.turn_id?)?;
+    let charge = Arc::default();
+    account.figures().calls.push(Listed {
+        reply_round: completion.streamed
+            && completion
+                .made_for
+                .as_ref()
+                .is_some_and(|made_for| made_for.purpose == ModelCallPurpose::Reply),
+        charge: Arc::clone(&charge),
+    });
+    Some(Call {
+        charge,
+        _account: account,
+    })
+}
+
+pub(super) fn ended(completion: &CompletionAccount) {
+    if let Some(call) = &completion.charge {
+        call.charge.get_or_init(|| Charge {
+            model: completion.model.clone(),
+            usage: completion.usage.totals().unwrap_or_default(),
+            cost_usd: completion.cost,
+            sent: completion.may_have_been_sent(),
+        });
+    }
+}
+
+/// The turn has hooks to tell of its end. They run once its reply is
+/// delivered and its session released, and can call models themselves, so
+/// there is no total to announce with the reply.
+pub(crate) fn wait_for_hooks(turn: Uuid) {
+    if let Some(account) = account(turn) {
+        account.figures().end_hooks = true;
+    }
+}
+
+/// The turn's reply comes from an installed program, whose calls are not
+/// recorded: its cost is unknown until the program says what it used.
+pub(crate) fn reply_unrecorded(turn: Uuid) {
+    if let Some(account) = account(turn) {
+        let mut figures = account.figures();
+        if matches!(figures.unrecorded, UnrecordedReply::None) {
+            figures.unrecorded = UnrecordedReply::Unpriced;
+        }
+    }
+}
+
+pub(crate) fn awaiting_hook_costs(turn: Uuid) -> bool {
+    account(turn).is_some_and(|account| account.figures().end_hooks)
+}
+
+/// Whether something of the turn can still be charged for, or what it came
+/// to is still being written. Read before the turn's record, so that a
+/// settled answer is never paired with a record from before it settled.
+pub(crate) fn pending(turn: Uuid) -> bool {
+    turns().contains_key(&turn)
+}
+
+/// The turn's reply is complete. `attempts` is its cost by its recorded
+/// attempts where all of them can be priced, and `unrecorded` its cost where
+/// no call of it is on record. Returns the turn's total where nothing more
+/// can be charged and all of it is known.
+pub(crate) fn completed(
+    turn: Uuid,
+    prices: &PricingConfig,
+    attempts: Option<i64>,
+    unrecorded: Option<i64>,
+) -> Option<i64> {
+    let reply = Figures {
+        prices: prices.clone(),
+        attempts,
+        unrecorded: unrecorded.map_or(UnrecordedReply::Unpriced, UnrecordedReply::Cost),
+        ..Figures::default()
+    };
+    let cost = match account(turn) {
+        Some(account) => {
+            let mut figures = account.figures();
+            figures.prices = reply.prices;
+            figures.attempts = reply.attempts;
+            figures.unrecorded = reply.unrecorded;
+            if figures.end_hooks {
+                return None;
+            }
+            figures.cost()
+        }
+        None => reply.cost(),
+    };
+    cost.total()
+}
+
+/// Settle the turns the gateway stopped under before their cost was
+/// written. A call it stopped during left no record, so what is on record is
+/// what is known of the cost and never the whole of it. Called at startup,
+/// once those turns are recorded as ended and before any other begins.
+pub(crate) async fn settle_after_restart(
+    state: &AppState,
+) -> Result<usize, swage_core::StorageError> {
+    let prices = state.active_config().runtime.pricing;
+    let mut turns: HashMap<Uuid, Vec<Option<i64>>> = HashMap::new();
+    for call in state.storage.list_calls_of_unsettled_turns().await? {
+        if let Some(turn) = call.turn_id {
+            turns
+                .entry(turn)
+                .or_default()
+                .push(crate::model_calls::cost_microcents(&call, &prices));
+        }
+    }
+    let settled = turns.len();
+    for (turn, costs) in turns {
+        let cost = TurnCost {
+            complete: false,
+            ..Sum::of(costs)
+        };
+        state.storage.update_cost(turn, cost).await?;
+    }
+    Ok(settled)
+}

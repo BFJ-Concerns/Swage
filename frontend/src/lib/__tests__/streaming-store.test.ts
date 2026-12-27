@@ -2469,7 +2469,7 @@ describe("a sent message, until the gateway answers for it", () => {
     conversationStore.appendOptimisticUserMessage.mockClear();
     store.reconcileWaitingSends("conv-1", "branch-1", [], []);
     store.reconcileWaitingSends("conv-1", null, [{
-      id: "request-1", client_id: clientId, role: "user", content: "Sent while connecting",
+      id: "request-1", turn_id: "turn-1", client_id: clientId, role: "user", content: "Sent while connecting",
       timestamp: "2026-12-25T00:00:00Z", turn_state: "pending",
     }], []);
     expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
@@ -2527,21 +2527,20 @@ describe("a sent message, until the gateway answers for it", () => {
     ]);
 
     const stream = store.streamFor("conv-1");
-    // One that had not gone was not sent behind the person's back.
     expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(stream.refusedSends).toEqual([]);
+    expect(mayHaveGone).toEqual(stream.waitingSends);
+    const looking = store.sendsLookedFor("conv-1", null);
+    expect([...looking]).toEqual(["waited", "written", "returned"]);
+    store.reconcileWaitingSends("conv-1", null, [], [], looking);
     expect(stream.refusedSends).toEqual([
       expect.objectContaining({
         client_id: "waited", content: "Never left the page",
-        reason: "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+        reason: "Your message was not sent. Swage has no record of it. Send it again.",
       }),
       expect.objectContaining({ client_id: "returned", reason: "The chosen model is switched off." }),
     ]);
-    // One that may have gone waits for the record to say.
-    expect(stream.waitingSends).toEqual([expect.objectContaining({ client_id: "written" })]);
-    expect(mayHaveGone).toEqual(stream.waitingSends);
     expect(kept.get("waited")).toEqual(expect.objectContaining({ state: "returned" }));
-
-    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
     expect(stream.waitingSends).toEqual([expect.objectContaining({
       client_id: "written", unconfirmed: "This message did not arrive: Swage has no record of it.",
     })]);
@@ -2558,8 +2557,10 @@ describe("a sent message, until the gateway answers for it", () => {
     kept.set("returned", { ...send, client_id: "returned", content: "Refused before the reload", state: "returned" });
     store.startTurn("Waiting for a connection");
     expect(kept.has(lastSent())).toBe(true);
+    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["returned"]));
     expect(store.givenBackIn).toEqual([{ clientId: "returned", conversationId: "conv-1", threadId: null }]);
 
+    const discarded = [...kept.values()];
     store.forgetSends("conv-1");
 
     const stream = store.streamFor("conv-1");
@@ -2574,6 +2575,15 @@ describe("a sent message, until the gateway answers for it", () => {
     }, "conv-1");
     expect(store.givenBackIn).toEqual([]);
     expect(kept.size).toBe(0);
+
+    // A later handover can include these same records alongside one
+    // from another tab. Only the latter still needs rescuing.
+    const inherited = { ...send, client_id: "other", page: "sender", content: "Keep this", state: "written" as const };
+    store.takeUpKeptSends([...discarded, inherited], store.keptSendChanges, "closed");
+    expect(store.adriftSends().map((item) => item.clientId)).toEqual(["other"]);
+    const rescued: string[] = [];
+    store.forgetSends("conv-1", (sends) => () => { rescued.push(...sends.map((item) => item.client_id)); });
+    expect(rescued).toEqual(["other"]);
   });
 
   it("keeps an unacknowledged first message when another turn is replayed so a following refusal is still shown", () => {
@@ -2623,7 +2633,8 @@ describe("a sent message, until the gateway answers for it", () => {
       state: "returned",
       reason: "Model switched off.",
     }]);
-    expect(taken).toEqual([]);
+    expect(taken).toEqual([expect.objectContaining({ client_id: "refused-retry", retry_of: "failed-turn-8" })]);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
     expect(store.streamFor("conv-1").refusedSends).toEqual([
       expect.objectContaining({ client_id: "refused-retry", retry_of: "failed-turn-8" }),
     ]);
@@ -2693,6 +2704,7 @@ describe("a sent message, until the gateway answers for it", () => {
       state: "returned",
       reason: "Model switched off.",
     }]);
+    store.reconcileWaitingSends("conv-2", null, [], [], store.sendsLookedFor("conv-2", null));
     expect(store.givenBackIn).toEqual([{ clientId: "returned-elsewhere", conversationId: "conv-2", threadId: null }]);
     expect(store.streamFor("conv-2").refusedSends).toHaveLength(1);
 
@@ -2724,10 +2736,351 @@ describe("a sent message, until the gateway answers for it", () => {
       { ...send, client_id: "refused", content: "Look at this", state: "returned", reason: "Model switched off." },
       { ...send, client_id: "written", content: "And this", state: "written" },
     ]);
-    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
     const lost = "Its pictures did not come back, because the page was reloaded before the browser had kept them. Attach them again.";
     expect(store.streamFor("conv-1").refusedSends[0]!.reason).toBe(`Model switched off. ${lost}`);
     expect(store.streamFor("conv-1").waitingSends[0]!.unconfirmed)
       .toBe(`This message did not arrive: Swage has no record of it. ${lost}`);
+  });
+
+  // ---- While the gateway holds it for a later turn ------------------------
+
+  const image = { kind: "image_url" as const, url: "data:image/png;base64,aGVsbG8=" };
+  const queuedView = (clientId: string) => ({
+    id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user" as const,
+    content: "Follow-up", attachments: [image], queued_at: "2026-12-26T00:00:01Z",
+  });
+  const recordedRow = (clientId: string, turnState: "pending" | "completed" | "failed" = "pending") => ({
+    id: "msg-2", position: 2, client_id: clientId, thread_id: "root-1", turn_id: "turn-2",
+    role: "user" as const, origin: "user" as const, content: "Follow-up", attachments: [image],
+    timestamp: "2026-12-26T00:00:01Z", turn_state: turnState, parts: [],
+    failure_message: null, step_failure_notices: [],
+  });
+
+  const fromSender = {
+    ...queuedView("seen"), conversation_id: "conv-1", page: "sender", thread_id: null,
+    timestamp: "2026-12-26T00:00:01Z", state: "written" as const,
+  };
+
+  it.each(["message_queued", "queue_restored", "queued_message_sent", "pending row"] as const)(
+    "follows another page's outstanding write once the gateway confirms it via %s", (source) => {
+      const { store, kept } = conversation(true);
+      store.takeUpKeptSends([fromSender], 0, "open");
+      const looking = () => store.sendsLookedFor("conv-1", null);
+      expect(store.reconcileWaitingSends("conv-1", null, [], [], looking(), { arriving: ["seen"] })).toBe(true);
+      expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+      expect(store.givenBackIn).toEqual([]);
+      if (source === "pending row") {
+        expect(store.reconcileWaitingSends("conv-1", null, [recordedRow("seen")], [], looking())).toBe(true);
+      } else if (source === "message_queued") {
+        store.handleServerEvent({ type: source, session_id: "conv-1", queued: queuedView("seen") }, "conv-1");
+      } else if (source === "queue_restored") {
+        store.handleServerEvent({ type: source, session_id: "conv-1", inputs: [queuedView("seen")] }, "conv-1");
+      } else {
+        store.handleServerEvent({
+          type: source, session_id: "conv-1", queued_id: "queued-1", message: recordedRow("seen"),
+        }, "conv-1");
+      }
+      expect(kept.get("seen")).toMatchObject({ state: "held", attachments: [image] });
+      store.reconcileWaitingSends("conv-1", null, [], [], looking(), { view: "sender" });
+      expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+    },
+  );
+
+  it("ignores branch copies and stale reads of other tabs' removed or delivered messages", async () => {
+    const { store, kept } = conversation(true);
+    const removed = { ...fromSender, client_id: "removed" };
+    for (const send of [fromSender, removed]) kept.set(send.client_id, send);
+    store.takeUpKeptSends([fromSender, removed], 0, "open");
+    const copy = { ...recordedRow("seen"), thread_id: "branch", turn_id: null, turn_state: null };
+    store.reconcileWaitingSends("conv-1", "branch", [copy], []);
+    const stale = store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [], stale);
+    expect(store.givenBackIn).toEqual([]);
+    expect(kept.get("seen")).toEqual(fromSender);
+    kept.delete("removed");
+    await store.syncKeptSendFromStorage("removed", async () => undefined);
+    store.reconcileWaitingSends("conv-1", null, [recordedRow("seen", "completed")], [], stale);
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView("seen"), queuedView("removed")], stale);
+    expect(kept.size).toBe(0);
+    expect(store.adriftSends()).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
+  });
+
+  it("keeps the plugin explanation when a different tab saw this sender's queue acknowledgement", async () => {
+    const { store, kept, lastSent } = conversation(true);
+    store.startTurn("Check before sending");
+    const clientId = lastSent();
+    await store.syncKeptSendFromStorage(clientId, async () => ({ ...kept.get(clientId), state: "held" }));
+    expect(store.givenBackIn).toEqual([]);
+    store.connectionReplaced("conv-1", new Set());
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], []);
+    expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+  });
+
+  // A follow-up, with a picture, that the gateway has put in its queue.
+  function heldFollowUp() {
+    const made = conversation(true);
+    made.store.startTurn("First request");
+    made.store.handleServerEvent({
+      type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: made.lastSent(),
+    }, "conv-1");
+    made.store.handleServerEvent({ type: "token", content: "Working" }, "conv-1");
+    made.store.startTurn("Follow-up", null, null, null, [image]);
+    const clientId = made.lastSent();
+    made.store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: queuedView(clientId) }, "conv-1");
+    const drain = () => {
+      made.store.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
+      made.store.handleServerEvent({
+        type: "queued_message_sent", session_id: "conv-1", queued_id: "queued-1", message: recordedRow(clientId),
+      }, "conv-1");
+      made.store.handleServerEvent({
+        type: "queue_drained", session_id: "conv-1", turn_id: "turn-2", thread_id: "root-1", queued_ids: ["queued-1"],
+      }, "conv-1");
+    };
+    return { ...made, clientId, drain };
+  }
+
+  it("stays kept with its picture while the gateway holds it, and is shown as held and not as on its way", () => {
+    const { store, kept, connection, clientId, drain } = heldFollowUp();
+    const whole = expect.objectContaining({ content: "Follow-up", attachments: [image], state: "held" });
+    expect(kept.get(clientId)).toEqual(whole);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
+    // The connection is for word of a message on its way, and this one has come.
+    expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
+
+    // Its turn has begun, and has still to admit it.
+    drain();
+    expect(kept.get(clientId)).toEqual(whole);
+  });
+
+  it("comes back with its picture where a plugin refuses it as its turn begins", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    store.handleServerEvent({ type: "messages_removed", session_id: "conv-1", message_ids: ["msg-2"] }, "conv-1");
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "A plugin refused your message.",
+    }, "conv-1");
+
+    expect(store.streamFor("conv-1").refusedSends).toEqual([expect.objectContaining({
+      client_id: clientId, content: "Follow-up", attachments: [image], reason: "A plugin refused your message.",
+    })]);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({ state: "returned", attachments: [image] }));
+
+    // A read of the record begun before the refusal does not take it away again.
+    store.reconcileWaitingSends("conv-1", null, [recordedRow(clientId)], []);
+    expect(store.streamFor("conv-1").refusedSends).toHaveLength(1);
+  });
+
+  it("is let go of once the turn that began with it answers", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    expect(kept.has(clientId)).toBe(true);
+    store.handleServerEvent({ type: "token", content: "Now for that." }, "conv-1");
+    expect(kept.has(clientId)).toBe(false);
+    expect(store.streamFor("conv-1").refusedSends).toEqual([]);
+  });
+
+  it.each(["live drain", "record read"] as const)(
+    "does not take a neighbour's replayed answer as admission after a %s", (seen) => {
+      const { store, clientId, kept, drain } = heldFollowUp();
+      if (seen === "live drain") drain();
+      store.connectionReplaced("conv-1", new Set());
+      store.handleServerEvent({
+        type: "attached", channels: [], running_turn_id: "turn-2",
+        heartbeat_interval_ms: 5_000, silence_limit_ms: 15_000,
+      }, "conv-1");
+      if (seen === "record read") store.reconcileWaitingSends("conv-1", null, [recordedRow(clientId)], []);
+      store.handleServerEvent({ type: "turn_replay_started", turn_id: "turn-2" }, "conv-1");
+      store.handleServerEvent({ type: "token", content: "Only the surviving input" }, "conv-1");
+      store.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "conv-1");
+      expect(kept.get(clientId)?.attachments).toEqual([image]);
+      store.reconcileWaitingSends("conv-1", null, [recordedRow("other", "completed")], [],
+        store.sendsLookedFor("conv-1", null));
+      expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+    },
+  );
+
+  it("keeps the original through a branch copy made before admission", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    const copy = { ...recordedRow(clientId), thread_id: "branch", turn_id: null, turn_state: null };
+    store.reconcileWaitingSends("conv-1", "branch", [copy], [], store.sendsLookedFor("conv-1", "branch"));
+    expect(kept.get(clientId)?.attachments).toEqual([image]);
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "A plugin refused this.",
+    }, "conv-1");
+    expect(store.streamFor("conv-1").refusedSends[0]?.attachments).toEqual([image]);
+  });
+
+  it("is held again, and not given back, where a stop returns it to the queue", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    store.handleServerEvent({ type: "messages_removed", session_id: "conv-1", message_ids: ["msg-2"] }, "conv-1");
+    store.handleServerEvent({ type: "queue_restored", session_id: "conv-1", inputs: [queuedView(clientId)] }, "conv-1");
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-2" }, "conv-1");
+
+    expect(kept.get(clientId)?.state).toBe("held");
+    expect(store.givenBackIn).toEqual([]);
+    // The turn it was drained for says nothing more of it.
+    store.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "conv-1");
+    expect(kept.has(clientId)).toBe(true);
+  });
+
+  it("is given back by the record where it was refused with nobody connected to be told", () => {
+    const { store, kept, clientId } = heldFollowUp();
+    const looking = store.sendsLookedFor("conv-1", null);
+    expect(looking.has(clientId)).toBe(true);
+    // Still in the queue, then in a turn that has not ended, then in neither.
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView(clientId)], looking);
+    expect(store.givenBackIn).toEqual([]);
+    store.reconcileWaitingSends("conv-1", null, [recordedRow(clientId)], [], looking);
+    expect(store.givenBackIn).toEqual([]);
+
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
+    expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
+      client_id: clientId, attachments: [image],
+      unconfirmed: "Swage held this message for the next turn, and then a plugin refused it, so it did not reach the agent. The conversation says why.",
+    })]);
+    // Opening the page again looks for it again, as one that was held.
+    expect(kept.get(clientId)?.state).toBe("held");
+  });
+
+  it("keeps the offer made by an idle read when an older queue arrives afterwards", () => {
+    const { store, clientId } = heldFollowUp();
+    const stale = store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView(clientId)], stale);
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [queuedView(clientId)]);
+    expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+  });
+
+  it("is not called lost by a record read before the gateway said that it holds it", () => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "slow", conversation_id: "conv-1", thread_id: null, content: "Taken in slowly",
+      timestamp: "2026-12-26T00:00:00Z", state: "written",
+    }]);
+    const looking = store.sendsLookedFor("conv-1", null);
+    store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: queuedView("slow") }, "conv-1");
+
+    store.reconcileWaitingSends("conv-1", null, [], [], looking);
+    expect(store.givenBackIn).toEqual([]);
+  });
+
+  // ---- While it is on its way ---------------------------------------------
+
+  it.each([
+    ["the gateway is still taking it in", { arriving: ["on-its-way"] }],
+    ["the gateway has not noticed that its page has gone", { view: "page-before" }],
+  ])("is not offered back while %s", (_why, onTheWay) => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "on-its-way", conversation_id: "conv-1", thread_id: null, content: "Sent as the page closed",
+      timestamp: "2026-12-26T00:00:00Z", state: "written", page: "page-before",
+    }]);
+    const read = (record: Parameters<typeof store.reconcileWaitingSends>[5]) =>
+      store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null), record);
+
+    expect(read(onTheWay), "the record is to be read again").toBe(true);
+    expect(store.givenBackIn).toEqual([]);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.not.objectContaining({ unconfirmed: expect.anything() }),
+    ]);
+
+    // Once nothing is on its way, the record's word is final.
+    expect(read({ view: "another-page" })).toBe(false);
+    expect(store.givenBackIn).toEqual([{ clientId: "on-its-way", conversationId: "conv-1", threadId: null }]);
+  });
+
+  it("trusts the queue over a saved refusal and checks for a later veto as a held message", () => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "later", conversation_id: "conv-1", thread_id: null, content: "Follow-up",
+      timestamp: "2026-12-26T00:00:00Z", state: "returned", reason: "Old reason", attachments: [image],
+    }]);
+    const looking = () => store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView("later")], looking());
+    expect(store.givenBackIn).toEqual([]);
+    store.reconcileWaitingSends("conv-1", null, [], [], looking());
+    expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
+      client_id: "later", attachments: [image], unconfirmed: expect.stringContaining("a plugin refused it"),
+    })]);
+  });
+
+  it("checks a branch's saved waiting message even when another tab reports it returned", async () => {
+    const { store, kept } = conversation(true);
+    const saved = {
+      client_id: "later", conversation_id: "conv-1", thread_id: "branch", content: "A follow-up",
+      timestamp: "2026-12-26T00:00:00Z", state: "waiting" as const, page: "previous",
+    };
+    store.takeUpKeptSends([saved]);
+    const looking = () => store.sendsLookedFor("conv-1", "branch");
+    expect(store.sendsLookedFor("conv-1", null).size).toBe(0);
+    for (const record of [{ view: "previous" }, { arriving: ["later"] }]) {
+      expect(store.reconcileWaitingSends("conv-1", "branch", [], [], looking(), record)).toBe(true);
+      expect(store.givenBackIn).toEqual([]);
+    }
+
+    const before = looking();
+    await store.syncKeptSendFromStorage("later", async () => ({ ...saved, state: "returned", reason: "Not sent." }));
+    store.reconcileWaitingSends("conv-1", "branch", [], [], before);
+    expect(store.givenBackIn).toEqual([]);
+    store.reconcileWaitingSends("conv-1", "branch", [], [{ ...queuedView("later"), thread_id: "branch" }], looking());
+    expect(store.givenBackIn).toEqual([]);
+    expect(kept.get("later")?.state).toBe("held");
+  });
+
+  it("goes on waiting in its place where it began the turn and is still being taken in after a reconnect", () => {
+    const { store, conversationStore, lastSent } = conversation(true);
+    store.startTurn("Sent as the connection dropped");
+    const clientId = lastSent();
+    const arriving = { arriving: [clientId] };
+    expect(store.requestStillComing("conv-1", arriving)).toBe(true);
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true, arriving);
+
+    expect(store.streamFor("conv-1").isStreaming).toBe(true);
+    expect(store.givenBackIn).toEqual([]);
+    expect(conversationStore.discardOptimisticRequest).not.toHaveBeenCalled();
+
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true, {});
+    expect(store.givenBackIn).toEqual([{ clientId, conversationId: "conv-1", threadId: null }]);
+  });
+
+  it("is looked for once its connection has gone, and not where it went out on the next", () => {
+    const { store, lastSent } = conversation(true);
+    store.startTurn("First request");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    store.handleServerEvent({ type: "token", content: "Working" }, "conv-1");
+    store.startTurn("Lost with the connection");
+    const lost = lastSent();
+    store.startTurn("Written to the next one");
+    const written = lastSent();
+    expect(store.adriftSends("conv-1")).toEqual([]);
+
+    store.connectionReplaced("conv-1", new Set([written]));
+    expect(store.adriftSends("conv-1")).toEqual([
+      { conversationId: "conv-1", clientId: lost, threadId: null },
+    ]);
+  });
+
+  it("names the page that sent it for as long as it is kept, whichever page has it", () => {
+    const kept = new Map<string, KeptSend>();
+    const conv = createMockConversationStore();
+    const store = createStreamingStore({
+      conversationStore: { ...conv, activeConversation: { ...conv.activeConversation, id: "conv-1" } },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+      page: "this-page",
+    });
+    store.startTurn("Sent from here");
+    expect([...kept.values()]).toEqual([expect.objectContaining({ page: "this-page" })]);
+
+    store.takeUpKeptSends([{
+      client_id: "waited", conversation_id: "conv-1", thread_id: null, content: "Never left the other page",
+      timestamp: "2026-12-26T00:00:00Z", state: "waiting", page: "page-before",
+    }]);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
+    expect(kept.get("waited")).toEqual(expect.objectContaining({ page: "page-before", state: "returned" }));
   });
 });

@@ -69,7 +69,25 @@ pub(in crate::turn) async fn apply_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, String> {
+) -> Result<SuccessionOutcome, swage_agent::AgentError> {
+    // The session provider and each diagnosis stage may need a check
+    // before it can serve a call. Include resolution in the turn.
+    Box::pin(COMPLETION_ATTRIBUTION.scope(
+        CompletionAttribution {
+            session_id: turn.session_id,
+            turn_id: Some(turn.turn_id),
+        },
+        attributed_succession(turn, elements, output, assembler),
+    ))
+    .await
+}
+
+async fn attributed_succession(
+    turn: SuccessionTurn<'_>,
+    elements: Vec<Box<dyn ContextElement>>,
+    output: AssemblyOutput,
+    assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
+) -> Result<SuccessionOutcome, swage_agent::AgentError> {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return Ok(SuccessionOutcome {
             output,
@@ -182,14 +200,7 @@ pub(in crate::turn) async fn apply_succession(
         shadows,
         summary_instructions: &instructions,
     };
-    let output = Box::pin(COMPLETION_ATTRIBUTION.scope(
-        CompletionAttribution {
-            session_id: turn.session_id,
-            turn_id: Some(turn.turn_id),
-        },
-        succeed_over_threshold(site, elements, output, assembler),
-    ))
-    .await;
+    let output = Box::pin(succeed_over_threshold(site, elements, output, assembler)).await;
     if output
         .as_ref()
         .map_or(true, |output| !output.report.compaction_applied.is_empty())
@@ -340,7 +351,10 @@ impl CompactionSummariser for SummaryVisit {
             .and_then(StepFailurePolicy::stopped)
     }
 
-    async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer {
+    async fn summarise(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<SummaryAnswer, swage_core::ProviderError> {
         let mut calls = Vec::new();
         let summary = COMPLETION_ATTRIBUTION
             .scope(
@@ -350,9 +364,12 @@ impl CompactionSummariser for SummaryVisit {
                 },
                 self.run(request, &mut calls),
             )
-            .await
-            .map_err(|error| error.to_string());
-        SummaryAnswer { summary, calls }
+            .await;
+        let summary = match summary {
+            Err(SuccessionError::Provider(error)) if error.is_key_failure() => return Err(error),
+            result => result.map_err(|error| error.to_string()),
+        };
+        Ok(SummaryAnswer { summary, calls })
     }
 }
 

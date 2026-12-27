@@ -523,6 +523,46 @@ pub struct DeliveryRecord {
     pub delivered_at: DateTime<Utc>,
 }
 
+/// What one destination of a schedule's run has received so far.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleDelivery {
+    pub run_id: Uuid,
+    /// The destination's place in the order the run sends in.
+    pub position: u32,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub target: serde_json::Value,
+    pub content: String,
+    /// How many bytes from the start of `content` are known to have arrived.
+    pub received_bytes: usize,
+    pub status: RunDeliveryStatus,
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ScheduleDelivery {
+    /// Whether it is certain that some of the message has yet to arrive.
+    pub fn is_unsent(&self) -> bool {
+        matches!(
+            self.status,
+            RunDeliveryStatus::Waiting | RunDeliveryStatus::Failed
+        )
+    }
+}
+
+/// What a schedule's run is about to send, and where.
+#[derive(Debug, Clone)]
+pub struct NewScheduleDeliveries {
+    pub run_id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub targets: Vec<serde_json::Value>,
+    pub content: String,
+    /// Whether `content` is what the run's work produced, which the run then
+    /// keeps, and not word that it went wrong.
+    pub is_output: bool,
+}
+
 /// Durable inbound channel message state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelInboundMessageState {
@@ -625,6 +665,8 @@ pub struct AuditEventFilter {
     pub involving_session: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
+    /// Literal, case-sensitive prefix, for every location in a namespace.
+    pub entity_id_prefix: Option<String>,
     pub event_kind: Option<String>,
     pub before: Option<AuditCursor>,
     pub limit: usize,
@@ -637,6 +679,7 @@ impl Default for AuditEventFilter {
             involving_session: None,
             entity_kind: None,
             entity_id: None,
+            entity_id_prefix: None,
             event_kind: None,
             before: None,
             limit: 100,
@@ -1361,6 +1404,32 @@ pub struct PromptCacheObservation {
     pub stated_lifetime_seconds: Option<u64>,
 }
 
+/// A session that also caused one completion. Look up these events by
+/// `(session_id, event_kind)` alone. This kind always names a completion,
+/// and filtering on `entity_kind` too can make SQLite scan every completion.
+/// Union their `entity_id` values with direct `model_calls.event_id` values
+/// before paging or summing. No other work of either session is shared.
+pub const MODEL_CALL_CAUSE_EVENT: &str = "model_call_cause";
+
+impl NewAuditEvent {
+    /// Kept beside the completion in the same transaction. The first
+    /// session already owns the completion and its single model_calls row.
+    /// Both foreign keys cascade on deletion, so a surviving cause must
+    /// take ownership before the owning session is deleted.
+    #[must_use]
+    pub fn model_call_cause(completion: Uuid, session: Uuid) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session),
+            entity_kind: "completion".into(),
+            entity_id: completion.to_string(),
+            event_kind: MODEL_CALL_CAUSE_EVENT.into(),
+            summary: "This conversation also caused the model call".into(),
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
 /// A read of the model calls the record holds, newest first: those recorded
 /// under any of `sessions`, or with `sessions` absent those recorded under
 /// no session. `before` is the cursor the previous page handed back, and
@@ -1370,6 +1439,32 @@ pub struct ModelCallFilter {
     pub sessions: Option<Vec<Uuid>>,
     pub before: Option<AuditCursor>,
     pub limit: usize,
+}
+
+/// What a turn came to, once nothing more can be charged to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnCost {
+    /// The sum of the charges that are known, in microcents; `None` where
+    /// none is.
+    pub known_microcents: Option<i64>,
+    /// Whether every charge is known, so that the sum is the whole cost.
+    pub complete: bool,
+}
+
+impl TurnCost {
+    /// A cost known in full.
+    #[must_use]
+    pub fn whole(microcents: i64) -> Self {
+        Self {
+            known_microcents: Some(microcents),
+            complete: true,
+        }
+    }
+
+    #[must_use]
+    pub fn total(self) -> Option<i64> {
+        self.known_microcents.filter(|_| self.complete)
+    }
 }
 
 /// What a list of model calls shows of one call, recorded beside the call's
@@ -1394,6 +1489,9 @@ pub struct NewModelCall {
     /// The cost the provider reported, in US dollars.
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<u64>,
+    /// Whether the call's request may have reached its endpoint. One that
+    /// did not was not charged for.
+    pub sent: bool,
 }
 
 /// One model call as a list shows it: what was recorded of it
@@ -1412,10 +1510,10 @@ pub struct ModelCallRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCallTotals {
     pub calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// A page of model calls with the totals of every call the read covers.
@@ -1598,9 +1696,12 @@ pub struct Turn {
     pub input_tokens: Option<i64>,
     /// Completion tokens generated by the LLM call.
     pub output_tokens: Option<i64>,
-    /// Computed cost in microcents, derived from provider pricing data.
-    /// `None` when pricing was not configured for the model at call time.
+    /// The turn's whole cost in microcents. `None` until it has settled, and
+    /// where any call of the turn has no known price.
     pub cost_microcents: Option<i64>,
+    /// What is known of the cost: the whole of it where that is known, and
+    /// otherwise at least this. `None` where nothing is.
+    pub known_cost_microcents: Option<i64>,
     /// Parsed, validated JSON from the agent's response when output schema
     /// validation succeeded. `None` when no schema is configured, or when
     /// validation failed after retry exhaustion.
@@ -1626,6 +1727,9 @@ pub struct Turn {
     /// The explanation the person was shown when the turn ended without a
     /// reply; `None` for a turn that never failed with one.
     pub failure_message: Option<String>,
+    /// A provider failure to show alongside its complete diagnostic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<swage_protocol::client::conversation::ProviderFailure>,
     /// How the turn was started and who continues it after a restart.
     pub attribution: TurnAttribution,
     /// A graceful shutdown interrupted this turn while it was delegating.
@@ -1877,8 +1981,24 @@ pub enum QueuedInputAdmission {
     Unreached,
 }
 
+/// The rows that account for a sent message, read at one instant. A turn
+/// may return its input to the queue or remove it on refusal as it ends.
+pub struct ThreadSnapshot {
+    pub messages: Vec<Message>,
+    pub turns: Vec<Turn>,
+    pub queued: Vec<QueuedTurnInput>,
+}
+
 /// Transcript account of an inbound veto.
 pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
+
+/// A message an inbound veto removed from its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VetoedMessage {
+    pub id: Uuid,
+    /// The id the client that sent it knows it by, where it gave one.
+    pub client_id: Option<Uuid>,
+}
 
 /// What becomes of one queued message refused at admission while others
 /// queued beside it go on to their turn (`refuse_queued_message`).
@@ -1899,6 +2019,8 @@ pub enum QueuedMessageRefusal {
 /// that the full conversation history can be reconstructed in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     pub id: Uuid,
     /// The submitting client's correlation ID, preserved on branch copies.
     pub client_id: Option<Uuid>,
@@ -2050,6 +2172,10 @@ pub enum TurnEnding {
     Cancelled,
     Interrupted(String),
     ShutDown(String),
+    ProviderFailed {
+        reason: String,
+        failure: swage_protocol::client::conversation::ProviderFailure,
+    },
     Failed(String),
 }
 
@@ -2060,7 +2186,7 @@ impl TurnEnding {
             Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
-            Self::Failed(_) => TurnState::Failed,
+            Self::Failed(_) | Self::ProviderFailed { .. } => TurnState::Failed,
         }
     }
 
@@ -2068,9 +2194,10 @@ impl TurnEnding {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Completed | Self::Cancelled => None,
-            Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
-                Some(reason)
-            }
+            Self::Interrupted(reason)
+            | Self::ShutDown(reason)
+            | Self::Failed(reason)
+            | Self::ProviderFailed { reason, .. } => Some(reason),
         }
     }
 }
@@ -2465,6 +2592,7 @@ pub fn plugin_settings_audit_state(
 
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
+use swage_protocol::client::schedule::RunDeliveryStatus;
 pub use swage_protocol::client::schedule::{
     GateConfig, GateDecision, GateObservation, GateVerdict, ScheduleCreator, ScheduleRunState,
     ScheduleRunTrigger, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun,
@@ -2481,6 +2609,39 @@ pub enum ScheduleKind {
     OneShot,
     Interval,
     Cron,
+}
+
+/// What keeps a schedule's runs from starting well, once whoever it delivers
+/// to has been sent word of it. Kept with the schedule so that the word is
+/// sent once for each time the trouble begins, however few runs are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTrouble {
+    /// Its script fails.
+    ScriptFailed,
+    /// The agent it runs as was deleted.
+    AgentMissing,
+}
+
+impl std::fmt::Display for ScheduleTrouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ScriptFailed => "script_failed",
+            Self::AgentMissing => "agent_missing",
+        })
+    }
+}
+
+impl FromStr for ScheduleTrouble {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "script_failed" => Ok(Self::ScriptFailed),
+            "agent_missing" => Ok(Self::AgentMissing),
+            other => Err(format!("unknown schedule trouble: {other}")),
+        }
+    }
 }
 
 impl std::fmt::Display for ScheduleKind {
@@ -2958,6 +3119,8 @@ pub struct UpdateSchedule {
     pub kind: Option<ScheduleKind>,
     pub expression: Option<String>,
     pub delivery_routing: Option<serde_json::Value>,
+    /// Match the routing read before validation, even if another field changed.
+    pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
@@ -3320,6 +3483,19 @@ pub struct WorkflowCatalogueScope {
     pub agent_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkflowNotice {
+    pub thread_id: Uuid,
+    pub run_id: Uuid,
+    pub state: String,
+    /// The run was interrupted and accounted for as one that cannot resume.
+    /// It has ended, though its stored state still reads `interrupted`.
+    pub not_resumable: bool,
+    /// A notice of continuing work belongs to the cancelled turn. A later
+    /// ending stands on its own.
+    pub stopped_turn: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub id: Uuid,
@@ -3477,6 +3653,8 @@ pub struct WorkflowRunHoldRecord {
     pub answer_agent_id: Option<String>,
     pub answer_session_id: Option<Uuid>,
     pub answer_turn_id: Option<Uuid>,
+    /// What the answerer said beside the verdict, where they said anything.
+    pub answer_note: Option<String>,
     pub raised_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
 }
@@ -3516,11 +3694,15 @@ pub struct NewWorkflowRunHoldRejection {
     pub source_turn_id: Option<Uuid>,
 }
 
-/// Attribution for an answer, derived by the gateway from the answering
-/// session — never accepted as a parameter.
+/// An answer to a hold: the verdict, anything the answerer said beside it,
+/// and who answered. The attribution is derived by the gateway from the
+/// answering session — never accepted as a parameter.
 #[derive(Clone, Debug)]
 pub struct WorkflowRunHoldAnswer {
     pub verdict: String,
+    /// What the answerer said beside the verdict. It reaches the script with
+    /// the verdict and decides nothing about whether the answer is accepted.
+    pub note: Option<String>,
     pub surface: String,
     pub agent_id: Option<String>,
     pub session_id: Option<Uuid>,
@@ -3608,7 +3790,7 @@ pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
     /// The reply text sent to views since the previous recorded round, masked
-    /// as the recorded reply is. Views were sent it as the model wrote it.
+    /// as the recorded reply is. Views receive it with secrets masked.
     /// Empty when they were sent none; `None` when carried from a release
     /// that did not record delivery order.
     pub emitted_text: Option<String>,
@@ -4032,6 +4214,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             turn_id: Some(Uuid::new_v4()),
             agent_id: "agent-1".to_string(),
@@ -4060,6 +4243,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             origin: MessageOrigin::User,
             agent_id: "agent-1".to_string(),
@@ -4158,6 +4342,7 @@ mod tests {
             input_tokens: Some(10),
             output_tokens: Some(20),
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: None,
             created_at: now,
             completed_at: None,
@@ -4165,6 +4350,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4219,6 +4405,7 @@ mod tests {
             input_tokens: Some(100),
             output_tokens: Some(50),
             cost_microcents: Some(42),
+            known_cost_microcents: Some(42),
             structured_output: None,
             created_at: now,
             completed_at: Some(now),
@@ -4226,6 +4413,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4235,6 +4423,7 @@ mod tests {
 
         let turn_no_cost = Turn {
             cost_microcents: None,
+            known_cost_microcents: None,
             ..turn_with_cost
         };
         assert_eq!(turn_no_cost.cost_microcents, None);
@@ -4254,6 +4443,7 @@ mod tests {
             input_tokens: Some(100),
             output_tokens: Some(50),
             cost_microcents: Some(999),
+            known_cost_microcents: Some(999),
             structured_output: None,
             created_at: Utc::now(),
             completed_at: None,
@@ -4261,6 +4451,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4292,6 +4483,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: Some(schema_result.clone()),
             created_at: Utc::now(),
             completed_at: None,
@@ -4299,6 +4491,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4328,6 +4521,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: None,
             created_at: Utc::now(),
             completed_at: None,
@@ -4335,6 +4529,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),

@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use swage_protocol::provider::{
-    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenUsage,
+    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenCount, TokenUsage,
 };
 
 use crate::message::ChatMessage;
@@ -232,14 +232,18 @@ pub enum StreamChunk {
     /// adapter that produced it is the one that sends it back.
     NativeReasoning(crate::message::NativeReasoning),
     /// Tokens the provider has reported for the request. A stream may send
-    /// several; each adds to the ones before, so their sum is the request's
-    /// total. They come before the terminal chunk (`Done`, `Error` or
-    /// `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
+    /// several. Apply each with [`TokenUsage::add`] in order so a retracted
+    /// count starts afresh while other counts continue to accumulate.
+    /// They come before the terminal chunk (`Done`, `Error` or
+    /// `ProviderFailure`, `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
     /// or `ProviderRedirected`), which ends the caller's read. An adapter may send
     /// them as the provider reports them or only at the end, and a retry or
     /// failover wrapper holds them until its attempt commits, so a caller
     /// that stops reading early may not have every count reported.
     Usage(TokenUsage),
+    /// The relay named this provider as answering the current attempt.
+    /// It may repeat the name on several frames of a single response.
+    Upstream(String),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
     /// Stream complete — no more chunks will follow.
@@ -264,6 +268,12 @@ pub enum StreamChunk {
     /// the call ended before it was sent — so the attempt's record settles
     /// as not sent. The failure itself follows as its own chunk.
     ProviderRequestNotSent,
+    /// The endpoint refused the request last sent. With `resending`, the
+    /// stream goes on to correct it: what follows is told of the request
+    /// that replaces it, which has not left yet. Otherwise this is why the
+    /// replacement itself was refused, ahead of the first refusal, which
+    /// the stream then ends on.
+    ProviderRequestRefused { message: String, resending: bool },
     /// The current attempt's request is ready and has not left: a wrapper
     /// may still be deciding on it. The transport marks the
     /// [`RequestDeparture`] as soon as it is handed the request, so a
@@ -292,7 +302,10 @@ pub enum StreamChunk {
         /// Whether a later attempt produced a usable stream.
         success: bool,
     },
-    /// A provider-side error terminated the stream.
+    /// A failure whose cause the adapter knows. Keep the same decision
+    /// about retries as for a whole reply, even through stream wrappers.
+    ProviderFailure(crate::ProviderError),
+    /// A provider-side error terminated the stream without a known cause.
     Error { message: String },
     /// This machine could not construct the client. No request was sent.
     ProviderClientUnavailable { message: String },
@@ -358,15 +371,18 @@ impl ReportedHeldText {
             StreamChunk::Reasoning { .. }
             | StreamChunk::NativeReasoning(_)
             | StreamChunk::Usage(_)
+            | StreamChunk::Upstream(_)
             | StreamChunk::ProviderResponseWitness(_)
             | StreamChunk::Done { .. }
             | StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRequestSent { .. }
             | StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestRefused { .. }
             | StreamChunk::ProviderRequestHeld(_)
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. }
             | StreamChunk::Error { .. }
+            | StreamChunk::ProviderFailure(_)
             | StreamChunk::ProviderClientUnavailable { .. }
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderRedirected { .. }
@@ -442,13 +458,10 @@ pub struct CompletionRequest {
 pub struct CompletionResponse {
     /// Generated text content.
     pub content: String,
-    /// Number of tokens in the input prompt.
-    pub input_tokens: u32,
-    /// Number of tokens in the generated output.
-    pub output_tokens: u32,
-    /// Whether the provider reported token counts. When it did not, the two
-    /// counts above are zero placeholders, not zero spend.
-    pub usage_reported: bool,
+    /// Totals the provider reported for this response, if any. These can
+    /// repeat counts already observed while the request was in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// The provider's own explanation for stopping, including any reported
@@ -498,13 +511,10 @@ pub struct ToolCompletionRequest {
 pub struct ToolCompletionResponse {
     /// Generated text content (may be empty when the model only issues tool calls).
     pub content: String,
-    /// Number of tokens in the input prompt.
-    pub input_tokens: u32,
-    /// Number of tokens in the generated output.
-    pub output_tokens: u32,
-    /// Whether the provider reported token counts. When it did not, the two
-    /// counts above are zero placeholders, not zero spend.
-    pub usage_reported: bool,
+    /// Totals the provider reported for this response, if any. These can
+    /// repeat counts already observed while the request was in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     /// Reason the model stopped generating.
     pub finish_reason: FinishReason,
     /// Estimated cost in USD, if the provider reports it.
@@ -806,9 +816,7 @@ mod tests {
     fn completion_response_roundtrips_through_json() {
         let response = CompletionResponse {
             content: "Hello back!".into(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: Some(0.001),
@@ -820,8 +828,7 @@ mod tests {
         let restored: CompletionResponse = serde_json::from_str(&json).unwrap();
 
         assert_eq!(restored.content, "Hello back!");
-        assert_eq!(restored.input_tokens, 10);
-        assert_eq!(restored.output_tokens, 5);
+        assert_eq!(restored.usage, response.usage);
         assert_eq!(restored.finish_reason, FinishReason::Stop);
         assert_eq!(restored.cost, Some(0.001));
     }
@@ -830,9 +837,7 @@ mod tests {
     fn completion_response_without_cost() {
         let response = CompletionResponse {
             content: "answer".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Length,
             provider_stop_reason: None,
             cost: None,
@@ -883,9 +888,7 @@ mod tests {
     fn tool_completion_response_roundtrips_through_json() {
         let response = ToolCompletionResponse {
             content: String::new(),
-            input_tokens: 50,
-            output_tokens: 20,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(50, 20)),
             finish_reason: FinishReason::ToolUse,
             cost: None,
             tool_calls: vec![ToolCall {

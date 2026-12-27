@@ -33,6 +33,7 @@ mod secrets;
 pub(crate) mod settings;
 pub mod slot;
 pub mod tool;
+pub(crate) mod web_action;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -240,6 +241,7 @@ impl InstalledPlugin {
             revision: record.revision,
             provides: manifest
                 .map(|manifest| PluginProvides {
+                    web_actions: web_action::offers(manifest),
                     reply_controls: manifest.provides.reply_controls.clone(),
                     settings_sections: manifest.provides.settings_sections.clone(),
                     tools: manifest
@@ -916,7 +918,6 @@ impl PluginService {
 
     /// Hold up every install, removal and change of grants, as one under way
     /// does, until the guard is dropped.
-    #[cfg(test)]
     pub(crate) async fn hold_installs(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.install_lock).lock_owned().await
     }
@@ -1391,6 +1392,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 Values {
+                    baseline: None,
                     revision: 1,
                     values: Set(values(Value::Integer(3), Value::Boolean(true))),
                 },
@@ -1407,6 +1409,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 Values {
+                    baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([("loud".to_owned(), Value::Boolean(true))])),
                 },
@@ -1424,6 +1427,7 @@ mod tests {
                     &swage_config::ResolvedConfig::default(),
                     &Default::default(),
                     Values {
+                        baseline: None,
                         revision: 2,
                         values: Set(values(Value::Text("b.md".into()), Value::Boolean(true)))
                     },
@@ -1449,6 +1453,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 Values {
+                    baseline: None,
                     revision: 1,
                     values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
                 },
@@ -1464,6 +1469,39 @@ mod tests {
         assert_eq!(change.entity_kind, PLUGIN_SETTINGS);
         assert_eq!(change.entity_id, "tuned/main");
         assert_eq!(change.metadata["source"], PLUGIN_SETTINGS);
+
+        // Another page still shows a.md and false. Editing only the
+        // path must leave loud on, in storage as well as the response.
+        let merged = service
+            .save_settings_section(
+                "tuned",
+                "main",
+                None,
+                &swage_config::ResolvedConfig::default(),
+                &Default::default(),
+                Values {
+                    baseline: Some(read),
+                    revision: 1,
+                    values: Set(BTreeMap::from([(
+                        "path".into(),
+                        Value::Text("c.md".into()),
+                    )])),
+                },
+                ConfigChangeCaller::OPERATOR_HTTP,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.values,
+            values(Value::Text("c.md".into()), Value::Boolean(true))
+        );
+        assert_eq!(
+            service
+                .settings_section_values("tuned", "main", None)
+                .await
+                .unwrap(),
+            merged
+        );
 
         // Revision 2 turns `loud` into a number and adds a field: the saved
         // path stands, the rest read their new defaults — after a reload too.
@@ -1493,7 +1531,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read.revision, 2);
-        assert_eq!(read.values["path"], Value::Text("b.md".into()));
+        assert_eq!(read.values["path"], Value::Text("c.md".into()));
         assert_eq!(read.values["loud"], Value::Integer(2));
         assert_eq!(read.values["title"], Value::Text("Notes".into()));
         let target = reloaded.reply_control("tuned", "none", 2, None);
@@ -1718,10 +1756,13 @@ mod tests {
         );
         let service = &state.plugins;
         service.load().await.unwrap();
-        let listed = crate::handlers::plugins::list_plugins(axum::extract::State(state.clone()))
-            .await
-            .unwrap()
-            .0;
+        let listed = crate::handlers::plugins::list_plugins(
+            axum::extract::Query(Default::default()),
+            axum::extract::State(state.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(listed.plugins.len(), 1);
         let inactive = &listed.plugins[0];
         assert_eq!(inactive.name, "echo");
@@ -1761,6 +1802,7 @@ mod tests {
                     &swage_config::ResolvedConfig::default(),
                     &Default::default(),
                     swage_protocol::client::plugin::SavePluginSettingsSection {
+                        baseline: None,
                         revision: 1,
                         values: swage_protocol::client::plugin::PluginSettingsEdit::Set(
                             BTreeMap::new()
@@ -2173,6 +2215,56 @@ mod tests {
             .await
             .expect_err("unknown");
         assert!(matches!(error, PluginServiceError::NotFound(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_remembers_tool_names_when_a_plugin_cannot_serve() {
+        use swage_protocol::client::settings_choices::SettingsCatalogue;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        write_package(&source, r#"swage.provide.tool("echo", (p) => p);"#);
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = crate::state::AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let plugins = &state.plugins;
+        plugins.install(&source, &[], None).await.unwrap();
+        for enabled in [true, false] {
+            plugins
+                .set_enablement("echo", None, enabled, None)
+                .await
+                .unwrap();
+            let choices = crate::settings::choices::read(&state).await.unwrap();
+            assert!(choices.offers(SettingsCatalogue::Tool, "echo"));
+            assert!(choices.unavailable_tool_names.is_none());
+        }
+        std::fs::remove_dir_all(dir.path().join("plugins/echo/1")).unwrap();
+        plugins.load().await.unwrap();
+        let choices = crate::settings::choices::read(&state).await.unwrap();
+        assert!(!choices.offers(SettingsCatalogue::Tool, "echo"));
+        assert_eq!(choices.unavailable_tool_names, Some(vec!["echo".into()]));
+
+        plugins
+            .remove(
+                "echo",
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            )
+            .await
+            .unwrap();
+        let removed = crate::settings::choices::read(&state).await.unwrap();
+        assert!(!removed.offers(SettingsCatalogue::Tool, "echo"));
+        assert_eq!(removed.unavailable_tool_names, Some(vec!["echo".into()]));
+
+        plugins.install(&source, &[], None).await.unwrap();
+        let restored = crate::settings::choices::read(&state).await.unwrap();
+        assert!(restored.offers(SettingsCatalogue::Tool, "echo"));
+        assert!(restored.unavailable_tool_names.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

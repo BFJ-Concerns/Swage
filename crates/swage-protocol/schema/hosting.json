@@ -20,6 +20,13 @@
         "agent_id": {
           "type": "string"
         },
+        "schedules_without_agent": {
+          "description": "The schedules that ran as an agent this deleted, whose runs no longer\nstart.",
+          "items": {
+            "$ref": "#/$defs/ScheduleWithoutAgent"
+          },
+          "type": "array"
+        },
         "summary": {
           "type": "string"
         },
@@ -505,12 +512,20 @@
             "null"
           ]
         },
+        "problem": {
+          "description": "Why messages are not being read from the service, while they are not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "route_count": {
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "status": {
+          "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
           "type": "string"
         }
       },
@@ -1141,7 +1156,7 @@
           "type": "boolean"
         },
         "levels": {
-          "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, a level outside the list is clamped to one in\nit, and an empty list means the model takes no effort setting.",
+          "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, other levels clamp to a supported reasoning\nlevel or are omitted if the list is empty or contains only `off`.",
           "items": {
             "$ref": "#/$defs/Effort"
           },
@@ -1563,7 +1578,7 @@
           "type": "array"
         },
         "sessions": {
-          "description": "The sessions the calls were made in, the asked-about session first\nand then each session its work set going, whether or not this page\nholds a call of it. Empty for the calls of no session.",
+          "description": "The sessions the calls are recorded under: the asked-about session\nfirst, then each session its work set going, whether or not this page\nholds a call of it, and then any other that a call on this page is\nrecorded under, the asked-about session having shared in causing it.\nEmpty for the calls of no session.",
           "items": {
             "$ref": "#/$defs/ModelCallSession"
           },
@@ -1667,7 +1682,7 @@
       "type": "object"
     },
     "ModelCallSession": {
-      "description": "A session some of the listed calls were made in.",
+      "description": "A session some of the listed calls are recorded under.",
       "properties": {
         "agent_id": {
           "type": "string"
@@ -1692,14 +1707,22 @@
       "description": "What a set of model calls came to.",
       "properties": {
         "cache_read_tokens": {
+          "description": "Of the input, what the prompt cache served; absent where no call\nreported cache reads.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "cache_write_tokens": {
+          "description": "Of the input, what was written to the prompt cache; absent where no\ncall reported cache writes.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "calls": {
           "format": "uint64",
@@ -1707,23 +1730,26 @@
           "type": "integer"
         },
         "input_tokens": {
-          "description": "The input of the calls whose provider reported their usage.",
+          "description": "The input of the calls whose provider reported their usage; absent\nwhere none did.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "output_tokens": {
+          "description": "The output of the calls whose provider reported their usage; absent\nwhere none did.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
-        "calls",
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens"
+        "calls"
       ],
       "type": "object"
     },
@@ -1820,6 +1846,10 @@
           ],
           "description": "What the call was for; absent where whoever made it did not say, as\nfor a call recorded before purposes were."
         },
+        "sent": {
+          "description": "Whether the call's request may have reached the provider. A call that\nwas never sent has no cost.",
+          "type": "boolean"
+        },
         "session_id": {
           "description": "The session whose work the call was; absent for a call that belongs\nto none.",
           "format": "uuid",
@@ -1841,7 +1871,8 @@
         "id",
         "ended_at",
         "model",
-        "outcome"
+        "outcome",
+        "sent"
       ],
       "type": "object"
     },
@@ -2943,6 +2974,66 @@
       },
       "type": "object"
     },
+    "RunDelivery": {
+      "description": "What became of a run's output, or of word that the run went wrong, at one\ndestination: the latest attempt to send it there.",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "partly_received": {
+          "description": "Whether the first part of a long message arrived and the rest has\nnot. Sending it again goes on from there.",
+          "type": "boolean"
+        },
+        "problem": {
+          "description": "Why it was not sent, or why nobody can know, where that is so.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/RunDeliveryStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/DeliveryTarget"
+        }
+      },
+      "required": [
+        "target",
+        "status",
+        "at"
+      ],
+      "type": "object"
+    },
+    "RunDeliveryStatus": {
+      "description": "How far sending something to a destination has got.",
+      "oneOf": [
+        {
+          "enum": [
+            "sending",
+            "sent",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "Its turn has not come. A run that has ended sends it only when asked.",
+          "type": "string"
+        },
+        {
+          "const": "uncertain",
+          "description": "The destination may have received it: no answer came, or Swage\nstopped before one did. It is sent again only on request.",
+          "type": "string"
+        },
+        {
+          "const": "not_sent",
+          "description": "The destination takes deliveries and sends none, as the development\nchannels do.",
+          "type": "string"
+        }
+      ]
+    },
     "RunDetailResponse": {
       "oneOf": [
         {
@@ -3179,22 +3270,41 @@
     "RunUsage": {
       "properties": {
         "cost_microcents": {
+          "description": "Absent where any call of the run has no known cost.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
         },
         "input_tokens": {
+          "description": "Absent where the provider did not report it.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "kind": {
           "$ref": "#/$defs/RunKind"
         },
+        "known_cost_microcents": {
+          "description": "What is known of the cost, which came to at least this; absent where\nnothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "output_tokens": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "session_id": {
           "format": "uuid",
@@ -3206,10 +3316,7 @@
       },
       "required": [
         "kind",
-        "id",
-        "input_tokens",
-        "output_tokens",
-        "cost_microcents"
+        "id"
       ],
       "type": "object"
     },
@@ -3326,6 +3433,10 @@
     "Schedule": {
       "description": "A schedule as returned by the API.",
       "properties": {
+        "agent_missing": {
+          "description": "Whether the agent this schedule runs as no longer exists, so that no\nrun of it can start, including a repeat of a finished one-off.",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -3371,7 +3482,7 @@
               "type": "null"
             }
           ],
-          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. A running script stays visible\neven after removal. The run keeps the whole output."
         },
         "message": {
           "type": "string"
@@ -3404,6 +3515,17 @@
         },
         "status": {
           "$ref": "#/$defs/ScheduleStatus"
+        },
+        "undelivered": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UndeliveredRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Failed deliveries to current destinations on the latest run that tried to send."
         },
         "updated_at": {
           "format": "date-time",
@@ -3572,6 +3694,11 @@
           "const": "manual",
           "description": "An operator fired the schedule by hand.",
           "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "An agent fired the schedule outside its timing.",
+          "type": "string"
         }
       ]
     },
@@ -3672,17 +3799,35 @@
         }
       ]
     },
+    "ScheduleWithoutAgent": {
+      "description": "A schedule whose agent was deleted.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message": {
+          "description": "What each run of the schedule asks the agent to do.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "message"
+      ],
+      "type": "object"
+    },
     "ScriptFollowUp": {
       "description": "What a schedule does once its script has ended well.",
       "oneOf": [
         {
           "const": "wake_agent",
-          "description": "Wake the agent with what the script wrote, unless the last line it\nwrote is `{\"wakeAgent\": false}`, which says there is nothing to do.",
+          "description": "Continue to the check, if any, then wake the agent with the output\nif the check allows it. A final `{\"wakeAgent\": false}` skips both.",
           "type": "string"
         },
         {
           "const": "deliver_output",
-          "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+          "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing, and\nneither does one that ends with the line that says there is nothing\nto do.",
           "type": "string"
         }
       ]
@@ -3697,7 +3842,7 @@
         },
         {
           "const": "wake_agent",
-          "description": "It ended well and left the rest to the agent.",
+          "description": "It finished successfully. A subsequent check can still skip the agent turn.",
           "type": "string"
         },
         {
@@ -4197,7 +4342,7 @@
           "type": "object"
         },
         "deny": {
-          "description": "Tool names or patterns withheld even when allowed.",
+          "description": "Tool names, bundles or patterns withheld even when allowed.",
           "items": {
             "type": "string"
           },
@@ -4350,6 +4495,14 @@
             "null"
           ]
         },
+        "known_cost_microcents": {
+          "description": "What is known of the cost, which came to at least this; absent where\nnothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "output_tokens": {
           "format": "int64",
           "type": [
@@ -4381,6 +4534,27 @@
       "required": [
         "thread_id",
         "agent_id"
+      ],
+      "type": "object"
+    },
+    "UndeliveredRun": {
+      "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive or may not have.",
+      "properties": {
+        "deliveries": {
+          "description": "The destinations it did not reach.",
+          "items": {
+            "$ref": "#/$defs/RunDelivery"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "deliveries"
       ],
       "type": "object"
     },
@@ -4442,21 +4616,56 @@
     "UsageAggregate": {
       "properties": {
         "cost_microcents": {
+          "description": "Absent where any part of it has no known cost.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
         },
         "input_tokens": {
+          "description": "Absent where a count is missing for any of it, which `known_` then\ngives the rest of.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "known_cost_microcents": {
+          "description": "What is known of the cost, which came to at least this; absent where\nnothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "known_input_tokens": {
+          "description": "The input that was reported; absent where none was.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "known_output_tokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "output_tokens": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "run_count": {
+          "description": "Every run that had a turn, one whose turn has since been deleted\nincluded: nothing is known of what that one used.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -4468,10 +4677,7 @@
       "required": [
         "scope",
         "id",
-        "run_count",
-        "input_tokens",
-        "output_tokens",
-        "cost_microcents"
+        "run_count"
       ],
       "type": "object"
     },

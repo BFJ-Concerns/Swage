@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use super::{
     Execution, PluginService, PluginServiceError, ReplyControlTarget,
-    function::{Function, FunctionBinding, FunctionKind},
+    function::{Function, FunctionBinding, FunctionKind, FunctionSelection},
 };
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
@@ -178,7 +178,7 @@ pub async fn list_offered(
     }
     let SessionConfig { config, .. } = session_config(state, &session, &Behind::NOTHING).await?;
     for function in &candidates {
-        if let Ok(Some(binding)) = functions
+        if let Ok(FunctionSelection::Plugin(binding)) = functions
             .select(
                 &state.plugins,
                 state.storage.as_ref(),
@@ -325,6 +325,7 @@ async fn invoke_control(
                     None,
                 )
                 .await?
+                .into_plugin()
                 .ok_or_else(stale)?;
             if selected.reply_token(&state.plugins, session_id, function) != binding {
                 return Err(stale());
@@ -378,6 +379,7 @@ async fn invoke_control(
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
         completion_caller: super::completion::CompletionCaller {
+            causes: work.requested().to_vec(),
             kind: "reply_control",
             name: target.declaration.name.clone(),
             turn_id: None,
@@ -798,10 +800,13 @@ async fn session_config(
     // dispatching context placed on it, so a control's calls are held to
     // the grants and denials the session's own calls meet. One an agent runs
     // is held to that agent's permission preset too.
-    let (config, _) =
+    let (mut config, _) =
         crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None, work)
             .await
             .map_err(configuration_error)?;
+    crate::turn::restore_session_model(state, &mut config, session)
+        .await
+        .map_err(configuration_error)?;
     // A conversation whose model has gone keeps that model as its default,
     // so nothing the control does falls back to another model; only a
     // completion it asks for is refused.
@@ -861,22 +866,16 @@ impl SessionScope {
             config,
             model_refusal,
         } = settled;
-        let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
+        let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
             &config,
-            None,
+            session.metadata.as_ref(),
             &topic,
             session.id,
             session.active_workspace_attachment_id,
         )
         .await;
-        agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
-            &state.config_root,
-            &topic.location(),
-            session.id,
-            session.metadata.as_ref(),
-        ));
         Self {
             browser,
             topic,
@@ -1641,6 +1640,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 SavePluginSettingsSection {
+                    baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([(
                         "destination".to_owned(),
@@ -1774,6 +1774,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 SavePluginSettingsSection {
+                    baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([(
                         "destination".to_owned(),

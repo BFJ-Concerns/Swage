@@ -278,7 +278,7 @@ async fn placed_worker_orientation_keeps_its_working_directory() {
         root.path(),
         &policy,
         &topic.location(),
-        session.id,
+        &session,
         worker_placement_path(session.metadata.as_ref()),
     );
     let environment = build_session_environment(&topic, &tool_root, &session, &policy);

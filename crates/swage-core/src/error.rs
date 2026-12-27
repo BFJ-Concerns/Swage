@@ -80,7 +80,7 @@ impl SwageError {
 // ---------------------------------------------------------------------------
 
 /// Errors from LLM provider interactions.
-#[derive(Debug, Clone, Serialize, Deserialize, Error)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Error)]
 pub enum ProviderError {
     /// The provider could not serve the request because it was overloaded.
     #[error("provider {provider} overloaded: {message}")]
@@ -107,9 +107,22 @@ pub enum ProviderError {
     #[error("network error communicating with provider {provider}: {message}")]
     Network { provider: String, message: String },
 
-    /// Authentication or authorisation failure (permanent).
-    #[error("authentication failed for provider {provider}")]
+    /// The configured key could not be obtained locally. No request left.
+    #[error("The API key cannot be read on this machine. {message} No request was sent.")]
+    KeyUnavailable { message: String },
+
+    /// The endpoint rejected the request as unauthorised.
+    #[error("provider {provider} refused the key it was sent, or wants one and was sent none")]
     Auth { provider: String },
+
+    /// No connection to the provider could be made, so nothing was sent
+    /// (transient). The text says which way it failed.
+    #[error("{0}")]
+    NotConnected(String),
+
+    /// The first endpoint replied. A subsequent hop failed.
+    #[error("The server received the request and redirected it. {0}")]
+    AfterRedirect(String),
 
     /// This machine could not make the HTTP client that calls the provider —
     /// no certificate store to verify it with, for instance (permanent: the
@@ -165,6 +178,11 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// Another request with the same credentials cannot fix this failure.
+    pub fn is_key_failure(&self) -> bool {
+        matches!(self, Self::Auth { .. } | Self::KeyUnavailable { .. })
+    }
+
     /// Returns true if the error represents a transient failure that may
     /// succeed on retry.
     pub fn is_retriable(&self) -> bool {
@@ -176,6 +194,8 @@ impl ProviderError {
                 | ProviderError::Overloaded { .. }
                 | ProviderError::Timeout { .. }
                 | ProviderError::Network { .. }
+                | ProviderError::NotConnected(_)
+                | ProviderError::AfterRedirect(_)
                 | ProviderError::StreamError(_)
                 | ProviderError::ProviderAnomaly(_)
         )

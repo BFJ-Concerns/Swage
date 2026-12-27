@@ -297,7 +297,7 @@ impl Gateway {
                 agent_id: "gateway".into(),
             },
             "schedule",
-            Some(author),
+            Some(crate::work_behind::AskedIn::session(author)),
         )
         .await
         .map_err(GatewayError::from)
@@ -387,6 +387,7 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     }
     .into()
 }

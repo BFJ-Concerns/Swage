@@ -25,10 +25,14 @@ import { deleteTopic, listTopics } from "../api/topics";
 import { fetchSettings } from "../api/settings";
 import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
+import * as surfacesApi from "../api/surfaces";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
-import { openShelf, type Shelf } from "../kept-in-browser";
+import { keepsBetweenVisits, openShelf, type Shelf } from "../kept-in-browser";
+import { openPage } from "../open-pages";
+import { writeDraftText } from "../stores/drafts";
 import { accessStatus } from "../protocol/client";
+import { lockManager } from "./fixtures/locks";
 import { emptySettings } from "./fixtures/settings";
 import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
@@ -128,6 +132,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   accessStatus: vi.fn(async () => ({ gated: false, mode: "token", admitted: true })),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
+  selectWebActions: vi.fn(async () => ({ modules: {} })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
 }));
 // Most journeys drive the page through the stand-in above. One about the
@@ -140,7 +145,10 @@ vi.mock("../api/websocket", () => ({
 
 // What the browser kept from an earlier visit to the page: nothing, save
 // in the journeys that say what it held.
-vi.mock("../kept-in-browser", () => ({ openShelf: vi.fn(async () => null) }));
+vi.mock("../kept-in-browser", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../kept-in-browser")>(),
+  openShelf: vi.fn(async () => null),
+}));
 
 vi.mock("../api/topics", () => ({
   listTopics: vi.fn(async () => [topic]),
@@ -309,6 +317,41 @@ describe("ambient channel control path", () => {
     vi.mocked(fetchSettings).mockRejectedValueOnce(new Error("Settings unavailable"));
     signal({ type: "settings_changed" });
     await vi.waitFor(() => expect(modelOptions()).toEqual(["replacement"]));
+  });
+
+  it("refreshes a helper's inherited model with Settings and sends without a local override", async () => {
+    const signal = mockSessionSignal();
+    const helper = {
+      ...detail("conv-1"),
+      inherited_model: { key: "parent", name: "Parent model", effort_choices: { levels: [] } },
+    };
+    const read = vi.mocked(getConversation).mockResolvedValue(helper);
+    onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+    const empty = [makeAgentDefinition("gateway", "topic", {
+      model_catalogue: { offered: {}, switched_off: ["parent"] },
+    })];
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce(empty);
+    await mountAppOnConversation();
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    const draft = fillDraft("Continue here");
+    const send = () => document.querySelector<HTMLButtonElement>(".action.send")!;
+    expect(send().disabled).toBe(false);
+    expect(document.querySelector('[aria-label="Model"]')?.textContent).toContain("Parent model");
+
+    read.mockResolvedValueOnce({
+      ...helper, inherited_model: { ...helper.inherited_model, unavailable_reason: "switched off in Settings" },
+    });
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce(empty);
+    signal({ type: "settings_changed" });
+    await vi.waitFor(() => expect(send().disabled).toBe(true));
+    expect(draft.value).toBe("Continue here");
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce(empty);
+    signal({ type: "settings_changed" });
+    await vi.waitFor(() => expect(send().disabled).toBe(false));
+    flushSync(() => send().click());
+    const frame = wsClient.send.mock.lastCall?.[0];
+    expect(frame).toMatchObject({ type: "send_message", content: "Continue here" });
+    expect(frame).not.toHaveProperty("selected_model_id");
   });
 
   it("clears stale scoped options after a failed read and lets the composer refresh them", async () => {
@@ -573,6 +616,131 @@ describe("ambient channel control path", () => {
     expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelector(surfacesPane)).not.toBeNull();
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-2");
+  });
+
+  describe("the library and a session that is gone", () => {
+    const library = 'section[aria-label="Surface library"]';
+    const saved = {
+      id: "entry-1", name: "Standup", description: "Notes for the morning call", tags: [],
+      created_at: "2026-08-29T10:00:00Z", updated_at: "2026-08-29T10:00:00Z", origin_topic_deleted: false,
+    };
+    const gone = new ApiError(404, "not_found", "Conversation missing");
+
+    beforeEach(() => {
+      vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [saved] });
+      onTestFinished(() => {
+        vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+        vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id));
+      });
+    });
+
+    async function mountAtLibrary(address: string): Promise<void> {
+      window.history.replaceState({}, "", address);
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(document.querySelector(`${library} .entry-name`)?.textContent).toBe("Standup"));
+    }
+
+    it("offers no session to add to where the one its address names is gone", async () => {
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id === "conv-gone") throw gone;
+        return detail(id);
+      });
+
+      await mountAtLibrary("/library?session=conv-gone");
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(document.querySelector(library)?.textContent).toContain("Open a session to add one of these to it.");
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(button("Back to session", library)?.isConnected).toBe(true);
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("stops offering a session the gateway turns out not to have, once an entry is added to it", async () => {
+      await mountAtLibrary("/library?session=conv-1");
+      vi.mocked(surfacesApi.createSurface).mockRejectedValueOnce(gone);
+
+      flushSync(() => button("Add to session", library)!.click());
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(surfacesApi.createSurface).toHaveBeenCalledExactlyOnceWith("conv-1", "Standup", "entry-1");
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("stops offering a session at the library once the person's own deletion of it has gone through", async () => {
+      await mountAppOnConversation();
+      button("Surfaces", sessionRegion)!.click();
+      await vi.waitFor(() => expect(document.querySelector(surfacesPane)).not.toBeNull());
+      const deleting = Promise.withResolvers<Awaited<ReturnType<typeof deleteConversation>>>();
+      vi.mocked(deleteConversation).mockReturnValueOnce(deleting.promise);
+      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
+      flushSync(() => button("Delete session…")!.click());
+      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
+      flushSync(() => button("Delete session")!.click());
+      // To the library, before the deletion has answered.
+      flushSync(() => button("Library", surfacesPane)!.click());
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+      expect(window.location.pathname + window.location.search).toBe("/library?session=conv-1");
+      wsClient.disconnect.mockClear();
+
+      deleting.resolve({ stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      await vi.waitFor(() => expect(button("Add to session", library)).toBeUndefined());
+      // Its connection is let go with it, as when it is deleted in view.
+      expect(wsClient.disconnect).toHaveBeenCalled();
+      // The person deleted it themselves: nothing tells them it is gone.
+      expect(document.body.textContent).not.toContain("no longer exists");
+      expect(document.body.textContent).not.toContain("The session you had open was deleted.");
+    });
+
+    function deleteElsewhere(id: string): void {
+      vi.mocked(getConversation).mockImplementation(async (asked: string) => {
+        if (asked === id) throw gone;
+        return detail(asked);
+      });
+    }
+
+    it("stops offering a session deleted elsewhere after the page was reloaded at its library", async () => {
+      const signal = mockSessionSignal();
+      // Nothing is open and nothing is kept for the session: only the
+      // library's address names it.
+      await mountAtLibrary("/library?session=conv-2");
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+
+      deleteElsewhere("conv-2");
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("says where the words kept for a session went when it is deleted elsewhere with only its library in view", async () => {
+      const signal = mockSessionSignal();
+      await mountAtLibrary("/library?session=conv-2");
+      writeDraftText("conv-2", "Half a thought");
+
+      deleteElsewhere("conv-2");
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      // The library stays in view, so the draft the words moved to is not.
+      expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      );
+      expect(button("Open new conversation")?.isConnected).toBe(true);
+    });
+
+    it("goes to the session the library's address names from Sessions in the rail, on a page reloaded there", async () => {
+      await mountAtLibrary("/library?session=conv-2");
+
+      flushSync(() => button("Sessions", places)!.click());
+
+      await vi.waitFor(() => expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-2"));
+      expect(window.location.pathname).toBe("/conversations/conv-2");
+      expect(createConversation).not.toHaveBeenCalled();
+    });
   });
 
   function fillDraft(text: string): HTMLTextAreaElement {
@@ -894,6 +1062,34 @@ describe("ambient channel control path", () => {
     expect(document.body.textContent).not.toContain("Provider settings");
   });
 
+  it.each(["connected", "error"] as const)("checks again after the first read fails with socket status %s", async (status) => {
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const read = vi.mocked(getConversation);
+    setStatus("connected");
+    await sendDraft();
+    const first = wsClient.send.mock.lastCall![0].client_id;
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first });
+    receive({ type: "token", content: "Working on it." });
+    const draft = fillDraft("Queued before disconnect");
+    flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    const original = { ...detail("conv-1").messages[0], client_id: first, turn_id: "turn-1" };
+    read.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce({
+      ...detail("conv-1"), messages: [original], arriving: [clientId],
+    }).mockResolvedValue({ ...detail("conv-1"), messages: [original] });
+    onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+    setStatus("reconnecting");
+    setStatus(status);
+    const row = () => document.querySelector('[aria-label="Waiting message"]');
+    await vi.waitFor(() => expect(row()?.textContent).toContain("checking delivery"));
+    expect(button("Send again")).toBeUndefined();
+    await vi.waitFor(() => expect(row()?.textContent).toContain("not sent"), { timeout: 6_000 });
+    expect(row()?.textContent).toContain("Queued before disconnect");
+    expect(button("Send again")).toBeDefined();
+  }, 8_000);
+
   it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
     "updates a waiting message from a %s while a reply is live",
     async (source) => {
@@ -1157,7 +1353,10 @@ describe("ambient channel control path", () => {
         queued_at: "2026-08-29T10:00:02Z",
       };
       const readBranch = vi.mocked(getThread);
-      const empty = { id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] };
+      const empty = {
+        id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway",
+        state: "idle", messages: [], queued: [held],
+      };
       readBranch.mockResolvedValue(empty);
       vi.mocked(listBranches).mockResolvedValue([branch]);
       vi.mocked(getConversation).mockImplementation(async (id: string) => ({
@@ -1199,7 +1398,7 @@ describe("ambient channel control path", () => {
       setStatus("connected", undefined, []);
       await vi.waitFor(() => expect(readBranch).toHaveBeenCalledOnce());
       await tick();
-      expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("sending");
+      expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("checking delivery");
       expect(button("Send again")).toBeUndefined();
 
       sendFollowUp("Sent after reconnect");
@@ -1216,6 +1415,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
       expect(button("Send again")).toBeDefined();
       expect(button("Clear")).toBeDefined();
+      expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(held.content);
       expect(waiting()[1]?.textContent).toContain("Sent after reconnect");
       expect(waiting()[1]?.querySelector("header .margin-note")?.textContent).toBe("sending");
       expect(button("Reload")).toBeUndefined();
@@ -1265,7 +1465,7 @@ describe("ambient channel control path", () => {
       // A running turn may yet take a message the record lacks.
       await vi.waitFor(() => expect(getConversation).toHaveBeenCalled());
       await tick();
-      expect(note(waiting()[0])).toBe("sending");
+      expect(note(waiting()[0])).toBe("checking delivery");
       recordWith("completed");
       receive({ type: "turn_complete", turn_id: "turn-1" });
     }
@@ -1303,10 +1503,15 @@ describe("ambient channel control path", () => {
     async function mountWith(records: Record<string, unknown>) {
       const shelf = shelfHolding(records);
       vi.mocked(accessStatus).mockResolvedValue({ gated: false, mode: "token", admitted: true, kept_for: "this install" });
-      vi.mocked(openShelf).mockResolvedValue(shelf);
+      // As the storage that stands in for the browser's says on opening.
+      vi.mocked(openShelf).mockImplementation(async () => {
+        keepsBetweenVisits.set(true);
+        return shelf;
+      });
       onTestFinished(() => {
         vi.mocked(accessStatus).mockResolvedValue({ gated: false, mode: "token", admitted: true });
         vi.mocked(openShelf).mockResolvedValue(null);
+        keepsBetweenVisits.set(false);
       });
       await mountAppOnConversation();
       expect(openShelf).toHaveBeenCalledWith("this install");
@@ -1320,7 +1525,7 @@ describe("ambient channel control path", () => {
 
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Never left the page"));
       expect(document.body.textContent).toContain(
-        "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+        "Your message was not sent. Swage has no record of it. Send it again.",
       );
       expect(wsClient.send).not.toHaveBeenCalled();
     });
@@ -1330,7 +1535,7 @@ describe("ambient channel control path", () => {
       vi.mocked(getConversation).mockImplementation(async (id: string) => ({
         ...detail(id), root_thread_id: "root-1",
         messages: id !== "conv-2" ? detail(id).messages : [...detail(id).messages, {
-          id: "request-2", client_id: "arrived", role: "user" as const, content: "It did arrive", thread_id: "root-1",
+          id: "request-2", turn_id: "turn-2", client_id: "arrived", role: "user" as const, content: "It did arrive", thread_id: "root-1",
           timestamp: "2026-08-29T10:00:05Z", turn_state: "completed" as const,
         }],
       }));
@@ -1365,6 +1570,396 @@ describe("ambient channel control path", () => {
       const unsent = () => document.querySelector('[aria-label="Waiting message"]');
       await vi.waitFor(() => expect(unsent()?.textContent).toContain("Lost in the other session"));
       expect(unsent()!.querySelector("header .margin-note")?.textContent).toBe("not sent");
+    });
+
+    it("leaves a message on its way from another open tab to that tab, and looks for it once that tab is closed", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const otherTab = openPage("the-other-tab");
+      const shelf = await mountWith({
+        "sent:on-its-way": {
+          ...sent, client_id: "on-its-way", conversation_id: "conv-1", content: "Sent from the other tab",
+          state: "written", page: "the-other-tab",
+        },
+        "sent:not-gone": {
+          ...sent, client_id: "not-gone", conversation_id: "conv-1", content: "Waiting in the other tab",
+          state: "waiting", page: "the-other-tab",
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(document.body.textContent).not.toContain("Sent from the other tab");
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(shelf.kept.get("sent:not-gone")).toEqual(expect.objectContaining({ state: "waiting" }));
+
+      otherTab.close();
+      const unsent = () => document.querySelector('[aria-label="Waiting message"]');
+      await vi.waitFor(() => expect(unsent()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
+      expect(unsent()!.textContent).toContain("Sent from the other tab");
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Waiting in the other tab");
+    });
+
+    it("keeps a disconnected tab's message unsettled until the gateway can answer", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const sender = openPage("disconnected");
+      const url = "data:image/png;base64,aGVsbG8=";
+      const saved = {
+        ...sent, client_id: "waited", conversation_id: "conv-1", page: "disconnected",
+        state: "waiting", content: "My plan", attachments: [{ kind: "image_url", url }],
+      };
+      const shelf = await mountWith({ "sent:waited": saved });
+      const offline = new Error("Offline");
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const read = vi.mocked(getConversation).mockRejectedValue(offline);
+      onTestFinished(() => {
+        warn.mockRestore();
+        read.mockImplementation(async (id) => detail(id));
+      });
+      sender.close();
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.any(String), offline));
+      const waiting = document.querySelector('[aria-label="Waiting message"]');
+      expect(waiting?.querySelector(".margin-note")?.textContent).toBe("checking delivery");
+      expect(waiting?.querySelector("img")?.getAttribute("src")).toBe(url);
+      expect(button("Send again")).toBeUndefined();
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(shelf.kept.get("sent:waited")).toEqual(saved);
+
+      read.mockImplementation(async (id) => detail(id));
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("My plan"),
+        { timeout: 4_000 });
+      expect(document.querySelector(`${sessionRegion} img[src="${url}"]`)).not.toBeNull();
+      expect(document.body.textContent).toContain("Your message was not sent.");
+      expect(document.body.textContent).not.toContain("may have arrived");
+      expect(wsClient.send).not.toHaveBeenCalled();
+    });
+
+    it("lets other pages check a written message once this page has found it missing", async () => {
+      const shelf = await mountWith({});
+      const status = wsClient.onStatusChange.mock.lastCall![0];
+      status("connected");
+      await sendDraft();
+      const key = "sent:" + wsClient.send.mock.lastCall![0].client_id;
+      expect(shelf.kept.get(key)).toHaveProperty("page");
+      status("reconnecting");
+      status("connected");
+      await vi.waitFor(() => expect(button("Send again")).toBeDefined());
+      expect(shelf.kept.get(key)).toMatchObject({ state: "written", content: "First message" });
+      expect(shelf.kept.get(key)).not.toHaveProperty("page");
+    });
+
+    it.each(["written", "waiting"] as const)(
+      "recovers just the queued send after its open sender missed the acknowledgement and saved %s", async (state) => {
+        Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+        const sender = openPage("sender");
+        const read = vi.mocked(getConversation);
+        onTestFinished(() => {
+          sender.close();
+          Reflect.deleteProperty(navigator, "locks");
+          read.mockImplementation(async (id) => detail(id));
+        });
+        const message = {
+          ...sent, conversation_id: "conv-1", page: "sender", client_id: "seen", content: "The photograph", state,
+          attachments: [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }],
+        };
+        const queue = { ...message, id: "queued", thread_id: "root-1", origin: "user" as const, queued_at: sent.timestamp };
+        const idle = { ...detail("conv-1"), view: "sender" };
+        const records = {
+          "sent:seen": message,
+          "sent:other": { ...message, client_id: "other", content: "Still on its way" },
+        };
+        // Exercise both orders of opening the page and the storage notification.
+        read.mockResolvedValue({ ...idle, queued: [queue] });
+        const shelf = await mountWith(state === "written" ? records : {});
+        const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+        setStatus("connected");
+        expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(message.content);
+        expect(button("Send again")).toBeUndefined();
+        setStatus("reconnecting");
+        read.mockResolvedValue(idle);
+        if (state === "waiting") {
+          // The next read will already lack the queued input.
+          for (const [key, value] of Object.entries(records)) shelf.changeElsewhere(key, value);
+        }
+        await vi.waitFor(() => expect(shelf.kept.get("sent:seen")).toHaveProperty("state", "held"));
+        setStatus("connected");
+        await vi.waitFor(() => expect(button("Send again")).toBeDefined());
+        const waiting = document.querySelectorAll('[aria-label="Waiting message"]');
+        expect(waiting).toHaveLength(1);
+        expect(waiting[0].textContent).toContain("a plugin refused it");
+        expect(waiting[0].querySelector("img")?.getAttribute("src")).toBe(message.attachments[0].url);
+        expect(shelf.kept.get("sent:other")).toEqual(records["sent:other"]);
+        expect(document.body.textContent).not.toContain("Still on its way");
+        expect(wsClient.send).not.toHaveBeenCalled();
+      },
+    );
+
+    it("recovers a live plugin refusal here while another tab still has the written send", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      onTestFinished(() => other.close());
+      const shelf = await mountWith({
+        "sent:waiting": {
+          ...sent, client_id: "waiting", conversation_id: "conv-1", content: "Please check the picture",
+          page: "sender", state: "written", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }],
+        },
+      });
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      const reason = "A plugin refused your message, so it did not reach the agent.";
+      wsClient.onEvent.mock.lastCall![0]({
+        type: "message_refused", client_id: "waiting", code: "request_failed", message: reason,
+      });
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Please check the picture"));
+      expect(document.body.textContent).toContain(reason);
+      expect(shelf.kept.get("draft-pictures:conv-1")).toHaveLength(1);
+      expect(shelf.kept.has("sent:waiting")).toBe(false);
+    });
+
+    it("checks a refusal arriving through storage on an already open page, even with the sender open", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      onTestFinished(() => other.close());
+      const shelf = await mountWith({});
+      const kept = {
+        ...sent, client_id: "late", conversation_id: "conv-1", content: "A picture from another tab",
+        attachments: [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }], page: "sender",
+      };
+      const read = vi.mocked(getConversation);
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      read.mockClear().mockResolvedValue({
+        ...detail("conv-1"), view: "sender",
+        queued: [{ ...kept, id: "queued", thread_id: "root-1", origin: "user", queued_at: sent.timestamp }],
+      });
+      shelf.changeElsewhere("sent:late", { ...kept, state: "written" });
+      shelf.changeElsewhere("sent:late", { ...kept, state: "held" });
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(kept.content));
+      expect(button("Send again")).toBeUndefined();
+      read.mockResolvedValue({ ...detail("conv-1"), view: "sender" });
+      shelf.changeElsewhere("sent:late", { ...kept, state: "returned", reason: "A plugin refused it." });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("a plugin refused it"));
+      expect(document.querySelector('[aria-label="Queued message"]')).toBeNull();
+      expect(button("Send again")).toBeDefined();
+      expect(document.querySelector('[aria-label="Waiting message"] img')?.getAttribute("src")).toBe(kept.attachments[0].url);
+    });
+
+    it("checks a storage change that overtakes a read begun on takeover", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      const kept = {
+        ...sent, client_id: "late", conversation_id: "conv-1", content: "Overtaken", page: "sender", state: "written",
+      };
+      const shelf = await mountWith({ "sent:late": kept });
+      const snapshot = new Map(shelf.kept);
+      const delayed = Promise.withResolvers<Map<string, unknown>>();
+      const entries = vi.spyOn(shelf, "entries").mockReturnValueOnce(delayed.promise);
+      other.close();
+      await vi.waitFor(() => expect(entries).toHaveBeenCalled());
+      shelf.changeElsewhere("sent:late", { ...kept, content: "Latest words" });
+      delayed.resolve(snapshot);
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Waiting message"]')?.textContent).toContain("Latest words"));
+      expect(button("Send again")).toBeDefined();
+    });
+
+    it("checks a held message even while the tab that missed its refusal still has the socket", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      const read = vi.mocked(getConversation).mockImplementation(async (id) => ({ ...detail(id), view: "sender" }));
+      onTestFinished(() => { other.close(); read.mockImplementation(async (id) => detail(id)); });
+      await mountWith({
+        "sent:held": {
+          ...sent, client_id: "held", conversation_id: "conv-1", content: "Refused while away",
+          state: "held", page: "sender",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Refused while away"));
+      expect(button("Send again")).toBeDefined();
+      expect(document.body.textContent).toContain("a plugin refused it");
+    });
+
+    it("checks a provisional row again if the plugin refuses it with no further event", async () => {
+      let deciding = true;
+      const read = vi.mocked(getConversation).mockImplementation(async (id) => ({
+        ...detail(id),
+        messages: deciding ? [...detail(id).messages, {
+          id: "pending", role: "user" as const, content: "Check before sending", thread_id: "root-1",
+          turn_id: "batch", client_id: "held", timestamp: sent.timestamp, turn_state: "pending" as const,
+        }] : detail(id).messages,
+      }));
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      await mountWith({
+        "sent:held": {
+          ...sent, client_id: "held", conversation_id: "conv-1", content: "Check before sending", state: "held",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Check before sending"));
+      expect(button("Send again")).toBeUndefined();
+      deciding = false;
+      await vi.waitFor(() => expect(button("Send again")).toBeDefined(), { timeout: 4_000 });
+      expect(document.body.textContent).toContain("a plugin refused it");
+    });
+
+    it.each(["turn ending", "session update", "no further event"])(
+      "checks a missed refusal again after the rest of its batch runs, with %s", async (ending) => {
+        const signal = mockSessionSignal();
+        Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+        onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+        const other = openPage("sender");
+        const picture = { kind: "image_url", url: "data:image/png;base64,aGVsbG8=" };
+        let running = true;
+        const read = vi.mocked(getConversation).mockImplementation(async (id: string) => ({
+          ...detail(id),
+          messages: [...detail(id).messages, {
+            id: "kept", role: "user" as const, content: "Run this one", thread_id: "root-1",
+            turn_id: "batch", client_id: "admitted", timestamp: sent.timestamp,
+            turn_state: running ? "processing" as const : "completed" as const,
+          }],
+        }));
+        onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+        const held = { ...sent, conversation_id: "conv-1", state: "held", page: "sender" };
+        const shelf = await mountWith({
+          "sent:refused": { ...held, client_id: "refused", content: "The other one", attachments: [picture] },
+          "sent:admitted": { ...held, client_id: "admitted", content: "Run this one" },
+        });
+        wsClient.onStatusChange.mock.lastCall![0]("connected");
+        await tick();
+        read.mockClear();
+        other.close();
+        await vi.waitFor(() => expect(read).toHaveBeenCalledWith("conv-1"));
+        await tick();
+        expect(button("Send again")).toBeUndefined();
+        running = false;
+        if (ending === "turn ending") wsClient.onEvent.mock.lastCall![0]({ type: "turn_complete", turn_id: "batch" });
+        if (ending === "session update") signal({ type: "session_updated", session_id: "conv-1" });
+
+        const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+        await vi.waitFor(() => expect(waiting()?.textContent).toContain("The other one"), {
+          timeout: ending === "no further event" ? 4_000 : 1_000,
+        });
+        expect(waiting()?.textContent).toContain("a plugin refused it");
+        expect(waiting()?.querySelector("img")?.getAttribute("src")).toBe(picture.url);
+        expect(shelf.kept.has("sent:admitted")).toBe(false);
+        expect(button("Send again")).toBeDefined();
+      },
+    );
+
+    it("warns that a silent tab may still send and leaves its waiting message alone", async () => {
+      const shelf = await mountWith({
+        "sent:silent": {
+          ...sent, client_id: "silent", conversation_id: "conv-1", content: "In a frozen tab",
+          state: "waiting", page: "not-answering",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Your message may have arrived."), {
+        timeout: 4_000,
+      });
+      const waiting = document.querySelector('[aria-label="Waiting message"]')!;
+      expect(waiting.querySelector("header .margin-note")?.textContent).toBe("delivery uncertain");
+      expect(waiting.textContent).toContain("In a frozen tab");
+      expect(shelf.kept.get("sent:silent")).toEqual(expect.objectContaining({ state: "waiting" }));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(wsClient.send).not.toHaveBeenCalled();
+    });
+
+    it("does not offer a message back while the gateway is still taking it in, and reads the record again", async () => {
+      let arriving = ["slow"];
+      vi.mocked(getConversation).mockImplementation(async (id: string) => ({ ...detail(id), arriving }));
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      await mountWith({
+        "sent:slow": {
+          ...sent, client_id: "slow", conversation_id: "conv-1", content: "Sent just before the reload", state: "written",
+        },
+      });
+      const unsent = () => document.querySelector('[aria-label="Waiting message"]');
+      await vi.waitFor(() => expect(unsent()?.textContent).toContain("Sent just before the reload"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unsent()!.querySelector("header .margin-note")?.textContent).not.toBe("not sent");
+      expect(button("Send again")).toBeUndefined();
+
+      // The gateway stopped before it had taken the message in.
+      arriving = [];
+      await vi.waitFor(() => expect(unsent()!.querySelector("header .margin-note")?.textContent).toBe("not sent"), {
+        timeout: 4_000,
+      });
+    });
+
+    it("puts a queued message back in the message box, with its picture, where a plugin refuses it", async () => {
+      const shelf = await mountWith({});
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      await sendDraft();
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      const first = wsClient.send.mock.lastCall![0];
+      receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first.client_id });
+      receive({ type: "token", content: "Working on it" });
+      await tick();
+
+      const url = "data:image/png;base64,aGVsbG8=";
+      shelf.changeElsewhere("draft-pictures:conv-1", [{ id: "p-1", name: "plan.png", url }]);
+      await vi.waitFor(() => expect(document.querySelector(`${sessionRegion} img[src="${url}"]`)).not.toBeNull());
+      fillDraft("And this plan");
+      flushSync(() => button("Queue", sessionRegion)!.click());
+      const { client_id: clientId } = wsClient.send.mock.lastCall![0];
+      expect(clientId).not.toBe(first.client_id);
+      const attachments = [{ kind: "image_url" as const, url }];
+      const whole = { origin: "user" as const, client_id: clientId, thread_id: "root-1", content: "And this plan", attachments };
+      receive({ type: "message_queued", session_id: "conv-1", queued: {
+        ...whole, id: "queued-1", queued_at: "2026-08-29T10:00:02Z",
+      } });
+      await tick();
+      expect(shelf.kept.get(`sent:${clientId}`)).toEqual(expect.objectContaining({ state: "held", attachments }));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+
+      const reason = "A plugin refused your message, so it did not reach the agent.";
+      receive({ type: "turn_complete", turn_id: "turn-1" });
+      receive({ type: "queued_message_sent", session_id: "conv-1", queued_id: "queued-1", message: {
+        ...whole, id: "msg-2", position: 2, turn_id: "turn-2", role: "user", parts: [],
+        timestamp: "2026-08-29T10:00:02Z", turn_state: "pending",
+      } });
+      receive({
+        type: "queue_drained", session_id: "conv-1", turn_id: "turn-2", thread_id: "root-1", queued_ids: ["queued-1"],
+      });
+      receive({ type: "messages_removed", session_id: "conv-1", message_ids: ["msg-2"] });
+      receive({ type: "message_refused", client_id: clientId, code: "request_failed", message: reason });
+
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("And this plan"));
+      expect(document.body.textContent).toContain(reason);
+      expect(shelf.kept.get("draft-pictures:conv-1")).toEqual([expect.objectContaining({ url })]);
+      expect(shelf.kept.has(`sent:${clientId}`)).toBe(false);
+    });
+
+    it("keeps the words of another session deleted elsewhere when a topic is deleted here", async () => {
+      const inOtherTopic = (id: string) => ({ ...detail(id), ...(id === "conv-3" ? { topic_id: "topic-2" } : {}) });
+      vi.mocked(getConversation).mockImplementation(async (id: string) => inOtherTopic(id));
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      const shelf = await mountWith({
+        "draft-text:conv-2": "Half written in this topic",
+        "draft-text:conv-3": "Half written in another topic",
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>('button[title="Open this topic\'s settings"]')!.click());
+      await vi.waitFor(() => expect(button("Delete topic…")).toBeTruthy());
+      const answer = Promise.withResolvers<Awaited<ReturnType<typeof deleteTopic>>>();
+      vi.mocked(deleteTopic).mockReturnValueOnce(answer.promise);
+      flushSync(() => button("Delete topic…")!.click());
+      flushSync(() => button(`Delete ${topic.name}`)!.click());
+      await vi.waitFor(() => expect(deleteTopic).toHaveBeenCalled());
+
+      // While this topic goes, another tab deletes the session in the other one.
+      vi.mocked(getConversation).mockImplementation(async () => {
+        throw new ApiError(404, "not_found", "Conversation missing");
+      });
+      answer.resolve({
+        conversations_deleted: 2, conversations_stopped: [], workflow_runs_stopped: [],
+        folders_removed: [], folders_kept: [], schedules_deleted: [],
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      ));
+      expect(shelf.kept.get("draft-text:unstarted")).toBe("Half written in another topic");
+      expect(shelf.kept.has("draft-text:conv-2")).toBe(false);
+      expect(shelf.kept.has("draft-text:conv-3")).toBe(false);
     });
 
     it("says of a message that did not go in another session, and opens that session", async () => {
@@ -1405,6 +2000,14 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.has("sent:gone")).toBe(false);
     });
 
+    async function confirmSessionDeletion() {
+      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
+      flushSync(() => button("Delete session…")!.click());
+      // The question waits to learn which schedules run in the session.
+      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
+      flushSync(() => button("Delete session")!.click());
+    }
+
     it("forgets a message that did not go when the person deletes its session", async () => {
       const shelf = await mountWith({
         "sent:written": { ...sent, client_id: "written", conversation_id: "conv-1", content: "Written, and no word since", state: "written" },
@@ -1416,15 +2019,61 @@ describe("ambient channel control path", () => {
       vi.mocked(deleteConversation).mockResolvedValue({
         stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
       });
-      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
-      flushSync(() => button("Delete session…")!.click());
-      // The question waits to learn which schedules run in the session.
-      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
-      flushSync(() => button("Delete session")!.click());
+      await confirmSessionDeletion();
 
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));
       expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
     });
+
+    it.each(["session", "missing session", "topic"])(
+      "can inherit another tab's send after deleting its %s here", async (target) => {
+        Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+        const sender = openPage("sender");
+        const read = vi.mocked(getConversation);
+        onTestFinished(() => {
+          sender.close();
+          Reflect.deleteProperty(navigator, "locks");
+          read.mockImplementation(async (id) => detail(id));
+        });
+        const send = {
+          ...sent, conversation_id: "conv-1", client_id: "other", page: "sender", content: "Keep the plan",
+          state: "waiting", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }],
+        };
+        const shelf = await mountWith({ "sent:other": send });
+        const missing = new ApiError(404, "not_found", "Conversation missing");
+        if (target === "topic") {
+          vi.mocked(deleteTopic).mockResolvedValueOnce({
+            conversations_deleted: 1, conversations_stopped: ["conv-1"], workflow_runs_stopped: [],
+            folders_removed: [], folders_kept: [], schedules_deleted: [],
+          });
+          flushSync(() => document.querySelector<HTMLButtonElement>(`button[title="Open this topic's settings"]`)!.click());
+          await vi.waitFor(() => expect(button("Delete topic…")).toBeDefined());
+          flushSync(() => button("Delete topic…")!.click());
+          flushSync(() => button(`Delete ${topic.name}`)!.click());
+          await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/providers"));
+        } else {
+          if (target === "missing session") vi.mocked(deleteConversation).mockRejectedValueOnce(missing);
+          else vi.mocked(deleteConversation).mockResolvedValueOnce({
+            stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
+          });
+          await confirmSessionDeletion();
+          await vi.waitFor(() => expect(window.location.pathname).not.toBe("/conversations/conv-1"));
+        }
+        expect(shelf.kept.get("sent:other")).toEqual(send);
+        read.mockImplementation(async (id) => {
+          if (id === "conv-1") throw missing;
+          return detail(id);
+        });
+        // The sender can flush its write after the other tab deleted the session.
+        shelf.changeElsewhere("sent:other", { ...send, state: "written" });
+        await tick();
+        sender.close();
+        await vi.waitFor(() => expect(shelf.kept.get("draft-text:unstarted")).toBe(send.content));
+        expect(shelf.kept.get("draft-pictures:unstarted")).toEqual([expect.objectContaining({ url: send.attachments[0].url })]);
+        expect(shelf.kept.has("sent:other")).toBe(false);
+        expect(wsClient.send).not.toHaveBeenCalled();
+      },
+    );
 
     it("does not block startup on a slow check for a kept message in another conversation", async () => {
       const slow = Promise.withResolvers<ReturnType<typeof detail>>();
@@ -1455,7 +2104,32 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
     });
 
+    it("checks a saved waiting message again when its branch is processing without a row yet", async () => {
+      const read = vi.mocked(getThread);
+      const thread = { id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "processing", messages: [] };
+      read.mockResolvedValue(thread);
+      onTestFinished(() => { read.mockReset(); });
+      const saved = {
+        ...sent, client_id: "later", conversation_id: "conv-1", thread_id: "branch-1",
+        state: "waiting", content: "On the branch",
+      };
+      const shelf = await mountWith({ "sent:later": saved });
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith("branch-1"));
+      await tick();
+      expect(button("Open branch")).toBeUndefined();
+      expect(shelf.kept.get("sent:later")).toEqual(saved);
+
+      read.mockResolvedValue({ ...thread, state: "idle", messages: [{
+        ...saved, role: "user", turn_id: "turn-later", turn_state: "completed",
+      }] });
+      await vi.waitFor(() => expect(shelf.kept.has("sent:later")).toBe(false), { timeout: 4_000 });
+      expect(button("Open branch")).toBeUndefined();
+    });
+
     it("shows a notice for a message given back on another branch of the conversation in view", async () => {
+      vi.mocked(getThread).mockResolvedValueOnce({
+        id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [],
+      });
       await mountWith({
         "sent:on-branch": {
           client_id: "on-branch",
@@ -1695,6 +2369,71 @@ describe("ambient channel control path", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await tick();
       expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+    });
+
+    it("rescues the send inherited after a deleted session’s draft exactly once", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const sender = openPage("original");
+      const read = vi.mocked(getConversation);
+      read.mockImplementation(async (id) => {
+        if (id === "lost") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      const shelf = await mountWith({
+        "draft-text:lost": "Later draft",
+        "sent:early": {
+          ...sent, client_id: "early", conversation_id: "lost", content: "Before deletion",
+          state: "waiting", page: "original", attachments: [{ kind: "image_url", url: "data:image/png;base64,AAAA" }],
+        },
+      });
+      const draft = () => shelf.kept.get("draft-text:unstarted");
+      await vi.waitFor(() => expect(draft()).toBe("Later draft"));
+      sender.close();
+      await vi.waitFor(() => expect(draft()).toBe("Later draft\n\nBefore deletion"));
+      expect(shelf.kept.get("draft-pictures:unstarted")).toHaveLength(1);
+      expect(shelf.kept.has("sent:early")).toBe(false);
+    });
+
+    it("reports a failed move from a deleted session and retries only what still needs moving", async () => {
+      const signal = mockSessionSignal();
+      const shelf = await mountWith({
+        "draft-text:conv-2": "Keep this",
+        "sent:mine": { ...sent, client_id: "mine", conversation_id: "conv-2", state: "written", content: "Used elsewhere" },
+      });
+      await vi.waitFor(() => expect(button("Open session")).toBeDefined());
+      const read = vi.mocked(getConversation);
+      read.mockImplementation(async (id) => {
+        if (id === "conv-2") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      shelf.together = () => Promise.resolve(false);
+      signal({ type: "session_updated", session_id: "conv-2" });
+      await vi.waitFor(() => expect(button("Retry move")).toBeDefined());
+      expect(shelf.kept.has("draft-text:unstarted")).toBe(false);
+      shelf.changeElsewhere("sent:mine", undefined);
+      await vi.waitFor(() => expect(button("Open session")).toBeUndefined());
+      delete shelf.together;
+      flushSync(() => button("Retry move")!.click());
+      expect(shelf.kept.get("draft-text:unstarted")).toBe("Keep this");
+      expect(shelf.kept.has("draft-text:conv-2")).toBe(false);
+    });
+
+    it("reports a failed Clear and lets the person retry it", async () => {
+      const shelf = await mountWith({
+        "sent:mine": { ...sent, client_id: "mine", conversation_id: "conv-1", state: "written", content: "Try clearing me" },
+      });
+      await vi.waitFor(() => expect(button("Clear")).toBeDefined());
+      shelf.together = () => Promise.resolve(false);
+      flushSync(() => button("Clear")!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain("could not clear this message"));
+      expect(shelf.kept.has("sent:mine")).toBe(true);
+      delete shelf.together;
+      flushSync(() => button("Clear")!.click());
+      expect(shelf.kept.has("sent:mine")).toBe(false);
+      expect(document.body.textContent).not.toContain("Try clearing me");
     });
 
     it("rescues a kept message at startup when its conversation was already deleted elsewhere", async () => {
@@ -2055,6 +2794,7 @@ describe("ambient channel control path", () => {
         JSON.stringify({
           run: { id: "run-route", script_name: "Nightly ledger review", state: "running", interruptions: [] },
           journal: [],
+          holds: [],
         }),
         { status: 200 },
       ),
@@ -2068,7 +2808,7 @@ describe("ambient channel control path", () => {
   });
   function runResponse(id: string, state = "running") {
     const ended = ["completed", "failed", "cancelled"].includes(state);
-    return new Response(JSON.stringify({ run: { id, state, interruptions: [], created_at: "2026-09-02T10:00:00Z", terminal_account: ended ? { ending: state === "failed" ? { ending: "threw", error: "timer threw" } : state === "cancelled" ? { ending: "cancelled" } : { ending: "returned" }, workers: { done: [], failed: [], cut_short: [], unsettled: [] }, settled_at: "2026-09-02T10:05:00Z" } : null }, journal: [] }), { status: 200 });
+    return new Response(JSON.stringify({ run: { id, state, interruptions: [], created_at: "2026-09-02T10:00:00Z", terminal_account: ended ? { ending: state === "failed" ? { ending: "threw", error: "timer threw" } : state === "cancelled" ? { ending: "cancelled" } : { ending: "returned" }, workers: { done: [], failed: [], cut_short: [], unsettled: [] }, settled_at: "2026-09-02T10:05:00Z" } : null }, journal: [], holds: [] }), { status: 200 });
   }
 
   function openRunView(id: string) {

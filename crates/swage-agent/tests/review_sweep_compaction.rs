@@ -18,7 +18,9 @@ use swage_core::{
     Role, StreamChunk, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 use swage_provider::LlmProvider;
-use swage_storage::{NewSession, NewThread, SessionStore, SqliteStorage, ThreadStore, TopicStore};
+use swage_storage::{
+    NewSession, NewThread, SessionStore, SqliteStorage, ThreadStore, TopicStore, TurnStore,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -45,9 +47,7 @@ impl LlmProvider for CountingProvider {
         self.completion_requests.lock().unwrap().push(request);
         Ok(CompletionResponse {
             content: "summary".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -79,6 +79,15 @@ impl LlmProvider for CountingProvider {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_caller_compacts_with_the_counting_and_summarising_provider() {
+    run_counted_turn(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_reports_a_refused_count_without_sending_the_messages() {
+    run_counted_turn(true).await;
+}
+
+async fn run_counted_turn(refuse_count: bool) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
@@ -99,7 +108,13 @@ async fn agent_caller_compacts_with_the_counting_and_summarising_provider() {
     .unwrap();
     let provider = Arc::new(CountingProvider {
         calls: AtomicUsize::new(0),
-        counts: vec![Ok(Some(100)), Ok(Some(100)), Ok(Some(1))],
+        counts: if refuse_count {
+            vec![Err(ProviderError::Auth {
+                provider: "office: backup".into(),
+            })]
+        } else {
+            vec![Ok(Some(100)), Ok(Some(100)), Ok(Some(1))]
+        },
         completion_requests: Mutex::new(vec![]),
         stream_requests: Mutex::new(vec![]),
     });
@@ -111,7 +126,7 @@ async fn agent_caller_compacts_with_the_counting_and_summarising_provider() {
         .storage(Arc::clone(&storage) as Arc<dyn swage_storage::Storage>)
         .build()
         .unwrap();
-    let (events, _events_rx) = mpsc::unbounded_channel();
+    let (events, mut events_rx) = mpsc::unbounded_channel();
     let outbound = agent
         .process_turn_streaming(
             TurnRequest {
@@ -136,9 +151,34 @@ async fn agent_caller_compacts_with_the_counting_and_summarising_provider() {
             },
             events,
         )
-        .await
-        .unwrap();
-
+        .await;
+    if refuse_count {
+        assert!(matches!(
+            outbound,
+            Err(swage_agent::AgentError::ProviderFailed(
+                ProviderError::Auth { .. }
+            ))
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(provider.completion_requests.lock().unwrap().is_empty());
+        assert!(provider.stream_requests.lock().unwrap().is_empty());
+        let notice = std::iter::from_fn(|| events_rx.try_recv().ok())
+            .find_map(|event| match event {
+                swage_agent::AgentEvent::ProviderFailure(failure) => Some(failure),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(notice.provider_id.as_deref(), Some("office: backup"));
+        assert_eq!(notice.model, "native-counter");
+        let turn = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn.provider_failure, Some(notice));
+        return;
+    }
+    let outbound = outbound.unwrap();
     assert_eq!(outbound.response, "agent completed after compaction");
     let completion_requests = provider.completion_requests.lock().unwrap();
     assert_eq!(
@@ -218,6 +258,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
             false,
         )
         .await
+        .unwrap()
         .exceeds,
         "non-text payload bypasses the byte screen and uses native count"
     );
@@ -231,6 +272,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
             false,
         )
         .await
+        .unwrap()
         .exceeds,
         "native count at the exact limit must not compact"
     );
@@ -244,6 +286,7 @@ async fn non_text_and_tool_payloads_use_native_counting_while_exact_limit_and_er
             false,
         )
         .await
+        .unwrap()
         .exceeds,
         "a provider count failure keeps the non-exceeding estimate"
     );

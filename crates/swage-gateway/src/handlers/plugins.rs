@@ -9,9 +9,10 @@ use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-    PluginEnablementRequest, PluginListResponse, PluginSettingsQuery, PluginSettingsSectionValues,
-    PluginSummary, ProviderWrapperSettings, ReplyControlOffers, ReplyControlOutcome,
-    SavePluginSettingsSection, SaveProviderWrappersRequest, SetPluginSecretBinding,
+    PluginControlPreview, PluginEnablementRequest, PluginListQuery, PluginListResponse,
+    PluginSettingsQuery, PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings,
+    ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+    SaveProviderWrappersRequest, SetPluginSecretBinding, WebActionModules,
 };
 use uuid::Uuid;
 
@@ -26,9 +27,10 @@ use crate::{
 /// its grants, secrets, revisions, where it is enabled and what became of
 /// the turn-graph placements it declares.
 pub async fn list_plugins(
+    Query(query): Query<PluginListQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<PluginListResponse>, ApiError> {
-    installation::list(&state)
+    installation::list_for_topic(&state, query.topic_id)
         .await
         .map(Json)
         .map_err(plugin_service_error)
@@ -59,6 +61,46 @@ pub async fn save_provider_wrappers(
     .map(Json)
 }
 
+/// Read only the package on disk. No code runs and no selection is made.
+pub async fn preview_plugin_controls(
+    State(state): State<AppState>,
+    Json(request): Json<InstallPluginRequest>,
+) -> Result<Json<PluginControlPreview>, ApiError> {
+    let path = request.source_path.trim();
+    if path.is_empty() {
+        return Err(ApiError::validation(
+            "Choose a package directory.".to_owned(),
+        ));
+    }
+    let path = std::path::PathBuf::from(path);
+    let package = tokio::task::spawn_blocking(move || swage_plugin::read_package(&path))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| match error {
+            // TOML parse errors can quote whole lines from the package.
+            swage_plugin::PackageError::Manifest(swage_plugin::ManifestError::Parse(_)) => {
+                ApiError::validation(
+                    "Could not read plugin.toml. Check its syntax and required fields.".into(),
+                )
+            }
+            other => ApiError::validation(other.to_string()),
+        })?;
+    let mut web_actions = crate::plugin::web_action::offers(&package.manifest);
+    let topic_id = match request.enable {
+        swage_protocol::client::plugin::PluginInstallEnablement::Topic { topic_id } => {
+            Some(topic_id)
+        }
+        _ => None,
+    };
+    crate::plugin::web_action::ControlSettings::read(&state, topic_id, None)
+        .await
+        .describe(&mut web_actions);
+    Ok(Json(PluginControlPreview {
+        name: package.manifest.name,
+        web_actions,
+    }))
+}
+
 /// `POST /api/plugins` — install a package from a directory on this host as
 /// a new revision of its plugin and enable it where the request says: the
 /// whole install unless it names a topic or leaves enablement unchanged.
@@ -85,7 +127,7 @@ pub async fn remove_plugin(
 ) -> Result<StatusCode, ApiError> {
     // The person's removal goes ahead though their request disconnects while
     // it waits for another install to finish.
-    tokio::spawn(async move { state.plugins.remove(&name, caller.config_change()).await })
+    tokio::spawn(async move { installation::remove(&state, &name, caller.config_change()).await })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(plugin_service_error)?;
@@ -118,7 +160,9 @@ pub async fn set_plugin_secret_binding(
         .set_secret_binding(&name, request, caller.config_change())
         .await
         .map_err(plugin_service_error)?;
-    Ok(Json(installation::with_placements(&state, summary).await))
+    Ok(Json(
+        installation::with_placements(&state, summary, None).await,
+    ))
 }
 
 /// Read the section defaults or the effective values for a catalogue key.
@@ -151,6 +195,15 @@ pub async fn save_plugin_settings_section(
     .await
     .map(Json)
     .map_err(plugin_service_error)
+}
+
+pub async fn select_web_actions(
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<WebActionModules>, ApiError> {
+    Ok(Json(
+        crate::plugin::web_action::for_session(&state, session_id).await?,
+    ))
 }
 
 pub async fn list_reply_controls(

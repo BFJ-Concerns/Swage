@@ -51,6 +51,7 @@ use uuid::Uuid;
 
 use crate::experimentation::VariantSelectionError;
 
+use swage_agent::AgentError;
 use swage_agent::compaction::{SuppliedReasoning, exceeds_threshold_with_model};
 use swage_agent::config::CompactionThreshold;
 use swage_context::assembly::default_assembly_carries;
@@ -105,6 +106,16 @@ pub(super) struct SuccessionSite<'a> {
 }
 
 impl SuccessionSite<'_> {
+    // A separate diagnosis provider can fail without preventing the turn.
+    // A failed key shared with the turn must not be sent again.
+    fn uses_turn_provider(&self, stage: &dyn LlmProvider) -> bool {
+        std::ptr::addr_eq(self.provider, stage)
+            || self
+                .provider
+                .configured_provider_id()
+                .is_some_and(|id| Some(id) == stage.configured_provider_id())
+    }
+
     async fn prepare<T>(&self, work: impl Future<Output = T>) -> Result<T, SuccessionError> {
         let stop = self.graph_visit.and_then(graph::SummaryVisit::stop);
         swage_agent::compaction::while_active(stop, work)
@@ -460,7 +471,7 @@ pub(super) async fn succeed_over_threshold(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn super::context_selection::TurnAssembler,
-) -> Result<AssemblyOutput, String> {
+) -> Result<AssemblyOutput, AgentError> {
     let mut output = output;
 
     if let Some(degradation) = &site.degradation
@@ -484,7 +495,11 @@ pub(super) async fn succeed_over_threshold(
                     assembler,
                     std::mem::take(&mut output.report.compaction_applied),
                 )
-                .await;
+                .await
+                .map_err(AgentError::RequiredStepFailed);
+            }
+            Err(SuccessionError::Provider(error)) if error.is_key_failure() => {
+                return Err(error.into());
             }
             Err(error) => {
                 tracing::warn!(%error, "degradation succession did not run");
@@ -515,7 +530,7 @@ pub(super) async fn succeed_over_threshold(
     else {
         return Ok(output);
     };
-    if !evaluation.exceeds {
+    if !evaluation?.exceeds {
         return Ok(output);
     }
     let Some(history) = history_of(&elements) else {
@@ -588,7 +603,13 @@ pub(super) async fn succeed_over_threshold(
                         site.tokeniser,
                         &mut Vec::new(),
                     ))
-                    .await?
+                    .await?;
+                if let Err(SuccessionError::Provider(error)) = &shadow_summary
+                    && error.is_key_failure()
+                {
+                    return Err(SuccessionError::Provider(error.clone()));
+                }
+                let shadow_summary = shadow_summary
                     .map(|succession| succession.element.summary().to_owned())
                     .map_err(|error| error.to_string());
                 (shadow.record)(ShadowOutcome {
@@ -612,13 +633,15 @@ pub(super) async fn succeed_over_threshold(
                 output.report.compaction_applied,
             )
             .await
+            .map_err(AgentError::RequiredStepFailed)
         }
+        Err(SuccessionError::Provider(error)) if error.is_key_failure() => Err(error.into()),
         Err(error) => {
             if let Some(reason) = site
                 .graph_visit
                 .and_then(swage_agent::compaction::CompactionSummariser::required_step_failure)
             {
-                return Err(reason.to_owned());
+                return Err(AgentError::RequiredStepFailed(reason.to_owned()));
             }
             tracing::warn!(%error, "succession did not run; the agent runtime compacts this turn instead");
             let mut record = succession::failure_record(
@@ -1282,6 +1305,12 @@ async fn diagnose(
                     reports.push(response.content);
                 }
             }
+            Err(error)
+                if error.is_key_failure()
+                    && site.uses_turn_provider(site.diagnosis_providers.reader) =>
+            {
+                return Err(error.into());
+            }
             Err(error) => {
                 tracing::warn!(%error, "a reader failed");
                 failed_reader = true;
@@ -1360,7 +1389,20 @@ async fn diagnose(
     let (Some(synthesis), Ok(notes)) = (synthesis, notes) else {
         return Err(SuccessionError::Stopped);
     };
-    let synthesis = synthesis?;
+    if let Err(SuccessionError::Provider(error)) = &notes
+        && error.is_key_failure()
+    {
+        return Err(error.clone().into());
+    }
+    let synthesis = match synthesis {
+        Err(SuccessionError::Provider(error))
+            if error.is_key_failure()
+                && !site.uses_turn_provider(site.diagnosis_providers.synthesis) =>
+        {
+            return Err(SuccessionError::Diagnosis(error.to_string()));
+        }
+        result => result?,
+    };
     diagnosis.synthesis = Some(synthesis.clone());
     let notes = notes?;
     diagnosis.notes = Some(notes.clone());
@@ -1898,7 +1940,7 @@ mod tests {
         instructions: &ScriptedInstructions,
         degradation: bool,
         max_messages: u32,
-    ) -> AssemblyOutput {
+    ) -> Result<AssemblyOutput, AgentError> {
         let tokeniser = TiktokenTokeniser::new("claude-sonnet-4-20250514");
         let variables = BTreeMap::new();
         let threshold = CompactionThreshold::MessageCount(max_messages);
@@ -1945,7 +1987,32 @@ mod tests {
             &mut assemble,
         )
         .await
-        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refused_turn_key_stops_preparation_before_the_fallback_summary() {
+        // The readers run together, as do the synthesis and notes. A refusal
+        // in either group must stop the next group from using that key.
+        for (degradation, refused_at, expected) in [
+            (false, 0, 1),
+            (true, 0, READER_COUNT),
+            (true, READER_COUNT, READER_COUNT + 2),
+            (true, READER_COUNT + 1, READER_COUNT + 2),
+        ] {
+            let provider = RecordingProvider {
+                key_refused_at: Some(refused_at),
+                ..Default::default()
+            };
+            let instructions = ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
+            let result = pass_over_eight_messages(&provider, &instructions, degradation, 3).await;
+            assert!(matches!(
+                result,
+                Err(AgentError::ProviderFailed(
+                    swage_core::ProviderError::Auth { .. }
+                ))
+            ));
+            assert_eq!(provider.requests.lock().unwrap().len(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1955,7 +2022,9 @@ mod tests {
             let instructions = ScriptedInstructions::serving("Write the notes this session drew.");
             let max_messages = if degradation { 100 } else { 3 };
             let result =
-                pass_over_eight_messages(&provider, &instructions, degradation, max_messages).await;
+                pass_over_eight_messages(&provider, &instructions, degradation, max_messages)
+                    .await
+                    .unwrap();
 
             assert_eq!(instructions.asked(), 1, "one summary, one selection");
             let requests = provider.requests.lock().unwrap();
@@ -1976,7 +2045,9 @@ mod tests {
         // Within its room and against no wall, nothing is summarised.
         let provider = RecordingProvider::default();
         let instructions = ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS);
-        pass_over_eight_messages(&provider, &instructions, false, 100).await;
+        pass_over_eight_messages(&provider, &instructions, false, 100)
+            .await
+            .unwrap();
         assert_eq!(instructions.asked(), 0);
         assert!(provider.requests.lock().unwrap().is_empty());
 
@@ -1986,7 +2057,9 @@ mod tests {
             failing_reader: Some(1),
             ..Default::default()
         };
-        let result = pass_over_eight_messages(&provider, &instructions, true, 100).await;
+        let result = pass_over_eight_messages(&provider, &instructions, true, 100)
+            .await
+            .unwrap();
         assert_eq!(instructions.asked(), 0);
         assert_eq!(result.report.compaction_applied[0].actual_strategy, "none");
     }
@@ -1999,7 +2072,9 @@ mod tests {
                 refuses: true,
                 ..ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS)
             };
-            let result = pass_over_eight_messages(&provider, &instructions, degradation, 100).await;
+            let result = pass_over_eight_messages(&provider, &instructions, degradation, 100)
+                .await
+                .unwrap();
 
             let records = &result.report.compaction_applied;
             if !degradation {
@@ -2029,7 +2104,9 @@ mod tests {
             refuses: true,
             ..ScriptedInstructions::serving(SUMMARY_INSTRUCTIONS)
         };
-        let result = pass_over_eight_messages(&provider, &instructions, false, 3).await;
+        let result = pass_over_eight_messages(&provider, &instructions, false, 3)
+            .await
+            .unwrap();
         let records = &result.report.compaction_applied;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].requested_strategy, THRESHOLD_STRATEGY);
@@ -2061,6 +2138,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingProvider {
         requests: std::sync::Mutex<Vec<CompletionRequest>>,
+        key_refused_at: Option<usize>,
         failing_reader: Option<usize>,
         blank_reader: Option<usize>,
         /// The reader at this index is refused by its provider.
@@ -2091,6 +2169,11 @@ mod tests {
                 requests.push(request);
                 index
             };
+            if self.key_refused_at == Some(index) {
+                return Err(swage_core::ProviderError::Auth {
+                    provider: "office: backup".into(),
+                });
+            }
             if (is_summary && self.summary_mode == Some("failed"))
                 || self.failing_reader == Some(index)
                 || (self.failing_synthesis && index == READER_COUNT)
@@ -2110,9 +2193,7 @@ mod tests {
                 } else {
                     "The read of notes/missing.md kept failing.".to_string()
                 },
-                input_tokens: 11,
-                output_tokens: 7,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(11, 7)),
                 finish_reason: if (self.truncated_synthesis && index == READER_COUNT)
                     || self.truncated_reader == Some(index)
                     || (is_summary && self.summary_mode == Some("truncated"))

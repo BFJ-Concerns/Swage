@@ -1214,6 +1214,7 @@ async fn a_fresh_reply_an_agent_asked_for_is_its_work_before_it_begins() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     }
     .into();
     let (events, mut heard) = mpsc::unbounded_channel();

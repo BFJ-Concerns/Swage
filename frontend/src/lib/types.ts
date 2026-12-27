@@ -130,6 +130,8 @@ export type ConversationDetail = Omit<
   // A just-created conversation has only its root.
   most_recent_thread_id?: string;
   messages: MessageView[];
+  // A branch can already be working before it has any message rows.
+  processing?: boolean;
   // Messages held behind a running turn; absent when nothing waits.
   queued?: WireQueuedMessageView[];
   input_tokens?: number | null;
@@ -156,6 +158,9 @@ export type ToolCallView = Omit<
   parent_call_id?: string | null;
   summary?: string | null;
   sub_calls?: ToolCallView[];
+  // When a call still running began, by this page's clock: its time so far
+  // is counted from here, wherever the page was when the call started.
+  started_at_ms?: number;
 };
 
 export type MessageView = Omit<

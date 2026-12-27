@@ -403,6 +403,17 @@ it("names the serving model of a turn that recorded neither its model nor its ef
   expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Served by: openai · serving-model · route direct");
 });
 
+it("keeps a reported zero apart from an absent count", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_attempts: [
+    { ...report.provider_attempts[0], usage: { output_tokens: 0 } },
+    { ...report.provider_attempts[0], id: "second", attempt: 2, usage: { input_tokens: 7 } },
+  ] }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "partial", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Usage: not reported in, 0 out"));
+  expect(document.body.textContent).toContain("Usage: 7 in, not reported out");
+});
+
 it("shows how much of an attempt's input the provider's prompt cache served and wrote", async () => {
   const report = recordedRequest();
   const usage = { input_tokens: 2000, output_tokens: 40, cache_read_input_tokens: 1800, cache_write_input_tokens: 150 };
@@ -499,7 +510,7 @@ it("says how long a succession pass and each of its calls took", async () => {
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "timed", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector(".calls")).not.toBeNull());
   expect(document.querySelector(".calls")!.closest("li")!.textContent).toContain("(74 messages removed), in 466 s");
-  expect(document.querySelector(".calls")!.textContent).toContain("930783 in, 813 out · 231.4 s");
+  expect(document.querySelector(".calls")!.textContent).toContain("930,783 in, 813 out · 231.4 s");
 });
 
 it("says why a compaction failed before it made any call", async () => {
@@ -539,6 +550,30 @@ it("fetches a running turn's record again until the turn ends, and once after", 
     expect(document.querySelector('[aria-label="Provider attempts"]')?.textContent).toContain("settled");
 
     await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchTurnContext).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows the cost of a turn that has ended once it is final, and stops asking", async () => {
+  vi.useFakeTimers();
+  try {
+    const ended = { report: recordedRequest(), running: false, isolation: null };
+    vi.mocked(fetchTurnContext)
+      .mockResolvedValueOnce({ ...ended, costPending: true })
+      .mockResolvedValueOnce({ ...ended, costPending: true })
+      .mockResolvedValue({ ...ended, costPending: false, costMicrocents: null });
+    component = mount(TurnContextInspector, { target: document.body, props: { turnId: "ended", onClose: () => {} } });
+    const cost = () => document.querySelector('[aria-label="Effective request"]')!.textContent;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cost()).toContain("Turn cost: not final yet");
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(cost()).toContain("Turn cost: unknown");
+
+    // A turn that never had a price is not asked about for ever.
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(fetchTurnContext).toHaveBeenCalledTimes(3);
   } finally {
     vi.useRealTimers();
@@ -601,6 +636,27 @@ it.each([
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
   expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
+});
+
+it.each([
+  [{ costMicrocents: 1_230_000, knownCostMicrocents: 1_230_000 }, "$0.0123"],
+  [{ costMicrocents: 0, knownCostMicrocents: 0 }, "$0.0000"],
+  [{ costMicrocents: null, knownCostMicrocents: 1_230_000 }, "at least $0.0123; the cost of some model calls is unknown"],
+  [{ costMicrocents: null, knownCostMicrocents: 0 }, "unknown"],
+  [{ costMicrocents: null }, "unknown"],
+] as const)("shows a turn cost of %o", async (cost, expected) => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({
+    report: recordedRequest(),
+    running: false,
+    isolation: null,
+    ...cost,
+  });
+  component = mount(TurnContextInspector, {
+    target: document.body,
+    props: { turnId: "priced-turn", onClose: () => {} },
+  });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain(`Turn cost: ${expected}`);
 });
 
 it.each([

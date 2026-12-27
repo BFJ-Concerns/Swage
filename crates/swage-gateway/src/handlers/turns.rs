@@ -86,15 +86,18 @@ pub async fn get_turn_context(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // The turn's state is read before its record, so a record read as ended
-    // was read after the turn ended: never an earlier record paired with a
-    // later state.
+    // Whether the cost has settled is read before the turn, and the turn's
+    // state before its record, so what is read as settled or ended was read
+    // after it was: never an earlier record paired with a later state.
+    let charging = crate::completion_record::turn_cost::pending(turn_id);
     let turn = state
         .storage
         .get_turn(turn_id)
         .await
         .map_err(|e| ApiError::from(GatewayError::Storage(e)))?;
     let running = turn.as_ref().is_some_and(|turn| !turn.state.is_terminal());
+    let cost_microcents = turn.as_ref().and_then(|turn| turn.cost_microcents);
+    let known_cost_microcents = turn.as_ref().and_then(|turn| turn.known_cost_microcents);
     let execution_isolation = turn
         .and_then(|turn| turn.execution_isolation)
         .map(isolation_view);
@@ -117,6 +120,11 @@ pub async fn get_turn_context(
                     report,
                     running,
                     execution_isolation,
+                    cost_microcents,
+                    known_cost_microcents,
+                    // A total written with the reply is the whole cost,
+                    // though its account closes a moment later.
+                    cost_pending: running || (charging && cost_microcents.is_none()),
                 },
                 |response, secrets| {
                     swage_storage::mask_context_report(&mut response.report, secrets)
@@ -491,6 +499,11 @@ pub(crate) async fn poll_submission(
         Some(turn) => {
             let settled = turn.state.is_terminal();
             let mut response = turn_poll_response(turn);
+            if response.state == TurnStateView::Cancelled
+                && let Some(reason) = crate::removal::stop_reason(state, turn_id).await?
+            {
+                response.failure_message = Some(reason);
+            }
             if settled {
                 response.serving_models = read_serving_models(state, turn_id).await;
             }
@@ -508,7 +521,16 @@ pub(crate) async fn poll_submission(
                 failure_message: Some(reason),
                 ..Default::default()
             },
-            None => return Err(ApiError::not_found("turn", turn_id)),
+            None => TurnPollResponse {
+                turn_id,
+                state: TurnStateView::Cancelled,
+                failure_message: Some(
+                    crate::removal::stop_reason(state, turn_id)
+                        .await?
+                        .ok_or_else(|| ApiError::not_found("turn", turn_id))?,
+                ),
+                ..Default::default()
+            },
         },
     };
 

@@ -98,6 +98,19 @@ describe("the field that finds a choice", () => {
     expect(onpick).toHaveBeenCalledExactlyOnceWith("web_search");
   });
 
+  it("opens on the saved voice when two voices share a label", () => {
+    const onchange = vi.fn();
+    component = mount(ChoiceField, { target: document.body, props: {
+      id: "voice", label: "Voice", value: "second", onchange,
+      choices: ["first", "second"].map(value => ({ value, label: "Narrator" })),
+    } });
+    flushSync();
+    press(field(), "ArrowDown");
+    expect(field()).toHaveAttribute("aria-activedescendant", options()[1].id);
+    press(field(), "Enter");
+    expect(onchange).toHaveBeenCalledExactlyOnceWith("second");
+  });
+
   it("opens on the choice it shows, and takes a choice that is clicked", () => {
     const onpick = vi.fn();
     component = mount(ChoiceCombobox, { target: document.body, props: { id: "tool", label: "Tool", choices: tools, text: "web_search", onpick } });
@@ -307,6 +320,13 @@ describe("a setting that holds several choices", () => {
     expect(onchange).toHaveBeenLastCalledWith(["browser_*"]);
   });
 
+  it("takes a deny entry when the field is left", () => {
+    const onchange = list([]);
+    typeInto(field(), "browser_*");
+    leave(field());
+    expect(onchange).toHaveBeenCalledExactlyOnceWith(["browser_*"]);
+  });
+
   it("says what an empty list means", () => {
     list([]);
     expect(document.body).toHaveTextContent("No tool is withheld.");
@@ -318,7 +338,7 @@ describe("the named sets of tools", () => {
   function editor(bundles: Record<string, string[]>, waitingForYes: string[] = []) {
     const onchange = vi.fn();
     document.body.innerHTML = '<span id="bundles-label">Tool bundles</span>';
-    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, known: true, waitingForYes, onchange } });
+    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, savedBundles: bundles, savedName: name => name, tools, toolNames: new Set(tools.map((tool) => tool.value)), known: true, waitingForYes, onchange } });
     flushSync();
     return onchange;
   }
@@ -328,6 +348,14 @@ describe("the named sets of tools", () => {
     input.dispatchEvent(new Event("change", { bubbles: true }));
     flushSync();
   }
+
+  it("takes the name of a new bundle when the field is left", () => {
+    const onchange = editor({});
+    const input = named("Name for a new bundle");
+    typeInto(input, "reading");
+    leave(input);
+    expect(onchange).toHaveBeenCalledExactlyOnceWith({ reading: [] });
+  });
 
   it("starts a bundle from a name, and refuses a blank name or one already taken", () => {
     const onchange = editor({ research: ["web_search"] });
@@ -380,7 +408,7 @@ describe("the named sets of tools", () => {
     expect(remove).toBeDisabled();
     for (const control of [name, remove]) {
       expect(control).toHaveAccessibleDescription(
-        "The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.",
+        "Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.",
       );
     }
     // A new name that reaches the field some other way is not taken either.
@@ -403,7 +431,7 @@ describe("the named sets of tools", () => {
     expect(onchange).toHaveBeenCalledExactlyOnceWith({});
     unmount(component!);
     editor({});
-    expect(document.body).toHaveTextContent("There are no bundles.");
+    expect(document.body).toHaveTextContent("No bundles yet.");
     expect(document.querySelector('[role="group"]')).toHaveAccessibleName("Tool bundles");
   });
 });

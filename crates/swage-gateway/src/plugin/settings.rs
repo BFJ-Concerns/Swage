@@ -130,7 +130,7 @@ fn target<'a>(
     Ok(Some((dimension, key)))
 }
 
-/// A save includes every field. A field chosen from a catalogue is checked
+/// Validate every field after applying edits. A field chosen from a catalogue is checked
 /// against it only where the save changes the choice, so a choice that is
 /// no longer offered does not prevent edits to other settings.
 fn validate_settings(
@@ -261,11 +261,11 @@ impl PluginService {
         caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         let _saving = self.install_lock.lock().await;
-        let values = match request.values {
+        let mut values = match request.values {
             PluginSettingsEdit::Set(values) => Some(values),
             PluginSettingsEdit::Inherit(()) => None,
         };
-        let (target, label, before, after, result) = {
+        let (target, label, before, after, result, unchanged) = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
@@ -280,6 +280,28 @@ impl PluginService {
             let declared = section(active, section_name)?;
             let target = target(declared, key.map(|key| (key, &config.models)))?;
             let current = read_values(plugin, active, declared, target);
+            if let Some(baseline) = &request.baseline {
+                if baseline.revision != current.revision
+                    || (baseline.overridden == Some(true) && current.overridden != Some(true))
+                    || (values.is_none() && baseline != &current)
+                {
+                    return Err(PluginServiceError::Stale(
+                        "These plugin settings changed elsewhere. Reload them before saving."
+                            .into(),
+                    ));
+                }
+                if let Some(values) = &mut values {
+                    // The form supplies its edits. Older callers can
+                    // also include fields unchanged from the reading.
+                    for (name, latest) in &current.values {
+                        if !values.contains_key(name)
+                            || values.get(name) == baseline.values.get(name)
+                        {
+                            values.insert(name.clone(), latest.clone());
+                        }
+                    }
+                }
+            }
             let prior_origin = match current.overridden {
                 Some(true) => "override",
                 Some(false) => "defaults",
@@ -301,7 +323,7 @@ impl PluginService {
                 (plugin.saved_settings.resolve(declared, None), "defaults")
             } else {
                 return Err(PluginServiceError::Refused(
-                    "Supply all fields to save the section defaults. Only a catalogue override can be cleared.".into(),
+                    "Supply values to save the section defaults. Only a catalogue override can be cleared.".into(),
                 ));
             };
             let result = PluginSettingsSectionValues {
@@ -309,11 +331,24 @@ impl PluginService {
                 values: effective,
                 overridden: target.map(|_| values.is_some()),
             };
+            // Pinning inherited values is a change even when the values
+            // match. Repeating an existing save or reset is not.
+            let unchanged = origin == prior_origin && result == current;
             let before = settings_state(declared, &current, target, prior_origin);
             let after = settings_state(declared, &result, target, origin);
-            (target, declared.label.clone(), before, after, result)
+            (
+                target,
+                declared.label.clone(),
+                before,
+                after,
+                result,
+                unchanged,
+            )
         };
         let secrets = self.check_setting_secrets(&result.values).await?;
+        if unchanged {
+            return Ok(result);
+        }
         let stored = values.as_ref().map(|values| serde_json::json!(values));
         let (source, session_id) = caller.audit_fields();
         let mut entity = format!("{name}/{section_name}");
@@ -467,6 +502,7 @@ mod tests {
     /// The installation has one tool and lists no voice model.
     fn offered() -> SettingsChoicesResponse {
         SettingsChoicesResponse {
+            unavailable_tool_names: None,
             catalogues: vec![OfferedCatalogue {
                 catalogue: SettingsCatalogue::Tool,
                 choices: vec![SettingsChoice::named("web_search")],

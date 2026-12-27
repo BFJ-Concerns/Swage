@@ -170,6 +170,16 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => (workflow.topic_id, SessionRunBounds::default()),
     };
+    // The step runs for the turn that holds the session.
+    let asker = match session_id {
+        Some(session_id) => state
+            .turn_ownership
+            .session(session_id)
+            .holder()
+            .await
+            .map(crate::work_behind::Asker::Turn),
+        None => None,
+    };
     // Dropping the step stops preparation. Once the run write starts, the
     // detached task owns it through launch and returns the guard for the run.
     let stop = stop.map_or_else(CancellationToken::new, CancellationToken::child_token);
@@ -182,6 +192,8 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 state.clone(),
                 topic_id,
                 session_id,
+                None,
+                asker,
                 workflow.script_version_id,
                 workflow.inline_identity(),
                 workflow.source.clone(),
@@ -314,6 +326,8 @@ pub(super) async fn start_run(
     state: AppState,
     topic_id: Uuid,
     dispatching_session_id: Option<Uuid>,
+    starting_turn: Option<Uuid>,
+    asker: Option<crate::work_behind::Asker>,
     script_version_id: Option<Uuid>,
     inline_identity: Option<InlineWorkflowIdentity>,
     source: String,
@@ -376,7 +390,7 @@ pub(super) async fn start_run(
     // control that called is still running.
     let dispatch = match dispatching_session_id {
         Some(session_id) => {
-            Some(crate::work_behind::Dispatch::from_session(&state, session_id).await?)
+            Some(crate::work_behind::Dispatch::from_session(&state, session_id, asker).await?)
         }
         None => None,
     };
@@ -386,7 +400,7 @@ pub(super) async fn start_run(
     tokio::spawn(async move {
         let record = state
             .storage
-            .create_workflow_run(NewWorkflowRun {
+            .create_workflow_run_for_turn(NewWorkflowRun {
                 models,
                 topic_id,
                 parent_run_id: None,
@@ -409,7 +423,7 @@ pub(super) async fn start_run(
                 dispatch_bound_task_definition_ids,
                 workflow_call_tools,
                 inherited_worker_placement,
-            })
+            }, starting_turn)
             .await
             .map_err(internal)?;
         // The run is recorded as running and is launched whatever comes of
@@ -418,6 +432,11 @@ pub(super) async fn start_run(
             && let Err(error) = dispatch.keep(&state, record.id).await
         {
             tracing::warn!(run_id = %record.id, %error, "cannot record whose work started the run; no agent can answer it for the person");
+        }
+        // Stop can win the race with recording a start. In that case
+        // the turn's own delivery pass has already been and gone.
+        if starting_turn.is_some() {
+            crate::turn::deliver_workflow_arrivals(&state, Some(record.id)).await;
         }
         launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
     })
@@ -443,6 +462,8 @@ pub async fn start_inline_run(
         start_run(
             state,
             topic_id,
+            None,
+            None,
             None,
             None,
             None,
@@ -479,6 +500,8 @@ pub async fn start_saved_run(
         start_run(
             state,
             script.topic_id,
+            None,
+            None,
             None,
             script.script_version_id,
             script.inline_identity(),

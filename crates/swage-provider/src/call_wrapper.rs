@@ -73,6 +73,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use swage_core::ProviderError;
+use swage_outbound_tls::ConnectFailure;
 use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use attempt::Watched;
@@ -207,6 +208,9 @@ pub enum SendError {
     /// Whoever asked for the call went away: before the request left, or
     /// while the transport held it, `sent` saying which.
     Withdrawn { provider: String, sent: bool },
+    /// A redirect proved the first request arrived. Only expose the
+    /// origin of the next hop, as its URL may carry fresh credentials.
+    AfterRedirect(String),
     /// The request could not be built or sent.
     Transport(reqwest::Error),
     /// The connection a wrapped request leaves on could not be opened, or
@@ -234,7 +238,20 @@ impl From<SendError> for ProviderError {
                 sent,
             },
             SendError::Redirect { provider, status } => Self::Redirect { provider, status },
-            SendError::Transport(error) => Self::StreamError(error.to_string()),
+            SendError::AfterRedirect(reason) => Self::AfterRedirect(reason),
+            SendError::Transport(error) => match ConnectFailure::beneath(&error) {
+                Some(why) => {
+                    let to = error.url().map(|url| format!(" to {url}"));
+                    Self::NotConnected(format!(
+                        "the connection{} could not be made: {why}",
+                        to.unwrap_or_default()
+                    ))
+                }
+                None => Self::StreamError(error.to_string()),
+            },
+            SendError::Connection(error) if error.stage == ConnectionStage::Opening => {
+                Self::NotConnected(error.to_string())
+            }
             SendError::Connection(error) => Self::StreamError(error.to_string()),
         }
     }
@@ -512,10 +529,14 @@ struct Connecting {
     opened: AtomicBool,
     /// An endpoint answered it with a redirect, which the client's policy
     /// was asked about ([`watching_redirects`]).
-    redirected: AtomicBool,
+    redirected_to: std::sync::Mutex<Option<String>>,
 }
 
 impl Connecting {
+    fn redirect_origin(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.redirected_to.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Whether the transport was handed the request.
     fn was_handed(&self) -> bool {
         self.handed.load(Ordering::SeqCst)
@@ -526,7 +547,7 @@ impl Connecting {
     /// it with a redirect. Whatever later hops of the same request do, it
     /// stays sent.
     fn reached(&self) -> bool {
-        self.opened.load(Ordering::SeqCst) || self.redirected.load(Ordering::SeqCst)
+        self.opened.load(Ordering::SeqCst) || self.redirect_origin().is_some()
     }
 
     /// Whether the request has left: it reached an endpoint, or it was
@@ -544,8 +565,9 @@ impl Connecting {
 /// answered with a redirect before `follows` decides whether it goes on.
 pub(crate) fn watching_redirects(follows: reqwest::redirect::Policy) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        let _ =
-            CONNECTING.try_with(|connecting| connecting.redirected.store(true, Ordering::SeqCst));
+        let _ = CONNECTING.try_with(|connecting| {
+            *connecting.redirect_origin() = Some(attempt.url().origin().ascii_serialization())
+        });
         follows.redirect(attempt)
     })
 }
@@ -723,7 +745,26 @@ impl<F: Departing> Departure<F> {
             sent.left(rewritten);
         }
         outcome.map_err(|error| match error {
-            Untransmitted::Transport(error) => SendError::Transport(address_masked(error, address)),
+            Untransmitted::Transport(error) => {
+                if let Some(origin) = self.connecting.redirect_origin().as_deref() {
+                    let reason = if let Some(why) = ConnectFailure::beneath(&error) {
+                        format!("The connection to {origin} failed: {why}")
+                    } else if error.is_connect() {
+                        format!(
+                            "The connection to {origin} failed: {}",
+                            swage_outbound_tls::connect_failure_in_words(&error)
+                        )
+                    } else {
+                        format!(
+                            "Following the redirect to {origin} failed: {}",
+                            error.without_url()
+                        )
+                    };
+                    SendError::AfterRedirect(reason)
+                } else {
+                    SendError::Transport(address_masked(error, address))
+                }
+            }
             Untransmitted::Connection(error) => SendError::Connection(error),
             Untransmitted::Withdrawn => SendError::Withdrawn {
                 provider: provider.to_owned(),
@@ -2802,7 +2843,8 @@ mod tests {
     async fn a_pooled_request_redirected_to_a_refusing_address_was_sent() {
         let refusing = tokio::net::TcpSocket::new_v4().unwrap();
         refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let location = format!("http://{}/next", refusing.local_addr().unwrap());
+        let origin = format!("http://{}", refusing.local_addr().unwrap());
+        let location = format!("{origin}/next/private?token=hidden");
         let (base_url, requests) = keeping_alive(location);
         let client = warmed(
             watched(
@@ -2822,7 +2864,17 @@ mod tests {
             |_| *sent.lock().unwrap() += 1,
         )
         .await;
-        assert!(matches!(outcome, Err(SendError::Transport(_))));
+        let error = ProviderError::from(outcome.unwrap_err());
+        assert!(matches!(error, ProviderError::AfterRedirect(_)), "{error}");
+        let words = error.to_string();
+        assert!(
+            words.contains("received the request") && words.contains(&origin),
+            "{words}"
+        );
+        assert!(
+            !words.contains("private") && !words.contains("hidden"),
+            "{words}"
+        );
         assert_eq!(sent.into_inner().unwrap(), 1);
         let paths: Vec<_> = requests.try_iter().collect();
         assert_eq!(paths, ["/warm", "/first"]);

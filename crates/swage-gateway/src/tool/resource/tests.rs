@@ -444,7 +444,7 @@ async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
         )
         .await
     };
-    let peer = old::serve(old::OldPeer::tls10()).await;
+    let peer = old::serve(old::OldPeer::rc4()).await;
     let client = swage_outbound_tls::http_client_builder(&test_peer::trusting(&[&peer.root]))
         .unwrap()
         .build()
@@ -460,7 +460,7 @@ async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
     let told = refused.to_string();
     let server = format!("localhost:{}", peer.port);
     assert!(
-        told.contains("the best it offers is TLS 1.0")
+        told.contains("the best it offers is the TLS_RSA_WITH_RC4_128_SHA cipher suite")
             && told.contains(&format!("add {server} to")),
         "{told}"
     );

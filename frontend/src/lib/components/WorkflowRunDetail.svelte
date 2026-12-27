@@ -155,7 +155,7 @@
 
 </script>
 
-<section class="run-detail" aria-label="Workflow run">
+<section class="page-column run-detail" aria-label="Workflow run">
   <header>
     <h2>Workers in this run</h2>
   </header>
@@ -179,6 +179,10 @@
           <dl>
             <dt>Status</dt>
             <dd class="termination">{terminationLabel(termination)}</dd>
+            {#if call.served_model}
+              <dt>Answered by</dt>
+              <dd>{call.served_model}</dd>
+            {/if}
             <dt>Provider rounds</dt>
             <dd>{call.provider_rounds == null ? "Not recorded" : call.provider_rounds.length}</dd>
           </dl>
@@ -308,7 +312,7 @@
 
 <style>
   .run-detail {
-    padding: 1rem;
+    overflow-wrap: anywhere;
     overflow-y: auto;
     font-size: 0.875rem;
   }

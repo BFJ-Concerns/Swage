@@ -24,6 +24,13 @@ use crate::state::AppState;
 /// Every installed plugin, each with what became of its placements, and
 /// what stands around the install's provider calls.
 pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceError> {
+    list_for_topic(state, None).await
+}
+
+pub(crate) async fn list_for_topic(
+    state: &AppState,
+    topic_id: Option<Uuid>,
+) -> Result<PluginListResponse, PluginServiceError> {
     let mut response = {
         let _installing = state.plugins.install_lock.lock().await;
         let mut response = state.plugins.list_installed().await?;
@@ -31,7 +38,9 @@ pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceE
         response
     };
     let composed = state.turn_graph.placements_as_read().await;
+    let settings = super::web_action::ControlSettings::read(state, topic_id, None).await;
     for summary in &mut response.plugins {
+        settings.describe(&mut summary.provides.web_actions);
         attach_outcomes(summary, &composed);
     }
     Ok(response)
@@ -74,9 +83,12 @@ pub async fn install(
     }
     let reserved = super::built_in_tool_names(state);
     let installing = state.plugins.install_lock.lock().await;
-    if let PluginInstallEnablement::Topic { topic_id } = enable {
+    let topic_id = if let PluginInstallEnablement::Topic { topic_id } = enable {
         require_topic(state, topic_id).await?;
-    }
+        Some(topic_id)
+    } else {
+        None
+    };
     let summary = state
         .plugins
         .install_from(
@@ -88,7 +100,8 @@ pub async fn install(
         )
         .await?;
     drop(installing);
-    Ok(with_placements(state, summary).await)
+    choices_changed(state);
+    Ok(with_placements(state, summary, topic_id).await)
 }
 
 /// Enable or disable the installed plugin `name` for the install
@@ -112,7 +125,26 @@ pub async fn set_enablement(
         .set_enablement_locked(name, topic_id, enabled, session_id)
         .await?;
     drop(installing);
-    Ok(with_placements(state, summary).await)
+    choices_changed(state);
+    Ok(with_placements(state, summary, topic_id).await)
+}
+
+/// An open Settings page may be in another browser than the one that
+/// changed the tools. Refresh its pickers just as for a model change.
+fn choices_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+}
+
+pub(crate) async fn remove(
+    state: &AppState,
+    name: &str,
+    caller: crate::config_change::ConfigChangeCaller<'_>,
+) -> Result<(), PluginServiceError> {
+    state.plugins.remove(name, caller).await?;
+    choices_changed(state);
+    Ok(())
 }
 
 /// Delete a topic and discard its in-memory plugin decisions. Names the
@@ -138,7 +170,14 @@ pub(crate) async fn delete_topic(
 
 /// `summary` with what became of each placement its package declares,
 /// against the composition the turn graph serves now.
-pub async fn with_placements(state: &AppState, mut summary: PluginSummary) -> PluginSummary {
+pub async fn with_placements(
+    state: &AppState,
+    mut summary: PluginSummary,
+    topic_id: Option<Uuid>,
+) -> PluginSummary {
+    super::web_action::ControlSettings::read(state, topic_id, None)
+        .await
+        .describe(&mut summary.provides.web_actions);
     attach_outcomes(&mut summary, &state.turn_graph.placements().await);
     summary
 }

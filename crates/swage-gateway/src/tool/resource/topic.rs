@@ -24,11 +24,18 @@ pub(super) const TOPIC: ResourceRoutes = ResourceRoutes {
         sessions start under, are read and changed with `security_settings`. An agent is made, \
         changed or deleted with `agent_definition`.\n\n\
         A rename changes the name people see and nothing else: the topic's memory, files and \
-        configuration stay in the directory named by its `slug`, which never changes. \
-        Deleting a topic deletes every session in it, with the folder Swage made for each \
-        session's files unless something else uses that folder, and cannot be undone, so say so to the \
-        person before deleting one whose sessions they have not plainly asked to lose. The \
-        topic this session is in cannot be deleted from here.\n\n\
+        configuration stay in the directory named by its `slug`, which never changes.\n\n\
+        The topic this session is in cannot be deleted from here. Before calling `delete_topic`, \
+        tell the person what stays. The topic's settings, agents and memory stay under \
+        `topics/<slug>` in Swage's data folder. Files from schedules or earlier work may \
+        remain under `scratch/topics/<slug>/sessions`. Attached folders and their files stay \
+        untouched. Give both paths using the topic's `slug` from `list_topics` or `get_topic`.\n\n\
+        Deleting a topic deletes every session in it and cannot be undone. Swage also removes \
+        the folder it made for each session's files unless something else uses that folder. \
+        Warn the person of these losses before deletion unless they have plainly asked to \
+        lose the sessions.\n\n\
+        After deletion, tell the person what was deleted and what was stopped. For each entry \
+        in `folders_kept`, give the person its `path` and the reason in `because`.\n\n\
         `list_directories` finds the full path of a folder to attach or relink, so that the \
         person need not type it out. Use it when they name a folder without its full path, \
         and when a folder attached to a topic has gone missing and has to be pointed at the \

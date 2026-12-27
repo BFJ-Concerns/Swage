@@ -11,11 +11,12 @@
 //! The turn-state writes and the agent-call attempt are constitutive records
 //! (record_durability.rs): each propagates its storage error.
 
-use super::ownership::{DrainPermission, OwnedTurn};
+use super::ownership::{DrainPermission, OwnedTurn, TurnFailure};
 use super::{
     AppState, EarlyTurnEnd, GatewayError, SandboxGuard, ServerEvent, TurnState, Uuid,
     WorkflowAttemptResolution, shutdown_sandbox_guard,
 };
+use swage_protocol::client::conversation::ProviderFailure;
 
 /// Identify a slow step while the session is still held. A delay is
 /// diagnostic only: abandoning a record or letting the next turn overtake
@@ -136,6 +137,18 @@ async fn finish_handoff(
 ) -> Option<DrainPermission> {
     let session_id = owner.session_id();
     let settlement = owner.take_settlement();
+    // Whatever ended while this turn held the conversation was left to it.
+    await_ending(
+        session_id,
+        owner.id(),
+        "delivering what waited for the turn",
+        super::detached_delivery::deliver_as_turn_lets_go(
+            state,
+            session_id,
+            recorded.as_ref().map(|turn| turn.thread_id),
+        ),
+    )
+    .await;
     let final_state = recorded.as_ref().map(|turn| turn.state.clone());
     let ending = match &final_state {
         Some(ending) => ending.clone(),
@@ -238,14 +251,17 @@ async fn release_recorded(
     }
     forget_turn_events(state, turn_id).await;
     if relayed && let Some((code, mut message)) = error {
+        let mut provider_failure = None;
         if recorded == TurnState::Failed
             && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
             && let Some(reason) = turn.failure_message
         {
             message = reason;
+            provider_failure = turn.provider_failure;
         }
         let event = match recorded {
             TurnState::Failed => Some(ServerEvent::TurnFailed {
+                provider_failure,
                 turn_id,
                 code,
                 message,
@@ -317,10 +333,20 @@ pub(crate) async fn record_failed_state(
     turn_id: Uuid,
     reason: &str,
 ) -> Result<TurnState, GatewayError> {
+    record_failure(state, session_id, turn_id, reason, None).await
+}
+
+async fn record_failure(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+    provider_failure: Option<ProviderFailure>,
+) -> Result<TurnState, GatewayError> {
     let turn_state = state
         .turn_ownership
         .session(session_id)
-        .conclude_failure(turn_id, reason)
+        .conclude_with_cause(turn_id, reason, provider_failure)
         .await;
     crate::heap_future::build(|| {
         write_ending(state, session_id, turn_id, turn_state.clone(), reason)
@@ -328,6 +354,40 @@ pub(crate) async fn record_failed_state(
     .await?;
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
+}
+
+/// Tell the session's views that a plugin refused messages they were shown
+/// as sent: each view drops the rows, and the one that sent a message, which
+/// keeps its own copy until the agent has the message, gives it back.
+async fn tell_messages_vetoed(
+    state: &AppState,
+    session_id: Uuid,
+    vetoed: &[swage_storage::VetoedMessage],
+) {
+    if vetoed.is_empty() {
+        return;
+    }
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::MessagesRemoved {
+                session_id,
+                message_ids: vetoed.iter().map(|message| message.id).collect(),
+            },
+        )
+        .await;
+    for client_id in vetoed.iter().filter_map(|message| message.client_id) {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::MessageRefused {
+                    client_id: Some(client_id),
+                    code: crate::websocket::error_codes::REQUEST_FAILED.to_string(),
+                    message: "A plugin refused your message, so it did not reach the agent. The conversation says why. You can change it and send it again.".to_string(),
+                },
+            )
+            .await;
+    }
 }
 
 /// Write the ending a turn was concluded with: a failure together with
@@ -348,22 +408,35 @@ async fn write_ending(
                 .await;
             match failure {
                 Some(failure) if failure.inbound_veto => {
-                    let message_ids = state
+                    let vetoed = state
                         .storage
                         .fail_inbound_veto(turn_id, &failure.reason)
                         .await?;
-                    if !message_ids.is_empty() {
-                        state
-                            .send_to_session(
-                                session_id,
-                                &ServerEvent::MessagesRemoved {
-                                    session_id,
-                                    message_ids,
-                                },
-                            )
-                            .await;
-                    }
+                    tell_messages_vetoed(state, session_id, &vetoed).await;
                     Ok(())
+                }
+                Some(TurnFailure {
+                    reason,
+                    provider_failure: Some(failure),
+                    ..
+                }) => {
+                    let turn = state.storage.get_turn(turn_id).await?.ok_or_else(|| {
+                        swage_core::StorageError::NotFound {
+                            entity: "turn".into(),
+                            id: turn_id.to_string(),
+                        }
+                    })?;
+                    state
+                        .storage
+                        .end_turn(
+                            turn.thread_id,
+                            turn_id,
+                            None,
+                            vec![],
+                            swage_storage::model::TurnEnding::ProviderFailed { reason, failure },
+                        )
+                        .await
+                        .map(|_| ())
                 }
                 failure => {
                     state
@@ -454,18 +527,43 @@ pub(crate) async fn record_terminal_state(
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
 
-/// Settle a reply whose graph dependency failed before the runtime started,
+/// Settle a reply whose preparation failed before the runtime started,
 /// tell its session how it ended, and return the state it settled in: failed,
 /// cancelled where a Stop was acknowledged first, or interrupted where a
 /// shutdown recorded its interruption first.
-pub(super) async fn end_on_required_step(
+pub(super) async fn end_on_preparation_failure(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    reason: &str,
+    config: &swage_config::ResolvedConfig,
+    error: &swage_agent::AgentError,
     events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<TurnState, GatewayError> {
-    let settled = record_failed_state(state, session_id, turn_id, reason).await?;
+    let provider_failure = error.key_failure(
+        config.default_model_id(),
+        config
+            .models
+            .default_model()
+            .map(|model| model.provider_id.as_str()),
+    );
+    let (code, message) = match &provider_failure {
+        Some(failure) => {
+            let wording = super::TurnFailureWording::new(
+                config.default_model_id(),
+                crate::startup::selected_provider_route(config).as_deref(),
+            );
+            ("agent_error", wording.error(failure.cause.clone(), true))
+        }
+        None => ("required_step_failed", error.to_string()),
+    };
+    let settled = record_failure(
+        state,
+        session_id,
+        turn_id,
+        &message,
+        provider_failure.clone(),
+    )
+    .await?;
     let event = match settled {
         TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
         TurnState::Interrupted => ServerEvent::Error {
@@ -473,9 +571,10 @@ pub(super) async fn end_on_required_step(
             message: crate::shutdown::TURN_SHUTDOWN_REASON.into(),
         },
         _ => ServerEvent::TurnFailed {
+            provider_failure,
             turn_id,
-            code: "required_step_failed".into(),
-            message: reason.into(),
+            code: code.into(),
+            message,
         },
     };
     let _ = events.send(event);
@@ -503,13 +602,13 @@ pub(super) async fn record_inbound_refusal(
 /// drained it goes on with the rest. It takes the failed turn of its own a
 /// direct message refused the same way would have had, carrying `refusal` as
 /// its explanation: a refused message stays in the transcript and its view is
-/// told what it became; a vetoed one is removed from the views, with the
-/// account a vetoed direct message leaves in its place. Answers the turn the
-/// message took, where it took one.
+/// told what it became; a vetoed one is removed from the views and given back
+/// to the one that sent it, with the account a vetoed direct message leaves in
+/// its place. Answers the turn the message took, where it took one.
 pub(super) async fn refuse_queued_message(
     state: &AppState,
     session_id: Uuid,
-    message_id: Uuid,
+    message: &swage_storage::Message,
     refusal: &super::InboundRefusal,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<Uuid>, GatewayError> {
@@ -523,7 +622,7 @@ pub(super) async fn refuse_queued_message(
         stop,
         state
             .storage
-            .refuse_queued_message(message_id, disposition, &explanation.to_string()),
+            .refuse_queued_message(message.id, disposition, &explanation.to_string()),
     )
     .await?
     else {
@@ -531,20 +630,16 @@ pub(super) async fn refuse_queued_message(
     };
     match disposition {
         swage_storage::QueuedMessageRefusal::Kept => {
-            if let Some(message) = state.storage.get_message(message_id).await? {
+            if let Some(message) = state.storage.get_message(message.id).await? {
                 announce_recorded_message(state, session_id, message).await?;
             }
         }
         swage_storage::QueuedMessageRefusal::Discarded => {
-            state
-                .send_to_session(
-                    session_id,
-                    &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
-                        session_id,
-                        message_ids: vec![message_id],
-                    },
-                )
-                .await;
+            let vetoed = swage_storage::VetoedMessage {
+                id: message.id,
+                client_id: message.client_id,
+            };
+            tell_messages_vetoed(state, session_id, &[vetoed]).await;
             announce_ending_rows(state, session_id, turn_id, false).await?;
         }
     }
@@ -605,6 +700,58 @@ async fn settle_failed_turn_records(
     if turn.state == TurnState::Cancelled {
         return Ok(());
     }
+    keep_unadmitted_input(state, &turn, input).await?;
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        &error.to_string(),
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    Ok(())
+}
+
+/// A change of permissions can cancel the turn before the request was
+/// recorded. Keep it for the person to see what stopped, outside model history.
+pub(super) async fn record_permission_stop(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    input: Option<&super::TurnInput>,
+) {
+    let turn = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) if turn.state == TurnState::Cancelled => turn,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::error!(%error, %turn_id, "could not read the stopped turn");
+            return;
+        }
+    };
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        crate::permission_preset::STOPPED_BY_SWITCH,
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    if let Err(error) = keep_unadmitted_input(state, &turn, input).await {
+        tracing::error!(%error, %turn_id, "could not retain the stopped request");
+    }
+}
+
+async fn keep_unadmitted_input(
+    state: &AppState,
+    turn: &swage_storage::Turn,
+    input: Option<&super::TurnInput>,
+) -> Result<(), GatewayError> {
+    let turn_id = turn.id;
     if let Some(input) = input {
         let recorded = state
             .storage
@@ -636,17 +783,6 @@ async fn settle_failed_turn_records(
                 .await?;
         }
     }
-    if let Some(reason) = super::projection::record_failure_explanation(
-        state,
-        session_id,
-        turn_id,
-        &error.to_string(),
-    )
-    .await
-    {
-        tracing::error!(%reason, %turn_id, "turn record integrity lost");
-    }
-    crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(())
 }
 
@@ -710,6 +846,8 @@ async fn announce_ending_rows(
                     message,
                 }
             }
+            // A notice about a workflow run is announced as it is recorded.
+            "user" if message.workflow_run_id.is_some() => continue,
             // A brief no person typed was shown as it was admitted, if it
             // was, and still reads as running where no reply followed it.
             "user"

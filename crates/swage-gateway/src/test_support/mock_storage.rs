@@ -309,11 +309,32 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
         unimplemented!()
     }
-    async fn create_workflow_run(
+    async fn create_workflow_run_for_turn(
         &self,
         _: swage_storage::NewWorkflowRun,
+        _: Option<Uuid>,
     ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
         unimplemented!()
+    }
+    async fn pending_workflow_notices(
+        &self,
+        _: Option<Uuid>,
+        _: Option<Uuid>,
+    ) -> Result<Vec<swage_storage::model::WorkflowNotice>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn append_workflow_notice(
+        &self,
+        _: Uuid,
+        _: swage_storage::model::AppendMessage,
+    ) -> Result<swage_storage::model::Message, StorageError> {
+        unimplemented!()
+    }
+    async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+        Ok(None)
     }
     async fn get_workflow_run(
         &self,
@@ -653,6 +674,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
+    schedule_notices: HashMap<Uuid, swage_storage::ScheduleTrouble>,
+    schedule_troubles_told: HashSet<(Uuid, swage_storage::ScheduleTrouble)>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
     pub(crate) materials: HashMap<Uuid, Material>,
@@ -680,6 +703,39 @@ struct BranchedTurn {
 }
 
 impl InMemoryDb {
+    fn thread_turns(&self, thread_id: Uuid) -> Vec<Turn> {
+        let mut turns: Vec<Turn> = self
+            .turns
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .cloned()
+            .collect();
+        turns.sort_by_key(|t| t.created_at);
+        turns
+    }
+
+    fn thread_messages(&self, thread_id: Uuid) -> Vec<Message> {
+        let mut msgs: Vec<Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.thread_id == thread_id)
+            .cloned()
+            .collect();
+        msgs.sort_by_key(|m| m.position);
+        msgs
+    }
+
+    fn session_queue(&self, session_id: Uuid) -> Vec<swage_storage::QueuedTurnInput> {
+        let mut queued: Vec<_> = self
+            .turn_queue
+            .iter()
+            .filter(|queued| queued.session_id == session_id)
+            .cloned()
+            .collect();
+        queued.sort_by_key(|queued| queued.seq);
+        queued
+    }
+
     /// Copy a turn whose reply or recorded request survives the cut. The
     /// anchor turn can retain its ending account and call settlements.
     /// A turn still held by the conversation can only become a prefix.
@@ -806,12 +862,14 @@ impl InMemoryDb {
             input_tokens: parent.input_tokens.filter(|_| keeps_turn_outcome),
             output_tokens: parent.output_tokens.filter(|_| keeps_turn_outcome),
             cost_microcents: parent.cost_microcents.filter(|_| keeps_turn_outcome),
+            known_cost_microcents: parent.known_cost_microcents.filter(|_| keeps_turn_outcome),
             structured_output: parent.structured_output.filter(|_| keeps_turn_outcome),
             // A branch copy has no parent delegation or execution of its own.
             parent_turn_id: None,
             delegated_input_tokens: None,
             delegated_output_tokens: None,
             execution_isolation: None,
+            provider_failure: parent.provider_failure.filter(|_| keeps_turn_outcome),
             failure_message: parent.failure_message.filter(|_| keeps_turn_outcome),
             attribution: Default::default(),
             resume_delegation: false,
@@ -986,6 +1044,15 @@ impl InMemoryDb {
 }
 
 impl MockStorage {
+    fn check_message_lists(&self) -> Result<(), StorageError> {
+        if self.fail_message_lists.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected message list failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             db: Mutex::new(InMemoryDb::default()),
@@ -1283,7 +1350,7 @@ impl TopicStore for MockStorage {
         name: Option<String>,
         description: Option<String>,
         slug: Option<TopicSlug>,
-        tags: Option<Vec<String>>,
+        tags: Option<swage_storage::store::TopicTags>,
     ) -> Result<Topic, StorageError> {
         let mut db = self.db.lock().await;
         match db.topics.get_mut(&id) {
@@ -1302,7 +1369,7 @@ impl TopicStore for MockStorage {
                     p.slug = s;
                 }
                 if let Some(t) = tags {
-                    p.tags = t;
+                    p.tags = t.apply(std::mem::take(&mut p.tags));
                 }
                 p.updated_at = chrono::Utc::now();
                 Ok(p.clone())
@@ -2163,6 +2230,13 @@ impl ScheduleStore for MockStorage {
                 entity: "Schedule".into(),
                 id: id.to_string(),
             })?;
+        if let Some(expected) = update.expected_delivery_routing
+            && schedule.delivery_routing != expected
+        {
+            return Err(StorageError::ConstraintViolation(
+                "schedule destinations changed".into(),
+            ));
+        }
         if let Some(message) = update.message {
             schedule.message = message;
         }
@@ -2199,13 +2273,7 @@ impl ScheduleStore for MockStorage {
     }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
-        let terminal = matches!(
-            run.state,
-            ScheduleRunState::Completed
-                | ScheduleRunState::CompletedEmpty
-                | ScheduleRunState::Failed
-                | ScheduleRunState::Skipped
-        );
+        let terminal = run.state.is_terminal();
         let created = ScheduleRun {
             id: Uuid::new_v4(),
             schedule_id: run.schedule_id,
@@ -2223,11 +2291,13 @@ impl ScheduleStore for MockStorage {
             started_at: None,
             completed_at: terminal.then(chrono::Utc::now),
         };
-        self.db
-            .lock()
-            .await
-            .schedule_runs
-            .insert(created.id, created.clone());
+        let mut db = self.db.lock().await;
+        if created.trigger != swage_storage::ScheduleRunTrigger::Tick
+            && let Some(schedule) = db.schedules.get_mut(&created.schedule_id)
+        {
+            schedule.last_run_at = Some(created.created_at);
+        }
+        db.schedule_runs.insert(created.id, created.clone());
         Ok(created)
     }
 
@@ -2270,13 +2340,7 @@ impl ScheduleStore for MockStorage {
             if matches!(state, ScheduleRunState::Running) && run.started_at.is_none() {
                 run.started_at = Some(chrono::Utc::now());
             }
-            if matches!(
-                state,
-                ScheduleRunState::Completed
-                    | ScheduleRunState::CompletedEmpty
-                    | ScheduleRunState::Failed
-                    | ScheduleRunState::Skipped
-            ) {
+            if state.is_terminal() {
                 run.completed_at = Some(chrono::Utc::now());
             }
         }
@@ -2304,6 +2368,62 @@ impl ScheduleStore for MockStorage {
         Ok(())
     }
 
+    async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
+        // This store does not support deleting agent definitions.
+        Ok(false)
+    }
+
+    async fn schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: swage_storage::ScheduleTrouble,
+    ) -> Result<bool, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .schedule_troubles_told
+            .contains(&(id, trouble)))
+    }
+
+    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(&trouble) = db.schedule_notices.get(&run_id)
+            && let Some(run) = db.schedule_runs.get(&run_id)
+        {
+            let id = run.schedule_id;
+            db.schedule_troubles_told.insert((id, trouble));
+        }
+        Ok(())
+    }
+
+    async fn begin_schedule_notice(
+        &self,
+        id: Uuid,
+        trouble: swage_storage::ScheduleTrouble,
+    ) -> Result<(), StorageError> {
+        self.db.lock().await.schedule_notices.insert(id, trouble);
+        Ok(())
+    }
+
+    async fn clear_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: swage_storage::ScheduleTrouble,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        let db = &mut *db;
+        db.schedule_notices.retain(|run_id, kind| {
+            *kind != trouble
+                || db
+                    .schedule_runs
+                    .get(run_id)
+                    .is_some_and(|run| run.schedule_id != id)
+        });
+        db.schedule_troubles_told.remove(&(id, trouble));
+        Ok(())
+    }
+
     async fn prune_schedule_runs(
         &self,
         now: chrono::DateTime<chrono::Utc>,
@@ -2317,15 +2437,7 @@ impl ScheduleStore for MockStorage {
         let mut terminal: Vec<(Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = db
             .schedule_runs
             .values()
-            .filter(|run| {
-                matches!(
-                    run.state,
-                    ScheduleRunState::Completed
-                        | ScheduleRunState::CompletedEmpty
-                        | ScheduleRunState::Failed
-                        | ScheduleRunState::Skipped
-                )
-            })
+            .filter(|run| run.state.is_terminal())
             .map(|run| (run.id, run.schedule_id, run.created_at))
             .collect();
 
@@ -2366,10 +2478,7 @@ impl ScheduleStore for MockStorage {
         let now = chrono::Utc::now();
         let mut recovered = 0;
         for run in db.schedule_runs.values_mut() {
-            if matches!(
-                run.state,
-                ScheduleRunState::Pending | ScheduleRunState::Running
-            ) {
+            if !run.state.is_terminal() {
                 run.state = ScheduleRunState::Failed;
                 run.error_message = Some(error_message.to_string());
                 run.completed_at = Some(now);
@@ -3078,6 +3187,7 @@ impl ThreadStore for MockStorage {
         }
         for message in messages_to_copy {
             db.messages.push(swage_storage::Message {
+                workflow_run_id: message.workflow_run_id,
                 id: Uuid::new_v4(),
                 thread_id: branch.child_thread_id,
                 turn_id: message
@@ -3317,6 +3427,7 @@ impl MockStorage {
             input_tokens: None,
             output_tokens: None,
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: None,
             parent_turn_id: turn.parent_turn_id,
             created_at: chrono::Utc::now(),
@@ -3325,6 +3436,7 @@ impl MockStorage {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution,
@@ -3428,17 +3540,7 @@ impl TurnStore for MockStorage {
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
-        let mut turns: Vec<Turn> = self
-            .db
-            .lock()
-            .await
-            .turns
-            .values()
-            .filter(|t| t.thread_id == thread_id)
-            .cloned()
-            .collect();
-        turns.sort_by_key(|t| t.created_at);
-        Ok(turns)
+        Ok(self.db.lock().await.thread_turns(thread_id))
     }
 
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError> {
@@ -3595,6 +3697,12 @@ impl TurnStore for MockStorage {
         } else {
             if let Some(reason) = ending.reason() {
                 self.record_turn_failure_message(turn_id, reason).await?;
+                if let swage_storage::model::TurnEnding::ProviderFailed { failure, .. } = &ending
+                    && let Some(turn) = self.db.lock().await.turns.get_mut(&turn_id)
+                    && turn.failure_message.as_deref() == Some(reason)
+                {
+                    turn.provider_failure = Some(failure.clone());
+                }
             }
             self.update_turn_state(turn_id, ending.state()).await?;
             ending.state()
@@ -3623,11 +3731,16 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError> {
         self.update_tokens_count.fetch_add(1, Ordering::SeqCst);
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.input_tokens = Some(input);
-            t.output_tokens = Some(output);
+            t.input_tokens = input;
+            t.output_tokens = output;
         }
         Ok(())
     }
@@ -3645,9 +3758,14 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+    async fn update_cost(
+        &self,
+        id: Uuid,
+        cost: swage_storage::TurnCost,
+    ) -> Result<(), StorageError> {
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.cost_microcents = Some(cost);
+            t.cost_microcents = cost.total();
+            t.known_cost_microcents = cost.known_microcents;
         }
         Ok(())
     }
@@ -3947,26 +4065,32 @@ impl MessageStore for MockStorage {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<swage_storage::VetoedMessage>, StorageError> {
         let Some(turn) = self.get_turn(turn_id).await? else {
             return Ok(Vec::new());
         };
         if turn.state.is_terminal() {
             return Ok(Vec::new());
         }
-        let removed = self
-            .db
-            .lock()
-            .await
-            .turn_input_accounts
-            .iter()
-            .filter(|(batch, account)| {
-                *batch == turn_id
-                    && account.outcome
-                        == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
-            })
-            .map(|(_, account)| account.message_id)
-            .collect();
+        let removed = {
+            let db = self.db.lock().await;
+            db.turn_input_accounts
+                .iter()
+                .filter(|(batch, account)| {
+                    *batch == turn_id
+                        && account.outcome
+                            == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
+                })
+                .map(|(_, account)| swage_storage::VetoedMessage {
+                    id: account.message_id,
+                    client_id: db
+                        .messages
+                        .iter()
+                        .find(|message| message.id == account.message_id)
+                        .and_then(|message| message.client_id),
+                })
+                .collect()
+        };
         self.fail_turn(turn_id, reason).await?;
         self.settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Discarded)
             .await?;
@@ -4081,6 +4205,7 @@ impl MessageStore for MockStorage {
             .max()
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
+            workflow_run_id: None,
             client_id: message.client_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -4100,20 +4225,22 @@ impl MessageStore for MockStorage {
     }
 
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
-        if self.fail_message_lists.load(Ordering::SeqCst) {
-            return Err(StorageError::QueryFailed(
-                "injected message list failure".into(),
-            ));
-        }
+        self.check_message_lists()?;
+        Ok(self.db.lock().await.thread_messages(thread_id))
+    }
+
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<swage_storage::model::ThreadSnapshot, StorageError> {
+        self.check_message_lists()?;
         let db = self.db.lock().await;
-        let mut msgs: Vec<Message> = db
-            .messages
-            .iter()
-            .filter(|m| m.thread_id == thread_id)
-            .cloned()
-            .collect();
-        msgs.sort_by_key(|m| m.position);
-        Ok(msgs)
+        Ok(swage_storage::model::ThreadSnapshot {
+            messages: db.thread_messages(thread_id),
+            turns: db.thread_turns(thread_id),
+            queued: db.session_queue(session_id),
+        })
     }
 
     async fn get_latest_for_session(
@@ -4853,6 +4980,28 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
+    async fn begin_schedule_deliveries(
+        &self,
+        _: swage_storage::NewScheduleDeliveries,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn record_schedule_send(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn settle_schedule_delivery(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+        _: Option<swage_storage::store::DeliveryProblem>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     async fn create_delivery_record(
         &self,
         delivery: swage_storage::NewDeliveryRecord,
@@ -4880,6 +5029,27 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         &self,
         _session_id: Uuid,
     ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_run_deliveries(
+        &self,
+        _run_id: Uuid,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_schedule_deliveries(
+        &self,
+        _schedule_id: Uuid,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_latest_schedule_deliveries(
+        &self,
+        _schedule_id: Uuid,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 }
@@ -5115,6 +5285,12 @@ impl swage_storage::store::AuditStore for MockStorage {
             })
             .filter(|event| {
                 filter
+                    .entity_id_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| event.entity_id.starts_with(prefix))
+            })
+            .filter(|event| {
+                filter
                     .event_kind
                     .as_deref()
                     .is_none_or(|kind| event.event_kind == kind)
@@ -5154,25 +5330,60 @@ impl swage_storage::store::AuditStore for MockStorage {
         Ok(())
     }
 
+    async fn list_calls_of_unsettled_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::NewModelCall>, StorageError> {
+        Ok(Vec::new())
+    }
+
     async fn list_model_calls(
         &self,
         filter: swage_storage::ModelCallFilter,
     ) -> Result<swage_storage::ModelCallPage, StorageError> {
-        let mut calls: Vec<swage_storage::ModelCallRecord> = self
-            .db
-            .lock()
-            .await
+        let db = self.db.lock().await;
+        let mut calls: Vec<swage_storage::ModelCallRecord> = db
             .model_calls
             .iter()
             .filter(|call| match (&filter.sessions, call.session_id) {
-                (Some(sessions), Some(session)) => sessions.contains(&session),
+                (Some(sessions), Some(session)) => {
+                    sessions.contains(&session)
+                        || db
+                            .audit_events
+                            .iter()
+                            .any(|event| match event.event_kind.as_str() {
+                                swage_storage::model::MODEL_CALL_CAUSE_EVENT => {
+                                    event.entity_id == call.id
+                                        && event.session_id.is_some_and(|id| sessions.contains(&id))
+                                }
+                                crate::work_behind::EVENT_KIND
+                                    if event.entity_kind == crate::work_behind::TURN =>
+                                {
+                                    event.session_id == Some(session)
+                                        && call
+                                            .call
+                                            .turn_id
+                                            .is_some_and(|id| id.to_string() == event.entity_id)
+                                        && event.metadata["sessions"].as_array().is_some_and(
+                                            |parents| {
+                                                sessions.iter().any(|id| {
+                                                    parents.contains(&serde_json::json!(id))
+                                                })
+                                            },
+                                        )
+                                }
+                                _ => false,
+                            })
+                }
                 (None, None) => true,
                 _ => false,
             })
             .cloned()
             .collect();
-        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> u64 {
-            calls.iter().filter_map(|recorded| of(&recorded.call)).sum()
+        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> Option<u64> {
+            calls
+                .iter()
+                .filter_map(|recorded| of(&recorded.call))
+                .reduce(|acc, value| acc + value)
         };
         let totals = swage_storage::ModelCallTotals {
             calls: calls.len() as u64,
@@ -5466,15 +5677,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
-        let db = self.db.lock().await;
-        let mut queued: Vec<_> = db
-            .turn_queue
-            .iter()
-            .filter(|queued| queued.session_id == session_id)
-            .cloned()
-            .collect();
-        queued.sort_by_key(|queued| queued.seq);
-        Ok(queued)
+        Ok(self.db.lock().await.session_queue(session_id))
     }
 
     async fn turn_input_accounts(

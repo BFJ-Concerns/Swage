@@ -1,6 +1,6 @@
 - You can have Swage connect to a server too old for any current system, such
-  as one that has only TLS 1.0. Add it under **Settings → Tools → Old
-  servers**, or to `old_servers` under `[connections]` in `config.toml` for
+  as one whose only cipher suites use RC4. Add it under **Settings → Tools →
+  Old servers**, or to `old_servers` under `[connections]` in `config.toml` for
   `swage run` and a device's link to its gateway. It holds for that server
   alone, and someone on the network between could then read or change what is
   sent to it. Remove the line to take it back. Until you add it, the error says

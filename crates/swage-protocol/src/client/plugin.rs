@@ -17,6 +17,15 @@ pub struct ProvidedTool {
     pub description: String,
 }
 
+/// Replacements selected for this conversation, by web action name.
+/// An absent name uses the built-in. A string is the selected base64
+/// WebAssembly module. A null entry means the action is unavailable.
+/// Action inputs and results stay in the browser.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+pub struct WebActionModules {
+    pub modules: BTreeMap<String, Option<String>>,
+}
+
 /// A control the client can draw on an assistant reply. Its name identifies
 /// the handler within this plugin revision. Labels are plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -160,7 +169,8 @@ pub struct PluginSettingsSectionValues {
     pub overridden: Option<bool>,
 }
 
-/// All declared fields, or null to return a catalogue key to its default.
+/// With a baseline, the fields edited. Without one, all declared fields.
+/// Null returns a catalogue key to its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(untagged)]
 pub enum PluginSettingsEdit {
@@ -174,6 +184,10 @@ pub enum PluginSettingsEdit {
 pub struct SavePluginSettingsSection {
     pub revision: u32,
     pub values: PluginSettingsEdit,
+    /// The reading the form edited. Unchanged fields follow the current section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub baseline: Option<PluginSettingsSectionValues>,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.
@@ -223,6 +237,33 @@ pub struct StartedReply {
     pub turn_id: Uuid,
 }
 
+/// A browser control the package offers to replace. No executable code is included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ProvidedWebAction {
+    pub name: String,
+    pub label: String,
+    /// Installation settings for new choices, before topic and agent overrides.
+    pub installation_choice: Option<String>,
+    /// Effective setting for the requested topic, before agent overrides.
+    pub topic_choice: Option<String>,
+}
+
+/// Include browser control settings for the topic shown in Settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PluginListQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<Uuid>,
+}
+
+/// Browser controls offered by a package on disk, before installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct PluginControlPreview {
+    pub name: String,
+    pub web_actions: Vec<ProvidedWebAction>,
+}
+
 /// What a plugin provides, by kind.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginProvides {
@@ -248,6 +289,9 @@ pub struct PluginProvides {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub reply_controls: Vec<PluginReplyControl>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub web_actions: Vec<ProvidedWebAction>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub settings_sections: Vec<PluginSettingsSection>,

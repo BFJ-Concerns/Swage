@@ -16,10 +16,14 @@
 // (`keptRead`, in `kept-read.ts`): a read that settles late never replaces a
 // newer one, a view can tell a list that is empty from one that could not be
 // read, and a read that failed is made again without anyone asking.
+//
+// What the person is writing on a surface and has not saved is kept beside
+// them (`drafts`, in `surface-drafts.ts`): it is theirs, no read replaces it,
+// and it outlives the pane that shows it.
 
 import { fromStore, get, writable } from "svelte/store";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
-import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
+import type { WriteSurfaceModuleResponse } from "../protocol/WriteSurfaceModuleResponse";
 import type { SurfaceSummary } from "../protocol/SurfaceSummary";
 import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
 import type { ServerEvent } from "../types";
@@ -28,6 +32,8 @@ import { openSharedWorkSurfaceChannel } from "../api/work-surface";
 import type { WorkSurfaceChannel } from "../api/work-surface";
 import { keptRead } from "./kept-read";
 import type { ReadState } from "./kept-read";
+import { createSurfaceDrafts } from "./surface-drafts";
+import type { SurfaceDrafts } from "./surface-drafts";
 
 export interface SurfacesStore {
   readonly surfaces: SurfaceSummary[];
@@ -41,6 +47,8 @@ export interface SurfacesStore {
   readonly library: LibraryEntrySummary[];
   /** Whether the catalogue is known. */
   readonly libraryRead: ReadState;
+  /** What the person is writing on surfaces and has not saved. */
+  readonly drafts: SurfaceDrafts;
   // Read the session's surfaces and, unless only titles are wanted, the
   // catalogue. It resolves once each read has answered or failed, and never
   // rejects: `listRead` and `libraryRead` say what came of them. Calling it
@@ -50,17 +58,22 @@ export interface SurfacesStore {
   openSurface(surface: string | SurfaceResponse): Promise<void>;
   closeSurface(): void;
   // Create a surface for the session: blank, or seeded from a library entry.
-  // Lists it without opening it. Only the requesting view knows whether
-  // it is still there to open the result. Returns null after a session switch.
+  // The session's list becomes the one on show, if another's was, and the
+  // new surface is listed there without being opened: only the requesting
+  // view knows whether it is still there to open the result. The surface is
+  // given back whatever has come on show meanwhile, since it was made, and
+  // a view told nothing would have the person make a second.
   createSurface(
     sessionId: string,
     title: string,
     libraryEntryId?: string,
-  ): Promise<SurfaceResponse | null>;
+  ): Promise<SurfaceResponse>;
   // Reread the shared catalogue — the library page's own load, and the
   // answer to a library_updated signal. It resolves when the read has
   // answered or failed and never rejects: `libraryRead` says which.
-  refreshLibrary(): Promise<void>;
+  // `known` is a change just made to the catalogue, an entry as it was
+  // saved say: it shows at once, and stays if the read cannot be made.
+  refreshLibrary(known?: (entries: LibraryEntrySummary[]) => LibraryEntrySummary[]): Promise<void>;
   // Preserve a surface in the library. Opens nothing; the catalogue refreshes.
   saveToLibrary(
     surfaceId: string,
@@ -69,17 +82,20 @@ export interface SurfacesStore {
     tags?: string[],
   ): Promise<void>;
   // Write a module: append one (moduleId null), or replace one's source
-  // against the revision the editor opened with. Resolves to null when the
-  // write landed, or to the module as it now stands when the save was
-  // refused because the module changed since that revision — the caller
-  // shows that, and a save naming the newer revision is the deliberate act
-  // of replacing it.
+  // against the revision the editor opened with. Resolves to the gateway's
+  // own answer. A write that landed gives the module as it was written,
+  // with the revision the write made: what the person goes on typing is
+  // measured from that, whatever a later read of the surface shows or
+  // fails to. A save refused because the module changed since the editor's
+  // revision gives the module as it now stands — the caller shows that,
+  // and a save naming the newer revision is the deliberate act of
+  // replacing it.
   writeModule(
     surfaceId: string,
     moduleId: string | null,
     source: string,
     expectedRevision: number | null,
-  ): Promise<SurfaceModuleView | null>;
+  ): Promise<WriteSurfaceModuleResponse>;
   // Remove a module and the notes on it; both survive in the surface's history.
   deleteModule(surfaceId: string, moduleId: string): Promise<void>;
   // Place a module at a position among the surface's modules (0 is first).
@@ -117,6 +133,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   const active = keptRead<SurfaceResponse | null>(null);
   const list = keptRead<SurfaceSummary[]>([]);
   const catalogue = keptRead<LibraryEntrySummary[]>([]);
+  const drafts = createSurfaceDrafts();
 
   let currentSessionId: string | null = null;
 
@@ -162,8 +179,10 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     await list.read(async () => (await surfacesApi.listSurfaces(sessionId)).surfaces, known);
   }
 
-  async function refreshLibrary(): Promise<void> {
-    await catalogue.read(async () => (await surfacesApi.listLibrary()).entries);
+  async function refreshLibrary(
+    known?: (entries: LibraryEntrySummary[]) => LibraryEntrySummary[],
+  ): Promise<void> {
+    await catalogue.read(async () => (await surfacesApi.listLibrary()).entries, known);
   }
 
   // Signals were missed, and one of them may have been the only word of a
@@ -223,6 +242,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     get libraryRead() {
       return catalogue.state;
     },
+    drafts,
 
     async loadSurfaces(sessionId: string, options?: { titlesOnly?: boolean }): Promise<void> {
       turnTo(sessionId);
@@ -253,10 +273,12 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       sessionId: string,
       title: string,
       libraryEntryId?: string,
-    ): Promise<SurfaceResponse | null> {
-      // A session that has not listed its surfaces yet (the library page
-      // reached straight from a conversation) needs a list for the new row.
-      if (currentSessionId === null) turnTo(sessionId);
+    ): Promise<SurfaceResponse> {
+      // The list on show is the session's the surface is made for. It may
+      // be none yet (the library page of a reloaded tab) or another's (the
+      // library reached again through the browser's history, with no
+      // session open): the new row needs its own session's list.
+      turnTo(sessionId);
       const surface = await surfacesApi.createSurface(sessionId, title, libraryEntryId);
       // Once creation succeeds a retry would make a second copy, so the
       // confirmed row goes into the list at once, whatever comes of reading
@@ -266,8 +288,10 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
         const { id, title, updated_at } = surface;
         return rows.some((row) => row.id === id) ? rows : [...rows, { id, title, updated_at }];
       };
+      // Another session may be on show by now. The row is then not its
+      // list's to hold, and the surface is in its own session's list when
+      // that is read.
       await refreshList(sessionId, withCreated);
-      if (sessionId !== currentSessionId) return null;
       return surface;
     },
 
@@ -283,7 +307,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       moduleId: string | null,
       source: string,
       expectedRevision: number | null,
-    ): Promise<SurfaceModuleView | null> {
+    ): Promise<WriteSurfaceModuleResponse> {
       const response = await surfacesApi.writeSurfaceModule(surfaceId, {
         module_id: moduleId ?? undefined,
         source,
@@ -292,7 +316,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       // Either way the surface is refetched: a landed write for its own
       // change, a refused one for the change it was refused over.
       await refreshActive(surfaceId);
-      return response.outcome === "stale" ? response.current : null;
+      return response;
     },
 
     async deleteModule(surfaceId: string, moduleId: string): Promise<void> {

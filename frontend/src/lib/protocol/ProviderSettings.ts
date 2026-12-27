@@ -9,7 +9,12 @@ export type ProviderSettings = { display_name?: string | null, protocol: Provide
  * where a person set it; unset, each model is asked. Only for the
  * `openai` protocol.
  */
-api?: OpenAiApi | null, worker_staleness_threshold_ms?: bigint | null, base_url?: string | null, api_key_secret_ref?: string | null, api_key_env?: string | null, has_credential: boolean, command?: string | null,
+api?: OpenAiApi | null, worker_staleness_threshold_ms?: bigint | null, base_url?: string | null, api_key_secret_ref?: string | null, api_key_env?: string | null, has_credential: boolean,
+/**
+ * When the stored key last changed, so a page can recognise a
+ * replacement even when the reference stayed the same.
+ */
+key_updated_at?: string | null, command?: string | null,
 /**
  * A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.
  */

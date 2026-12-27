@@ -163,6 +163,8 @@ CREATE TABLE schedules (
     gate_observations TEXT,
     -- The script each run starts with, as JSON, and NULL where there is none.
     script_json    TEXT,
+    -- A deleted topic agent may not be replaced by a global namesake.
+    requires_topic_agent INTEGER NOT NULL DEFAULT 0 CHECK (requires_topic_agent IN (0, 1)),
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -174,6 +176,13 @@ CREATE INDEX idx_schedules_next_run
 
 CREATE INDEX idx_schedules_session_id
         ON schedules(session_id);
+
+-- Independent of run retention and of other unresolved problems.
+CREATE TABLE schedule_notices_sent (
+    schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    PRIMARY KEY (schedule_id, trouble)
+);
 
 CREATE TABLE schedule_runs (
     id             TEXT NOT NULL PRIMARY KEY,
@@ -187,6 +196,9 @@ CREATE TABLE schedule_runs (
     gate_model     TEXT,
     gate_verdict   TEXT,
     gate_reasoning TEXT,
+    -- Which unresolved problem this run tried to report. Cleared when
+    -- it ends, so retrying an old notice cannot silence a new incident.
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
     output_text    TEXT,
@@ -240,7 +252,12 @@ CREATE TABLE turns (
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
+    -- The turn's whole cost, and what is known of it: the total is absent
+    -- where any call of the turn has no known price.
     cost_microcents INTEGER,
+    known_cost_microcents INTEGER,
+    -- Whether nothing more can be charged to the turn, its hooks included.
+    cost_settled INTEGER NOT NULL DEFAULT 0,
     structured_output TEXT,
     parent_turn_id TEXT,
     inbound_audit TEXT,
@@ -252,6 +269,7 @@ CREATE TABLE turns (
     isolation_kind TEXT,
     isolation_detail TEXT,
     failure_message TEXT,
+    provider_failure_json TEXT,
     -- Provider refusals and truncated replies have their own transcript accounts.
     provider_ending_reason TEXT,
     branch_source_turn_id TEXT,
@@ -298,6 +316,25 @@ CREATE TABLE channel_cursors (
     PRIMARY KEY (integration, account)
 );
 
+-- What each destination of a schedule's run has received, written before
+-- each message goes out and again once it is answered. A row left at
+-- 'sending' by a stopped gateway may have arrived. `received_bytes` counts
+-- the start of `content` that is known to have arrived.
+CREATE TABLE schedule_deliveries (
+    run_id         TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
+    position       INTEGER NOT NULL,
+    session_id     TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id        TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    target_json    TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN (
+                       'waiting', 'sending', 'sent', 'not_sent', 'failed', 'uncertain')),
+    error          TEXT,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (run_id, position)
+);
+
 CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
@@ -305,13 +342,16 @@ CREATE TABLE delivery_records (
     turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
     target_json  TEXT NOT NULL,
     content      TEXT NOT NULL,
-    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'not_sent', 'not_delivered')),
+    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'uncertain', 'not_sent', 'not_delivered')),
     error        TEXT,
     delivered_at TEXT NOT NULL
 );
 
 CREATE INDEX idx_delivery_records_session_id
         ON delivery_records(session_id, delivered_at);
+
+CREATE INDEX idx_delivery_records_run_id
+        ON delivery_records(run_id, delivered_at);
 
 CREATE TABLE audit_events (
     id           TEXT NOT NULL PRIMARY KEY,
@@ -400,7 +440,9 @@ CREATE TABLE model_calls (
     cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
     cache_verdict TEXT,
     cost_usd REAL,
-    duration_ms INTEGER CHECK (duration_ms >= 0)
+    duration_ms INTEGER CHECK (duration_ms >= 0),
+    -- Whether the request may have reached its endpoint, and been charged for.
+    sent INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX idx_model_calls_session
@@ -432,6 +474,7 @@ CREATE TRIGGER trg_audit_payload_released
     END;
 
 CREATE TABLE messages (
+    workflow_run_id TEXT,
     id           TEXT    NOT NULL PRIMARY KEY,
     client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -876,7 +919,8 @@ CREATE TRIGGER trg_schedule_runs_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            NEW.session_id,
+            -- A retry can finish a retained run after its conversation is gone.
+            (SELECT id FROM sessions WHERE id = NEW.session_id),
             'schedule_run',
             NEW.id,
             'state_transition',
@@ -1367,8 +1411,12 @@ CREATE TABLE "workflow_runs" (
     -- of { detected_at, run_state } entries written by the boot that
     -- found it running or parked with no gateway alive to serve it.
     interruptions_json   TEXT NOT NULL DEFAULT '[]',
-    dispatching_session_id TEXT
+    dispatching_session_id TEXT,
+    dispatching_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL
 );
+
+CREATE INDEX idx_messages_workflow_run ON messages(workflow_run_id, thread_id) WHERE workflow_run_id IS NOT NULL;
+CREATE INDEX idx_workflow_runs_dispatch_turn ON workflow_runs(dispatching_turn_id) WHERE dispatching_turn_id IS NOT NULL;
 
 CREATE INDEX idx_workflow_runs_topic_created
         ON workflow_runs(topic_id, created_at DESC);
@@ -1413,6 +1461,8 @@ CREATE TABLE workflow_run_holds (
     answer_agent_id   TEXT,
     answer_session_id TEXT,
     answer_turn_id    TEXT,
+    -- What the answerer said beside the verdict, where they said anything.
+    answer_note       TEXT,
     raised_at         TEXT NOT NULL,
     answered_at       TEXT,
     UNIQUE (run_id, seq)

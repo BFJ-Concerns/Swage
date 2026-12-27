@@ -11,7 +11,7 @@
   import { conversationPath, modelCallsPath } from "../router";
   import { momentWords } from "../schedule-words";
   import { originLabel } from "../session-origin-label";
-  import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount } from "../model-call-words";
+  import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount, tokensWords } from "../model-call-words";
   import { fetchAuditEvents, fetchModelCalls } from "../api/operator";
   import { ApiError } from "../api/error";
   import type { ModelCallCursor } from "../protocol/ModelCallCursor";
@@ -96,6 +96,8 @@
       const page = await fetchModelCalls({ sessionId: scope ?? undefined, before: nextCursor, limit: PAGE });
       if (request !== asked) return;
       calls = [...calls, ...page.calls];
+      // An older call can be recorded under a session no newer one was.
+      sessions = [...sessions, ...page.sessions.filter((session) => !sessionsById.has(session.id))];
       totals = page.totals;
       programTurns = page.program_turns;
       nextCursor = page.next_cursor ?? null;
@@ -200,11 +202,19 @@
         {/if}
       </p>
     {:else}
+      {@const totalCached = cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}
       <p class="totals" aria-label="Call totals">
         <span>{tokenCount(totals.calls)} {totals.calls === 1 ? "call" : "calls"}</span>
-        <span>{tokenCount(totals.input_tokens)} tokens in</span>
-        <span>{tokenCount(totals.output_tokens)} out</span>
-        <span>{cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}</span>
+        {#if totals.input_tokens != null || totals.output_tokens != null || totalCached}
+          <span>Reported usage only</span>
+        {/if}
+        {#if totals.input_tokens != null || totals.output_tokens != null}
+          <span>{totals.input_tokens != null ? `${tokenCount(totals.input_tokens)} tokens in` : "Tokens in not reported"}</span>
+          <span>{totals.output_tokens != null ? `${tokenCount(totals.output_tokens)} out` : "out not reported"}</span>
+        {:else}
+          <span>Tokens not reported</span>
+        {/if}
+        <span>{totalCached ?? "Cache not reported"}</span>
       </p>
       <div class="prose-tables calls-table">
         <table>
@@ -224,6 +234,7 @@
           <tbody>
             {#each calls as call (call.id)}
               {@const session = call.session_id ? sessionsById.get(call.session_id) : undefined}
+              {@const tokens = tokensWords(call.input_tokens, call.output_tokens)}
               {@const cached = cachedInputWords(call.cache_read_tokens, call.cache_write_tokens)}
               {@const opened = recorded[call.id]}
               <tr class="call">
@@ -242,8 +253,10 @@
                 <td class:unsaid={!call.purpose}>{purposeWords(call.purpose)}</td>
                 <td class="mono">{call.model}</td>
                 <td>
-                  {#if call.input_tokens != null || call.output_tokens != null}
-                    {tokenCount(call.input_tokens ?? 0)} in, {tokenCount(call.output_tokens ?? 0)} out
+                  {#if tokens}
+                    {tokens}
+                  {:else if !call.sent}
+                    <span class="unsaid">None used</span>
                   {:else}
                     <span class="unsaid">Not reported</span>
                   {/if}
@@ -254,7 +267,9 @@
                   {#if !call.cache_verdict && !cached}<span class="unsaid">Not reported</span>{/if}
                 </td>
                 <td>
-                  {#if call.cost_microcents != null}
+                  {#if !call.sent}
+                    <span class="unsaid">Not sent</span>
+                  {:else if call.cost_microcents != null}
                     {costWords(call.cost_microcents)}
                   {:else}
                     <span class="unsaid">No price</span>

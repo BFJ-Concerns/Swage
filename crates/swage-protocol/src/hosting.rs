@@ -377,6 +377,10 @@ pub struct TurnRunDetail {
     pub output_tokens: Option<i64>,
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
     /// Output defined by the agent's own response schema.
     #[ts(optional, type = "unknown | null")]
     pub structured_output: Option<Value>,
@@ -414,13 +418,27 @@ pub struct OperatorUsageQuery {
 pub struct UsageAggregate {
     pub scope: String,
     pub id: String,
+    /// Every run that had a turn, one whose turn has since been deleted
+    /// included: nothing is known of what that one used.
     pub run_count: usize,
-    #[ts(type = "number")]
-    pub input_tokens: i64,
-    #[ts(type = "number")]
-    pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Absent where a count is missing for any of it, which `known_` then
+    /// gives the rest of.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    /// Absent where any part of it has no known cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
+    /// The input that was reported; absent where none was.
+    #[ts(optional, type = "number | null")]
+    pub known_input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub known_output_tokens: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -429,12 +447,18 @@ pub struct RunUsage {
     pub kind: RunKind,
     pub id: String,
     pub session_id: Option<Uuid>,
-    #[ts(type = "number")]
-    pub input_tokens: i64,
-    #[ts(type = "number")]
-    pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Absent where the provider did not report it.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    /// Absent where any call of the run has no known cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -680,6 +704,9 @@ pub struct ModelCallView {
     /// for tools`, `cut off at its length limit`, `refused`, `filtered`,
     /// `interrupted`, `failed` or `ended`.
     pub outcome: String,
+    /// Whether the call's request may have reached the provider. A call that
+    /// was never sent has no cost.
+    pub sent: bool,
     /// Everything the model read, cached or not; absent where the provider
     /// reported no usage.
     #[ts(optional, type = "number | null")]
@@ -704,7 +731,7 @@ pub struct ModelCallView {
     pub duration_ms: Option<u64>,
 }
 
-/// A session some of the listed calls were made in.
+/// A session some of the listed calls are recorded under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCallSession {
@@ -721,15 +748,22 @@ pub struct ModelCallSession {
 pub struct ModelCallTotals {
     #[ts(type = "number")]
     pub calls: u64,
-    /// The input of the calls whose provider reported their usage.
-    #[ts(type = "number")]
-    pub input_tokens: u64,
-    #[ts(type = "number")]
-    pub output_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_read_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_write_tokens: u64,
+    /// The input of the calls whose provider reported their usage; absent
+    /// where none did.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<u64>,
+    /// The output of the calls whose provider reported their usage; absent
+    /// where none did.
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<u64>,
+    /// Of the input, what the prompt cache served; absent where no call
+    /// reported cache reads.
+    #[ts(optional, type = "number | null")]
+    pub cache_read_tokens: Option<u64>,
+    /// Of the input, what was written to the prompt cache; absent where no
+    /// call reported cache writes.
+    #[ts(optional, type = "number | null")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Turns among the sessions a list of model calls covers that ran in a
@@ -786,9 +820,11 @@ pub struct ModelCallCursor {
 #[ts(optional_fields = nullable)]
 pub struct ModelCallListResponse {
     pub calls: Vec<ModelCallView>,
-    /// The sessions the calls were made in, the asked-about session first
-    /// and then each session its work set going, whether or not this page
-    /// holds a call of it. Empty for the calls of no session.
+    /// The sessions the calls are recorded under: the asked-about session
+    /// first, then each session its work set going, whether or not this page
+    /// holds a call of it, and then any other that a call on this page is
+    /// recorded under, the asked-about session having shared in causing it.
+    /// Empty for the calls of no session.
     pub sessions: Vec<ModelCallSession>,
     /// Every call the request covers, on this page or not.
     pub totals: ModelCallTotals,
@@ -1006,6 +1042,20 @@ pub struct AgentDefinitionMutationResponse {
     pub agent_id: String,
     pub topic_id: Option<Uuid>,
     pub summary: String,
+    /// The schedules that ran as an agent this deleted, whose runs no longer
+    /// start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub schedules_without_agent: Vec<ScheduleWithoutAgent>,
+}
+
+/// A schedule whose agent was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ScheduleWithoutAgent {
+    pub id: Uuid,
+    /// What each run of the schedule asks the agent to do.
+    pub message: String,
 }
 
 /// Result of regenerating a topic's knowledge-base browse mirror — a

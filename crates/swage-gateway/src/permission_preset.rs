@@ -265,7 +265,9 @@ pub(crate) async fn switch(
     }
     if prior != next {
         if next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted {
-            transition.stop_and_drain().await;
+            transition
+                .stop_and_drain(crate::session_authority::AuthorityChange::Permissions)
+                .await;
         }
         state
             .storage
@@ -277,6 +279,11 @@ pub(crate) async fn switch(
     crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(PermissionPresetResponse::Current { preset: next })
 }
+
+/// What a conversation says of a turn that a change to its permissions
+/// stopped: the turn's own account of its ending, shown where the stop is.
+pub(crate) const STOPPED_BY_SWITCH: &str =
+    "Stopped because this conversation's permissions were changed.";
 
 /// Refuse an agent an answer that would switch a session's preset: one
 /// allowing the confirmation of a switch to unrestricted. The switch is the
@@ -897,6 +904,63 @@ mod tests {
         );
         assert!(!events.iter().any(|event| matches!(event, crate::websocket::ServerEvent::ToolStart { tool, .. } if tool == "file_write")));
         assert!(!root.path().join("held.txt").exists());
+        // The turn's own record says what stopped it, for the page to show.
+        let stopped_turn = events
+            .iter()
+            .find_map(|event| match event {
+                crate::websocket::ServerEvent::Cancelled { turn_id } => Some(*turn_id),
+                _ => None,
+            })
+            .expect("the switch stopped the turn");
+        let turn = state
+            .storage
+            .get_turn(stopped_turn)
+            .await
+            .unwrap()
+            .expect("the stopped turn is recorded");
+        assert_eq!(turn.failure_message.as_deref(), Some(STOPPED_BY_SWITCH));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_that_stops_nothing_gives_no_turn_an_account() {
+        let (state, storage, session_id, _root) = fixture(PermissionPreset::Unrestricted).await;
+        let thread = swage_storage::ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        // A turn the person stopped themselves, some time before the switch.
+        let turn = swage_storage::TurnStore::create_turn(
+            storage.as_ref(),
+            swage_storage::NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: swage_storage::TurnState::Pending,
+                user_input: Some("Write a marker".into()),
+                parent_turn_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        swage_storage::TurnStore::update_turn_state(
+            storage.as_ref(),
+            turn.id,
+            swage_storage::TurnState::Cancelled,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ask(&state, session_id, PermissionPreset::ReadOnly).await,
+            current(PermissionPreset::ReadOnly)
+        );
+
+        let kept = state.storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(kept.failure_message, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
