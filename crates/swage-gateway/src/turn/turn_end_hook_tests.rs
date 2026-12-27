@@ -474,6 +474,7 @@ async fn drop_registered_child(
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
+                Default::default(),
                 tokio::sync::mpsc::unbounded_channel().1,
                 started_rx,
                 None,

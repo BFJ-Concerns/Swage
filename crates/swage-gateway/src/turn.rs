@@ -240,6 +240,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let announce_request_with_reply = unrecorded_input.is_some();
     let turn_end_held = input.held_turn_end.is_some();
     let mut turn_end_hooks = TurnEnd::Unresolved;
+    let mut admission = None;
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -264,8 +265,10 @@ pub(super) async fn process_turn_with_composition_and_focus(
         &mut prepared_turn_id,
         &mut unrecorded_input,
         &mut turn_end_hooks,
+        &mut admission,
     ))
     .await;
+    let stopped_by = admission.take().and_then(|work| work.stopped_by());
     if let Some(turn_id) = prepared_turn_id {
         if let Err(error) = &result {
             turn_release::settle_failed_turn(
@@ -273,6 +276,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 session_id,
                 turn_id,
                 error,
+                unrecorded_input.as_ref(),
+            )
+            .await;
+        }
+        if stopped_by == Some(crate::session_authority::AuthorityChange::Permissions) {
+            turn_release::record_permission_stop(
+                state,
+                session_id,
+                turn_id,
                 unrecorded_input.as_ref(),
             )
             .await;
@@ -701,6 +713,7 @@ async fn coordinate_turn(
     prepared_turn_slot: &mut Option<Uuid>,
     unrecorded_input: &mut Option<TurnInput>,
     pending_turn_end: &mut TurnEnd,
+    admission_slot: &mut Option<Arc<crate::session_authority::Admission>>,
 ) -> Result<(), GatewayError> {
     let existing_turn_id = match &authority {
         Some(authority) => authority.turn_id(),
@@ -781,6 +794,9 @@ async fn coordinate_turn(
         .session_authority
         .admit(session_id, cancel_token.clone())
         .await;
+    // Early exits settle outside this function. Carry the cause of a stop
+    // there too, without having the switch look up a possibly different turn.
+    *admission_slot = Some(Arc::clone(&admission));
 
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
@@ -971,7 +987,7 @@ async fn coordinate_turn(
             // A change to the session's authority, a switch to Read-only for
             // one, stops the work admitted to it. A turn it stopped while
             // admission ran ends stopped, whatever admission met after.
-            if admission.is_stopped_by_transition()
+            if admission.stopped_by().is_some()
                 && let Some(turn_id) = existing_turn_id
             {
                 state
@@ -2514,6 +2530,11 @@ async fn coordinate_turn(
             return Err(GatewayError::RuntimeError(reason));
         }
     };
+    if final_state == TurnState::Cancelled
+        && admission.stopped_by() == Some(crate::session_authority::AuthorityChange::Permissions)
+    {
+        turn_release::record_permission_stop(state, session_id, final_turn_id, None).await;
+    }
     heap_future::build(|| {
         finish_ended_turn(
             state,

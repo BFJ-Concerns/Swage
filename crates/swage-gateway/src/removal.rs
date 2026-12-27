@@ -336,7 +336,7 @@ async fn stop_work(
         .session_authority
         .transition(session_id)
         .await
-        .stop_and_drain()
+        .stop_and_drain(crate::session_authority::AuthorityChange::Removal)
         .await;
     state.plugins.stop_session(session_id).await;
     recorded?;
