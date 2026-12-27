@@ -14334,6 +14334,20 @@
         "revision": {
           "$ref": "#/$defs/SettingsRevision"
         },
+        "rules_renamed": {
+          "description": "In the answer to a save that renamed a tool bundle: the topics' and\nagents' files, and the definitions, whose tool rules were changed to\nthe new name, each named for the person. The installation's own rules\nare in this document and are not listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rules_taking_hold": {
+          "description": "In the answer to a save: where a deny rule already held the name a\ntool bundle now has, and so withholds its tools from here on, each\nplace named for the person.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "sandbox": {
           "$ref": "#/$defs/SandboxConfig"
         },
@@ -15884,7 +15898,7 @@
         },
         {
           "const": "installation_bundle",
-          "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+          "description": "The name is a tool bundle of the installation's. An allow list\nreads only the bundles its own definition sets out.",
           "type": "string"
         }
       ]
