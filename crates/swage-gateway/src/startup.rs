@@ -479,10 +479,10 @@ async fn run_admitted(
 
     match crate::shutdown::recover_orphaned_background_runs(&*raw_storage).await {
         Ok(counts) => {
-            if counts.schedule_runs_failed > 0 {
+            if counts.schedule_runs_ended > 0 {
                 info!(
                     "Recovered {} orphaned schedule run(s) from a previous shutdown",
-                    counts.schedule_runs_failed
+                    counts.schedule_runs_ended
                 );
             }
             if counts.background_jobs_retried > 0 {

@@ -44,7 +44,7 @@ use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write
 use crate::service::ConversationService;
 use crate::state::AppState;
 use crate::work_behind::Behind;
-use delivery::{SendingRun, Sends};
+use delivery::{SendingRun, Sends, Until};
 pub(crate) use script::RunningScripts;
 use script::ScriptOutcome;
 
@@ -954,21 +954,23 @@ pub(crate) async fn stop_script(
         &run,
         "stop_schedule_script",
         format!("{} stopped a schedule's script", caller.author()),
+        serde_json::json!({}),
     )
     .await;
     run_with_deliveries(state, run).await
 }
 
-/// Send again, for `caller`, what a run's destinations have not received. A
-/// message that may have arrived is sent again only where nothing else is
-/// left to send, so that asking for the rest does not repeat it. A run that
-/// failed for no other reason has then done its work and is recorded as
-/// completed. Answers with the run as it stands, and with why where a
-/// destination still lacks something.
+/// Send again, for `caller`, what a run's destinations have not received: to
+/// the one at the position `destination`, or to each that
+/// [`delivery::goes_next`] picks. A run that failed for no other reason has
+/// done its work once all of it has arrived, and is recorded as completed.
+/// Answers with the run as it stands, and with why where a destination still
+/// lacks something: any of them, or the one named.
 pub(crate) async fn send_run_again(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
+    destination: Option<u32>,
     caller: RouteCaller,
 ) -> Result<wire::ScheduleRun, GatewayError> {
     // As with Run now, a disconnected caller must not abandon an
@@ -978,15 +980,18 @@ pub(crate) async fn send_run_again(
     let stop = CancellationToken::new();
     let _stops_when_dropped = caller.agent().is_some().then(|| stop.clone().drop_guard());
     let state = state.clone();
-    tokio::spawn(async move { retry_deliveries(&state, schedule_id, run_id, caller, &stop).await })
-        .await
-        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
+    tokio::spawn(async move {
+        retry_deliveries(&state, schedule_id, run_id, destination, caller, &stop).await
+    })
+    .await
+    .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
 }
 
 async fn retry_deliveries(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
+    destination: Option<u32>,
     caller: RouteCaller,
     stop: &CancellationToken,
 ) -> Result<wire::ScheduleRun, GatewayError> {
@@ -1009,16 +1014,28 @@ async fn retry_deliveries(
     let sending = SendingRun::begin(state, run_id)?;
     let deliveries =
         delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
-    let (unsent, others): (Vec<_>, Vec<_>) = deliveries
-        .into_iter()
-        .partition(swage_storage::ScheduleDelivery::is_unsent);
-    let again = if unsent.is_empty() {
-        others
-            .into_iter()
-            .filter(|one| one.status == wire::RunDeliveryStatus::Uncertain)
-            .collect()
-    } else {
-        unsent
+    let again: Vec<_> = match destination {
+        None => {
+            let next = delivery::goes_next(&deliveries);
+            deliveries.into_iter().filter(next).collect()
+        }
+        Some(position) => {
+            let chosen = deliveries
+                .into_iter()
+                .find(|one| one.position == position)
+                .ok_or_else(|| {
+                    GatewayError::ValidationError(format!(
+                        "This run has no destination {position}, so nothing was sent again."
+                    ))
+                })?;
+            if !chosen.is_unsent() && chosen.status != wire::RunDeliveryStatus::Uncertain {
+                return Err(GatewayError::ValidationError(
+                    "That destination lacks nothing from this run, so nothing was sent again."
+                        .into(),
+                ));
+            }
+            vec![chosen]
+        }
     };
     if again.is_empty() {
         return Err(GatewayError::ValidationError(
@@ -1035,16 +1052,16 @@ async fn retry_deliveries(
             "{} asked to send a schedule's output again",
             caller.author()
         ),
+        serde_json::json!({
+            "destinations": again.iter().map(|one| one.position).collect::<Vec<_>>(),
+        }),
     )
     .await;
     // Sending a failure notice cannot undo the script or agent failure.
     let settle = only_its_delivery_failed(&run)
         .then_some(delivery::problem as swage_storage::store::DeliveryProblem);
-    let reached = delivery::send(state, schedule_id, again, settle, stop).await;
-    let problem = delivery::problem_of(state, run_id).await?;
-    if reached || problem.is_none() {
-        state.storage.record_schedule_notice_sent(run_id).await?;
-    }
+    delivery::send(state, schedule_id, again, settle, Until::Stopped(stop)).await;
+    let problem = delivery::problem_of(state, run_id, destination).await?;
     drop(sending);
     if let Some(message) = problem {
         return Err(GatewayError::DeliveryFailed(message));
@@ -1686,6 +1703,7 @@ async fn record_firing(
         run,
         "trigger_schedule",
         format!("{} ran a schedule outside its timing", caller.author()),
+        serde_json::json!({}),
     )
     .await;
 }
@@ -1698,7 +1716,9 @@ async fn record_act(
     run: &ScheduleRun,
     action: &'static str,
     summary: String,
+    mut detail: serde_json::Value,
 ) {
+    detail["schedule_id"] = serde_json::json!(schedule.id);
     let recorded = crate::stand_in::record(
         state,
         caller,
@@ -1709,7 +1729,7 @@ async fn record_act(
             entity_id: run.id.to_string(),
             action,
             summary,
-            detail: serde_json::json!({ "schedule_id": schedule.id }),
+            detail,
         },
     )
     .await;
@@ -2102,7 +2122,8 @@ async fn run_body(
 }
 
 /// Send what a run's work produced to every destination of its schedule, or
-/// say what did not arrive or may not have.
+/// say what did not arrive or may not have. Work that wrote nothing has
+/// nothing to send.
 async fn deliver_output(
     state: &AppState,
     schedule: &Schedule,
@@ -2110,10 +2131,18 @@ async fn deliver_output(
     from: (Option<Uuid>, Option<Uuid>),
     output: &str,
 ) -> Result<(), String> {
+    if output.trim().is_empty() {
+        return crate::channel_gateway::record_no_delivery(
+            state,
+            run_id,
+            "the run wrote nothing to send",
+        )
+        .await
+        .map_err(|error| reason_words(&error));
+    }
     delivery::send_all(state, schedule, run_id, from, output, Sends::Output)
         .await
         .map_err(|error| reason_words(&error))?
-        .problem
         .map_or(Ok(()), Err)
 }
 
@@ -2180,6 +2209,7 @@ async fn refuse_missing_agent(
         schedule,
         run_id,
         ScheduleTrouble::AgentMissing,
+        &message,
         &notice,
     )
     .await?;
@@ -2206,12 +2236,14 @@ fn name_in_notice(schedule: &Schedule) -> String {
 /// that fires every minute and stays broken would otherwise send as many
 /// messages. That it was told is kept with the schedule once the word has
 /// got somewhere, so one cut off on the way is sent by the next run, and a
-/// short run history does not have every run send it.
+/// short run history does not have every run send it. `failure` is why the
+/// run failed, kept with it before anything is sent.
 async fn tell_of_trouble(
     state: &AppState,
     schedule: &Schedule,
     run_id: Uuid,
     trouble: ScheduleTrouble,
+    failure: &str,
     notice: &str,
 ) -> Result<bool, GatewayError> {
     if state
@@ -2221,8 +2253,11 @@ async fn tell_of_trouble(
     {
         return Ok(false);
     }
-    state.storage.begin_schedule_notice(run_id, trouble).await?;
-    let sent = delivery::send_all(
+    state
+        .storage
+        .begin_schedule_notice(run_id, trouble, failure)
+        .await?;
+    let problem = delivery::send_all(
         state,
         schedule,
         run_id,
@@ -2231,32 +2266,19 @@ async fn tell_of_trouble(
         Sends::Notice,
     )
     .await?;
-    if let Some(problem) = &sent.problem {
+    if let Some(problem) = problem {
         tracing::warn!(schedule_id = %schedule.id, %run_id, %problem, "schedule notice delivery problem");
-    }
-    if sent.reached || sent.problem.is_none() {
-        state.storage.record_schedule_notice_sent(run_id).await?;
     }
     Ok(true)
 }
 
-/// End a run whose script was the whole job, delivering what it wrote. A
-/// script that wrote nothing has nothing to send.
+/// End a run whose script was the whole job, delivering what it wrote.
 async fn finish_scripted_job(
     state: &AppState,
     schedule: &Schedule,
     run_id: Uuid,
     output: String,
 ) -> Result<RunOutcome, RunFailure> {
-    if output.trim().is_empty() {
-        crate::channel_gateway::record_no_delivery(
-            state,
-            run_id,
-            "the schedule's script wrote nothing to send",
-        )
-        .await?;
-        return Ok(RunOutcome::Completed { output });
-    }
     deliver_output(
         state,
         schedule,
@@ -3421,7 +3443,7 @@ async fn undelivered_run(
         return Ok(None);
     };
     let sending = delivery::is_sending(state, run_id);
-    let mut deliveries = delivery::wire(delivery::as_they_stand(deliveries, sending));
+    let mut deliveries = delivery::wire(delivery::as_they_stand(deliveries, sending), sending);
     let current = schedule_targets(schedule)?;
     deliveries.retain(|delivery| {
         let lacking = match delivery.status {
@@ -3454,10 +3476,8 @@ fn map_run_with_deliveries(
     mut run: ScheduleRun,
     deliveries: Vec<swage_storage::ScheduleDelivery>,
 ) -> wire::ScheduleRun {
-    let deliveries = delivery::as_they_stand(
-        deliveries,
-        !run.state.is_terminal() || delivery::is_sending(state, run.id),
-    );
+    let sending = !run.state.is_terminal() || delivery::is_sending(state, run.id);
+    let deliveries = delivery::as_they_stand(deliveries, sending);
     // A retry can advance between the run and delivery reads. Show the
     // explanation and state belonging to the receipts we actually show.
     if only_its_delivery_failed(&run) && !deliveries.is_empty() {
@@ -3467,7 +3487,7 @@ fn map_run_with_deliveries(
         }
     }
     wire::ScheduleRun {
-        deliveries: delivery::wire(deliveries),
+        deliveries: delivery::wire(deliveries, sending),
         ..map_run(run)
     }
 }

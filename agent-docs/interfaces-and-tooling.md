@@ -2073,8 +2073,9 @@ alongside any explicit targets, so the output is always retained locally
 when set.
 
 `ScheduleRun.deliveries` gives what each destination of a run has received
-(`RunDelivery`: `target`, `status`, `problem`, `at`, and `partly_received` where
-a long Telegram message stopped part-way). One row for each destination is
+(`RunDelivery`: `position`, `target`, `status`, `problem`, `at`, `partly_received`
+where a long Telegram message stopped part-way, and `next_to_send` where a
+request that names no destination would send). One row for each destination is
 written to `schedule_deliveries` with the content before anything is sent, and
 kept as the sending goes (`schedule/delivery.rs`). `status` is one of:
 
@@ -2093,10 +2094,24 @@ keeps its original targets.
 `POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content to
 each `waiting` or `failed` destination, going on from the last part received,
 and answers with the run. An `uncertain` destination is sent to only by a
-request made when nothing else is left. It
-answers `delivery_failed` where one still lacks the output or may, and
-`validation_error` where nothing is left to send. Stopping the agent that asked
-lets the destination in hand finish and begins no other. A run that failed only because its
+request made when nothing else is left, or by one that names it:
+`{"destination": <position>}` (`SendRunAgainRequest`) sends to that destination
+alone, whatever else is outstanding. The request answers `delivery_failed` where
+a destination, or the one named, still lacks the output or may, and
+`validation_error` where nothing is left to send there.
+
+Sending ends when the gateway begins to shut down, when the agent that asked is
+stopped, and, for a run sending as its last work, when the run is over, as
+deleting its conversation makes it (`delivery::Until`). It is asked before each
+destination and each part of a Telegram message: the request already made is
+answered and recorded, and what is left stays `waiting`. Shutdown waits up to
+15 seconds for that answer (`AppState::drain_sends`).
+
+The receipts settle what a run came to where nothing else could be written. A
+run whose output every destination has is `completed`, though its conversation
+was deleted or the gateway stopped before it was marked so. A run sending word
+of its own failure keeps that failure as its `error_message`, and that the
+trouble was told is recorded in the same write as the receipt. A run that failed only because its
 output could not be sent becomes `completed` once all of it has arrived. The
 `schedule` tool's `list` answers with `linked_chats`, each with a `target` that
 can be given in `routing` as it stands.
@@ -2119,7 +2134,7 @@ produce this record:
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
 | Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Script skip | `skipped` (`skip_reason: script`) | "the schedule's script found nothing to do" |
-| Script wrote nothing to send | `completed_empty` | "the schedule's script wrote nothing to send" |
+| The script or the agent wrote nothing to send | `completed_empty` | "the run wrote nothing to send" |
 | Script stopped | `stopped` | Who or what stopped it |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 | Conversation or topic deleted under the run | `failed` (`error_message` set) | "The conversation this run was working in was deleted." (`swage-storage::sqlite::schedule::end_open_runs`, in the deletion's own transaction) |
@@ -3508,7 +3523,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left, or sends to the one destination whose `position` is given as `destination` (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring

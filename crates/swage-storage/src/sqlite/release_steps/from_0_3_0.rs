@@ -47,7 +47,10 @@ pub(super) const STEP: Step = Step {
 
         -- 0.3.0 kept what a run sent in the delivery log alone. It recorded a
         -- failure alike where a destination refused and where none could say
-        -- whether the message, or its first part, had arrived.
+        -- whether the message, or its first part, had arrived. It sent a
+        -- Telegram message in parts of up to 4,096 UTF-16 units, in which a
+        -- character past U+FFFF counts twice, so a refusal of a longer one
+        -- may have been of a later part.
         INSERT INTO schedule_deliveries
             (run_id, position, session_id, turn_id, target_json, content,
              received_bytes, status, error, updated_at)
@@ -65,7 +68,15 @@ pub(super) const STEP: Step = Step {
                        OR error LIKE '%webhook delivery failed with status 504%'
                        OR error LIKE '%telegram sendMessage failed with status 504%'
                        OR (error LIKE '%telegram sendMessage failed with%'
-                            AND length(content) > 2048), 0) AS unanswered,
+                            AND length(content) > 2048
+                            AND length(content) + (
+                                WITH RECURSIVE at(n) AS (
+                                    SELECT 1 UNION ALL
+                                    SELECT n + 1 FROM at WHERE n < min(length(content), 4096)
+                                )
+                                SELECT count(*) FROM at
+                                WHERE unicode(substr(content, n, 1)) > 65535
+                            ) > 4096), 0) AS unanswered,
                    min(rowid) OVER same AS first,
                    row_number() OVER (same ORDER BY delivered_at DESC, rowid DESC) AS latest
             FROM delivery_records
@@ -117,7 +128,10 @@ mod tests {
 
     #[test]
     fn what_a_run_sent_is_carried_with_what_nobody_can_know_said_to_be_uncertain() {
-        let long = "é".repeat(5000);
+        // One part of Telegram's exactly, and one unit more, by characters
+        // that count once and by ones that count twice.
+        let (one_part, long) = ("é".repeat(4096), "é".repeat(4097));
+        let (one_part_of_pairs, long_pairs) = ("😀".repeat(2048), "😀".repeat(2048) + "!");
         let (_directory, path) = made_by_release::store(
             "0.3.0",
             &format!(
@@ -133,6 +147,9 @@ mod tests {
                       ('5','r','{{"kind":"channel","conversation":"1"}}','report','failed','validation error: telegram sendMessage failed with status 400','5'),
                       ('8','r','{{"kind":"webhook","url":"http://c/"}}','report','failed','webhook delivery failed with status 504 Gateway Timeout','8'),
                       ('9','r','{{"kind":"channel","conversation":"2"}}','report','failed','validation error: telegram sendMessage failed with status 504 Gateway Timeout','9'),
+                      ('10','r','{{"kind":"channel","conversation":"3"}}','{one_part}','failed','validation error: telegram sendMessage failed with status 400','91'),
+                      ('11','r','{{"kind":"channel","conversation":"4"}}','{one_part_of_pairs}','failed','validation error: telegram sendMessage failed with status 400','92'),
+                      ('12','r','{{"kind":"channel","conversation":"5"}}','{long_pairs}','failed','validation error: telegram sendMessage failed with status 400','93'),
                       ('6','none','{{"kind":"no_delivery"}}','','not_delivered','why','6'),
                       ('7',NULL,'{{"kind":"local_storage"}}','a reply','sent',NULL,'7');"#
             ),
@@ -160,6 +177,9 @@ mod tests {
                 "r4 failed 0 validation error: telegram sendMessage failed with status 400",
                 "r5 uncertain 0 No clear answer is on record.",
                 "r6 uncertain 0 No clear answer is on record.",
+                "r7 failed 0 validation error: telegram sendMessage failed with status 400",
+                "r8 failed 0 validation error: telegram sendMessage failed with status 400",
+                "r9 uncertain 0 No clear answer is on record.",
             ]
         );
     }

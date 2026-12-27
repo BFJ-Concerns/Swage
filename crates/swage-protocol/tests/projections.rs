@@ -286,6 +286,7 @@ fn typescript_bindings_are_regenerated() {
     client::provider_signin::ProviderSignInState::export_all(&cfg).expect("export sign-in state");
     client::schedule::CreateScheduleRequest::export_all(&cfg).expect("export create");
     client::schedule::UpdateScheduleRequest::export_all(&cfg).expect("export update");
+    client::schedule::SendRunAgainRequest::export_all(&cfg).expect("export send again");
     client::schedule::Schedule::export_all(&cfg).expect("export schedule");
     client::schedule::ScheduleListResponse::export_all(&cfg).expect("export list");
     client::schedule::ScheduleRunListResponse::export_all(&cfg).expect("export runs");

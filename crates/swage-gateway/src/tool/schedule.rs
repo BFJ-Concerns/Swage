@@ -297,6 +297,10 @@ impl Tool for ScheduleTool {
                                     `list`, which is there while the latest run with anything to \
                                     send has not reached every destination. Required for send_again; ignored otherwise."
                 },
+                "destination": {
+                    "type": "integer",
+                    "minimum": 0
+                },
                 "message": {
                     "type": "string",
                     "description": "The task each run asks the agent to do, written as a \
@@ -822,9 +826,26 @@ impl ScheduleTool {
             "run_id",
             required_str(SCHEDULE_TOOL, params, "run_id")?,
         )?;
-        let run = crate::schedule::send_run_again(state, schedule_id, run_id, caller.into())
-            .await
-            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        let destination = params
+            .get("destination")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|position| u32::try_from(position).ok())
+                    .ok_or_else(|| {
+                        invalid(
+                            SCHEDULE_TOOL,
+                            "`destination` is the `position` of one of the run's `deliveries`"
+                                .to_owned(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let run =
+            crate::schedule::send_run_again(state, schedule_id, run_id, destination, caller.into())
+                .await
+                .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "status": "sent", "schedule_id": schedule_id, "run": run }))
     }
 

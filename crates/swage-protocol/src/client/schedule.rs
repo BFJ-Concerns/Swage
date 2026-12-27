@@ -293,6 +293,9 @@ pub enum RunDeliveryStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RunDelivery {
+    /// The destination's place in the order the run sends in, which names it
+    /// when the run is sent again to it alone.
+    pub position: u32,
     pub target: DeliveryTarget,
     pub status: RunDeliveryStatus,
     /// Why it was not sent, or why nobody can know, where that is so.
@@ -302,7 +305,23 @@ pub struct RunDelivery {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub partly_received: bool,
+    /// Whether sending the run again, with no destination named, sends it
+    /// here. A destination that may have the message is left until every
+    /// other has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub next_to_send: bool,
     pub at: DateTime<Utc>,
+}
+
+/// Which of a run's destinations to send its output to again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct SendRunAgainRequest {
+    /// The one destination, by its delivery's `position`, whatever else is
+    /// outstanding. With none named, it goes to each marked `next_to_send`.
+    #[serde(default)]
+    pub destination: Option<u32>,
 }
 
 /// The latest run of a schedule to have sent anything, where some of it did

@@ -996,7 +996,7 @@ describe("SchedulesPage", () => {
     };
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
-      { ...RUN, deliveries: [{ target: log, status: "sent", at: RUN.created_at }] },
+      { ...RUN, deliveries: [{ position: 0, target: log, status: "sent", at: RUN.created_at }] },
     ] });
     render();
     await flushUi();
@@ -1150,15 +1150,15 @@ describe("SchedulesPage", () => {
       { kind: "surface", surface_id: "archive" },
       TELEGRAM, { ...TELEGRAM, account: "second" },
     ] as const;
-    const missed = { target: targets[1], status: "failed", at: RUN.created_at } as const;
+    const missed = { position: 1, target: targets[1], status: "failed", at: RUN.created_at } as const;
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
       ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
       undelivered: { run_id: RUN.id, deliveries: [missed] },
     }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
-      { ...RUN, deliveries: targets.toReversed().map((target) =>
-        target === targets[1] ? missed : { target, status: "sent" as const, at: RUN.created_at }) },
-      { ...RUN, id: "local", deliveries: [{ target: { kind: "local_storage" }, status: "sent", at: RUN.created_at }] },
+      { ...RUN, deliveries: targets.toReversed().map((target, position) =>
+        target === targets[1] ? missed : { position, target, status: "sent" as const, at: RUN.created_at }) },
+      { ...RUN, id: "local", deliveries: [{ position: 0, target: { kind: "local_storage" }, status: "sent", at: RUN.created_at }] },
     ] });
     render();
     await flushUi();
@@ -1201,19 +1201,19 @@ describe("SchedulesPage", () => {
   it("keeps each run’s web address numbers when the first destination is removed", async () => {
     const removed = { kind: "webhook", url: "https://hooks.example/private-a" } as const;
     const kept = { kind: "webhook", url: "https://hooks.example/private-b" } as const;
-    const failed = { target: kept, status: "failed", problem: "Status 429", at: RUN.created_at } as const;
+    const failed = { position: 1, target: kept, status: "failed", problem: "Status 429", next_to_send: true, at: RUN.created_at } as const;
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
       ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [kept], store_local_output: false },
       undelivered: { run_id: RUN.id, deliveries: [failed] },
     }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
       { ...RUN, id: "gap", state: "failed", deliveries: [
-        { target: removed, status: "uncertain", problem: "it did not answer in time", at: RUN.created_at }, failed,
+        { position: 0, target: removed, status: "uncertain", problem: "it did not answer in time", at: RUN.created_at }, failed,
       ] },
       { ...RUN, state: "failed", error_message: "Web address 2 refused the message.", deliveries: [
-        { target: removed, status: "sent", at: RUN.created_at }, failed,
+        { position: 0, target: removed, status: "sent", at: RUN.created_at }, failed,
       ] },
-      { ...RUN, id: "later", deliveries: [{ target: kept, status: "sent", at: RUN.created_at }] },
+      { ...RUN, id: "later", deliveries: [{ position: 0, target: kept, status: "sent", at: RUN.created_at }] },
     ] });
     render();
     await flushUi();
@@ -1235,12 +1235,12 @@ describe("SchedulesPage", () => {
   });
 
   it("says that output did not arrive, on the schedule and its run, and sends it again", async () => {
-    const missed = { target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: RUN.created_at } as const;
+    const missed = { position: 0, target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", next_to_send: true, at: RUN.created_at } as const;
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
       schedules: [{ ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false }, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
     });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
-      runs: [{ ...RUN, state: "failed", error_message: "This run could not send its output.", deliveries: [missed, { ...missed, target: { kind: "webhook", url: "https://example.org/private" }, problem: "Unavailable" }] }],
+      runs: [{ ...RUN, state: "failed", error_message: "This run could not send its output.", deliveries: [missed, { ...missed, position: 1, target: { kind: "webhook", url: "https://example.org/private" }, problem: "Unavailable" }] }],
     });
     render();
     await flushUi();
@@ -1261,12 +1261,12 @@ describe("SchedulesPage", () => {
     vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
       vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
       vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
-        runs: [{ ...RUN, deliveries: [{ target: TELEGRAM, status: "sent", at: RUN.created_at }] }],
+        runs: [{ ...RUN, deliveries: [{ position: 0, target: TELEGRAM, status: "sent", at: RUN.created_at }] }],
       });
     });
     buttonIn(run, "Send again")!.click();
     await flushUi();
-    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id);
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, undefined);
     expect(item.querySelector(".notice.error")).toBeNull();
     expect(item.querySelector("ol li")?.textContent).toContain("Sent to Telegram · 42");
     expect(buttonIn(item, "Send again")).toBeUndefined();
@@ -1276,8 +1276,8 @@ describe("SchedulesPage", () => {
     const first = { kind: "webhook", url: "https://first.example/report" } as const;
     const second = { kind: "webhook", url: "https://second.example/report" } as const;
     const routing = { deliver_to_origin: false, explicit_targets: [first, second], store_local_output: false };
-    const failed = { target: first, status: "failed", problem: "Unavailable", at: RUN.created_at } as const;
-    const before = [failed, { ...failed, target: second }];
+    const failed = { position: 0, target: first, status: "failed", problem: "Unavailable", next_to_send: true, at: RUN.created_at } as const;
+    const before = [failed, { ...failed, position: 1, target: second }];
     const words = "second.example refused the message with status 429.";
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
       schedules: [{ ...SCHEDULE, routing, undelivered: { run_id: RUN.id, deliveries: before } }],
@@ -1291,12 +1291,12 @@ describe("SchedulesPage", () => {
     buttonIn(item, "Review destinations")!.click();
     await flushUi();
     vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
-      const missed = { ...failed, target: second, problem: "Status 429" };
+      const missed = { ...failed, position: 1, target: second, problem: "Status 429" };
       vi.mocked(operatorApi.listSchedules).mockResolvedValue({
         schedules: [{ ...SCHEDULE, routing, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
       });
       vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
-        runs: [{ ...RUN, state: "failed", error_message: words, deliveries: [{ ...failed, status: "sent" }, missed] }],
+        runs: [{ ...RUN, state: "failed", error_message: words, deliveries: [{ ...failed, status: "sent", next_to_send: false }, missed] }],
       });
       throw new Error(words);
     });
@@ -1308,6 +1308,31 @@ describe("SchedulesPage", () => {
     expect(item.textContent).toContain("Sent to first.example");
     expect(item.textContent).not.toContain("Both refused");
     expect(document.body.textContent).not.toContain("this time it arrived");
+  });
+
+  it("says where Send again goes and sends to one destination alone when asked", async () => {
+    const unsure = { kind: "webhook", url: "https://unsure.example/private" } as const;
+    const refuses = { kind: "webhook", url: "https://refuses.example/private" } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [unsure, refuses], store_local_output: false },
+    }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [{ ...RUN, state: "failed", error_message: "Not all of it arrived.", deliveries: [
+      { position: 0, target: unsure, status: "uncertain", problem: "it did not answer", at: RUN.created_at },
+      { position: 1, target: refuses, status: "failed", problem: "Status 503", next_to_send: true, at: RUN.created_at },
+    ] }] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    expect(item.querySelector("ol li")!.textContent).toContain(
+      "Send again goes to refuses.example (web address 2). It leaves out unsure.example (web address 1), which may have it already, until nothing else is left to send.",
+    );
+    const alone = item.querySelector<HTMLButtonElement>('button[aria-label="Send again to unsure.example (web address 1) only"]')!;
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockResolvedValue();
+    alone.click();
+    await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, 0);
   });
 
   it("says that a schedule's agent was deleted and what to do", async () => {
