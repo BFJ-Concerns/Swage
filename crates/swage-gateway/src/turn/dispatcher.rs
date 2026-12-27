@@ -1808,6 +1808,7 @@ pub(crate) async fn build_gateway_dispatcher(
         call_hook,
         advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
         device,
+        working_directory_source: agent_config.working_directory_source,
         process_placement,
         turn_sandbox,
         inner_strategy,
@@ -1952,6 +1953,8 @@ struct DispatcherEnvironment {
     permissions: swage_tool::permission::PermissionConfig,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     device: Option<crate::device::RegisteredDevice>,
+    /// Where the turn's working folder came from.
+    working_directory_source: Option<super::ToolRootSource>,
     call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
     process_placement: Arc<crate::plugin::process::ProcessPlacement>,
@@ -1983,6 +1986,7 @@ impl DispatcherEnvironment {
                 Arc::clone(&state.storage),
                 Some(state.clone()),
             )
+            .with_working_folder_from(self.working_directory_source)
             .with_skill_files(self.skill_files.clone())
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
@@ -2525,8 +2529,11 @@ mod tests {
         )
         .unwrap();
         let effective = super::super::load_session_config(&state, &scope, "gateway").unwrap();
-        let agent_config =
-            AgentConfig::new("gateway").with_workspace(root.path(), vec![root.path().to_owned()]);
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            root.path(),
+            vec![root.path().to_owned()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
         let build = build_gateway_dispatcher(
             &state,

@@ -1194,6 +1194,15 @@ changing its trust are such changes. A turn keeps the isolation it started
 at: a policy the sandbox cannot be started under again, or that cannot be
 recorded, fails the call.
 
+A file tool runs in the gateway, so it reads the session's folders at each
+call instead (`turn::session_folders`, kept on `GatewayToolContext::folders`):
+the attached and trusted ones, or a placed worker's directory where
+`reauthorise_session_worker_placement` still allows it. The turn's
+configuration names those of its `allowed_paths` that can be taken away
+(`AgentConfig::withdrawable_paths`), and a call's own context carries only the
+others, so a location the person allowed keeps its place among them when an
+attachment at the same path goes.
+
 #### Refusing what acts as the person
 
 A sandboxed process is kept from the gateway's API and from Unix sockets

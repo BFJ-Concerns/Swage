@@ -1047,7 +1047,11 @@ started then. The folder the turn is working in is the exception: detach it,
 or revoke its trust, and the turn's next command is refused, since the turn
 keeps its working directory and that directory is no longer granted; the
 next turn works in the topic's remaining default folder, or in its scratch
-directory if there is none. Each such change of a running turn's sandbox is in the audit
+directory if there is none. The file tools follow the same change at their
+next call: one that reaches into a folder you took away asks you, as it would
+for any place the agent was not given. A place you allowed in answer to a
+question stays open. An agent delegated to work in a folder loses it in the
+same way. Each such change of a running turn's sandbox is in the audit
 trail as a `sandbox_policy_changed` event, with the policy it changed to.
 
 The child receives only named settings from the gateway's environment, listed
