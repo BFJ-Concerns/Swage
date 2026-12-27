@@ -30,6 +30,7 @@ use swage_provider::LlmProvider;
 use swage_provider::attribution::{
     COMPLETION_ATTRIBUTION, CompletionAttribution, current_attribution,
 };
+use swage_storage::SelectionReason;
 use swage_storage::model::NewAuditEvent;
 use swage_tool::context::ToolContext;
 use swage_tool::dispatch::{CallHookDecision, ToolCallHook};
@@ -284,6 +285,8 @@ pub struct PluginSlot {
     /// what it was serving and the reason.
     terminations: Option<TerminationRecorder>,
     turn_scope: Option<Arc<TurnScope>>,
+    /// The location a trial can put another plugin at: see [`SlotDraw`].
+    stands_at: Option<String>,
 }
 
 /// The turn an attached hook or a graph step's slot serves: its completions
@@ -383,6 +386,7 @@ impl PluginSlot {
             context,
             terminations: None,
             turn_scope: None,
+            stands_at: None,
         }
     }
 
@@ -515,12 +519,12 @@ impl PluginSlot {
             .map_err(SuccessionError::from)?;
         let summary: swage_protocol::plugin::isolate::SuccessionSummary =
             serde_json::from_value(output).map_err(|error| {
-                SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.plugin))
+                SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.shown()))
             })?;
         if summary.summary.trim().is_empty() {
             return Err(SuccessionError::Summariser(format!(
                 "{}: the slot answered without a summary",
-                self.plugin
+                self.shown()
             )));
         }
         Ok(summary.summary)
@@ -555,7 +559,7 @@ impl PluginSlot {
     ) -> Result<StepReturn, crate::turn_graph::steps::StepFailure> {
         let host = self
             .invocation_host("slot", function)
-            .map_err(|error| StepFailure::host(format!("{}: {error}", self.plugin)))?;
+            .map_err(|error| StepFailure::host(format!("{}: {error}", self.shown())))?;
         let read_secret = Arc::new(AtomicBool::new(false));
         let host = Arc::new(SecretReadWatch {
             inner: host,
@@ -574,7 +578,7 @@ impl PluginSlot {
 
     fn step_failure(&self, function: &str, error: swage_plugin::PluginError) -> StepFailure {
         self.note_failure(function, &error);
-        let recorded = format!("{}: {error}", self.plugin);
+        let recorded = format!("{}: {error}", self.shown());
         match error {
             swage_plugin::PluginError::Script(thrown) => {
                 StepFailure::told(recorded, thrown_reason(&thrown))
@@ -686,7 +690,7 @@ impl PluginSlot {
         .await?;
         let output: swage_protocol::plugin::ContextProgramOutput = serde_json::from_value(output)
             .map_err(|error| {
-            format!("{}: invalid context composition: {error}", self.plugin)
+            format!("{}: invalid context composition: {error}", self.shown())
         })?;
         let messages = output
             .messages
@@ -696,18 +700,18 @@ impl PluginSlot {
                 swage_core::step_message_value(message).map_err(|reason| {
                     format!(
                         "{}: message {index} of the composition {reason}",
-                        self.plugin
+                        self.shown()
                     )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         if messages.is_empty() {
-            return Err(format!("{}: the slot composed no messages", self.plugin));
+            return Err(format!("{}: the slot composed no messages", self.shown()));
         }
         if let Some(incomplete) = swage_core::incomplete_tool_round(&messages) {
             return Err(format!(
                 "{}: the composition would be refused by a provider: {incomplete}",
-                self.plugin
+                self.shown()
             ));
         }
         let composed = message_values(&messages);
@@ -801,7 +805,7 @@ impl PluginSlot {
             .map(|(message, _)| message.clone())
             .collect();
         if !added.is_empty() {
-            let name = format!("plugin {}", self.plugin);
+            let name = self.served_as();
             report.elements.push(swage_context::report::ElementReport {
                 source: "written by the plugin that composed the context".to_owned(),
                 token_count: tokeniser.count_messages(&added),
@@ -819,6 +823,25 @@ impl PluginSlot {
             .map(|budget| budget as isize - report.total_tokens as isize);
         report.duration = started.elapsed();
         AssemblyOutput::new(messages, report)
+    }
+
+    /// The plugin's name for what the person is shown, or the location it
+    /// serves where a trial can put another plugin in its place.
+    pub(super) fn shown(&self) -> &str {
+        self.stands_at.as_deref().unwrap_or(&self.plugin)
+    }
+
+    /// What serves the slot, as the turn's report tells the person.
+    pub(crate) fn served_as(&self) -> String {
+        match &self.stands_at {
+            Some(location) => format!("the plugin serving {location}"),
+            None => format!("plugin {}", self.plugin),
+        }
+    }
+
+    /// Where a trial can put another plugin in this one's place.
+    pub(crate) fn stands_at(&self) -> Option<&str> {
+        self.stands_at.as_deref()
     }
 
     /// Where the hook this slot serves is attached, as the record names it:
@@ -1591,10 +1614,9 @@ pub(crate) async fn hooks_for_turn(
                     stop: stop.cloned(),
                 }));
                 hooks.attached.push((attachment.mode, slot));
-                hooks.serving.push(HookAttachment {
-                    plugin: binding.owner,
-                    ..attachment
-                });
+                // As the revision attaches it. The hook's audit events name
+                // the package that serves a location variants share.
+                hooks.serving.push(attachment);
             }
             Err(reason) => {
                 if let Some(location) = location {
@@ -1668,6 +1690,10 @@ async fn record_hook_admission(
 pub struct SlotDraw {
     pub name: String,
     pub refusal: Option<String>,
+    /// The location, where a trial can put one plugin in another's place
+    /// there. It stands for the plugin's name in everything the person is
+    /// shown, whichever plugin was drawn; the audit trail holds the draw.
+    pub stands_at: Option<String>,
 }
 
 /// The plugin that fills `function` this turn: the revision's named filler, or
@@ -1694,7 +1720,8 @@ pub async fn slot_variant(
     let location = format!("slot.{function}");
     let candidates = state.plugins.variants_of(&location, topic_id);
     let registered: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    match crate::experimentation::select_session_variant(
+    let rivals = candidates.iter().any(|candidate| candidate != named);
+    let decision = crate::experimentation::select_session_variant(
         state,
         config,
         &location,
@@ -1703,33 +1730,44 @@ pub async fn slot_variant(
         session_id,
         turn_id,
     )
-    .await
-    {
+    .await;
+    // Told apart by whether a draw could go more than one way, never by how
+    // it went: a name shown only where the named filler was drawn would say
+    // so as plainly as the other's name.
+    let on_trial = match &decision {
+        Ok(decision) => match decision.reason {
+            SelectionReason::Disabled => false,
+            SelectionReason::Drawn => true,
+            SelectionReason::Forced => rivals || decision.variant != named,
+            SelectionReason::DefaultOnly | SelectionReason::RecordUnavailable => rivals,
+        },
+        Err(_) => rivals,
+    };
+    let refusal = match decision {
         Ok(decision) if decision.variant == named || candidates.contains(&decision.variant) => {
-            SlotDraw {
+            return SlotDraw {
                 name: decision.variant,
                 refusal: None,
-            }
+                stands_at: on_trial.then_some(location),
+            };
         }
         Ok(decision) => {
-            let refusal = format!(
-                "the session's recorded choice '{}' at {location} is neither the named filler nor a candidate for this scope now",
-                decision.variant
-            );
-            tracing::warn!(slot = function, %refusal, "the named filler serves");
-            SlotDraw {
-                name: named.to_owned(),
-                refusal: Some(refusal),
-            }
+            let choice = if on_trial {
+                "the session's recorded choice".to_owned()
+            } else {
+                format!("the session's recorded choice '{}'", decision.variant)
+            };
+            format!(
+                "{choice} at {location} is neither the named filler nor a candidate for this scope now"
+            )
         }
-        Err(error) => {
-            let refusal = format!("the slot's variant could not be drawn: {error}");
-            tracing::warn!(slot = function, %refusal, "the named filler serves");
-            SlotDraw {
-                name: named.to_owned(),
-                refusal: Some(refusal),
-            }
-        }
+        Err(error) => format!("the slot's variant could not be drawn: {error}"),
+    };
+    tracing::warn!(slot = function, %refusal, "the named filler serves");
+    SlotDraw {
+        name: named.to_owned(),
+        refusal: Some(refusal),
+        stands_at: on_trial.then_some(location),
     }
 }
 
@@ -1802,6 +1840,30 @@ fn isolate_slot(
         context: context.for_plugin(plugin),
         terminations: Some(recorder),
         turn_scope: None,
+        stands_at: None,
+    }
+}
+
+/// [`slot_for_plugin`] for the plugin a draw settled on, which goes unnamed
+/// in what the person is shown where a trial can put another in its place.
+pub(crate) fn slot_for_draw(
+    state: &AppState,
+    draw: &SlotDraw,
+    context: &InvocationContext,
+    topic_id: Option<Uuid>,
+) -> Result<PluginSlot, String> {
+    match (
+        slot_for_plugin(state, &draw.name, context, topic_id),
+        &draw.stands_at,
+    ) {
+        (Ok(mut slot), stands_at) => {
+            slot.stands_at.clone_from(stands_at);
+            Ok(slot)
+        }
+        (Err(_), Some(location)) => Err(format!(
+            "the plugin chosen at {location} is not serving or not enabled for this scope"
+        )),
+        (Err(reason), None) => Err(reason),
     }
 }
 

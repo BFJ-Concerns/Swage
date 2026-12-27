@@ -17,6 +17,7 @@
   import type { RequireApprovalEntry } from "../protocol/RequireApprovalEntry";
   import type { OpeningAccount } from "../protocol/OpeningAccount";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
+  import type { HookAttachment } from "../protocol/HookAttachment";
   import type { TurnChange } from "../protocol/TurnChange";
   import type { TurnChangeMaker } from "../protocol/TurnChangeMaker";
   import type { TurnChangePart } from "../protocol/TurnChangePart";
@@ -246,6 +247,12 @@
       case "workflow":
         return `workflow ${filler.name}`;
     }
+  }
+
+  // A hook variants can stand at is named by that location, as its changes
+  // are, whichever plugin the record names.
+  function hookLabel(hook: HookAttachment): string {
+    return hook.function ? `the plugin serving hooks.${hook.point}.${hook.function}` : hook.plugin;
   }
 
   // The plugin that composed the context, where the assembly did not.
@@ -547,14 +554,14 @@
           {#if turnGraph.hooks.attached.length > 0}
             <li>
               hooks: {turnGraph.hooks.attached
-                .map((hook) => `${hook.plugin} at ${hook.point} (${hook.mode})`)
+                .map((hook) => `${hookLabel(hook)} at ${hook.point} (${hook.mode})`)
                 .join(", ")}
             </li>
           {/if}
           {#if turnGraph.hooks.skipped.length > 0}
             <li>
               hooks skipped (plugin not serving): {turnGraph.hooks.skipped
-                .map((hook) => `${hook.plugin} at ${hook.point}`)
+                .map((hook) => `${hookLabel(hook)} at ${hook.point}`)
                 .join(", ")}
             </li>
           {/if}

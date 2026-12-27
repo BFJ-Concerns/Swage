@@ -616,7 +616,13 @@ it("names the plugin behind the context, each added step and each change, with t
         revision: 3,
         context_program: { filler: { kind: "plugin", name: "house-note" }, served: "plugin house-note" },
         succession: { filler: { kind: "builtin" }, summariser: "builtin" },
-        hooks: { attached: [], skipped: [] },
+        hooks: {
+          attached: [
+            { point: "tool_call", plugin: "guard", mode: "veto" },
+            { point: "message_inbound", plugin: "tidier", mode: "rewrite", function: "tidy" },
+          ],
+          skipped: [],
+        },
         steps: [{
           id: "guard_calls", slot: "tool_dispatch", position: "before",
           filler: { kind: "plugin", name: "guard" }, placed_by: { plugin: "guard", revision: 2 },
@@ -640,6 +646,9 @@ it("names the plugin behind the context, each added step and each change, with t
   expect(document.querySelector(".summary")?.textContent).toContain("Composed by plugin house-note");
   expect(document.querySelector(".turn-graph")?.textContent).toMatch(
     /step guard_calls, before tool_dispatch: plugin guard, placed by plugin guard/);
+  // Another plugin may stand where the tidier is attached, so neither is named.
+  expect(document.querySelector(".turn-graph")?.textContent).toContain(
+    "hooks: guard at tool_call (veto), the plugin serving hooks.message_inbound.tidy at message_inbound (rewrite)");
   const [message, call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
   expect(message.textContent).toContain("Plugin tidier changed an incoming message");
   expect([...message.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual([" hello ", "hello"]);

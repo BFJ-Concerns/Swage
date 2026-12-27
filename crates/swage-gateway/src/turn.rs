@@ -2888,14 +2888,6 @@ fn after_reason(earlier: Option<String>, reason: String) -> String {
     }
 }
 
-/// Two reasons a slot is not served as chosen, as one; none when neither.
-fn join_reasons(first: Option<String>, second: Option<String>) -> Option<String> {
-    match second {
-        Some(second) => Some(after_reason(first, second)),
-        None => first,
-    }
-}
-
 /// What fills the succession slot under the turn's revision, drawn through
 /// the slot's variants: a named plugin — or an installed variant of the slot
 /// drawn in its place — and the kernel's own when that plugin is not serving
@@ -2922,14 +2914,13 @@ async fn summariser_for(
                 topic_id,
             )
             .await;
-            let (summariser, reason) = summariser_named(
-                state,
-                &StepFiller::Plugin { name: draw.name },
-                context,
-                topic_id,
-                session_id,
-            );
-            (summariser, join_reasons(draw.refusal, reason))
+            match crate::plugin::slot::slot_for_draw(state, &draw, context, topic_id) {
+                Ok(slot) => (succession::Summariser::Plugin(slot), draw.refusal),
+                Err(reason) => (
+                    succession::Summariser::Builtin,
+                    Some(after_reason(draw.refusal, reason)),
+                ),
+            }
         }
         other => summariser_named(state, other, context, topic_id, session_id),
     }

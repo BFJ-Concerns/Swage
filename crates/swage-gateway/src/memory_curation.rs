@@ -755,6 +755,7 @@ async fn run_curator_pass(
     let input = swage_protocol::plugin::isolate::CuratorInput {
         brief: brief.clone(),
     };
+    let filled_by = body.as_ref().map(PluginSlot::served_as);
     let visited = async {
         let answered = match body {
             Some(slot) => {
@@ -807,7 +808,7 @@ async fn run_curator_pass(
             {
                 return Err(GatewayError::ValidationError(format!(
                     "{}: the curator slot's answer does not match the pass its turn recorded",
-                    pass.served.served
+                    filled_by.as_deref().unwrap_or_default()
                 )));
             }
         }
@@ -903,6 +904,7 @@ async fn record_body_visit(
             site: TurnSlot::Curator.as_str(),
             implementation: Some(&served.served),
             fallback: served.fallback.as_deref(),
+            location: None,
             input: Some(&json!(input)),
             failures: None,
             cancellation: None,
@@ -1026,7 +1028,7 @@ async fn curator_body(
         MEMORY_CURATOR_AGENT_ID,
         &state.config_root,
     );
-    match crate::plugin::slot::slot_for_plugin(state, &draw.name, &context, Some(topic_id)) {
+    match crate::plugin::slot::slot_for_draw(state, &draw, &context, Some(topic_id)) {
         Ok(mut slot) => {
             slot.use_provider(state, provider);
             slot.serve_turn(&crate::plugin::slot::ServingTurn {
