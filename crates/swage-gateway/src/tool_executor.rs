@@ -818,7 +818,14 @@ impl GatewayExecutionStrategy {
                     name: tool_name.to_string(),
                     message: "device execution needs the live gateway state".to_string(),
                 })?;
-            if gateway_ctx.folders.working_folder_withdrawn {
+            // A place the person allowed in answer to a question stays open
+            // there too.
+            if gateway_ctx.folders.working_folder_withdrawn
+                && !ctx
+                    .allowed_paths()
+                    .iter()
+                    .any(|allowed| ctx.working_directory().starts_with(allowed))
+            {
                 return Err(ToolError::ExecutionFailed {
                     name: tool_name.to_string(),
                     message: format!(
@@ -1507,7 +1514,8 @@ mod tests {
     }
 
     /// A folder taken away is closed to the calls sent to a paired machine
-    /// as well: nothing more is run in it there.
+    /// as well: nothing more is run in it there, unless the person also
+    /// allowed the place in answer to a question.
     #[tokio::test(flavor = "multi_thread")]
     async fn nothing_is_sent_to_a_device_to_run_in_a_folder_taken_away() {
         let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
@@ -1553,24 +1561,27 @@ mod tests {
         let mut ctx = MockToolContext::new("agent", session_id.to_string());
         ctx.working_directory = root;
         let tool = ObservingTool::new(json!({}));
-        let run = async || {
+        let run = async |ctx: &MockToolContext| {
             executor
-                .execute(&tool, "observing", &json!({}), &ctx)
+                .execute(&tool, "observing", &json!({}), ctx)
                 .await
                 .unwrap_err()
                 .to_string()
         };
 
         // No such machine is dialled in, which a call sent to it finds out.
-        let sent = run().await;
+        let sent = run(&ctx).await;
         assert!(sent.contains("not connected"), "{sent}");
         state
             .storage
             .set_workspace_trust(attachment.id, false)
             .await
             .unwrap();
-        let kept_back = run().await;
+        let kept_back = run(&ctx).await;
         assert!(kept_back.contains("no longer open"), "{kept_back}");
+        ctx.allowed_paths = vec![ctx.working_directory.clone()];
+        let allowed = run(&ctx).await;
+        assert!(allowed.contains("not connected"), "{allowed}");
     }
 
     /// A tool that names an image file has it read once, as the call's own
