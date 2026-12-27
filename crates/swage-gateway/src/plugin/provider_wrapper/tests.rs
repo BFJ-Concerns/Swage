@@ -911,9 +911,13 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         agent_id: "assistant".into(),
     });
     let both = [sealed.clone(), attested.clone()];
-    let saved = save(&state, request(&both), agent.config_change())
+    let blind = save(&state, request(&both), agent.config_change())
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(blind.message().contains("replaces"));
+    let mut edit = request(&both);
+    edit.replaces = Some(vec![attested.clone()]);
+    let saved = save(&state, edit, agent.config_change()).await.unwrap();
     assert!(saved.restart_required && state.restart_required().await.unwrap());
     assert_eq!(
         saved
@@ -952,7 +956,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         wrappers: vec![],
         replaces: Some(vec![attested.clone()]),
     };
-    let refusal = save(&state, stale, person.config_change())
+    let refusal = save(&state, stale, agent.config_change())
         .await
         .expect_err("a list made from an older one");
     assert!(

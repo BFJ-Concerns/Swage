@@ -52,6 +52,12 @@ pub async fn save(
     request: SaveProviderWrappersRequest,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<ProviderWrapperSettings, ApiError> {
+    if caller.made_by_an_agent() && request.replaces.is_none() {
+        return Err(ApiError::validation(
+            "Nothing was saved. The original list of provider call wrappers is missing (replaces)."
+                .into(),
+        ));
+    }
     let _config_update = state.config_updates.lock().await;
     let placement = ProviderCallPlacement {
         wrappers: placed(request.wrappers),
