@@ -2066,6 +2066,7 @@ describe("SettingsPage", () => {
     const baseUrl = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
     const destination = "https://new-endpoint.example/v1";
     type(baseUrl, destination);
+    baseUrl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitForSaveCall();
     buttonNamed("Refresh models").click();
     await flushUi();
@@ -2807,6 +2808,47 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
   }
 
+  function changeKey(source: "paste" | "selection") {
+    if (source === "paste") type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "replacement");
+    else choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
+  }
+
+  it.each([
+    ["openai", "paste", "https://next.example"],
+    ["anthropic", "selection", "https://next.example"],
+    ["google", "paste", ""],
+    ["openrouter", "selection", ""],
+  ] as const)("holds the %s key (%s) until the address edit finishes", async (protocol, source, destination) => {
+    const original = configuredProvider("environment");
+    original.providers.proxy.protocol = protocol;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    type(url, "next.example");
+    changeKey(source);
+    url.focus();
+    type(url, "");
+    await new Promise(resolve => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(saveState()).toBe("Changes not saved yet");
+    if (destination) {
+      type(url, "https://next");
+      await new Promise(resolve => setTimeout(resolve, 850));
+      expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      type(url, destination);
+    }
+    if (source === "paste") url.blur();
+    else url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: destination || null, api_key_env: null,
+      ...(source === "paste" ? { api_key: "replacement" } : { api_key_secret_ref: "secret:chosen" }),
+    });
+  });
+
   it("holds a pasted key through an unrelated save until the address is valid", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -2830,6 +2872,7 @@ describe("SettingsPage", () => {
     expect(saveState()).toBe("Changes not saved yet");
     save.mockClear();
     type(url, "https://next.example");
+    url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitForSaveCall();
     expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
       base_url: "https://next.example", api_key: "replacement", api_key_env: null,
@@ -4090,6 +4133,7 @@ describe("SettingsPage", () => {
     expect(address().value).toBe("not-a-url");
     expect(fieldError(address())?.textContent).toContain("must start with http");
     type(address(), original);
+    address().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     flushSync(() => active.set(false));
     expect(retained).toBe(false);
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -4111,6 +4155,7 @@ describe("SettingsPage", () => {
     expect(saveState()).toBe("Changes not saved yet");
     url.value = "http://127.0.0.1:9000/v1";
     url.dispatchEvent(new Event("input", { bubbles: true }));
+    url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(Object.values(payload.providers)[0].base_url).toBe("http://127.0.0.1:9000/v1");

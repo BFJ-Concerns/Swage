@@ -28,7 +28,7 @@
     error: string | null;
     keysAwaitingReview: Record<string, boolean>;
     onreviewkey: (id: string, use: boolean) => void;
-    // Base URL text each provider's field refuses, held by the page.
+    // Unfinished or invalid Base URL text, held by the page.
     baseUrlDrafts?: Record<string, string>;
     /** The run of the gateway the page last read its settings from. */
     gatewayRun?: string;

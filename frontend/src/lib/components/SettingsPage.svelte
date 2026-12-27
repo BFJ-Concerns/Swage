@@ -91,7 +91,7 @@
   // Preset metadata text that does not parse as JSON, by preset: held here
   // so it outlives the Generation page and counts toward what is not saved.
   let metadataDrafts = $state<Record<string, string>>({});
-  // Provider base URL text the page refuses, by provider, held the same way.
+  // Unfinished or invalid provider base URL text, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
   // A key entered before a different address arrived needs a fresh decision.
   let keysAwaitingReview = $state<Record<string, boolean>>({});

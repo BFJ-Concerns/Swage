@@ -127,8 +127,8 @@
       }
     });
   });
-  // A base URL the page refuses is held as a draft (by the page, so the save
-  // state counts it); the provider keeps its last accepted URL until then.
+  // Empty text selects a real destination, and a partially typed host can
+  // already be a valid URL. Neither is settled while the field is being edited.
   const baseUrlText = $derived(baseUrlDraft ?? provider.base_url ?? "");
   function endpointError(value: string): string | null {
     if (value) return providerBaseUrlError(value);
@@ -137,16 +137,12 @@
 
   const baseUrlError = $derived(endpointError(baseUrlText.trim()));
 
-  function editBaseUrl(event: Event): void {
-    const text = (event.currentTarget as HTMLInputElement).value;
-    const value = text.trim();
-    if (endpointError(value)) {
-      baseUrlDraft = text;
-      return;
-    }
+  function finishBaseUrl(): void {
+    if (baseUrlDraft === undefined || baseUrlError) return;
+    provider.base_url = baseUrlDraft.trim() || null;
     baseUrlDraft = undefined;
-    provider.base_url = value || null;
   }
+
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
   function keyLabel(secret: SecretResponse): string {
     if (!secrets.some(other => other.id !== secret.id && other.name === secret.name)) return secret.name;
@@ -173,7 +169,7 @@
       : provider.api_key_env ? "Key from the environment" : "No key");
   const keyStatus = $derived.by(() => {
     if (!provider.api_key && !reviewKey) return credentialSource;
-    return isPersisting && !baseUrlError && !reviewKey ? "Saving the key…" : "Key not saved yet";
+    return isPersisting && baseUrlDraft === undefined && !reviewKey ? "Saving the key…" : "Key not saved yet";
   });
   // The same, in a sentence: which key it is and where it is kept.
   const credentialInUse = $derived.by(() => {
@@ -281,11 +277,18 @@
         aria-invalid={!!baseUrlError}
         aria-describedby={`provider-${id}-base-url-help${baseUrlError ? ` provider-${id}-base-url-error` : ""}`}
         value={baseUrlText}
-        oninput={editBaseUrl}
+        oninput={(event) => { baseUrlDraft = event.currentTarget.value; }}
+        onblur={finishBaseUrl}
+        onkeydown={(event) => {
+          if (event.key === "Enter" && !event.isComposing) finishBaseUrl();
+        }}
         placeholder={namesItsAddress ? "https://" : "The provider's own address"}
         autocomplete="off"
       />
       {#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="setting-error field-error" role="alert">{baseUrlError}</p>{/if}
+      {#if baseUrlDraft !== undefined && !baseUrlError}
+        <p class="setting-note" role="status">Press Enter or leave this field to {baseUrlText.trim() ? "use this address" : "use the provider’s own address"}. Until then the key stays unchanged.</p>
+      {/if}
       {#if agentSetAddress && baseUrlDraft === undefined && ontrustaddress}<AgentSetAddressNote ontrust={ontrustaddress} />{/if}
     </div>
   </div>
