@@ -967,7 +967,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    expect(fact(item, "Output goes to").match(/the gateway’s own log/g)).toHaveLength(1);
+    expect(fact(item, "Output goes to")?.match(/the gateway’s own log/g)).toHaveLength(1);
     buttonIn(item, "Show runs")!.click();
     await flushUi();
     expect(item.querySelector("ol li")?.textContent).toContain("Sent to the gateway’s own log");
