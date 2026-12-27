@@ -1088,10 +1088,14 @@ describe("turns that ended without a reply, as loaded", () => {
     flushSync();
 
     const request = document.body.querySelector('[aria-label="Your message"]')!;
+    // The person's own Stop is no fault: nothing of the call is drawn as one.
+    expect(request.querySelector(".tool-run")?.getAttribute("data-state")).toBe("done");
+    expect(request.querySelector(".tool-run .problems")).toBeNull();
+    expect(request.querySelector(".run-line")?.textContent).toMatch(/Stopped\s+shell/);
     openToolRuns(request);
-    expect(request.querySelector(".tool-call")?.textContent).toContain(
-      "Call cancelled.",
-    );
+    const call = request.querySelector(".tool-call")!;
+    expect(call.textContent).toContain("Stopped part-way. It may not have finished.");
+    expect(call.classList.contains("error")).toBe(false);
     expect(request.textContent).toContain("Stopped before a reply.");
   });
 
@@ -1135,6 +1139,44 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note).toBeDefined();
     // A Stop is somebody's choice, so it is not drawn as an error.
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
+  });
+
+  it("says what stopped a turn in place of the bare account, and not as a failure", () => {
+    const account = "Stopped because this conversation's permissions were changed.";
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: makeConversationStore([makeRequest({ turn_state: "cancelled", failure_message: account })]),
+        streamingStore: makeStreamingStore(),
+      },
+    });
+
+    const notes = [...document.querySelectorAll("article.message .turn-note")];
+    expect(notes.map((note) => note.textContent?.trim())).toEqual([account]);
+    expect(notes[0].classList.contains("stopped")).toBe(true);
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
+    // The account is the turn's own, so no failure is drawn and nothing offers to try again.
+    expect(document.querySelector(".turn-error")).toBeNull();
+    expect([...document.querySelectorAll("button")].some((button) => button.textContent?.includes("Try again")))
+      .toBe(false);
+  });
+
+  it("says what stopped a turn after the part of its reply that was written", () => {
+    const account = "Stopped because this conversation's permissions were changed.";
+    const store = makeConversationStore([
+      makeRequest({ content: "Hi", turn_state: "cancelled" }),
+      { ...makeAssistantMessage("Partial", undefined, undefined, "cancelled", "turn-1"), failure_message: account },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const note = document.querySelector("article.message .turn-note.stopped");
+    expect(note?.textContent?.trim()).toBe(account);
+    expect(document.body.textContent).not.toContain("Stopped before the reply was finished.");
+    expect(document.querySelector(".turn-error")).toBeNull();
   });
 
   it("leaves a request whose turn replied without a failure account", () => {
@@ -2018,6 +2060,13 @@ describe("branching from a message", () => {
     vi.advanceTimersByTime(1000);
     flushSync();
     expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    for (const row of document.querySelectorAll('[aria-label="Queued message"]')) {
+      [...row.querySelectorAll("button")].find(button => button.textContent === "Copy message")!.click();
+    }
+    expect(writeText.mock.calls).toEqual(contents.map(text => [text]));
   });
 
   it("leaves the held messages without that note while a turn runs ahead of them", () => {
@@ -2504,4 +2553,28 @@ describe("restarts and interruptions", () => {
     flushSync(() => sendAgain!.click());
     expect(startTurn).toHaveBeenCalledExactlyOnceWith({ content: "Retry my request", retry_of: "failed-turn-42" });
   });
+});
+
+it("copies each message as written, including a partial reply, without tool or reasoning text", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const store = makeConversationStore([
+    { role: "user", content: "My question\n", timestamp: "2026-03-20T09:00:00Z" },
+    makeAssistantMessage("**Answer**", [makeToolCall()]),
+  ]);
+  const streamingStore = makeStreamingStore([], true, null, "Part", [
+    { type: "reasoning", text: "Thinking" }, { type: "text", text: "Part" },
+  ]);
+  component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+  flushSync();
+  const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+  expect(buttons).toHaveLength(3);
+  for (const button of buttons) button.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Copied"));
+  expect(writeText.mock.calls).toEqual([["My question\n"], ["**Answer**"], ["Part"]]);
+
+  writeText.mockRejectedValueOnce(new Error("Permission denied"));
+  buttons[0].click();
+  await vi.waitFor(() => expect(buttons[0].parentElement?.textContent).toContain("Could not copy"));
 });

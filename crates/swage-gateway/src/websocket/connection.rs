@@ -877,6 +877,7 @@ mod tests {
                 arguments: serde_json::json!({}),
                 parent_call_id: None,
                 summary: None,
+                began_ms_ago: None,
             })
         };
 

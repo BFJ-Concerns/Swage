@@ -380,7 +380,7 @@ describe("the named sets of tools", () => {
     expect(remove).toBeDisabled();
     for (const control of [name, remove]) {
       expect(control).toHaveAccessibleDescription(
-        "The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.",
+        "Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.",
       );
     }
     // A new name that reaches the field some other way is not taken either.
@@ -403,7 +403,7 @@ describe("the named sets of tools", () => {
     expect(onchange).toHaveBeenCalledExactlyOnceWith({});
     unmount(component!);
     editor({});
-    expect(document.body).toHaveTextContent("There are no bundles.");
+    expect(document.body).toHaveTextContent("No bundles yet.");
     expect(document.querySelector('[role="group"]')).toHaveAccessibleName("Tool bundles");
   });
 });

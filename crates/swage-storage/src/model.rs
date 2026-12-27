@@ -625,6 +625,8 @@ pub struct AuditEventFilter {
     pub involving_session: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
+    /// Literal, case-sensitive prefix, for every location in a namespace.
+    pub entity_id_prefix: Option<String>,
     pub event_kind: Option<String>,
     pub before: Option<AuditCursor>,
     pub limit: usize,
@@ -637,6 +639,7 @@ impl Default for AuditEventFilter {
             involving_session: None,
             entity_kind: None,
             entity_id: None,
+            entity_id_prefix: None,
             event_kind: None,
             before: None,
             limit: 100,

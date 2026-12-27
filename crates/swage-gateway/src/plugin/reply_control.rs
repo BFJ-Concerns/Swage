@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use super::{
     Execution, PluginService, PluginServiceError, ReplyControlTarget,
-    function::{Function, FunctionBinding, FunctionKind},
+    function::{Function, FunctionBinding, FunctionKind, FunctionSelection},
 };
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
@@ -178,7 +178,7 @@ pub async fn list_offered(
     }
     let SessionConfig { config, .. } = session_config(state, &session, &Behind::NOTHING).await?;
     for function in &candidates {
-        if let Ok(Some(binding)) = functions
+        if let Ok(FunctionSelection::Plugin(binding)) = functions
             .select(
                 &state.plugins,
                 state.storage.as_ref(),
@@ -325,6 +325,7 @@ async fn invoke_control(
                     None,
                 )
                 .await?
+                .into_plugin()
                 .ok_or_else(stale)?;
             if selected.reply_token(&state.plugins, session_id, function) != binding {
                 return Err(stale());
@@ -862,22 +863,16 @@ impl SessionScope {
             config,
             model_refusal,
         } = settled;
-        let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
+        let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
             &config,
-            None,
+            session.metadata.as_ref(),
             &topic,
             session.id,
             session.active_workspace_attachment_id,
         )
         .await;
-        agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
-            &state.config_root,
-            &topic.location(),
-            session.id,
-            session.metadata.as_ref(),
-        ));
         Self {
             browser,
             topic,

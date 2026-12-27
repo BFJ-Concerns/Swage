@@ -101,7 +101,7 @@
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView, TurnPrompt } from "../types";
-  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, type DrawnPart } from "../message-parts";
+  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, textOf, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
@@ -112,6 +112,8 @@
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
+  import { unscopedWebActions, type WebActions } from "../web-actions";
+  import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
 
   // What the person opened stays open when a reply's record replaces the
@@ -135,6 +137,7 @@
   interface Props {
     /** Injected by App.svelte once all stores are wired. */
     store?: ConversationStore;
+    actions?: WebActions;
     /** Injected by App.svelte — provides streaming state. */
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
@@ -151,7 +154,7 @@
   }
 
   let {
-    store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
+    actions = unscopedWebActions, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
     surfaces = [],
@@ -488,7 +491,15 @@
   };
 
   function turnEnding(message: (typeof messages)[number]): string | undefined {
-    return message.role === "assistant" ? TURN_ENDINGS[message.turn_state ?? ""] : undefined;
+    if (message.role !== "assistant") return undefined;
+    return stopAccount(message) ?? TURN_ENDINGS[message.turn_state ?? ""];
+  }
+
+  // What stopped a turn, where its record says, such as a change to the
+  // conversation's permissions. It is said where the stop is said, in place
+  // of the bare account, and never as a failure: the turn did as it was told.
+  function stopAccount(message: (typeof messages)[number]): string | undefined {
+    return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
   // A recorded message as it is drawn: its passages and calls in the order
@@ -882,7 +893,7 @@
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
             <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
-              {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
+              {message.turn_state === "cancelled" ? stopAccount(message) ?? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
         {/if}
@@ -891,7 +902,7 @@
             <p class="turn-note">{notice}</p>
           {/if}
         {/each}
-        {#if message.failure_message && isLastTurnMessage(message)}
+        {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
@@ -904,8 +915,9 @@
           {@const request = askFrom ? turnRequest(message) : null}
           {@const showsModel = shouldShowModel(message.role) && !!message.model}
           {@const opensRecord = !!message.turn_id && opensTurnRecord(message)}
-          {#if showsModel || opensRecord || (store?.branchFrom && (id || request))}
+          {#if message.content || showsModel || opensRecord || (store?.branchFrom && (id || request))}
             <div class="colophon message-actions">
+              {#if message.content}<CopyMessage {actions} text={message.content} />{/if}
               {#if showsModel}<span class="tag message-model">{message.model}</span>{/if}
               {#if message.turn_id && opensRecord}
                 <!-- Everything the model was given for this turn is one click away. -->
@@ -956,6 +968,7 @@
          each run of calls where it happened, as its record will be drawn ---- -->
     {#if liveDrawing.length > 0}
       {@const opened = openableByRun(liveDrawing)}
+      {@const replyText = textOf(liveParts)}
       <article class="message assistant streaming" class:generating={isGenerating} aria-label="Assistant message">
         <header class="margin">
           <span class="role-label">Assistant</span>
@@ -981,6 +994,9 @@
             </div>
           {/if}
         {/each}
+        {#if replyText}
+          <div class="colophon message-actions"><CopyMessage {actions} text={replyText} /></div>
+        {/if}
         {#if preparing}
           <div class="preparation">
             {#if preparingTools.length}
@@ -1031,7 +1047,7 @@
           <span class="margin-note">held for the next turn</span>
         </header>
         <div class="body">
-          <div class="message-content user-content slip queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+          {@render pendingMessage(held.content, held.attachments)}
           {#if queueStands && index === queued.length - 1}
             <p class="waiting-note" role="status">
               {queued.length === 1
@@ -1050,7 +1066,7 @@
           <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
         </header>
         <div class="body">
-          <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+          {@render pendingMessage(send.content, send.attachments)}
           {#if notYetSent.has(send.client_id)}
             <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
           {/if}
@@ -1074,6 +1090,13 @@
     </div>
   {/if}
 </div>
+
+{#snippet pendingMessage(content: string, attachments: MessageAttachment[] | null | undefined)}
+  <div class="message-content user-content slip queued-content">{content}{@render attachedImages(attachments)}</div>
+  {#if content}
+    <div class="colophon message-actions"><CopyMessage {actions} text={content} /></div>
+  {/if}
+{/snippet}
 
 <!-- When a message was sent: the time, and the day where it was not today. -->
 {#snippet sentAt(timestamp: string)}

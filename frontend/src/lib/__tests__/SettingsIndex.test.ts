@@ -75,7 +75,7 @@ describe("SettingsIndex", () => {
   function openTopicForm(): HTMLInputElement {
     flushSync(() => buttonNamed("New topic").click());
     const input = document.querySelector("input");
-    expect(input).toHaveAccessibleName("Name of the new topic");
+    expect(input).toHaveAccessibleName("New topic name");
     return input!;
   }
 
@@ -205,7 +205,7 @@ describe("SettingsIndex", () => {
 
   it.each([
     { rejection: new Error("Topic already exists"), message: "Topic already exists" },
-    { rejection: "Unexpected response", message: "The topic could not be created." },
+    { rejection: "Unexpected response", message: "Could not create the topic." },
   ])("shows $message and lets the person retry", async ({ rejection, message }) => {
     const onCreateTopic = vi.fn<(name: string) => Promise<void>>()
       .mockRejectedValueOnce(rejection)
