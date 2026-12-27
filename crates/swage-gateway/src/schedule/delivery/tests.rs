@@ -353,6 +353,7 @@ async fn stopping_the_agent_that_sends_again_begins_no_further_destination() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     });
     let call = tokio::spawn({
         let state = state.clone();
