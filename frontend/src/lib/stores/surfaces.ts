@@ -23,7 +23,7 @@
 
 import { fromStore, get, writable } from "svelte/store";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
-import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
+import type { WriteSurfaceModuleResponse } from "../protocol/WriteSurfaceModuleResponse";
 import type { SurfaceSummary } from "../protocol/SurfaceSummary";
 import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
 import type { ServerEvent } from "../types";
@@ -77,17 +77,20 @@ export interface SurfacesStore {
     tags?: string[],
   ): Promise<void>;
   // Write a module: append one (moduleId null), or replace one's source
-  // against the revision the editor opened with. Resolves to null when the
-  // write landed, or to the module as it now stands when the save was
-  // refused because the module changed since that revision — the caller
-  // shows that, and a save naming the newer revision is the deliberate act
-  // of replacing it.
+  // against the revision the editor opened with. Resolves to the gateway's
+  // own answer. A write that landed gives the module as it was written,
+  // with the revision the write made: what the person goes on typing is
+  // measured from that, whatever a later read of the surface shows or
+  // fails to. A save refused because the module changed since the editor's
+  // revision gives the module as it now stands — the caller shows that,
+  // and a save naming the newer revision is the deliberate act of
+  // replacing it.
   writeModule(
     surfaceId: string,
     moduleId: string | null,
     source: string,
     expectedRevision: number | null,
-  ): Promise<SurfaceModuleView | null>;
+  ): Promise<WriteSurfaceModuleResponse>;
   // Remove a module and the notes on it; both survive in the surface's history.
   deleteModule(surfaceId: string, moduleId: string): Promise<void>;
   // Place a module at a position among the surface's modules (0 is first).
@@ -293,7 +296,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       moduleId: string | null,
       source: string,
       expectedRevision: number | null,
-    ): Promise<SurfaceModuleView | null> {
+    ): Promise<WriteSurfaceModuleResponse> {
       const response = await surfacesApi.writeSurfaceModule(surfaceId, {
         module_id: moduleId ?? undefined,
         source,
@@ -302,7 +305,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       // Either way the surface is refetched: a landed write for its own
       // change, a refused one for the change it was refused over.
       await refreshActive(surfaceId);
-      return response.outcome === "stale" ? response.current : null;
+      return response;
     },
 
     async deleteModule(surfaceId: string, moduleId: string): Promise<void> {

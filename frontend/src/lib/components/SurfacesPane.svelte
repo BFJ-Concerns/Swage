@@ -13,19 +13,25 @@
   is kept in the store's drafts by what it was written for, so it is shown
   only there, is found again on coming back, and goes only when the person
   saves it or drops it. A save that fails says so beside what was typed.
+
+  A save's answer is for the draft that sent it. Whatever was typed into
+  that draft while the save was out stays in it, and a draft begun in its
+  place meanwhile, after a Cancel, is left exactly as it is.
 -->
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
+  import TagsField from "./TagsField.svelte";
   import { marked, Marked } from "marked";
   import { ApiError } from "../api/error";
   import type { SurfacesStore } from "../stores/surfaces";
   import { NOTHING_WRITTEN, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
-  import type { LibrarySave, Writing } from "../stores/surface-drafts";
+  import { withTag } from "../tag-lists";
   import type { SurfaceAnnotationView } from "../protocol/SurfaceAnnotationView";
   import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
   import type { SurfaceResponse } from "../protocol/SurfaceResponse";
+  import type { WriteSurfaceModuleResponse } from "../protocol/WriteSurfaceModuleResponse";
   import type { ModuleDelivery } from "../protocol/ModuleDelivery";
 
   // What delivered a module, for its attribution line: the schedule and run,
@@ -221,7 +227,7 @@
   }
 
   function sayOfSurface(surfaceId: string, error: string | null): void {
-    store.drafts.write(surfaceId, (now) => (now.error === error ? now : { ...now, error }));
+    store.drafts.say(surfaceId, { error });
   }
 
   // Something done to a surface that leaves nothing typed behind: a move, a
@@ -265,43 +271,34 @@
 
   // --- The surface's name ---
 
-  function changeTitle(surfaceId: string, change: Partial<Writing>): void {
-    store.drafts.write(surfaceId, (now) => (now.title ? { ...now, title: { ...now.title, ...change } } : now));
-  }
-
   async function renameSurface(surfaceId: string): Promise<void> {
     const sent = store.drafts.onSurface(surfaceId).title;
     const title = sent?.text.trim();
     if (!sent || !title || sent.saving) return;
-    changeTitle(surfaceId, { saving: true, error: null });
+    const answer = store.drafts.titles.send(surfaceId);
     try {
       await store.renameSurface(surfaceId, title);
     } catch (error) {
-      changeTitle(surfaceId, { saving: false, error: said(error, "Could not save the title.") });
+      answer(() => ({ error: said(error, "Could not save the title.") }));
       await readAgain(surfaceId);
       return;
     }
     // Saved. Anything typed while the save was out is not in it, and stays.
-    store.drafts.write(surfaceId, (now) => ({
-      ...now,
-      title: now.title && now.title.text !== sent.text ? { ...now.title, saving: false } : null,
-    }));
+    answer((held) => (held.text === sent.text ? null : {}));
   }
 
   // --- Saving the surface to the library ---
 
   function startSaving(surface: SurfaceResponse): void {
-    store.drafts.write(surface.id, (now) => ({
-      ...now,
-      librarySave: { name: surface.title, description: "", tags: "", saving: false, error: null },
-      librarySaved: null,
-    }));
-  }
-
-  function changeLibrarySave(surfaceId: string, change: Partial<LibrarySave>): void {
-    store.drafts.write(surfaceId, (now) =>
-      now.librarySave ? { ...now, librarySave: { ...now.librarySave, ...change } } : now,
-    );
+    store.drafts.librarySaves.open(surface.id, {
+      name: surface.title,
+      description: "",
+      tags: [],
+      newTag: "",
+      saving: false,
+      error: null,
+    });
+    store.drafts.say(surface.id, { librarySaved: null });
   }
 
   async function saveToLibrary(surfaceId: string): Promise<void> {
@@ -310,32 +307,28 @@
     const name = sent.name.trim();
     const description = sent.description.trim();
     if (!name || !description) return;
-    const tags = sent.tags.split(",").map((tag) => tag.trim()).filter(Boolean);
+    // A tag typed and not yet added is one the person means the entry to have.
+    const tags = withTag(sent.tags, sent.newTag);
     const duplicate = store.library.some((entry) => entry.name === name);
-    changeLibrarySave(surfaceId, { saving: true, error: null });
+    const answer = store.drafts.librarySaves.send(surfaceId);
     try {
-      await store.saveToLibrary(surfaceId, name, description, tags);
+      await store.saveToLibrary(surfaceId, name, description, [...tags]);
     } catch (error) {
-      changeLibrarySave(surfaceId, {
-        saving: false,
-        error: said(error, "Could not save this surface to the library."),
-      });
+      answer(() => ({ error: said(error, "Could not save this surface to the library.") }));
       return;
     }
-    store.drafts.write(surfaceId, (now) => {
-      const held = now.librarySave;
-      // A form changed while the save was out holds something not saved.
-      const typedSince = held &&
-        (held.name !== sent.name || held.description !== sent.description || held.tags !== sent.tags)
-        ? { ...held, saving: false }
-        : null;
-      return {
-        ...now,
-        librarySave: typedSince,
-        librarySaved: duplicate
-          ? `Saved to the library as a second entry named “${name}”. The earlier one is unchanged.`
-          : `Saved to the library as “${name}”.`,
-      };
+    // A form changed while the save was out holds something not saved.
+    answer((held) =>
+      held.name === sent.name && held.description === sent.description &&
+        held.tags === sent.tags && held.newTag === sent.newTag
+        ? null
+        : {},
+    );
+    // The entry is in the library, whichever form is on show by now.
+    store.drafts.say(surfaceId, {
+      librarySaved: duplicate
+        ? `Saved to the library as a second entry named “${name}”. The earlier one is unchanged.`
+        : `Saved to the library as “${name}”.`,
     });
   }
 
@@ -348,33 +341,24 @@
   async function saveEdit(surfaceId: string, moduleId: string): Promise<void> {
     const sent = store.drafts.onSurface(surfaceId).edits[moduleId];
     if (!sent || sent.saving) return;
-    store.drafts.edits.change(surfaceId, moduleId, { saving: true, error: null });
-    let newer: SurfaceModuleView | null;
+    const answer = store.drafts.edits.send(surfaceId, moduleId);
+    let written: WriteSurfaceModuleResponse;
     try {
-      newer = await store.writeModule(surfaceId, moduleId, sent.text, sent.revision);
+      written = await store.writeModule(surfaceId, moduleId, sent.text, sent.revision);
     } catch (error) {
       // If the module is gone, the read shows the edit as a draft without one.
-      store.drafts.edits.change(surfaceId, moduleId, { saving: false, error: said(error, "Could not save this module.") });
+      answer(() => ({ error: said(error, "Could not save this module.") }));
       await readAgain(surfaceId);
       return;
     }
-    if (newer) {
-      store.drafts.edits.change(surfaceId, moduleId, { saving: false, newer });
+    if (written.outcome === "stale") {
+      answer(() => ({ newer: written.current }));
       return;
     }
-    if (store.drafts.onSurface(surfaceId).edits[moduleId]?.text === sent.text) {
-      store.drafts.edits.close(surfaceId, moduleId);
-      return;
-    }
-    // More was typed while the save was out. It goes on from what was just
-    // saved, where the module read back is that and nobody else's change.
-    const saved = store.activeSurface?.id === surfaceId
-      ? store.activeSurface.modules.find((module) => module.id === moduleId)
-      : undefined;
-    store.drafts.edits.change(surfaceId, moduleId, {
-      saving: false,
-      ...(saved && saved.source === sent.text ? { revision: saved.revision } : {}),
-    });
+    // More may have been typed while the save was out. It goes on from the
+    // revision this save wrote, as the gateway gave it: the surface may
+    // not have been read again since, or another may be on show.
+    answer((held) => (held.text === sent.text ? null : { revision: written.module.revision }));
   }
 
   // The user has seen the newer version and still wants their edit: save
@@ -391,16 +375,15 @@
   async function appendDraft(surfaceId: string, moduleId: string): Promise<void> {
     const sent = store.drafts.onSurface(surfaceId).edits[moduleId];
     if (!sent || sent.saving) return;
-    store.drafts.edits.change(surfaceId, moduleId, { saving: true, error: null });
+    const answer = store.drafts.edits.send(surfaceId, moduleId);
     try {
       await store.writeModule(surfaceId, null, sent.text, null);
     } catch (error) {
-      store.drafts.edits.change(surfaceId, moduleId, { saving: false, error: said(error, "Could not add this module.") });
+      answer(() => ({ error: said(error, "Could not add this module.") }));
       await readAgain(surfaceId);
       return;
     }
-    if (store.drafts.onSurface(surfaceId).edits[moduleId]?.text === sent.text) store.drafts.edits.close(surfaceId, moduleId);
-    else store.drafts.edits.change(surfaceId, moduleId, { saving: false });
+    answer((held) => (held.text === sent.text ? null : {}));
   }
 
   // One tick is saved at a time: the next is worked out from the source
@@ -421,8 +404,8 @@
     ticking = true;
     try {
       await act(surfaceId, async () => {
-        const newer = await store.writeModule(surfaceId, module.id, source, module.revision);
-        if (newer) {
+        const written = await store.writeModule(surfaceId, module.id, source, module.revision);
+        if (written.outcome === "stale") {
           sayOfSurface(
             surfaceId,
             "This module changed before your tick was saved, so nothing was ticked. It is shown as it now reads.",
@@ -466,16 +449,15 @@
     const sent = store.drafts.onSurface(surfaceId).notes[moduleId];
     const body = sent?.text.trim();
     if (!sent || !body || sent.saving) return;
-    store.drafts.notes.change(surfaceId, moduleId, { saving: true, error: null });
+    const answer = store.drafts.notes.send(surfaceId, moduleId);
     try {
       await store.annotate(surfaceId, moduleId, body);
     } catch (error) {
-      store.drafts.notes.change(surfaceId, moduleId, { saving: false, error: said(error, "Could not save this note.") });
+      answer(() => ({ error: said(error, "Could not save this note.") }));
       await readAgain(surfaceId);
       return;
     }
-    if (store.drafts.onSurface(surfaceId).notes[moduleId]?.text === sent.text) store.drafts.notes.close(surfaceId, moduleId);
-    else store.drafts.notes.change(surfaceId, moduleId, { saving: false });
+    answer((held) => (held.text === sent.text ? null : {}));
   }
 
   function startRewording(surfaceId: string, note: SurfaceAnnotationView): void {
@@ -486,16 +468,15 @@
     const sent = store.drafts.onSurface(surfaceId).rewordings[noteId];
     const body = sent?.text.trim();
     if (!sent || !body || sent.saving) return;
-    store.drafts.rewordings.change(surfaceId, noteId, { saving: true, error: null });
+    const answer = store.drafts.rewordings.send(surfaceId, noteId);
     try {
       await store.updateAnnotation(surfaceId, noteId, body, tags);
     } catch (error) {
-      store.drafts.rewordings.change(surfaceId, noteId, { saving: false, error: said(error, "Could not save this note.") });
+      answer(() => ({ error: said(error, "Could not save this note.") }));
       await readAgain(surfaceId);
       return;
     }
-    if (store.drafts.onSurface(surfaceId).rewordings[noteId]?.text === sent.text) store.drafts.rewordings.close(surfaceId, noteId);
-    else store.drafts.rewordings.change(surfaceId, noteId, { saving: false });
+    answer((held) => (held.text === sent.text ? null : {}));
   }
 </script>
 
@@ -613,13 +594,13 @@
         {#if written.title}
           {@const title = written.title}
           <form class="rename" onsubmit={(event) => { event.preventDefault(); void renameSurface(surface.id); }}>
-            <input class="input" aria-label="Surface title" bind:value={() => title.text, (text: string) => changeTitle(surface.id, { text })} />
+            <input class="input" aria-label="Surface title" bind:value={() => title.text, (text: string) => store.drafts.titles.change(surface.id, { text })} />
             <button type="submit" class="btn small primary" disabled={title.saving || !title.text.trim()}>{title.saving ? "Saving…" : "Save title"}</button>
-            <button type="button" class="btn small quiet" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, title: null }))}>Cancel</button>
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.titles.close(surface.id)}>Cancel</button>
           </form>
         {:else}
           <h3>{surface.title}</h3>
-          <button type="button" class="btn small quiet" aria-label="Rename surface" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, title: writing(surface.title) }))}><Icon name="edit" /><span>Rename</span></button>
+          <button type="button" class="btn small quiet" aria-label="Rename surface" onclick={() => store.drafts.titles.open(surface.id, writing(surface.title))}><Icon name="edit" /><span>Rename</span></button>
           {#if !written.librarySave}
             <button type="button" class="btn small quiet" onclick={() => startSaving(surface)}>Save to library</button>
           {/if}
@@ -629,7 +610,7 @@
       {#if written.librarySaved}
         <p class="notice success" role="status">
           <span>{written.librarySaved}</span>
-          <button type="button" class="text-btn" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, librarySaved: null }))}>Dismiss</button>
+          <button type="button" class="text-btn" onclick={() => store.drafts.say(surface.id, { librarySaved: null })}>Dismiss</button>
         </p>
       {/if}
       {#if surface.shape_only}
@@ -648,14 +629,21 @@
             void saveToLibrary(surface.id);
           }}
         >
-          <label class="stack"><span>Name</span><input class="input" aria-label="Library name" bind:value={() => save.name, (name: string) => changeLibrarySave(surface.id, { name })} /></label>
-          <label class="stack"><span>Description</span><textarea class="input" aria-label="Library description" rows="3" bind:value={() => save.description, (description: string) => changeLibrarySave(surface.id, { description })}></textarea></label>
-          <label class="stack"><span>Tags, separated by commas</span><input class="input" aria-label="Library tags" bind:value={() => save.tags, (tags: string) => changeLibrarySave(surface.id, { tags })} /></label>
+          <label class="stack"><span>Name</span><input class="input" aria-label="Library name" bind:value={() => save.name, (name: string) => store.drafts.librarySaves.change(surface.id, { name })} /></label>
+          <label class="stack"><span>Description</span><textarea class="input" aria-label="Library description" rows="3" bind:value={() => save.description, (description: string) => store.drafts.librarySaves.change(surface.id, { description })}></textarea></label>
+          <TagsField
+            label="Library tags"
+            tags={save.tags}
+            typed={save.newTag}
+            onTyped={(newTag) => store.drafts.librarySaves.change(surface.id, { newTag })}
+            onAdd={(tag) => store.drafts.librarySaves.change(surface.id, { tags: withTag(save.tags, tag), newTag: "" })}
+            onRemove={(tag) => store.drafts.librarySaves.change(surface.id, { tags: save.tags.filter((kept) => kept !== tag) })}
+          />
           <p class="hint">Sessions in the same topic get the content. Sessions elsewhere get the layout with empty modules. Notes stay with this session.</p>
           {#if save.error}<p class="notice error" role="alert">{save.error}</p>{/if}
           <div class="row">
             <button type="submit" class="btn small primary" disabled={save.saving || !save.name.trim() || !save.description.trim()}>{save.saving ? "Saving…" : "Save"}</button>
-            <button type="button" class="btn small quiet" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, librarySave: null }))}>Cancel</button>
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.librarySaves.close(surface.id)}>Cancel</button>
           </div>
         </form>
       {/if}

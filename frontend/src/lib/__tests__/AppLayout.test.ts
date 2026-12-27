@@ -160,7 +160,7 @@ function mockSurfacesStore(): SurfacesStore {
     closeSurface: () => {},
     createSurface: async () => null,
     refreshLibrary: async () => {},
-    writeModule: async () => null,
+    writeModule: async () => ({ outcome: "written", module: surface.modules[0]! }),
     deleteModule: async () => {},
     moveModule: async () => {},
     annotate: async () => {},

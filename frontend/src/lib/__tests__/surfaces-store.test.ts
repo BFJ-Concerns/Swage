@@ -493,7 +493,7 @@ describe("surfaces store", () => {
       source: "# Mine",
       expected_revision: 0,
     });
-    expect(refused?.source).toBe("# Someone else's");
+    expect(refused).toEqual({ outcome: "stale", current: newer });
     expect(store.activeSurface?.modules[0].source).toBe(
       "# Someone else's",
       // the refused save still refetches: the surface shows what the saver was refused over
@@ -501,7 +501,8 @@ describe("surfaces store", () => {
 
     const landed = await store.writeModule(SURFACE_ID, MODULE_ID, "# Mine", 1);
     expect(requestBody(fetchMock.mock.calls[5]).expected_revision).toBe(1);
-    expect(landed).toBeNull();
+    // The write's own answer says which revision it made.
+    expect(landed).toMatchObject({ outcome: "written", module: { source: "# Mine", revision: 2 } });
     expect(store.activeSurface?.modules[0].source).toBe("# Mine");
   });
 

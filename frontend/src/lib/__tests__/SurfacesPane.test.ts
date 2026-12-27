@@ -17,103 +17,18 @@ import { createConversationStore } from "../stores/conversations";
 import * as conversationApi from "../api/conversations";
 import * as pluginApi from "../api/plugins";
 import * as surfacesApi from "../api/surfaces";
-import { ApiError } from "../api/error";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
 import type { SurfacesStore } from "../stores/surfaces";
-import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { ReadState } from "../stores/kept-read";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
+import { MODULE_EDITOR, SESSION_ID, SURFACE_ID, button, fakeStore, module, refusal, settled, stale, surface, written } from "./surface-fakes";
+import type { WriteSurfaceModuleResponse } from "../protocol/WriteSurfaceModuleResponse";
+
 type MountedComponent = ReturnType<typeof mount>;
-
-const SURFACE_ID = "11111111-1111-4111-8111-111111111111";
-const SESSION_ID = "33333333-3333-4333-8333-333333333333";
-const MODULE_EDITOR = 'article textarea[aria-label="Module source, in Markdown"]';
-
-function module(id: string, source: string, position: number): SurfaceModuleView {
-  return {
-    id,
-    kind: "document",
-    position,
-    source,
-    revision: 0,
-    updated_at: "2026-10-04T10:00:00Z",
-    delivery: null,
-    annotations: [],
-  };
-}
-
-function surface(modules: SurfaceModuleView[]): SurfaceResponse {
-  return {
-    id: SURFACE_ID,
-    session_id: SESSION_ID,
-    shape_only: false,
-    title: "Planning",
-    created_at: "2026-10-04T10:00:00Z",
-    updated_at: "2026-10-04T10:00:00Z",
-    modules,
-  };
-}
-
-function fakeStore(initial: SurfaceResponse) {
-  // Reactive, as the real store's is: the pane re-reads it when it changes.
-  const activeStore = writable<SurfaceResponse | null>(initial);
-  const activeState = fromStore(activeStore);
-  const store = {
-    surfaces: [{ id: initial.id, title: initial.title, updated_at: initial.updated_at }],
-    listRead: "read" as ReadState,
-    selectedSurfaceId: initial.id,
-    activeRead: "read" as ReadState,
-    libraryRead: "read" as ReadState,
-    get activeSurface() {
-      return activeState.current;
-    },
-    setActive(next: SurfaceResponse | null) {
-      activeStore.set(next);
-    },
-    library: [],
-    // What is being written is the store's to keep, as in the real one.
-    drafts: createSurfaceDrafts(),
-    loadSurfaces: vi.fn(async () => {}),
-    openSurface: vi.fn(async () => {}),
-    closeSurface: vi.fn(),
-    createSurface: vi.fn(async (): Promise<SurfaceResponse | null> => null),
-    refreshLibrary: vi.fn(async () => {}),
-    saveToLibrary: vi.fn(async () => {}),
-    writeModule: vi.fn(async (): Promise<SurfaceModuleView | null> => null),
-    deleteModule: vi.fn(async () => {}),
-    moveModule: vi.fn(async () => {}),
-    annotate: vi.fn(async () => {}),
-    updateAnnotation: vi.fn(async () => {}),
-    removeAnnotation: vi.fn(async () => {}),
-    renameSurface: vi.fn(async () => {}),
-    resolveAnnotation: vi.fn(async () => {}),
-    stopListening: vi.fn(),
-  };
-  return store as typeof store & SurfacesStore;
-}
-
-function button(label: string, within: ParentNode = document): HTMLButtonElement {
-  const found = within.querySelector(`button[aria-label="${label}"]`) ??
-    Array.from(within.querySelectorAll("button")).find(
-      (candidate) => candidate.textContent?.trim() === label,
-    );
-  if (!(found instanceof HTMLButtonElement)) throw new Error(`no "${label}" button`);
-  return found;
-}
-
-/** A change the gateway answered with a refusal, in its own words. */
-function refusal(message: string): ApiError {
-  return new ApiError(409, "conflict", message);
-}
-
-async function settled(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  flushSync();
-}
 
 function tableStyles(componentCss = ""): HTMLStyleElement {
   const style = renderedStyles(componentCss);
@@ -203,7 +118,7 @@ describe("SurfacesPane module controls", () => {
   it("keeps a refused title and library choice ready to retry", async () => {
     const store = fakeStore(surface([]));
     Object.assign(store, { library: [{ id: "saved", name: "Planning" }] });
-    const pending = Promise.withResolvers<SurfaceResponse>();
+    const pending = Promise.withResolvers<SurfaceResponse | null>();
     store.createSurface.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(surface([]));
     component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
     flushSync();
@@ -346,9 +261,8 @@ describe("SurfacesPane module controls", () => {
     // refetches, the other party has removed the module altogether.
     store.writeModule.mockImplementationOnce(async () => {
       store.setActive(surface([]));
-      return { ...opened, source: "# Theirs", revision: 1 };
+      return stale({ ...opened, source: "# Theirs", revision: 1 });
     });
-    store.writeModule.mockResolvedValueOnce(null);
     component = mount(SurfacesPane, {
       target: document.body,
       props: { store, sessionId: SESSION_ID },
@@ -411,7 +325,7 @@ describe("SurfacesPane module controls", () => {
     const opened = { ...module("m-1", "# Mine, as opened", 0), revision: 3 };
     const store = fakeStore(surface([opened]));
     const newer = { ...opened, source: "# The agent's, meanwhile", revision: 4 };
-    store.writeModule.mockResolvedValueOnce(newer).mockResolvedValueOnce(null);
+    store.writeModule.mockResolvedValueOnce(stale(newer));
     component = mount(SurfacesPane, {
       target: document.body,
       props: { store, sessionId: SESSION_ID },
@@ -652,7 +566,7 @@ describe("surface workspace corrections", () => {
     for (const [name, label, value] of [
       ["Library name", "Name", "Planning"],
       ["Library description", "Description", ""],
-      ["Library tags", "Tags, separated by commas", ""],
+      ["Tag to add", "Add a tag", ""],
     ]) {
       const field = form.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${name}"]`);
       expect(field?.labels?.[0]?.textContent?.trim(), name).toBe(label);
@@ -715,7 +629,7 @@ describe("surface workspace corrections", () => {
     // The store reads the surface again whenever a write is refused as stale.
     store.writeModule.mockImplementationOnce(async () => {
       store.setActive(surface([newer]));
-      return newer;
+      return stale(newer);
     });
     show(store); (document.querySelector('input[type="checkbox"]') as HTMLInputElement).click(); await settled();
     expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("changed before your tick was saved");
@@ -1027,21 +941,95 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
     button("Save to library").click();
     flushSync();
     type(field("Library description")!, "A plan");
-    type(field("Library tags")!, "plans, north");
     const form = libraryForm()!;
+    const tags = () => Array.from(form.querySelectorAll('[aria-label="Library tags"] li > span'), (tag) => tag.textContent);
+    type(field("Tag to add")!, "plans");
+    button("Add tag", form).click();
+    flushSync();
+    // A second, typed and not added before Save is pressed.
+    type(field("Tag to add")!, "north");
     button("Save", form).click();
     await settled();
 
     expect(form.isConnected).toBe(true);
     expect(form.querySelector('[role="alert"]')?.textContent).toBe("The library refused this name");
     expect(field("Library description")?.value).toBe("A plan");
-    expect(field("Library tags")?.value).toBe("plans, north");
+    expect(tags()).toEqual(["plans"]);
+    expect(field("Tag to add")?.value).toBe("north");
     expect(document.querySelector('[role="status"]')).toBeNull();
 
     button("Save", form).click();
     await settled();
     expect(store.saveToLibrary).toHaveBeenLastCalledWith(SURFACE_ID, "Planning", "A plan", ["plans", "north"]);
     expect(form.isConnected).toBe(false);
+    expect(document.querySelector('[role="status"] span')?.textContent).toBe("Saved to the library as “Planning”.");
+  });
+
+  it("saves a surface to the library with each tag as it was added, a comma in one included", async () => {
+    const store = fakeStore(surface([]));
+    show(store);
+    button("Save to library").click();
+    flushSync();
+    type(field("Library description")!, "A plan");
+    const form = libraryForm()!;
+    const tags = () => Array.from(form.querySelectorAll('[aria-label="Library tags"] li > span'), (tag) => tag.textContent);
+    const submitted = vi.fn();
+    form.addEventListener("submit", submitted);
+
+    // Enter adds the tag being typed, and does not send the form.
+    type(field("Tag to add")!, "  plans, 2026 ");
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    field("Tag to add")!.dispatchEvent(enter);
+    flushSync();
+    expect(enter.defaultPrevented).toBe(true);
+    expect(submitted).not.toHaveBeenCalled();
+    expect(tags()).toEqual(["plans, 2026"]);
+    expect(field("Tag to add")?.value).toBe("");
+    // With nothing typed, Enter is the form's own.
+    const bare = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    field("Tag to add")!.dispatchEvent(bare);
+    expect(bare.defaultPrevented).toBe(false);
+
+    type(field("Tag to add")!, "north");
+    button("Add tag", form).click();
+    flushSync();
+    // A tag it has already is not added twice.
+    type(field("Tag to add")!, "north");
+    button("Add tag", form).click();
+    flushSync();
+    type(field("Tag to add")!, "draft");
+    button("Add tag", form).click();
+    flushSync();
+    button("Remove tag draft", form).click();
+    flushSync();
+    expect(tags()).toEqual(["plans, 2026", "north"]);
+
+    button("Save", form).click();
+    await settled();
+    expect(store.saveToLibrary).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "Planning", "A plan", ["plans, 2026", "north"]);
+    expect(libraryForm()).toBeNull();
+  });
+
+  it("keeps a tag added to the library form while its save was out, with the form", async () => {
+    const store = fakeStore(surface([]));
+    const pending = Promise.withResolvers<void>();
+    store.saveToLibrary.mockReturnValueOnce(pending.promise);
+    show(store);
+    button("Save to library").click();
+    flushSync();
+    type(field("Library description")!, "A plan");
+    const form = libraryForm()!;
+    button("Save", form).click();
+    flushSync();
+    type(field("Tag to add")!, "north");
+    button("Add tag", form).click();
+    flushSync();
+    pending.resolve();
+    await settled();
+
+    expect(form.isConnected).toBe(true);
+    expect(form.querySelector('[aria-label="Library tags"] li > span')?.textContent).toBe("north");
+    expect(button("Save", form).disabled).toBe(false);
     expect(document.querySelector('[role="status"] span')?.textContent).toBe("Saved to the library as “Planning”.");
   });
 
@@ -1123,7 +1111,7 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
   it("goes on from its own save when more was typed into a module while the save was out", async () => {
     const opened = { ...module("m", "# Plan", 0), revision: 3 };
     const store = fakeStore(surface([opened]));
-    const pending = Promise.withResolvers<SurfaceModuleView | null>();
+    const pending = Promise.withResolvers<WriteSurfaceModuleResponse>();
     store.writeModule.mockReturnValueOnce(pending.promise);
     show(store);
     button("Edit").click();
@@ -1134,8 +1122,9 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
     flushSync();
     type(editor(), "# Plan, first save, and more");
     // The write landed, and the store has read the module back as saved.
-    store.setActive(surface([{ ...opened, source: "# Plan, first save", revision: 4 }]));
-    pending.resolve(null);
+    const saved = { ...opened, source: "# Plan, first save", revision: 4 };
+    store.setActive(surface([saved]));
+    pending.resolve(written(saved));
     await settled();
     expect(editor().value).toBe("# Plan, first save, and more");
 
@@ -1310,12 +1299,12 @@ describe("changing a library entry from the library page", () => {
     const { store, form, field, type } = showEntry();
     expect(field("Entry name").value).toBe("Plan");
     expect(field("Entry description").value).toBe("A plan");
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags on this entry"] li > span'), (tag) => tag.textContent)).toEqual(["ops"]);
-    expect(field("Tags to add").value).toBe("");
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["ops"]);
+    expect(field("Tag to add").value).toBe("");
 
     // A live rename while editing must survive the change to tags.
     Object.assign(store.library[0]!, { name: "Updated elsewhere" });
-    type("Tags to add", "planning");
+    type("Tag to add", "planning");
     button("Save", form).click();
     await settled();
 
@@ -1345,27 +1334,110 @@ describe("changing a library entry from the library page", () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(refusal("no library entry with id saved"));
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
-    type("Tags to add", "planning");
+    type("Tag to add", "planning");
     button("Save", form).click();
     await settled();
     expect(form.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
     expect(form.isConnected).toBe(true);
-    expect(field("Tags to add").value).toBe("planning");
+    expect(field("Tag to add").value).toBe("planning");
     expect(button("Save", form).disabled).toBe(false);
   });
 
-  it("keeps a tag that holds a comma whole when another is added beside it", async () => {
+  it("keeps a tag that holds a comma whole, one the entry has and one that is added", async () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry(["ops", "plans, north"]);
-    const kept = Array.from(form.querySelectorAll('[aria-label="Tags on this entry"] li > span'), (tag) => tag.textContent);
+    const kept = Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent);
     expect(kept).toEqual(["ops", "plans, north"]);
-    type("Tags to add", "daily, weekly");
+    // A new tag is added as it was typed, and is not cut at its comma.
+    type("Tag to add", "daily, weekly");
     button("Save", form).click();
     await settled();
     expect(update).toHaveBeenCalledExactlyOnceWith("saved", {
-      name: undefined, description: undefined, tags: ["ops", "plans, north", "daily", "weekly"],
+      name: undefined, description: undefined, tags: ["ops", "plans, north", "daily, weekly"],
     });
+  });
+
+  it("keeps a tag somebody else added while the form was open, when another is added beside it", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { store, form, type } = showEntry();
+    // Added elsewhere, and the catalogue was read again on the signal.
+    Object.assign(store.library[0]!, { tags: ["ops", "north"], updated_at: "2026-10-02T10:00:00Z" });
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    await settled();
+
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["ops", "north", "daily"] });
+  });
+
+  it("keeps a tag somebody else added during a save, when a further tag was typed while it was out", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, field, type } = showEntry();
+    type("Entry name", "Morning plan");
+    button("Save", form).click();
+    flushSync();
+    type("Tag to add", "daily");
+    // Somebody else added "north" meanwhile. The rename left the tags
+    // alone, and answers with the entry as it now stands. The catalogue on
+    // this page has not been read again since.
+    pending.resolve({
+      name: "Morning plan", description: "A plan", tags: ["ops", "north"], updated_at: "2026-10-02T10:00:00Z",
+    } as LibraryEntryResponse);
+    await settled();
+
+    expect(form.isConnected).toBe(true);
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["ops", "north"]);
+    expect(field("Tag to add").value).toBe("daily");
+
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, tags: ["ops", "north", "daily"] });
+  });
+
+  it("keeps a tag the person's own save added, when a further one is added before the catalogue is read again", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry();
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    flushSync();
+    type("Entry description", "For the morning call");
+    pending.resolve({
+      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z",
+    } as LibraryEntryResponse);
+    await settled();
+    // The catalogue still lists the entry as it was before that save.
+    type("Tag to add", "weekly");
+    button("Save", form).click();
+    await settled();
+
+    expect(update).toHaveBeenLastCalledWith("saved", {
+      name: undefined, description: "For the morning call", tags: ["ops", "daily", "weekly"],
+    });
+  });
+
+  it("leaves the tags alone where one taken off is put back before saving", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry(["ops", "plans, north"]);
+    button("Remove tag plans, north", form).click();
+    flushSync();
+    type("Tag to add", "plans, north");
+    button("Add tag", form).click();
+    flushSync();
+    type("Entry name", "Morning plan");
+    button("Save", form).click();
+    await settled();
+
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: undefined });
   });
 
   it("takes one tag off an entry and leaves the rest as they were", async () => {
@@ -1397,7 +1469,7 @@ describe("changing a library entry from the library page", () => {
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
     type("Entry name", "Morning plan");
-    type("Tags to add", "daily");
+    type("Tag to add", "daily");
     button("Save", form).click();
     flushSync();
     expect(button("Saving…", form).disabled).toBe(true);
@@ -1409,8 +1481,8 @@ describe("changing a library entry from the library page", () => {
     expect(form.isConnected).toBe(true);
     expect(field("Entry description").value).toBe("For the morning call");
     // What was saved is the entry's now: the tag that was added is one it keeps.
-    expect(field("Tags to add").value).toBe("");
-    expect(form.querySelector('[aria-label="Tags on this entry"]')?.textContent).toContain("daily");
+    expect(field("Tag to add").value).toBe("");
+    expect(form.querySelector('[aria-label="Tags"]')?.textContent).toContain("daily");
 
     button("Save", form).click();
     await settled();
@@ -1425,7 +1497,7 @@ describe("changing a library entry from the library page", () => {
       .mockResolvedValue({} as LibraryEntryResponse);
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
-    type("Tags to add", "daily");
+    type("Tag to add", "daily");
     button("Save", form).click();
     flushSync();
     type("Entry description", "For the morning call");
@@ -1591,13 +1663,13 @@ describe("changing a library entry from the library page", () => {
     button("Edit", row("Plan")).click();
     flushSync();
     typeInto(editForm("Plan")!, "Entry description", "A plan for the north");
-    typeInto(editForm("Plan")!, "Tags to add", "north");
+    typeInto(editForm("Plan")!, "Tag to add", "north");
 
     // Back to the session, and to the library again.
     unmount(component!);
     showLibrary(store);
     expect(typed(editForm("Plan"), "Entry description")).toBe("A plan for the north");
-    expect(typed(editForm("Plan"), "Tags to add")).toBe("north");
+    expect(typed(editForm("Plan"), "Tag to add")).toBe("north");
   });
 
   it("shows a change whose entry was removed meanwhile, for the person to drop", () => {
