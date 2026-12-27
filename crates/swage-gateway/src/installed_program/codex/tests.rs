@@ -1,5 +1,7 @@
 //! Codex turns run against an App Server a test scripts, frame by frame.
 
+mod costs;
+
 use std::path::Path;
 
 use swage_agent::approval::{AnswerScope, ApprovalDecisionValue};
@@ -21,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::super::program::Program;
+use super::super::tests::{announce_cost, attempts};
 use super::super::{ATTEMPT_ROUTE, run_turn};
 use super::*;
 use crate::test_support::NamedTool;
@@ -158,6 +161,11 @@ struct Scripted {
     /// The program the turn has to start, in place of a server already
     /// running.
     starts: Option<std::path::PathBuf>,
+    /// What the turn's models cost.
+    price: Option<swage_config::ModelPricing>,
+    /// Swage is gone this long after the turn began, whatever is going on,
+    /// and what it had yet to write is not written.
+    gone_after: Option<std::time::Duration>,
 }
 
 struct Ran {
@@ -190,14 +198,7 @@ impl Ran {
 
     /// The last each request handed to Codex is known to have come to.
     fn attempts(&self) -> Vec<ProviderAttemptRecord> {
-        let mut attempts: Vec<ProviderAttemptRecord> = Vec::new();
-        for event in &self.events {
-            if let AgentEvent::ProviderAttempt { record, .. } = event {
-                attempts.retain(|known| known.id != record.id);
-                attempts.push(record.clone());
-            }
-        }
-        attempts
+        attempts(&self.events)
     }
 
     fn questions(&self) -> Vec<(String, Value)> {
@@ -253,6 +254,8 @@ impl Scripted {
             started_with: Value::Null,
             same_server: true,
             starts: None,
+            price: None,
+            gone_after: None,
         }
     }
 
@@ -260,6 +263,15 @@ impl Scripted {
         let storage = Arc::new(crate::test_support::MockStorage::new());
         let (mut state, session_id) =
             crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+        if let Some(price) = self.price {
+            let mut config = state.active_config();
+            for model in ["fake-codex", "fallback"] {
+                let models = &mut config.runtime.pricing.models;
+                models.insert(model.into(), price.clone());
+            }
+            let provider = state.active_provider();
+            state.replace_runtime(config, provider, ToolDispatcher::allow_all(vec![]));
+        }
         let thread = state
             .storage
             .list_by_session(session_id)
@@ -390,6 +402,9 @@ impl Scripted {
             step_failures: self.step_failures,
             failure_wording,
         };
+        // As the turn's coordinator does before it hands the turn over.
+        let costs = TurnCosts::watch(&state, turn.id);
+        crate::completion_record::turn_cost::reply_unrecorded(turn.id);
         let person_state = state.clone();
         let mut answers = self.answers.into_iter();
         let stops = self.stops_at_an_open_question;
@@ -416,6 +431,7 @@ impl Scripted {
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(event) = events.recv().await {
+                announce_cost(&person_state, &seen, &event).await;
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                     asked.store(true, std::sync::atomic::Ordering::SeqCst);
                     if grants_change {
@@ -448,12 +464,26 @@ impl Scripted {
             }
             seen
         });
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            Box::pin(run_turn(state.clone(), request)),
-        )
-        .await
-        .expect("scripted turn timed out");
+        let running = Box::pin(run_turn(state.clone(), request));
+        if let Some(after) = self.gone_after {
+            let ended = tokio::time::timeout(after, running).await;
+            assert!(ended.is_err(), "the turn was over by then: {ended:?}");
+            std::mem::forget(costs);
+            server.abort();
+            return Ran {
+                result: Err(AgentError::Cancelled),
+                frames: Vec::new(),
+                storage,
+                events: person.await.expect("the person's side"),
+                turn_id: turn.id,
+                state,
+                owner,
+            };
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), running)
+            .await
+            .expect("scripted turn timed out");
+        drop(costs);
         let frames =
             match tokio::time::timeout(std::time::Duration::from_millis(100), &mut server).await {
                 Ok(server) => server
@@ -4143,6 +4173,10 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
                     "threadId":"agent-thread","turnId":"agent-turn",
                     "item":{"id":"c","type":"commandExecution","command":"make","status":"completed"}
                 }},
+                {"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{
+                    "threadId":"agent-thread","turnId":"agent-turn",
+                    "tokenUsage":{"last":{"inputTokens":20,"outputTokens":3}}
+                }},
                 {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"late-turn"}}}
             ]
         },
@@ -4172,21 +4206,25 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         work: Work::default(),
         held: Vec::new(),
         said: None,
-        total: None,
+        calls: ModelCalls::on("fake-thread", false),
         stop_asked: false,
         ended_since: Vec::new(),
     };
     drop(turns.start(&client, "fake-thread", json!({})));
-    let goes_on = stop_all(&turns, Some(&mut thread), &mut Vec::new()).await;
+    let goes_on = stop_all(&turns, Some(&mut thread), &mut drop::<Heard>).await;
     assert!(goes_on.may_have_started);
 
-    let execution = TurnExecutionContext {
-        session_id,
-        thread_id: Uuid::new_v4(),
-        turn_id: Uuid::new_v4(),
-        topic_id: None,
+    let calls = CallsOf {
+        execution: TurnExecutionContext {
+            session_id,
+            thread_id: Uuid::new_v4(),
+            turn_id: Uuid::new_v4(),
+            topic_id: None,
+        },
+        provider_id: "test-codex".to_owned(),
+        serving: "fake-codex".to_owned(),
     };
-    let followed = follow_late_start(state, execution, turns.clone(), Some(thread), goes_on);
+    let followed = follow_late_start(state, calls, turns.clone(), Some(thread), goes_on);
     tokio::time::timeout(std::time::Duration::from_secs(5), followed)
         .await
         .expect("the late turn is seen to");
@@ -4199,6 +4237,9 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
                 && event.metadata["item"]["codex_thread_id"] == "agent-thread"),
         "{kept:?}"
     );
+    let told = &storage.db.lock().await.prompt_cache_observations;
+    let told: Vec<_> = told.iter().map(|call| call.input_tokens).collect();
+    assert_eq!(told, [Some(20)]);
 }
 
 /// Codex is started for the turn that needs it, and one that hangs as it is

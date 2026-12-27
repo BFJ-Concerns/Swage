@@ -520,8 +520,8 @@ enum Untransmitted {
 struct Connecting {
     /// The transport was handed the request.
     handed: AtomicBool,
-    /// Marked as the transport is handed the request, for a reader that
-    /// must know at once whether it may have left ([`Departing::marks`]).
+    /// Marked as the request leaves, for a reader that must know at once
+    /// whether it may have ([`Departing::marks`]).
     marks: Option<swage_core::RequestDeparture>,
     /// The connector was asked for a new connection for it.
     opening: AtomicBool,
@@ -535,6 +535,14 @@ struct Connecting {
 impl Connecting {
     fn redirect_origin(&self) -> std::sync::MutexGuard<'_, Option<String>> {
         self.redirected_to.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark the request as leaving. `false` where whoever reads for it has
+    /// given it up, and it is not to be sent.
+    fn depart(&self) -> bool {
+        self.marks
+            .as_ref()
+            .is_none_or(swage_core::RequestDeparture::mark)
     }
 
     /// Whether the transport was handed the request.
@@ -622,13 +630,17 @@ where
         }
         let connection = self.0.call(destination);
         Box::pin(async move {
-            let connection = connection.await;
-            if let Some(connecting) = watching
-                && connection.is_ok()
-            {
+            let connection = connection.await?;
+            if let Some(connecting) = watching {
+                if !connecting.depart() {
+                    // Given up while the connection opened. The call is
+                    // dropped by whoever gave it up, and sends nothing.
+                    drop(connection);
+                    return std::future::pending().await;
+                }
                 connecting.opened.store(true, Ordering::SeqCst);
             }
-            connection
+            Ok(connection)
         })
     }
 }
@@ -646,10 +658,20 @@ async fn transmit(
 ) -> Result<reqwest::Response, Untransmitted> {
     let sending = CONNECTING.scope(Arc::clone(connecting), async {
         connecting.handed.store(true, Ordering::SeqCst);
-        if let Some(marks) = &connecting.marks {
-            marks.mark();
+        let mut sending = std::pin::pin!(client.execute(request));
+        let begun =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(sending.as_mut().poll(cx))).await;
+        // The connector is asked for a connection as the request is first
+        // polled, and marks it leaving once it has one. A request that asked
+        // for none has gone on one the client held.
+        let failed = matches!(&begun, std::task::Poll::Ready(Err(_)));
+        if !failed && !connecting.opening.load(Ordering::SeqCst) {
+            connecting.depart();
         }
-        client.execute(request).await
+        match begun {
+            std::task::Poll::Ready(outcome) => outcome,
+            std::task::Poll::Pending => sending.await,
+        }
     });
     unless_withdrawn(withdrawn, sending)
         .await
@@ -672,10 +694,9 @@ async fn transmit_on(
 ) -> Result<reqwest::Response, Untransmitted> {
     let url = request.url().clone();
     let sending = connection.send(request, || {
-        connecting.handed.store(true, Ordering::SeqCst);
-        if let Some(marks) = &connecting.marks {
-            marks.mark();
-        }
+        let leaves = connecting.depart();
+        connecting.handed.store(leaves, Ordering::SeqCst);
+        leaves
     });
     unless_withdrawn(withdrawn, sending)
         .await
@@ -791,9 +812,8 @@ pub trait Departing {
     /// The request left for its endpoint.
     fn left(self, rewritten: Option<Bytes>);
 
-    /// A departure for the transport to mark as soon as it is handed the
-    /// request, for a reader that must know at once whether the request
-    /// may have left; none by default.
+    /// A departure for the transport to mark as the request leaves, for a
+    /// reader that must know at once whether it may have; none by default.
     fn marks(&self) -> Option<swage_core::RequestDeparture> {
         None
     }
@@ -806,7 +826,7 @@ impl<F: FnOnce(Option<Bytes>)> Departing for F {
 }
 
 /// `left`, told as a closure is, with `request` for the transport to mark
-/// as soon as it is handed the request.
+/// as the request leaves.
 pub(crate) struct Marked<F> {
     pub(crate) request: swage_core::RequestDeparture,
     pub(crate) left: F,
@@ -851,7 +871,7 @@ impl StreamDeparture {
 
     /// What [`send_observed`] tells of this stream's request. It tells the
     /// stream's reader now that the request has not left, handing it the
-    /// departure the transport marks once it is handed the request
+    /// departure the transport marks as it does
     /// (`StreamChunk::ProviderRequestHeld`). As the request leaves, it marks
     /// it left and, where a wrapper replaced the body built, tells the reader
     /// the request as it left, `document` with the replacement in place
@@ -871,12 +891,13 @@ impl StreamDeparture {
     }
 
     /// Tell the stream's reader that its request has not left, and give
-    /// the departure the transport marks once it is handed the request
-    /// (`StreamChunk::ProviderRequestHeld`).
+    /// the departure the transport marks as it does
+    /// (`StreamChunk::ProviderRequestHeld`): the one the reader gave, where
+    /// it gave one ([`crate::departure`]).
     pub(crate) fn held(
         tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
     ) -> swage_core::RequestDeparture {
-        let request = swage_core::RequestDeparture::default();
+        let request = crate::departure::of_this_request();
         let _ = tx.send(swage_core::StreamChunk::ProviderRequestHeld(
             request.clone(),
         ));
@@ -2649,7 +2670,7 @@ mod tests {
         assert!(matches!(rest, Ok(None)), "{rest:?}");
     }
 
-    /// Marks its departure as the transport is handed the request.
+    /// Has its departure marked as the request leaves.
     struct Marking(swage_core::RequestDeparture);
 
     impl Departing for Marking {
@@ -2660,18 +2681,21 @@ mod tests {
         }
     }
 
-    /// The departure a reader holds is marked once the transport is handed
-    /// the request, while the endpoint still holds it unanswered, and not
-    /// for a call withdrawn before then.
+    /// The departure a reader holds is marked by when the endpoint has the
+    /// request, though it holds it unanswered, and not for a call withdrawn
+    /// before it was sent.
     #[tokio::test]
-    async fn a_request_handed_to_the_transport_marks_its_departure_at_once() {
+    async fn a_request_its_endpoint_has_received_is_marked_as_having_left() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let (accepted, arrived) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            use std::io::Read;
             for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                socket.read_exact(&mut [0; 4]).unwrap();
                 // Held open, never answered.
-                accepted.send(socket.unwrap()).unwrap();
+                accepted.send(socket).unwrap();
             }
         });
 
@@ -2685,9 +2709,12 @@ mod tests {
                     None,
                     "hosted",
                     &base_url,
-                    reqwest::Client::new()
-                        .post(format!("{base_url}/held"))
-                        .body("hello"),
+                    watched(
+                        reqwest::Client::builder(),
+                        reqwest::redirect::Policy::default(),
+                    )
+                    .post(format!("{base_url}/held"))
+                    .body("hello"),
                     departure,
                 )
                 .await

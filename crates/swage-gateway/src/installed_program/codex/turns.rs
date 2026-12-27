@@ -72,7 +72,12 @@ struct Account {
 
 struct CodexTurn {
     thread_id: String,
+    /// Codex began it for an agent it had started.
+    an_agent_s: bool,
     stands: Stands,
+    /// Codex says that it ended with its work done, so no call of its model
+    /// was cut off.
+    completed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,7 +134,7 @@ impl GoesOn {
 }
 
 /// The turn `params` is about.
-fn turn_id(params: &Value) -> Option<&str> {
+pub(super) fn turn_id(params: &Value) -> Option<&str> {
     params
         .get("turnId")
         .or_else(|| params.pointer("/turn/id"))?
@@ -146,13 +151,15 @@ pub(super) fn why(error: ClientError) -> String {
 }
 
 impl Account {
-    fn add(&mut self, thread_id: &str, turn_id: &str) {
+    fn add(&mut self, thread_id: &str, turn_id: &str, an_agent_s: bool) {
         if self.turns.contains_key(turn_id) {
             return;
         }
         let turn = CodexTurn {
             thread_id: thread_id.to_owned(),
+            an_agent_s,
             stands: Stands::Running,
+            completed: false,
         };
         self.turns.insert(turn_id.to_owned(), turn);
         self.commands.remove(thread_id);
@@ -248,7 +255,7 @@ impl CodexTurns {
                 let mut account = turns.account();
                 account.starting = None;
                 if let Ok(id) = &started {
-                    account.add(&thread_id, id);
+                    account.add(&thread_id, id, false);
                     account.asked_for = Some(id.clone());
                 }
                 std::mem::take(&mut account.given_up)
@@ -279,13 +286,14 @@ impl CodexTurns {
                     && let Some(root) = params.pointer("/turn/rootTurnId").and_then(Value::as_str)
                     && account.turns.contains_key(root)
                 {
-                    account.add(thread_id, turn_id);
+                    account.add(thread_id, turn_id, true);
                     self.added.notify_one();
                 }
             }
             "turn/completed" => {
                 if let Some(turn) = turn_id(params).and_then(|id| account.turns.get_mut(id)) {
                     turn.stands = Stands::Over;
+                    turn.completed = params.pointer("/turn/status") == Some(&"completed".into());
                 }
             }
             _ => {}
@@ -306,6 +314,23 @@ impl CodexTurns {
         self.include(params) && self.account().asked_for.as_deref() == turn_id(params)
     }
 
+    /// Whether `params` is about a turn Codex began for an agent it had
+    /// started.
+    pub(super) fn is_an_agent_s(&self, params: &Value) -> bool {
+        let account = self.account();
+        turn_id(params)
+            .and_then(|id| account.turns.get(id))
+            .is_some_and(|turn| turn.an_agent_s)
+    }
+
+    /// Whether an agent Codex started was cut off, or is about to be, and so
+    /// can have made a call that Codex never tells of.
+    pub(super) fn any_agent_cut_off(&self) -> bool {
+        let account = self.account();
+        let mut turns = account.turns.values();
+        turns.any(|turn| turn.an_agent_s && !turn.completed)
+    }
+
     /// Take the turn `started` tells of for the one Codex was asked to start
     /// on `thread_id` and has not answered for, where it is on that thread.
     /// Codex runs one turn on a thread at a time, so it can be no other.
@@ -317,7 +342,7 @@ impl CodexTurns {
             && params["threadId"] == thread_id
             && let Some(turn_id) = turn_id(params)
         {
-            account.add(thread_id, turn_id);
+            account.add(thread_id, turn_id, false);
             account.asked_for = Some(turn_id.to_owned());
         }
     }

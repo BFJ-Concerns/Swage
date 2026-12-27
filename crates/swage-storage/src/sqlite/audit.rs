@@ -149,6 +149,12 @@ fn row_to_model_call(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelCallRecor
 /// turn's own token counts. The events are reached by session and kind
 /// (`idx_audit_events_session_kind`), so a session's other events, which
 /// can be thousands, are not read.
+///
+/// A turn that ran in a conversation outside `sessions` is among them where
+/// one of theirs set it going, as its listed calls are. It is found by the
+/// links kept for that (`session_call_links.sql`), and its event by the turn
+/// (`idx_audit_events_entity`): in that order, which the `CROSS JOIN` holds
+/// SQLite to, since the other way round reads the events of every turn.
 fn program_turn_calls_sql(sessions: usize) -> String {
     // `told` is each turn with what the program reported of its calls, a
     // call it reported no usage for left out. A call the gateway made in
@@ -158,15 +164,31 @@ fn program_turn_calls_sql(sessions: usize) -> String {
     // its model wrote is taken only where its count of what the model read
     // is that of those calls: a count kept of one call of several would be
     // read as the turn's otherwise.
+    let ids = (1..=sessions)
+        .map(|n| format!("?{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "WITH ran(turn_id, program, provider_id) AS (
+        "WITH found(turn_id, program, provider_id) AS (
              SELECT entity_id,
-                    MAX(json_extract(metadata_json, '$.program')),
-                    MAX(json_extract(metadata_json, '$.provider_id'))
+                    json_extract(metadata_json, '$.program'),
+                    json_extract(metadata_json, '$.provider_id')
                FROM audit_events
-              WHERE session_id IN ({})
+              WHERE session_id IN ({ids})
                 AND event_kind = '{INSTALLED_PROGRAM_TURN_EVENT}'
-              GROUP BY entity_id
+             UNION ALL
+             SELECT event.entity_id,
+                    json_extract(event.metadata_json, '$.program'),
+                    json_extract(event.metadata_json, '$.provider_id')
+               FROM call_links AS link
+              CROSS JOIN audit_events AS event
+                 ON event.entity_kind = 'turn'
+                AND event.entity_id = link.child
+                AND event.event_kind = '{INSTALLED_PROGRAM_TURN_EVENT}'
+              WHERE link.parent IN ({ids}) AND link.kind = 'turn'
+         ),
+         ran(turn_id, program, provider_id) AS (
+             SELECT turn_id, MAX(program), MAX(provider_id) FROM found GROUP BY turn_id
          ),
          told(turn_id, program, provider_id, calls, input, cache_read, cache_write) AS (
              SELECT ran.turn_id, ran.program, ran.provider_id,
@@ -185,8 +207,7 @@ fn program_turn_calls_sql(sessions: usize) -> String {
            FROM told
            LEFT JOIN turns ON turns.id = told.turn_id AND turns.input_tokens = told.input
           GROUP BY told.program, told.provider_id
-          ORDER BY told.program, told.provider_id",
-        vec!["?"; sessions].join(", ")
+          ORDER BY told.program, told.provider_id"
     )
 }
 
@@ -267,6 +288,12 @@ fn fixed_width_time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+/// The columns of `prompt_cache_observations`, in the order
+/// [`row_to_prompt_cache_observation`] takes them.
+const PROMPT_CACHE_COLUMNS: &str = "call_id, observed_at, provider_id, model, session_id, turn_id,
+    input_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, verdict,
+    changed_at, wait_ms, expected_tokens, stated_lifetime_seconds, output_tokens";
+
 fn row_to_prompt_cache_observation(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<PromptCacheObservation> {
@@ -293,7 +320,39 @@ fn row_to_prompt_cache_observation(
         wait_ms: wait_ms.map(|wait| wait.max(0) as u64),
         expected_tokens: row.get(13)?,
         stated_lifetime_seconds: stated_lifetime.map(|lifetime| lifetime.max(0) as u64),
+        output_tokens: row.get(15)?,
     })
+}
+
+fn insert_prompt_cache_observation(
+    conn: &rusqlite::Connection,
+    observation: &PromptCacheObservation,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO prompt_cache_observations ({PROMPT_CACHE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+        ),
+        params![
+            observation.call_id.to_string(),
+            fixed_width_time(observation.observed_at),
+            observation.provider_id,
+            observation.model,
+            observation.session_id.map(|id| id.to_string()),
+            observation.turn_id.map(|id| id.to_string()),
+            observation.input_tokens,
+            observation.cache_read_tokens,
+            observation.cache_write_tokens,
+            observation.cache_write_long_tokens,
+            verdict_text(observation.verdict),
+            observation.changed_at,
+            stored_count(observation.wait_ms),
+            observation.expected_tokens,
+            stored_count(observation.stated_lifetime_seconds),
+            observation.output_tokens,
+        ],
+    )
+    .map(drop)
 }
 
 #[async_trait]
@@ -302,39 +361,8 @@ impl AuditStore for SqliteStorage {
         &self,
         observation: PromptCacheObservation,
     ) -> Result<(), StorageError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO prompt_cache_observations (
-                    call_id, observed_at, provider_id, model, session_id, turn_id,
-                    input_tokens, cache_read_tokens, cache_write_tokens,
-                    cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
-                    stated_lifetime_seconds
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    observation.call_id.to_string(),
-                    fixed_width_time(observation.observed_at),
-                    observation.provider_id,
-                    observation.model,
-                    observation.session_id.map(|id| id.to_string()),
-                    observation.turn_id.map(|id| id.to_string()),
-                    observation.input_tokens,
-                    observation.cache_read_tokens,
-                    observation.cache_write_tokens,
-                    observation.cache_write_long_tokens,
-                    verdict_text(observation.verdict),
-                    observation.changed_at,
-                    observation
-                        .wait_ms
-                        .map(|wait| i64::try_from(wait).unwrap_or(i64::MAX)),
-                    observation.expected_tokens,
-                    observation
-                        .stated_lifetime_seconds
-                        .map(|lifetime| i64::try_from(lifetime).unwrap_or(i64::MAX)),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+        self.with_conn(move |conn| insert_prompt_cache_observation(conn, &observation))
+            .await
     }
 
     async fn list_prompt_cache_observations(
@@ -342,15 +370,12 @@ impl AuditStore for SqliteStorage {
         since: DateTime<Utc>,
     ) -> Result<Vec<PromptCacheObservation>, StorageError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT call_id, observed_at, provider_id, model, session_id, turn_id,
-                        input_tokens, cache_read_tokens, cache_write_tokens,
-                        cache_write_long_tokens, verdict, changed_at, wait_ms, expected_tokens,
-                        stated_lifetime_seconds
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {PROMPT_CACHE_COLUMNS}
                  FROM prompt_cache_observations
                  WHERE observed_at >= ?1
-                 ORDER BY observed_at, rowid",
-            )?;
+                 ORDER BY observed_at, rowid"
+            ))?;
             let rows =
                 stmt.query_map([fixed_width_time(since)], row_to_prompt_cache_observation)?;
             rows.collect()
@@ -418,6 +443,7 @@ impl AuditStore for SqliteStorage {
         &self,
         mut completion: NewAuditEvent,
         call: NewModelCall,
+        prompt_cache: Option<PromptCacheObservation>,
         mut beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
@@ -456,6 +482,12 @@ impl AuditStore for SqliteStorage {
             }
             let event = insert_audit_event(&tx, completion)?;
             insert_model_call(&tx, &event, &call)?;
+            if let Some(mut observation) = prompt_cache {
+                // Under the session the call is filed under, where the one it
+                // was made in has gone.
+                observation.session_id = observation.session_id.and(event.session_id);
+                insert_prompt_cache_observation(&tx, &observation)?;
+            }
             for event in beside {
                 insert_audit_event(&tx, event)?;
             }
@@ -581,12 +613,25 @@ impl AuditStore for SqliteStorage {
 
     async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError> {
         self.with_conn(|conn| {
+            // A call an installed program told of is on record by its use of
+            // the prompt cache alone.
             conn.prepare(&format!(
-                "SELECT {MODEL_CALL_COLUMNS} FROM model_calls WHERE turn_id IN (
+                "WITH unsettled AS (
                      SELECT id FROM turns
                      WHERE NOT cost_settled AND cost_microcents IS NULL
                        AND state NOT IN ('pending', 'processing', 'awaiting_approval', 'delegating')
-                 )"
+                 )
+                 SELECT {MODEL_CALL_COLUMNS} FROM model_calls
+                  WHERE turn_id IN (SELECT id FROM unsettled)
+                 UNION ALL
+                 SELECT told.call_id, told.session_id, told.observed_at, told.turn_id, NULL,
+                        told.model, 'reported', told.input_tokens, told.output_tokens,
+                        told.cache_read_tokens, told.cache_write_tokens,
+                        told.cache_write_long_tokens, told.verdict, NULL, NULL, TRUE
+                   FROM prompt_cache_observations AS told
+                  WHERE told.turn_id IN (SELECT id FROM unsettled)
+                    AND NOT EXISTS (SELECT 1 FROM model_calls AS listed
+                                     WHERE listed.event_id = told.call_id)"
             ))?
             .query_map([], |row| Ok(row_to_model_call(row)?.call))?
             .collect()
@@ -1179,6 +1224,7 @@ mod tests {
             cache_read_tokens: Some(11_000),
             cache_write_tokens: Some(900),
             cache_write_long_tokens: Some(900),
+            output_tokens: Some(50),
             verdict,
             changed_at: Some("message 4".into()),
             wait_ms: Some(61_000),
@@ -1312,7 +1358,7 @@ mod tests {
             ),
         ] {
             storage
-                .record_model_call(completion(id, session), call, Vec::new())
+                .record_model_call(completion(id, session), call, None, Vec::new())
                 .await
                 .unwrap();
         }
@@ -1447,6 +1493,7 @@ mod tests {
                         input_tokens: Some(5),
                         ..call("fixture", "finished")
                     },
+                    None,
                     vec![],
                 )
                 .await
@@ -1516,6 +1563,7 @@ mod tests {
                 .record_model_call(
                     completion(&id.to_string(), Some(owner)),
                     call("check", "finished"),
+                    None,
                     vec![NewAuditEvent::model_call_cause(id, other)],
                 )
                 .await
@@ -1551,6 +1599,7 @@ mod tests {
                     input_tokens: Some(15),
                     ..call("check", "finished")
                 },
+                None,
                 vec![
                     NewAuditEvent::model_call_cause(id, creator),
                     NewAuditEvent::model_call_cause(id, editor),
@@ -1562,6 +1611,7 @@ mod tests {
             .record_model_call(
                 completion("private", Some(runner)),
                 call("other", "finished"),
+                None,
                 vec![],
             )
             .await
@@ -1635,10 +1685,37 @@ mod tests {
             limit: 10,
         };
 
+        let cache_use = || crate::PromptCacheObservation {
+            call_id: uuid::Uuid::new_v4(),
+            observed_at: Utc::now(),
+            provider_id: "plan".into(),
+            model: "fixture-model".into(),
+            session_id: Some(conversation),
+            turn_id: None,
+            input_tokens: Some(100),
+            cache_read_tokens: Some(80),
+            cache_write_tokens: None,
+            cache_write_long_tokens: None,
+            output_tokens: Some(5),
+            verdict: PromptCacheVerdict::Served,
+            changed_at: None,
+            wait_ms: None,
+            expected_tokens: None,
+            stated_lifetime_seconds: None,
+        };
+        let cache_uses = async || {
+            storage
+                .list_prompt_cache_observations(Utc::now() - chrono::Duration::hours(1))
+                .await
+                .unwrap()
+                .len()
+        };
+
         let refused = storage
             .record_model_call(
                 completion("kept-whole", Some(conversation)),
                 call("fixture-model", "finished"),
+                Some(cache_use()),
                 // An event under a session that is not stored is refused.
                 vec![NewAuditEvent {
                     event_kind: "supplied_reasoning_left_out".into(),
@@ -1664,11 +1741,13 @@ mod tests {
                 .calls,
             0
         );
+        assert_eq!(cache_uses().await, 0);
 
         storage
             .record_model_call(
                 completion("kept-whole", Some(conversation)),
                 call("fixture-model", "finished"),
+                Some(cache_use()),
                 vec![NewAuditEvent {
                     event_kind: "supplied_reasoning_left_out".into(),
                     ..completion("beside", Some(conversation))
@@ -1693,6 +1772,7 @@ mod tests {
                 .calls,
             1
         );
+        assert_eq!(cache_uses().await, 1);
 
         assert!(storage.delete_session(conversation).await.unwrap());
         let left: i64 = storage
@@ -1733,6 +1813,7 @@ mod tests {
                 cache_read_tokens: read,
                 cache_write_tokens: None,
                 cache_write_long_tokens: None,
+                output_tokens: Some(50),
                 verdict: PromptCacheVerdict::Unreported,
                 changed_at: None,
                 wait_ms: None,
@@ -1806,6 +1887,7 @@ mod tests {
             .record_model_call(
                 completion(&the_gateways_own.to_string(), Some(conversation)),
                 call("fixture-model", "finished"),
+                None,
                 Vec::new(),
             )
             .await
@@ -1855,6 +1937,55 @@ mod tests {
         );
     }
 
+    /// A turn that another conversation's work set going in a program is that
+    /// conversation's too, as a listed call of it would be. The turns the
+    /// continued conversation ran for itself are not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_program_turn_set_going_elsewhere_is_counted_for_the_work_that_set_it_going() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let sender = session(&storage).await;
+        let continued = session(&storage).await;
+        let (set_going, its_own) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let event = |turn: uuid::Uuid, kind: &str, metadata| NewAuditEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: Some(continued),
+            entity_kind: "turn".into(),
+            entity_id: turn.to_string(),
+            event_kind: kind.into(),
+            summary: String::new(),
+            metadata,
+        };
+        storage
+            .create_audit_event(event(
+                set_going,
+                "work_behind",
+                serde_json::json!({ "sessions": [sender] }),
+            ))
+            .await
+            .unwrap();
+        for turn in [set_going, its_own] {
+            storage
+                .create_audit_event(event(
+                    turn,
+                    INSTALLED_PROGRAM_TURN_EVENT,
+                    serde_json::json!({ "program": "Codex", "provider_id": "plan" }),
+                ))
+                .await
+                .unwrap();
+        }
+        for (sessions, turns) in [
+            (vec![sender], 1),
+            (vec![continued], 2),
+            (vec![sender, continued], 2),
+        ] {
+            let listed = storage.list_program_turn_calls(sessions).await.unwrap();
+            assert_eq!(
+                listed.iter().map(|program| program.turns).sum::<u64>(),
+                turns
+            );
+        }
+    }
+
     /// Neither read behind a list of model calls walks a session's events:
     /// the calls are read from what is kept beside their events, and the
     /// turns an installed program ran are reached by session and kind.
@@ -1887,14 +2018,16 @@ mod tests {
         assert!(!events.is_empty(), "{programs:?}");
         for step in events {
             assert!(
-                step.contains("idx_audit_events_session_kind (session_id=? AND event_kind=?)"),
+                step.contains("idx_audit_events_session_kind (session_id=? AND event_kind=?)")
+                    || step.contains("idx_audit_events_entity (entity_kind=? AND entity_id=?)"),
                 "{programs:?}"
             );
         }
         // What is scanned is the turns found, never a table.
         for step in &programs {
             assert!(
-                ["SCAN ran", "SCAN told"].contains(&step.as_str()) || !step.starts_with("SCAN"),
+                ["SCAN found", "SCAN ran", "SCAN told"].contains(&step.as_str())
+                    || !step.starts_with("SCAN"),
                 "{programs:?}"
             );
         }

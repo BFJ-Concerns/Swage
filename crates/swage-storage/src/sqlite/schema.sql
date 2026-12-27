@@ -393,7 +393,8 @@ CREATE INDEX idx_audit_events_turn
 -- cache served and wrote, and how it fared with the cache it could expect
 -- from the earlier requests of its conversation on the same provider and
 -- model. `call_id` is the call's `completion` audit event where it has one;
--- a call a native harness made inside a turn has an id of its own.
+-- a call a native harness made inside a turn has an id of its own. `model` is
+-- empty where the harness did not say which model served the call.
 CREATE TABLE prompt_cache_observations (
     call_id TEXT NOT NULL PRIMARY KEY,
     observed_at TEXT NOT NULL,
@@ -405,6 +406,7 @@ CREATE TABLE prompt_cache_observations (
     cache_read_tokens INTEGER CHECK (cache_read_tokens >= 0),
     cache_write_tokens INTEGER CHECK (cache_write_tokens >= 0),
     cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
     verdict TEXT NOT NULL CHECK (verdict IN (
         'served', 'partly_served', 'missed', 'lapsed', 'changed', 'nothing_to_read',
         'unreported'

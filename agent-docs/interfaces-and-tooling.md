@@ -332,7 +332,8 @@ beside the event, in the same transaction, as a row of `model_calls`
 (`AuditStore::record_model_call`), so a page and its totals cost the same
 whatever the calls were sent. A turn run in an installed program
 (`installed_program/`) writes no `completion` event, so its calls are not
-listed; `turn/runtime_launch.rs` records each such turn as an
+listed (what it tells of each one is kept by
+`model_calls::record_program_call`); `turn/runtime_launch.rs` records each such turn as an
 `installed_program_turn` event, and the response's `program_turns` gives, by
 program, how many turns the list covers and what the program reported of their
 calls (`AuditStore::list_program_turn_calls`: the calls, their input and their
@@ -517,8 +518,9 @@ A `completion` event's `prompt_cache` metadata holds `verdict`,
 `read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
 `wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
 call that failed having reported no usage, and the report below leaves such a
-call out of every count. Any other call's account is also kept in
-`prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
+call out of every count. Any other call's account is also kept, in the same
+transaction, in `prompt_cache_observations`, which
+`GET /api/operator/prompt-cache?days=`
 (`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
 `{since, models}`. Each of `models` is one provider and model: `calls`,
 `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
@@ -1598,7 +1600,8 @@ with, or null: Codex keeps the last effort it was given, and answers
   counts as completed, so a turn whose reply cannot be written fails.
 - The ending of a turn cut short waits up to two seconds for Codex to stop.
   What Codex says meanwhile joins the turn: the last of its reply, its usage,
-  and items first heard of then. A gateway that is shutting down does not
+  and items first heard of then. What it says once the ending is written joins
+  the record as it is heard. A gateway that is shutting down does not
   wait: where Codex has not stopped within a moment of the shutdown, what it
   has told by then and `installed_program_not_stopped` are recorded before the
   gateway is gone. Where it has yet to answer `turn/start`, what it has told of
@@ -1663,8 +1666,13 @@ What Codex may do without a request is `Confinement`
 leave the sandbox asks.
 
 Codex's own commands, file changes and other actions, and those of the agents
-it starts, are tool calls of the turn (`installed_program/codex/items.rs`). The usage of those
-agents is not counted, and a model call cut off partway is reported by nobody.
+it starts, are tool calls of the turn (`installed_program/codex/items.rs`). The model calls of
+those agents are recorded as the turn's (`installed_program/codex/calls.rs`) and are in its
+cost, and not in its token counts. An agent's model is the one the `subAgentActivity` item on
+the thread that started it names, or a later `model/rerouted` on its own turn; with neither
+it is recorded empty. A turn with an agent that did not end as `completed` has no total, since
+a model call cut off partway is reported by nobody. As Codex interrupts a turn it sends a
+thread's last count again, which is not another call.
 Codex announces no item for a command its sandbox stopped as it started, so
 threads are started with `experimentalRawEvents`, and a call its model made
 that was answered with no item announced is taken from those
@@ -4599,9 +4607,9 @@ bytes, in base64 and across reply parts too.
 - Where all declared evidence was gathered they also hold `evidence`: each
   source's `read_event`, `read_at`, `sha384` and `kept`.
 - **Whether the request was sent.** An attempt's outcome is `not_sent` where the
-  request never reached the transport: vetoed, withdrawn first, or refused a
-  connection. A Stop after the transport has it records `interrupted`, whether or
-  not it reached the endpoint; `stopped_at` says how far the call got.
+  request never left: vetoed, withdrawn first, refused a connection, or stopped
+  while one was being made. A Stop once it may have left records `interrupted`,
+  whether or not it reached the endpoint; `stopped_at` says how far the call got.
 
 ### Plugin conversation position
 
