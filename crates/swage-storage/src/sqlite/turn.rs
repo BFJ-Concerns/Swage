@@ -5,7 +5,9 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::{InboundAudit, NewTurn, Turn, TurnAttribution, TurnIsolation, TurnState};
+use crate::model::{
+    InboundAudit, NewTurn, Turn, TurnAttribution, TurnCost, TurnIsolation, TurnState,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::{SecretStore, TurnStore};
 
@@ -106,6 +108,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
         input_tokens: row.get(6)?,
         output_tokens: row.get(7)?,
         cost_microcents: row.get(11)?,
+        known_cost_microcents: row.get(26)?,
         structured_output,
         parent_turn_id,
         delegated_input_tokens: row.get(14)?,
@@ -237,7 +240,7 @@ pub(super) fn thread_turns(
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, known_cost_microcents
                  FROM turns WHERE thread_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -311,6 +314,7 @@ impl TurnStore for SqliteStorage {
                 input_tokens: None,
                 output_tokens: None,
                 cost_microcents: None,
+                known_cost_microcents: None,
                 structured_output: None,
                 parent_turn_id: turn.parent_turn_id,
                 created_at: now,
@@ -339,7 +343,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, known_cost_microcents
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -405,7 +409,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, known_cost_microcents
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -609,7 +613,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, known_cost_microcents
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;
@@ -693,11 +697,13 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+    async fn update_cost(&self, id: Uuid, cost: TurnCost) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE turns SET cost_microcents = ?1 WHERE id = ?2",
-                params![cost, id.to_string()],
+                "UPDATE turns SET cost_microcents = ?1, known_cost_microcents = ?2,
+                                  cost_settled = 1
+                 WHERE id = ?3",
+                params![cost.total(), cost.known_microcents, id.to_string()],
             )?;
             Ok(())
         })
@@ -1737,10 +1743,39 @@ mod tests {
         let (storage, thread_id) = make_thread().await;
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
 
-        storage.update_cost(turn.id, 1_050).await.unwrap();
+        storage
+            .update_cost(turn.id, TurnCost::whole(1_050))
+            .await
+            .unwrap();
 
         let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(updated.cost_microcents, Some(1_050));
+        assert_eq!(updated.known_cost_microcents, Some(1_050));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cost_known_in_part_has_no_total() {
+        let (storage, thread_id) = make_thread().await;
+        for known_microcents in [None, Some(30)] {
+            let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+            storage
+                .update_cost(
+                    turn.id,
+                    TurnCost {
+                        known_microcents,
+                        complete: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
+            assert_eq!(updated.cost_microcents, None);
+            assert_eq!(updated.known_cost_microcents, known_microcents);
+            storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -11,7 +11,7 @@
   import { conversationPath, modelCallsPath } from "../router";
   import { momentWords } from "../schedule-words";
   import { originLabel } from "../session-origin-label";
-  import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount } from "../model-call-words";
+  import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount, tokensWords } from "../model-call-words";
   import { fetchAuditEvents, fetchModelCalls } from "../api/operator";
   import { ApiError } from "../api/error";
   import type { ModelCallCursor } from "../protocol/ModelCallCursor";
@@ -234,6 +234,7 @@
           <tbody>
             {#each calls as call (call.id)}
               {@const session = call.session_id ? sessionsById.get(call.session_id) : undefined}
+              {@const tokens = tokensWords(call.input_tokens, call.output_tokens)}
               {@const cached = cachedInputWords(call.cache_read_tokens, call.cache_write_tokens)}
               {@const opened = recorded[call.id]}
               <tr class="call">
@@ -252,12 +253,10 @@
                 <td class:unsaid={!call.purpose}>{purposeWords(call.purpose)}</td>
                 <td class="mono">{call.model}</td>
                 <td>
-                  {#if call.input_tokens != null && call.output_tokens != null}
-                    {tokenCount(call.input_tokens)} in, {tokenCount(call.output_tokens)} out
-                  {:else if call.input_tokens != null}
-                    {tokenCount(call.input_tokens)} in, out not reported
-                  {:else if call.output_tokens != null}
-                    in not reported, {tokenCount(call.output_tokens)} out
+                  {#if tokens}
+                    {tokens}
+                  {:else if !call.sent}
+                    <span class="unsaid">None used</span>
                   {:else}
                     <span class="unsaid">Not reported</span>
                   {/if}
@@ -268,7 +267,9 @@
                   {#if !call.cache_verdict && !cached}<span class="unsaid">Not reported</span>{/if}
                 </td>
                 <td>
-                  {#if call.cost_microcents != null}
+                  {#if !call.sent}
+                    <span class="unsaid">Not sent</span>
+                  {:else if call.cost_microcents != null}
                     {costWords(call.cost_microcents)}
                   {:else}
                     <span class="unsaid">No price</span>

@@ -14,7 +14,17 @@ running: boolean,
  */
 execution_isolation?: TurnIsolationView | null,
 /**
- * What the turn cost in microcents, as stored on the turn once it ended;
- * absent while running or where no price or usage was known.
+ * What the turn cost in microcents, its hooks included; absent until
+ * that has settled, and where any call of it has no known price.
  */
-cost_microcents?: number | null, };
+cost_microcents?: number | null,
+/**
+ * What is known of the settled cost, which came to at least this; absent
+ * where nothing is.
+ */
+known_cost_microcents?: number | null,
+/**
+ * More may yet be charged to the turn, so its cost is still to come. A
+ * turn that has ended can still be waiting for the calls of its hooks.
+ */
+cost_pending: boolean, };

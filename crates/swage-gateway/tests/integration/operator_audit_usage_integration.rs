@@ -567,7 +567,10 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
         );
     }
 
-    storage.update_cost(turn.id, 700).await.unwrap();
+    storage
+        .update_cost(turn.id, swage_storage::TurnCost::whole(700))
+        .await
+        .unwrap();
     let reply = storage
         .append_message(AppendMessage {
             turn_id: Some(turn.id),
@@ -642,6 +645,122 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["code"], "validation_error");
+}
+
+/// What a turn did not report is not counted as nothing, and a run whose
+/// turn is gone makes its schedule's totals unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_usage_tells_a_missing_figure_from_zero() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let router = build_router(test_state(Arc::clone(&storage)));
+    let (_topic_id, session_id, thread_id) = seed_session(&storage).await;
+    let schedule = storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "usage schedule".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "every 1 minutes".into(),
+            session_policy: SessionPolicy::Continuation { session_id },
+            creator: ScheduleCreator::User,
+            delivery_routing: json!({"store_local_output": true}),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+        })
+        .await
+        .unwrap();
+    let fired = async |turn_id| {
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Manual,
+                None,
+            ))
+            .await
+            .unwrap();
+        storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Completed),
+                    turn_id: Some(turn_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    };
+    let ended = async || {
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("usage".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        turn.id
+    };
+    let usage = async |turn: Uuid| {
+        let (status, body) = get_json(
+            &router,
+            &format!(
+                "/api/operator/usage?run_kind=user_turn&run_id={turn}&session_id={session_id}&schedule_id={}",
+                schedule.id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        body
+    };
+
+    let counted = ended().await;
+    storage.update_tokens(counted, 120, 45).await.unwrap();
+    storage
+        .update_cost(counted, swage_storage::TurnCost::whole(700))
+        .await
+        .unwrap();
+    fired(counted).await;
+    let partly = ended().await;
+    storage
+        .update_cost(
+            partly,
+            swage_storage::TurnCost {
+                known_microcents: Some(30),
+                complete: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let body = usage(partly).await;
+    for count in ["input_tokens", "output_tokens", "cost_microcents"] {
+        assert!(body["run"][count].is_null(), "{count}: {body}");
+        assert!(body["session"][count].is_null(), "{count}: {body}");
+    }
+    assert_eq!(body["run"]["known_cost_microcents"], 30);
+    assert_eq!(body["session"]["known_input_tokens"], 120);
+    assert_eq!(body["session"]["known_output_tokens"], 45);
+    assert_eq!(body["session"]["known_cost_microcents"], 730);
+    assert_eq!(body["schedule"]["cost_microcents"], 700);
+
+    // The run outlives the turn it names.
+    fired(Uuid::new_v4()).await;
+    let schedule = &usage(counted).await["schedule"];
+    assert_eq!(schedule["run_count"], 2);
+    for count in ["input_tokens", "output_tokens", "cost_microcents"] {
+        assert!(schedule[count].is_null(), "{count}: {schedule}");
+    }
+    assert_eq!(schedule["known_input_tokens"], 120);
+    assert_eq!(schedule["known_cost_microcents"], 700);
 }
 
 fn prompt_cache_observation(

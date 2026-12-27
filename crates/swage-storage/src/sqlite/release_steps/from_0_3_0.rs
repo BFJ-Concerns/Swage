@@ -1,4 +1,4 @@
-//! Carry schedule outcomes, firing times and agent choices forward.
+//! Carry schedule outcomes, firing times, agent choices and turn costs forward.
 //!
 //! Before schedules recorded their dependence on a deleted topic agent,
 //! the scoped deletion was recorded in the configuration audit trail.
@@ -43,7 +43,11 @@ pub(super) const STEP: Step = Step {
             GROUP BY json_extract(metadata_json, '$.schedule_id')
         )
         UPDATE schedules AS s SET last_run_at = audited.at
-        FROM audited WHERE audited.schedule_id = s.id AND s.last_run_at IS NULL;",
+        FROM audited WHERE audited.schedule_id = s.id AND s.last_run_at IS NULL;
+
+        -- 0.3.0 kept a turn's cost only where it had a price for all of it.
+        UPDATE turns SET known_cost_microcents = cost_microcents, cost_settled = 1
+        WHERE cost_microcents IS NOT NULL;",
     ..Step::BY_NAME
 };
 
@@ -83,6 +87,44 @@ mod tests {
                 "failed Script failed",
                 "failed Turn failed",
                 "failed No script",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turns_whole_cost_is_all_known() {
+        let (_directory, path) = made_by_release::store(
+            "0.3.0",
+            r#"INSERT INTO topics (id, name, slug, created_at, updated_at)
+               VALUES ('topic','Topic','topic','now','now');
+               INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+               VALUES ('conversation','topic','reader','now','now');
+               INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+               VALUES ('thread','conversation','reader','now','now');
+               INSERT INTO turns (id, thread_id, agent_id, state, created_at, cost_microcents)
+               VALUES ('priced','thread','reader','completed','now',700),
+                      ('unpriced','thread','reader','completed','now',NULL);"#,
+        );
+        let from = CARRIED.iter().position(|r| r.version == "0.3.0").unwrap();
+        carry::forward(&path, CARRIED, from, &NoDataRoot).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        let costs = db
+            .prepare(
+                "SELECT id, cost_microcents, known_cost_microcents, cost_settled
+                 FROM turns ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<(String, Option<i64>, Option<i64>, bool)>, _>>()
+            .unwrap();
+        assert_eq!(
+            costs,
+            [
+                ("priced".into(), Some(700), Some(700), true),
+                ("unpriced".into(), None, None, false),
             ]
         );
     }

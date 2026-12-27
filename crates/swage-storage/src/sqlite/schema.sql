@@ -252,7 +252,12 @@ CREATE TABLE turns (
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
+    -- The turn's whole cost, and what is known of it: the total is absent
+    -- where any call of the turn has no known price.
     cost_microcents INTEGER,
+    known_cost_microcents INTEGER,
+    -- Whether nothing more can be charged to the turn, its hooks included.
+    cost_settled INTEGER NOT NULL DEFAULT 0,
     structured_output TEXT,
     parent_turn_id TEXT,
     inbound_audit TEXT,
@@ -431,7 +436,9 @@ CREATE TABLE model_calls (
     cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
     cache_verdict TEXT,
     cost_usd REAL,
-    duration_ms INTEGER CHECK (duration_ms >= 0)
+    duration_ms INTEGER CHECK (duration_ms >= 0),
+    -- Whether the request may have reached its endpoint, and been charged for.
+    sent INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX idx_model_calls_session

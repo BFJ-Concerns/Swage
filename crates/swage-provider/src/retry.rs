@@ -60,37 +60,54 @@ pub(crate) fn correction_reporter() -> Option<impl FnOnce(Correction) -> bool> {
 }
 
 /// A bare adapter has no attempt recorder to resend a corrected request.
-/// Tell its reader the new request before forwarding the second stream.
+/// Tell its reader that the first ended on `refusal`, then the new request,
+/// before forwarding the second stream. A correction that is only a `trial`
+/// ends the stream on the first refusal where it fails as well.
 pub(crate) async fn resend_stream(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
-    first_refusal: Option<StreamChunk>,
+    refusal: StreamChunk,
+    trial: bool,
 ) {
-    let trying = first_refusal.is_some();
-    if tx
-        .send(StreamChunk::ProviderRequestSent {
-            request: TRYING.sync_scope(trying, || {
-                provider.provider_request_snapshot(&request, true)
-            }),
-            destination: provider.provider_request_destination(&request, true),
+    let refused = |chunk: &StreamChunk, resending| {
+        let (StreamChunk::Error { message } | StreamChunk::ProviderAnomaly { message }) = chunk
+        else {
+            return true;
+        };
+        tx.send(StreamChunk::ProviderRequestRefused {
+            message: message.clone(),
+            resending,
         })
-        .is_err()
+        .is_ok()
+    };
+    // Nothing told from here on is of the first request, though the reader
+    // may stop before the next one leaves.
+    if !refused(&refusal, true)
+        || tx
+            .send(StreamChunk::ProviderRequestSent {
+                request: TRYING
+                    .sync_scope(trial, || provider.provider_request_snapshot(&request, true)),
+                destination: provider.provider_request_destination(&request, true),
+            })
+            .is_err()
     {
         return;
     }
-    let mut stream = TRYING.sync_scope(trying, || provider.stream(request));
+    let mut stream = TRYING.sync_scope(trial, || provider.stream(request));
     let mut output_started = false;
     while let Some(chunk) = stream.next().await {
         output_started |= contains_user_visible_content(&chunk);
         if !output_started
+            && trial
             && matches!(
                 chunk,
                 StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }
             )
-            && let Some(first) = first_refusal
         {
-            let _ = tx.send(first);
+            if refused(&chunk, false) {
+                let _ = tx.send(refusal);
+            }
             return;
         }
         if tx.send(chunk).is_err() {

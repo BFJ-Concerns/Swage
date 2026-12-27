@@ -377,6 +377,10 @@ pub struct TurnRunDetail {
     pub output_tokens: Option<i64>,
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
     /// Output defined by the agent's own response schema.
     #[ts(optional, type = "unknown | null")]
     pub structured_output: Option<Value>,
@@ -414,14 +418,27 @@ pub struct OperatorUsageQuery {
 pub struct UsageAggregate {
     pub scope: String,
     pub id: String,
+    /// Every run that had a turn, one whose turn has since been deleted
+    /// included: nothing is known of what that one used.
     pub run_count: usize,
-    #[ts(type = "number")]
-    pub input_tokens: i64,
-    #[ts(type = "number")]
-    pub output_tokens: i64,
-    /// Unknown if any included turn has no recorded cost.
+    /// Absent where a count is missing for any of it, which `known_` then
+    /// gives the rest of.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    /// Absent where any part of it has no known cost.
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// The input that was reported; absent where none was.
+    #[ts(optional, type = "number | null")]
+    pub known_input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub known_output_tokens: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -430,13 +447,18 @@ pub struct RunUsage {
     pub kind: RunKind,
     pub id: String,
     pub session_id: Option<Uuid>,
-    #[ts(type = "number")]
-    pub input_tokens: i64,
-    #[ts(type = "number")]
-    pub output_tokens: i64,
-    /// Unknown if any included turn has no recorded cost.
+    /// Absent where the provider did not report it.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    /// Absent where any call of the run has no known cost.
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -682,6 +704,9 @@ pub struct ModelCallView {
     /// for tools`, `cut off at its length limit`, `refused`, `filtered`,
     /// `interrupted`, `failed` or `ended`.
     pub outcome: String,
+    /// Whether the call's request may have reached the provider. A call that
+    /// was never sent has no cost.
+    pub sent: bool,
     /// Everything the model read, cached or not; absent where the provider
     /// reported no usage.
     #[ts(optional, type = "number | null")]

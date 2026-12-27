@@ -507,9 +507,10 @@ pub async fn operator_usage(
                     .get(turn.thread_id)
                     .await?
                     .map(|thread| thread.session_id),
-                input_tokens: turn.input_tokens.unwrap_or(0),
-                output_tokens: turn.output_tokens.unwrap_or(0),
+                input_tokens: turn.input_tokens,
+                output_tokens: turn.output_tokens,
                 cost_microcents: turn.cost_microcents,
+                known_cost_microcents: turn.known_cost_microcents,
             })
         } else {
             None
@@ -540,20 +541,50 @@ fn empty_usage(scope: &str, id: Uuid) -> UsageAggregate {
         scope: scope.into(),
         id: id.to_string(),
         run_count: 0,
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: Some(0),
+        output_tokens: Some(0),
         cost_microcents: Some(0),
+        known_input_tokens: None,
+        known_output_tokens: None,
+        known_cost_microcents: None,
     }
 }
 
-fn include_turn(aggregate: &mut UsageAggregate, turn: &swage_storage::Turn) {
+/// Count a run of `turn`, or one whose turn has been deleted, which leaves
+/// every total unknown.
+fn include_turn(aggregate: &mut UsageAggregate, turn: Option<&swage_storage::Turn>) {
     aggregate.run_count += 1;
-    aggregate.input_tokens += turn.input_tokens.unwrap_or(0);
-    aggregate.output_tokens += turn.output_tokens.unwrap_or(0);
-    aggregate.cost_microcents = aggregate
-        .cost_microcents
-        .zip(turn.cost_microcents)
-        .and_then(|(total, cost)| total.checked_add(cost));
+    let count = |total: &mut Option<i64>,
+                 known: &mut Option<i64>,
+                 whole: Option<i64>,
+                 part: Option<i64>| {
+        *total = total
+            .zip(whole)
+            .and_then(|(total, more)| total.checked_add(more));
+        if let Some(part) = part {
+            *known = Some(known.unwrap_or(0).saturating_add(part));
+        }
+    };
+    let input = turn.and_then(|turn| turn.input_tokens);
+    let output = turn.and_then(|turn| turn.output_tokens);
+    count(
+        &mut aggregate.input_tokens,
+        &mut aggregate.known_input_tokens,
+        input,
+        input,
+    );
+    count(
+        &mut aggregate.output_tokens,
+        &mut aggregate.known_output_tokens,
+        output,
+        output,
+    );
+    count(
+        &mut aggregate.cost_microcents,
+        &mut aggregate.known_cost_microcents,
+        turn.and_then(|turn| turn.cost_microcents),
+        turn.and_then(|turn| turn.known_cost_microcents.or(turn.cost_microcents)),
+    );
 }
 
 async fn session_usage(state: &AppState, session_id: Uuid) -> Result<UsageAggregate, GatewayError> {
@@ -563,7 +594,7 @@ async fn session_usage(state: &AppState, session_id: Uuid) -> Result<UsageAggreg
             // A fork copies the turn's cost for inspection, but sent no
             // new request. Count the execution only in its original thread.
             if turn.branch_source_turn_id.is_none() {
-                include_turn(&mut aggregate, &turn);
+                include_turn(&mut aggregate, Some(&turn));
             }
         }
     }
@@ -576,10 +607,9 @@ async fn schedule_usage(
 ) -> Result<UsageAggregate, GatewayError> {
     let mut aggregate = empty_usage("schedule", schedule_id);
     for run in state.storage.list_schedule_runs(schedule_id).await? {
-        if let Some(turn_id) = run.turn_id
-            && let Some(turn) = state.storage.get_turn(turn_id).await?
-        {
-            include_turn(&mut aggregate, &turn);
+        if let Some(turn_id) = run.turn_id {
+            let turn = state.storage.get_turn(turn_id).await?;
+            include_turn(&mut aggregate, turn.as_ref());
         }
     }
     Ok(aggregate)

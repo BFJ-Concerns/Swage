@@ -34,6 +34,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestRefused { .. }
         | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
@@ -98,6 +99,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestRefused { .. }
         | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::ProviderResponseWitness(_) => true,
         // A caller that stops before the attempt commits keeps the text it
@@ -667,6 +669,15 @@ pub enum CallObservation {
     RequestSent {
         model: String,
         request: serde_json::Value,
+    },
+    /// The endpoint refused the request last sent. With `resending`, the
+    /// call goes on to correct it: what follows is told of the request
+    /// that replaces it, which has not left yet. Otherwise this is why the
+    /// replacement itself was refused, where the call goes on to fail for
+    /// the first refusal instead.
+    Refused {
+        message: String,
+        resending: bool,
     },
     ResponseModel(String),
     /// A snapshot of this call’s totals, possibly repeated in the reply.

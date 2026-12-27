@@ -28,7 +28,7 @@ use crate::model::{
     SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
     SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
     SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnCost, TurnGraphRevisionRecord,
     TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, VetoedMessage,
     WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
     WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
@@ -469,6 +469,10 @@ pub trait AuditStore: Send + Sync {
         call: NewModelCall,
         beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError>;
+    /// The recorded calls of each turn that has ended without its cost
+    /// settling, as one the gateway stopped under has. None of a turn with
+    /// no call on record.
+    async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError>;
     /// One page of the model calls the record holds under a filter, newest
     /// first, with the totals of every call the filter covers. It reads
     /// what was recorded beside each call's `completion` event and nothing
@@ -1059,11 +1063,8 @@ pub trait TurnStore: Send + Sync {
         input: i64,
         output: i64,
     ) -> Result<(), StorageError>;
-    /// Persist the computed cost after pricing is applied.
-    ///
-    /// `cost` is in microcents (see `PricingConfig::compute_cost`). Only called
-    /// when pricing was configured for the model; absent turns remain NULL.
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError>;
+    /// Settle what the turn cost: nothing more can be charged to it.
+    async fn update_cost(&self, id: Uuid, cost: TurnCost) -> Result<(), StorageError>;
     /// Record the execution boundary the turn's dispatcher settled at — the
     /// turn's own statement of where it ran, read back with the turn.
     async fn record_turn_isolation(
@@ -3257,6 +3258,9 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
+        async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError> {
+            unimplemented!()
+        }
         async fn list_model_calls(
             &self,
             _: ModelCallFilter,
@@ -4033,7 +4037,7 @@ mod tests {
         async fn add_delegated_tokens(&self, _: Uuid, _: i64, _: i64) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn update_cost(&self, _id: Uuid, _cost: i64) -> Result<(), StorageError> {
+        async fn update_cost(&self, _id: Uuid, _cost: TurnCost) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn record_turn_failure_message(
@@ -5134,7 +5138,7 @@ mod tests {
     #[test]
     fn turn_store_update_cost_compile_check() {
         fn _assert<T: TurnStore>(t: &T) {
-            std::mem::drop(t.update_cost(Uuid::new_v4(), 42));
+            std::mem::drop(t.update_cost(Uuid::new_v4(), TurnCost::whole(42)));
         }
         let stub = StubStorage;
         _assert(&stub);

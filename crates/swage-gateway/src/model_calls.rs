@@ -105,6 +105,7 @@ pub(crate) async fn record_installed_program_turn(
     program: &str,
     provider_id: Option<&str>,
 ) {
+    crate::completion_record::turn_cost::reply_unrecorded(turn_id);
     let recorded = state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -252,6 +253,7 @@ fn view(recorded: ModelCallRecord, pricing: &swage_config::PricingConfig) -> Mod
         purpose: call.purpose.as_deref().and_then(ModelCallPurpose::named),
         model: call.model,
         outcome: call.outcome,
+        sent: call.sent,
         input_tokens: call.input_tokens,
         output_tokens: call.output_tokens,
         cache_read_tokens: call.cache_read_tokens,
@@ -264,9 +266,15 @@ fn view(recorded: ModelCallRecord, pricing: &swage_config::PricingConfig) -> Mod
 
 /// What a call cost: the provider's own figure where it gave one, otherwise
 /// its tokens at the model's configured prices, cached input at its cached
-/// rates. `None` where the provider reported no usage or the model has no
-/// price.
-fn cost_microcents(call: &NewModelCall, pricing: &swage_config::PricingConfig) -> Option<i64> {
+/// rates. Nothing for a call that sent no request. `None` where the provider
+/// reported no usage or the model has no price.
+pub(crate) fn cost_microcents(
+    call: &NewModelCall,
+    pricing: &swage_config::PricingConfig,
+) -> Option<i64> {
+    if !call.sent {
+        return Some(0);
+    }
     let tokens = |count: Option<u64>| count.and_then(|value| u32::try_from(value).ok());
     let usage = TokenUsage::reported(tokens(call.input_tokens), tokens(call.output_tokens))
         .with_cache(

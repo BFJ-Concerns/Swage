@@ -1119,6 +1119,13 @@ impl ResponsesProvider {
     ) -> Result<ResponsesResponse, ProviderError> {
         match self.complete_once(&body, report).await {
             Err(error) if body.summary_refused(&error) => {
+                report(CallObservation::Refused {
+                    message: crate::provider::without_key(
+                        &error.to_string(),
+                        self.config.api_key.as_deref(),
+                    ),
+                    resending: true,
+                });
                 self.no_summary.remember(&body.model);
                 let effort = body.reasoning.and_then(|r| r.effort);
                 body.reasoning = self.reasoning(&body.model, effort);
@@ -1303,12 +1310,13 @@ impl LlmProvider for ResponsesProvider {
             {
                 Ok(s) => s,
                 Err(error) => {
+                    let mut resend = false;
                     if body.summary_refused(&error) {
                         provider.no_summary.remember(&body.model);
                         if let Some(correction) = correction {
                             correction(crate::retry::Correction::Learned);
                         } else {
-                            return crate::retry::resend_stream(&provider, request, tx, None).await;
+                            resend = true;
                         }
                     }
                     let mut failure = crate::http::failure_chunk(error);
@@ -1317,6 +1325,10 @@ impl LlmProvider for ResponsesProvider {
                             message,
                             provider.config.api_key.as_deref(),
                         );
+                    }
+                    if resend {
+                        return crate::retry::resend_stream(&provider, request, tx, failure, false)
+                            .await;
                     }
                     return departure.fail(&tx, failure);
                 }

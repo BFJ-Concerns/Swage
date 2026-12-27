@@ -268,6 +268,12 @@ pub enum StreamChunk {
     /// the call ended before it was sent — so the attempt's record settles
     /// as not sent. The failure itself follows as its own chunk.
     ProviderRequestNotSent,
+    /// The endpoint refused the request last sent. With `resending`, the
+    /// stream goes on to correct it: what follows is told of the request
+    /// that replaces it, which has not left yet. Otherwise this is why the
+    /// replacement itself was refused, ahead of the first refusal, which
+    /// the stream then ends on.
+    ProviderRequestRefused { message: String, resending: bool },
     /// The current attempt's request is ready and has not left: a wrapper
     /// may still be deciding on it. The transport marks the
     /// [`RequestDeparture`] as soon as it is handed the request, so a
@@ -368,6 +374,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRequestSent { .. }
             | StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestRefused { .. }
             | StreamChunk::ProviderRequestHeld(_)
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. }
