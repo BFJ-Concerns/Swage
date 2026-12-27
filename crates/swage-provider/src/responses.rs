@@ -1610,7 +1610,6 @@ fn content_bytes(value: &Value) -> u64 {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
-    use swage_config::effort_control::openai_effort_capability;
     use swage_core::ReasoningReplay;
     use swage_core::{ChatMessage, Role, ToolCall};
 
@@ -1919,12 +1918,14 @@ mod tests {
                 assert!(body["reasoning"].get("summary").is_none());
                 hello(&body)
             });
-            let provider =
-                ResponsesProvider::from_config(ProviderConfig::keyless("house", server.base_url()));
+            let provider = ResponsesProvider::from_config(ProviderConfig::keyless(
+                "gpt-5.5",
+                server.base_url(),
+            ));
             let request = CompletionRequest {
                 effort: Some(swage_core::resolve_effort(
                     swage_core::Effort::Low,
-                    &openai_effort_capability(),
+                    &provider.effort_capability("gpt-5.5").unwrap(),
                 )),
                 ..empty_completion_request()
             };
@@ -2106,23 +2107,31 @@ mod tests {
     fn every_native_level_maps_to_responses_reasoning_effort() {
         use swage_core::Effort;
         let provider = ResponsesProvider::from_config(local_provider_config());
-        for (level, expected) in [
-            (Effort::Minimal, "minimal"),
-            (Effort::Low, "low"),
-            (Effort::Medium, "medium"),
-            (Effort::High, "high"),
-            (Effort::Xhigh, "xhigh"),
+        for (model, level, expected) in [
+            ("gpt-5", Effort::Minimal, "minimal"),
+            ("gpt-5.1", Effort::Low, "low"),
+            ("gpt-5.2-pro", Effort::Medium, "medium"),
+            ("gpt-5-pro", Effort::High, "high"),
+            ("gpt-5.3-codex", Effort::Xhigh, "xhigh"),
+            ("gpt-6.3-astra", Effort::Max, "max"),
+            ("gpt-5-pro", Effort::Off, "high"),
+            ("gpt-5.4", Effort::Off, "none"),
         ] {
             let request = CompletionRequest {
+                model: Some(model.into()),
                 effort: Some(swage_core::resolve_effort(
                     level,
-                    &openai_effort_capability(),
+                    &provider.effort_capability(model).unwrap(),
                 )),
                 ..empty_completion_request()
             };
             let body = serde_json::to_value(provider.build_request(&request, false)).unwrap();
-            assert_eq!(body["reasoning"]["summary"], "auto");
             assert_eq!(body["reasoning"]["effort"], expected);
+            if expected == "none" {
+                assert!(body["reasoning"].get("summary").is_none());
+            } else {
+                assert_eq!(body["reasoning"]["summary"], "auto");
+            }
             assert!(body["reasoning"].get("context").is_none());
         }
     }
@@ -2269,12 +2278,14 @@ mod tests {
     #[test]
     fn gateway_names_keep_their_route_and_request_the_same_reasoning() {
         let provider = ResponsesProvider::from_config(local_provider_config());
-        for (model, reasons) in [
-            ("openai/gpt-5.5", true),
-            ("openai/gpt-6.2-sol", true),
-            ("openai/o3", true),
-            ("openai/gpt-4o", false),
-            ("another/gpt-5.5", false),
+        for (model, reasons, levels) in [
+            ("openai/gpt-5.5", true, true),
+            ("openai/gpt-6.2-sol", true, true),
+            ("openai/o3", true, true),
+            ("openai/gpt-6", true, false),
+            ("openai/o1-mini", true, false),
+            ("openai/gpt-4o", false, false),
+            ("another/gpt-5.5", false, false),
         ] {
             let request = CompletionRequest {
                 model: Some(model.into()),
@@ -2285,7 +2296,7 @@ mod tests {
             assert_eq!(body["model"], model);
             assert_eq!(
                 provider.effort_capability(model).is_some(),
-                reasons,
+                levels,
                 "{model}"
             );
             if reasons {
@@ -2321,7 +2332,7 @@ mod tests {
         let with_effort = CompletionRequest {
             effort: Some(swage_core::resolve_effort(
                 swage_core::Effort::Low,
-                &openai_effort_capability(),
+                &provider.effort_capability("gpt-5.5").unwrap(),
             )),
             ..empty_completion_request()
         };

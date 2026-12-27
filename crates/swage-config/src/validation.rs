@@ -890,14 +890,16 @@ pub fn validate_resolved_catalog_references(
         // then sent as none, as the turn's record says, and Settings shows
         // it unavailable.
         if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
-            && model.owner_effort(protocol) == Some(swage_core::EffortCapability::None)
+            && let Some(control) = model.owner_effort(protocol)
+            && control.validate().is_ok()
+            && swage_core::served_effort_level(level, &control).is_none()
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.default_effort")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' sets a default effort of {level}, but its own effort setting gives it no effort control its provider's requests carry, so no request to it would carry one; remove the default effort or change the effort setting"
+                        "model '{model_id}' sets a default effort of {level}, but its own effort setting means no request would carry that default; remove the default effort or change the effort setting"
                     ),
                 },
             ));
@@ -3005,6 +3007,7 @@ offered = false
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    several_tool_calls: None,
                     short_replies: None,
                     effort_change_costs_cache: None,
                 },
@@ -3249,6 +3252,40 @@ offered = false
             },
         );
         validate_resolved_catalog_references(&config, Path::new("config.toml"))
+    }
+
+    #[test]
+    fn a_saved_google_default_remains_readable_when_only_zero_was_declared() {
+        use swage_core::{Effort, EffortCapability};
+        let problems = problems_for_default_effort(
+            crate::Protocol::Google,
+            "gemini-2.5-flash",
+            Effort::Minimal,
+            Some(EffortCapability::Budget {
+                min_tokens: 0,
+                max_tokens: 0,
+                can_disable: false,
+            }),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn off_only_accepts_only_an_off_default() {
+        use swage_core::{Effort, EffortCapability};
+        for level in Effort::ALL {
+            let problems = problems_for_default_effort(
+                crate::Protocol::Anthropic,
+                "model",
+                level,
+                Some(EffortCapability::OffOnly),
+            );
+            assert_eq!(
+                problems.is_empty(),
+                level == Effort::Off,
+                "{level}: {problems:?}"
+            );
+        }
     }
 
     #[test]

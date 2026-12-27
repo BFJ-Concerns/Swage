@@ -33,6 +33,7 @@ mod secrets;
 pub(crate) mod settings;
 pub mod slot;
 pub mod tool;
+pub(crate) mod web_action;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

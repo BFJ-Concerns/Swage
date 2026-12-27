@@ -2374,7 +2374,6 @@ mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
     use futures::StreamExt;
-    use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
     use swage_core::{Effort, ReasoningReplay};
 
@@ -4031,20 +4030,23 @@ mod tests {
     #[test]
     fn every_native_level_maps_to_openai_reasoning_effort() {
         let provider = OpenAiProvider::from_config(local_provider_config());
-        for (level, expected) in [
-            (Effort::Minimal, "minimal"),
-            (Effort::Low, "low"),
-            (Effort::Medium, "medium"),
-            (Effort::High, "high"),
-            (Effort::Xhigh, "xhigh"),
+        for (model, level, expected) in [
+            ("gpt-5", Effort::Minimal, "minimal"),
+            ("gpt-5.1", Effort::Low, "low"),
+            ("gpt-5.2-pro", Effort::Medium, "medium"),
+            ("gpt-5-pro", Effort::High, "high"),
+            ("gpt-5.3-codex", Effort::Xhigh, "xhigh"),
+            ("gpt-6.3-astra", Effort::Max, "max"),
+            ("gpt-5-pro", Effort::Off, "high"),
+            ("gpt-5.4", Effort::Off, "none"),
         ] {
             let request = CompletionRequest {
+                model: Some(model.into()),
                 effort: Some(swage_core::resolve_effort(
                     level,
-                    &openai_effort_capability(),
+                    &provider.effort_capability(model).unwrap(),
                 )),
                 messages: vec![],
-                model: None,
                 max_tokens: None,
                 temperature: None,
                 stop_sequences: None,
@@ -4070,7 +4072,7 @@ mod tests {
         assert!(provider.effort_capability("qwen-3").is_none());
     }
 
-    /// `max` is not an OpenAI level: it arrives clamped to `xhigh`, and
+    /// GPT-5.5 has no `max` level: it arrives clamped to `xhigh`, and
     /// `off` arrives as the model's own `none`.
     #[test]
     fn a_resolved_clamp_and_a_disable_reach_the_openai_wire_as_resolved() {
@@ -4078,7 +4080,7 @@ mod tests {
         let mut request = CompletionRequest {
             effort: Some(swage_core::resolve_effort(
                 Effort::Max,
-                &openai_effort_capability(),
+                &provider.effort_capability("gpt-5.5").unwrap(),
             )),
             messages: vec![],
             model: None,
@@ -4097,7 +4099,7 @@ mod tests {
 
         request.effort = Some(swage_core::resolve_effort(
             Effort::Off,
-            &openai_effort_capability(),
+            &provider.effort_capability("gpt-5.5").unwrap(),
         ));
         let body = serde_json::to_value(provider.build_request(&request, false)).unwrap();
         assert_eq!(body["reasoning_effort"], "none");
