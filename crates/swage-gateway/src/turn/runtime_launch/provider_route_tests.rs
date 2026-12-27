@@ -573,67 +573,102 @@ async fn spawn_fixed_body_endpoint(
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
     use axum::http::StatusCode;
-    use swage_config::Protocol;
+    use swage_config::{OpenAiApi, Protocol};
     use swage_protocol::client::context::{AssemblyReport, ProviderAttemptOutcome};
     use swage_protocol::client::settings::CompactionThresholdConfig;
 
     let provider = "office: backup";
-    for (protocol, missing, status, body) in [
+    let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
+    environment.remove_var("SWAGE_ABSENT_PROVIDER_KEY_TEST");
+    environment.set_var("SWAGE_REFUSED_PROVIDER_KEY_TEST", "fixture-key");
+    for (protocol, api, missing, status, body) in [
         (
             Protocol::OpenAi,
+            None,
             false,
             StatusCode::UNAUTHORIZED,
             "private response body",
         ),
         (
             Protocol::OpenAi,
+            None,
             true,
             StatusCode::UNAUTHORIZED,
             "private response body",
         ),
         (
-            Protocol::OpenAiResponses,
-            true,
+            Protocol::OpenAi,
+            Some(OpenAiApi::ChatCompletions),
+            false,
             StatusCode::UNAUTHORIZED,
             "private response body",
         ),
         (
-            Protocol::OpenAiResponses,
+            Protocol::OpenRouter,
+            None,
             false,
             StatusCode::UNAUTHORIZED,
             "private response body",
         ),
         (
             Protocol::OpenAiResponses,
+            None,
+            true,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            None,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            None,
             false,
             StatusCode::OK,
             "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"private response body\"}}}\n\n",
         ),
         (
             Protocol::Google,
+            None,
             false,
             StatusCode::FORBIDDEN,
             r#"{"error":{"details":[{"reason":"API_KEY_SERVICE_BLOCKED"}],"message":"private response body"}}"#,
         ),
         (
             Protocol::Anthropic,
+            None,
             false,
             StatusCode::UNAUTHORIZED,
             "private response body",
         ),
     ] {
         let counting = protocol == Protocol::Anthropic;
-        let discovering = protocol == Protocol::OpenAi;
+        let discovering = protocol == Protocol::OpenAi && api.is_none();
+        let (header, expected) = match protocol {
+            Protocol::Anthropic => ("x-api-key", "fixture-key"),
+            Protocol::Google => ("x-goog-api-key", "fixture-key"),
+            _ => ("authorization", "Bearer fixture-key"),
+        };
         let (seen, mut paths) = mpsc::unbounded_channel();
-        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
-            seen.send(uri.path().to_owned()).unwrap();
-            let content = if status.is_success() {
-                "text/event-stream"
-            } else {
-                "application/json"
-            };
-            (status, [(axum::http::header::CONTENT_TYPE, content)], body)
-        });
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                seen.send((
+                    uri.path().to_owned(),
+                    headers.get(header).is_some_and(|value| value == expected),
+                ))
+                .unwrap();
+                let content = if status.is_success() {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                (status, [(axum::http::header::CONTENT_TYPE, content)], body)
+            },
+        );
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -662,7 +697,15 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
             swage_config::ProviderEndpointConfig {
                 protocol,
                 base_url: Some(url.clone()),
-                api_key_env: missing.then(|| "SWAGE_ABSENT_PROVIDER_KEY_TEST".to_owned()),
+                api,
+                api_key_env: Some(
+                    if missing {
+                        "SWAGE_ABSENT_PROVIDER_KEY_TEST"
+                    } else {
+                        "SWAGE_REFUSED_PROVIDER_KEY_TEST"
+                    }
+                    .to_owned(),
+                ),
                 ..Default::default()
             },
         );
@@ -676,20 +719,23 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
             },
         );
         config.models.default = "selected".into();
-        let state = AppState::for_test(
-            storage.clone(),
-            storage.clone(),
-            Arc::new(crate::test_support::MockProvider::new(vec![])),
-            config.clone(),
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-        );
+        // Start with the adapters built before plugins load. With no
+        // plugin provider the default route keeps these for the whole turn.
+        let scratch = tempfile::tempdir().unwrap();
+        let root =
+            crate::data_root_hold::DataRootHold::acquire(&scratch.path().join("data")).unwrap();
+        let (_, placement) = crate::startup::hold_provider_call_placement(&root).unwrap();
+        let secrets = crate::secret::SecretManager::new(storage.clone());
         let trace = swage_agent::fixtures::TraceRecorder::default();
-        let runtime = trace
-            .capture(crate::startup::create_state_provider(
-                &state,
-                &config,
-                &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        let state = trace
+            .capture(crate::startup::gateway_state(
+                storage.clone(),
+                &crate::provider_keys::ProviderKeys::new(&secrets),
+                None,
+                config,
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                root.path().to_owned(),
+                placement,
             ))
             .await;
         if missing {
@@ -701,7 +747,6 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
                         && !words.contains("refused")))
             );
         }
-        state.replace_provider(runtime);
         state.model_checks.start();
         let (tx, mut rx) = mpsc::unbounded_channel();
         process_turn(
@@ -723,7 +768,12 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
             .unwrap()
             .remove(0);
         assert_eq!(turn.state, TurnState::Failed);
-        let paths: Vec<_> = std::iter::from_fn(|| paths.try_recv().ok()).collect();
+        let paths: Vec<_> = std::iter::from_fn(|| paths.try_recv().ok())
+            .map(|(path, sent_key)| {
+                assert!(sent_key, "expected the configured key on {path}");
+                path
+            })
+            .collect();
         assert_eq!(paths.len(), usize::from(!missing), "{paths:?}");
         if counting {
             assert_eq!(paths, ["/v1/messages/count_tokens"]);

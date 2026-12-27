@@ -122,9 +122,13 @@ pub(crate) struct PendingChecks {
 }
 
 impl PendingChecks {
-    pub(crate) fn new(state: &AppState, provider: &str, endpoint: &ProviderEndpointConfig) -> Self {
+    pub(crate) fn new(
+        checks: &Arc<ModelChecks>,
+        provider: &str,
+        endpoint: &ProviderEndpointConfig,
+    ) -> Self {
         Self {
-            checks: Arc::clone(&state.model_checks),
+            checks: Arc::clone(checks),
             endpoint: endpoint_id(provider, endpoint),
         }
     }

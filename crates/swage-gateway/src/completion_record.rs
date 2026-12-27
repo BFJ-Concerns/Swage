@@ -117,8 +117,8 @@ impl RecordingProvider {
     }
 
     #[must_use]
-    pub(crate) fn with_pending_checks(mut self, checks: Option<PendingChecks>) -> Self {
-        self.checks = checks;
+    pub(crate) fn with_pending_checks(mut self, checks: PendingChecks) -> Self {
+        self.checks = Some(checks);
         self
     }
 

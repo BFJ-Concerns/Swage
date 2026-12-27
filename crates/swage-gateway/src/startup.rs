@@ -22,6 +22,7 @@ use swage_storage::{ChannelQueueStore, WorkflowStore};
 use tokio_util::sync::CancellationToken;
 
 use crate::self_restart::{RunEnd, StartedAs};
+use crate::settings::model_check::{ModelChecks, PendingChecks};
 
 /// Why a provider whose turns run in an installed program answers no single
 /// completion ([`swage_config::Protocol::runs_installed_program`]).
@@ -252,15 +253,29 @@ async fn read_launch_config(
     }
 }
 
+/// Build the initial adapters with the same check queue the gateway will
+/// start. Without plugin providers these adapters stay in use after startup.
 /// Keep the file startup read alive for every sandbox derived from this state.
-pub(crate) fn gateway_state(
+pub(crate) async fn gateway_state(
     storage: Arc<swage_storage::SqliteStorage>,
-    provider: Arc<dyn swage_provider::LlmProvider>,
+    keys: &crate::provider_keys::ProviderKeys,
+    call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
     config: swage_config::ResolvedConfig,
     tool_dispatcher: crate::tool::ToolDispatcher,
     root: PathBuf,
     placement_file: swage_sandbox::HeldFile,
 ) -> crate::state::AppState {
+    let checks = Arc::new(ModelChecks::default());
+    let provider = create_provider_with_retry(
+        &config,
+        keys,
+        &(storage.clone() as Arc<dyn swage_storage::store::Storage>),
+        &checks,
+        None,
+        call_wrapper,
+        swage_provider::retry::RetryConfig::default(),
+    )
+    .await;
     let mut state = crate::state::AppState::new_with_config_root(
         storage.clone(),
         storage,
@@ -270,6 +285,7 @@ pub(crate) fn gateway_state(
         None,
         root,
     );
+    state.model_checks = checks;
     state.provider_call_placement_file = Some(Arc::new(placement_file));
     state
 }
@@ -322,18 +338,27 @@ async fn run_admitted(
         .clone()
         .map(|wrapper| wrapper as Arc<dyn swage_provider::CallWrapper>);
 
-    // Step 5: Create provider clients from governed credential resolution.
+    // Step 5: Build the tool dispatch pipeline from the root selected above.
+    let tool_dispatcher = build_tool_dispatcher(
+        &config,
+        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
+    );
+
+    // Step 6: Create provider clients from governed credential resolution.
     // Every part of the start that sends a provider's key shares one read
     // of it: the adapters, the voice provider, a rebuild once plugins load,
     // and the first read of the providers' listings.
     let startup_keys = crate::provider_keys::ProviderKeys::new(&startup_secret_manager);
-    let provider = create_provider_with_retry(
-        &config,
+    // Step 7: Assemble application state, including the message router
+    // and hooks that startup recovery and live turns share. No work starts yet.
+    let mut state = gateway_state(
+        raw_storage.clone(),
         &startup_keys,
-        &(Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>),
-        None,
         provider_call_wrapper.clone(),
-        swage_provider::retry::RetryConfig::default(),
+        config.clone(),
+        tool_dispatcher,
+        root,
+        placement_file,
     )
     .await;
     let voice_provider = create_voice_provider(
@@ -345,22 +370,6 @@ async fn run_admitted(
     .await;
     let telegram = create_telegram_client(&config, &startup_secret_manager).await;
 
-    // Step 6: Build the tool dispatch pipeline from the root selected above.
-    let tool_dispatcher = build_tool_dispatcher(
-        &config,
-        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
-    );
-
-    // Step 7: Assemble application state, including the message router
-    // and hooks that startup recovery and live turns share. No work starts yet.
-    let mut state = gateway_state(
-        raw_storage.clone(),
-        provider,
-        config.clone(),
-        tool_dispatcher,
-        root,
-        placement_file,
-    );
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
     state.fresh_start = Some(Arc::new(fresh_start));
@@ -1934,6 +1943,7 @@ async fn selected_model_provider_now(
         config,
         &crate::provider_keys::ProviderKeys::for_call(state),
         &state.storage,
+        &state.model_checks,
         Some((state, false)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
@@ -2119,6 +2129,7 @@ pub(crate) async fn unretried_provider(
             }),
         &state.secret_manager,
         &state.storage,
+        &state.model_checks,
         Some((state, false)),
         config,
         Some(&limits),
@@ -2289,6 +2300,7 @@ pub(crate) async fn create_provider(
         config,
         keys,
         storage,
+        &Arc::default(),
         None,
         None,
         swage_provider::retry::RetryConfig::default(),
@@ -2308,6 +2320,7 @@ pub(crate) async fn create_state_provider(
         config,
         keys,
         &state.storage,
+        &state.model_checks,
         Some((state, true)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
@@ -2319,6 +2332,7 @@ async fn create_provider_with_retry(
     config: &swage_config::ResolvedConfig,
     keys: &crate::provider_keys::ProviderKeys,
     storage: &Arc<dyn swage_storage::store::Storage>,
+    checks: &Arc<ModelChecks>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
     retry: swage_provider::retry::RetryConfig,
@@ -2445,6 +2459,7 @@ async fn create_provider_with_retry(
                         }),
                     keys.secret_manager(),
                     storage,
+                    checks,
                     plugin_host,
                     config,
                     limits.as_deref(),
@@ -2460,6 +2475,7 @@ async fn create_provider_with_retry(
                     Err(reason),
                     keys.secret_manager(),
                     storage,
+                    checks,
                     plugin_host,
                     config,
                     limits.as_deref(),
@@ -2488,6 +2504,7 @@ async fn recorded_completion_adapter(
     provider_config: Result<swage_provider::ProviderConfig, swage_core::ProviderError>,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
+    checks: &Arc<ModelChecks>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
     limits: Option<&crate::state::RouteOutputLimits>,
@@ -2530,9 +2547,7 @@ async fn recorded_completion_adapter(
             secret_manager.clone(),
         )
         .with_provider_id(provider_id)
-        .with_pending_checks(plugin_host.map(|(state, _)| {
-            crate::settings::model_check::PendingChecks::new(state, provider_id, endpoint)
-        }))
+        .with_pending_checks(PendingChecks::new(checks, provider_id, endpoint))
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }
@@ -3858,6 +3873,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             retry,
@@ -4298,6 +4314,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4331,6 +4348,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4370,6 +4388,7 @@ mod tests {
                 &crate::provider_keys::ProviderKeys::new(&secret_manager),
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                &Arc::default(),
                 None,
                 None,
                 no_retry(),
@@ -4429,6 +4448,7 @@ mod tests {
                 &crate::provider_keys::ProviderKeys::new(&secret_manager),
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                &Arc::default(),
                 None,
                 None,
                 no_retry(),
@@ -4464,6 +4484,7 @@ mod tests {
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&allow_storage)
                 as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4595,6 +4616,7 @@ mod tests {
                         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
                     )),
                     &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                    &Arc::default(),
                     None,
                     None,
                     no_retry(),
@@ -4712,6 +4734,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4799,6 +4822,7 @@ mod tests {
             &config,
             &keys,
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4904,6 +4928,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -5018,6 +5043,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -5117,6 +5143,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -5191,6 +5218,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
