@@ -396,7 +396,7 @@
 
   // A section can contain several independent edits inside the same
   // table, for example changes to two different tool bundles.
-  function adoptFields(edited: object, original: object, current: object): object {
+  function adoptFields(edited: object, original: object, current: object, path?: string): object {
     const next = { ...current } as Record<string, unknown>;
     const fields = original as Record<string, unknown>;
     for (const key of Object.keys(original)) {
@@ -410,9 +410,12 @@
       const live = next[key];
       // Runtime pickers edit membership. Keep additions and removals
       // made elsewhere when adopting a refresh or a save response.
-      if (Array.isArray(value) && Array.isArray(live) && (before === undefined || Array.isArray(before))
-        && [...value, ...live, ...(before ?? [])].every(item => typeof item === "string")
-        && requestKey(live) !== requestKey(before)) {
+      const field = path === undefined ? undefined : path ? `${path}.${key}` : key;
+      const members = path === "tools.bundles" || field === "tools.allow" || field === "tools.deny"
+        || field === "tools.browser.allow_hosts" || field === "connections.old_servers"
+        || field === "attachments.accepted_schemes";
+      if (members && Array.isArray(value) && Array.isArray(live)
+        && (before === undefined || Array.isArray(before)) && requestKey(live) !== requestKey(before)) {
         const original = new Set(before ?? []);
         const local = new Set(value);
         const combined = new Set(live.filter(item => !original.has(item) || local.has(item)));
@@ -421,7 +424,7 @@
         continue;
       }
       next[key] = key !== "metadata" && table(value) && table(before) && table(live)
-        ? adoptFields(value, before, live) : value;
+        ? adoptFields(value, before, live, field) : value;
     }
     return next;
   }
@@ -450,7 +453,7 @@
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
   function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
-    Object.assign(draft, adoptRows(runtimeSections(draft), baseline, runtimeSections(live)));
+    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, runtimeSections(live), ""));
   }
 
   // Leave out each runtime section nothing here changed, and send each of

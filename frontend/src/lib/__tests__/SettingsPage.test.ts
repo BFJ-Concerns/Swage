@@ -2405,6 +2405,40 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
   });
 
+  it.each(["refresh", "save reply"])("keeps the primary name first through a %s", async (when) => {
+    const id = "proxy:MixedCase-Model";
+    const initial = configuredProvider("stored");
+    initial.models[id].aliases = ["mixed", "mm", "quick"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(id);
+    const live = configuredProvider("stored");
+    live.models[id].aliases = ["mixed", "mm", "quicker"];
+    let finish!: (response: SettingsResponse) => void;
+    if (when === "save reply") {
+      vi.mocked(settingsApi.saveSettings).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      type(nameField(id), "first edit");
+      await waitForSaveCall();
+      vi.mocked(settingsApi.saveSettings).mockClear();
+      live.models[id].aliases[0] = "first edit";
+    }
+    type(nameField(id), "renamed");
+    if (when === "refresh") {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.set(1);
+    } else finish(live);
+    await flushUi();
+    expect(nameField(id).value).toBe("renamed");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[id].aliases).toEqual(["renamed", "mm", "quick"]);
+  });
+
   it("takes a model's name away when its field is emptied, and shows and removes the other names it answers to", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:MixedCase-Model"].aliases = ["mixed", "mm", "quick"];
