@@ -234,6 +234,18 @@ not yet taken as an unsaved change and takes it when the page is left. It
 reads the choices when it opens and again after each save, since a save can
 change what is offered.
 
+A save of the settings carries every `allow` and `deny` rule that names a
+renamed bundle along with it (`settings/tool_rules.rs`). Only the resulting
+`tools.bundles` is sent, so a rename is read from it: one name gone and one
+new name with exactly its tools. The rules of the topics' and agents'
+`config.toml` and the `deny` of agent and task definitions name both bundles
+before the settings are written and the new one alone afterwards, so a save
+that stops at any point leaves every tool allowed or withheld as it was. Each
+changed file or definition is recorded as its own `configuration_change`, and
+`rules_renamed` in the `SettingsResponse` lists them. A save under which any
+rule would cover other tools is refused with 422 and changes nothing; the
+message names the rule and what to write.
+
 `settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
 neither renames nor removes a bundle that an entry of
 `tools.require_approval` names: Security saves that list by its own route, so

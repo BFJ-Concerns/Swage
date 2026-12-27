@@ -155,8 +155,8 @@ pub enum ToolWithoutEffectReason {
     /// tool: by an allow list, which stands in place of the installation's
     /// and leaves the tool out, or by a deny list.
     WithheldByFile,
-    /// The name is a tool bundle of the installation's. A definition reads
-    /// only the bundles it defines itself.
+    /// The name is a tool bundle of the installation's. An allow list
+    /// reads only the bundles its own definition sets out.
     InstallationBundle,
 }
 

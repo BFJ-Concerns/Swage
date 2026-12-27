@@ -17,6 +17,8 @@
     /** A failed or pending save still owns the names in the last reading. */
     savedName: (name: string) => string | undefined;
     savedBundles: Record<string, string[]>;
+    /** Whether the last save was refused, so that what it removed is still there. */
+    saveFailed?: boolean;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
     toolNames: ReadonlySet<string>;
@@ -34,7 +36,7 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, savedName, savedBundles, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedName, savedBundles, saveFailed = false, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const edits = getContext<RowEdits | undefined>(ROW_EDITS);
   const names = $derived(Object.keys(bundles).sort());
@@ -59,6 +61,8 @@
   function canRestore(name: string): boolean {
     return stillSaved(name) && !names.some(key => savedName(key) === name);
   }
+
+  const notRemoved = $derived(saveFailed ? Object.keys(savedBundles).filter(canRestore).sort() : []);
 
   function restore(name: string): void {
     if (!canRestore(name)) return;
@@ -188,7 +192,7 @@
           <button type="button" class="btn small" onclick={() => saveAs(name, typed.trim())}>Save as {typed.trim()}</button>
         {/if}
       {/if}
-      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.</small>{/if}
+      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>An approval rule in Settings → Security names this bundle. To go on being asked about its tools, first name each of them in that rule in place of the bundle. You can then rename or remove it here.</small>{/if}
       {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
       <ChoiceList
         id={`${id}-tools-${index}`}
@@ -203,7 +207,16 @@
       />
     </div>
   {:else}
-    <p class="setting-note">No bundles yet.</p>
+    {#if notRemoved.length === 0}<p class="setting-note">No bundles yet.</p>{/if}
+  {/each}
+  {#each notRemoved as name (name)}
+    <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
+      <div class="head">
+        <span class="kept mono">{name}</span>
+        <button type="button" class="btn small" aria-label={`Keep the bundle ${name}`} onclick={() => restore(name)}>Keep bundle</button>
+      </div>
+      <small class="setting-note">Not removed, because the change could not be saved. {savedBundles[name].length ? `It still holds ${savedBundles[name].join(", ")}.` : "It holds no tools."}</small>
+    </div>
   {/each}
   <form class="head" onsubmit={(event) => { event.preventDefault(); add(); }}>
     <input
@@ -254,5 +267,11 @@
 
   .head .btn {
     flex: none;
+  }
+
+  .kept {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 </style>

@@ -898,6 +898,9 @@
       status = archiveDelayChanged
         ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
         : "Saved. Changes apply to new turns.";
+      if (answer.rules_renamed?.length) {
+        status += ` The bundle's new name is now in the tool rules of ${answer.rules_renamed.join(", ")} too.`;
+      }
       saveSucceeded = true;
       return true;
     } catch (err) {
@@ -1148,7 +1151,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {bundleNames} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {saveFailed} {bundleNames} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

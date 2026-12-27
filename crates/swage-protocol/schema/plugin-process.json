@@ -2677,7 +2677,7 @@
         },
         {
           "const": "installation_bundle",
-          "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+          "description": "The name is a tool bundle of the installation's. An allow list\nreads only the bundles its own definition sets out.",
           "type": "string"
         }
       ]

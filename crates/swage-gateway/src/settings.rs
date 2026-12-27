@@ -189,6 +189,7 @@ fn settings_from_config(
             number: config.revision,
         },
         agent_set_addresses,
+        rules_renamed: Vec::new(),
         providers,
         listed_model_counts,
         model_effort_choices,
@@ -2085,8 +2086,24 @@ pub(super) async fn change_catalogue_on_publish(
             file = partial.clone();
         }
     }
+    // A rule in the file can wait for a restart, so the file's lists follow
+    // a renamed bundle as well as those in force.
+    let renames = tool_rules::Renames::between(
+        state,
+        &previous_config.runtime.tools.permissions.bundles,
+        &next_runtime.tools.permissions.bundles,
+    )
+    .await?;
+    renames.follow(&mut next_runtime.tools.permissions.allow);
+    renames.follow(&mut next_runtime.tools.permissions.deny);
     file.runtime
         .write_changes(&previous_config.runtime, &next_runtime);
+    if let Some(tools) = &mut file.runtime.tools {
+        let rules = &mut tools.permissions;
+        for list in [&mut rules.allow, &mut rules.deny].into_iter().flatten() {
+            renames.follow(list);
+        }
+    }
     let write_settings = toml_value(&file)? != original;
     // Validate the running catalogue independently: a pending file edit
     // must neither hide a bad change nor become active before restart.
@@ -2292,7 +2309,7 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 config_write_pause::wait(&path).await;
             }
-            let catalogue = tool_rules::check_tool_rules(
+            let (catalogue, rule_changes) = tool_rules::check_tool_rules(
                 state,
                 &previous_config.runtime.tools.permissions,
                 &runtime_config.runtime.tools.permissions,
@@ -2336,8 +2353,10 @@ pub(super) async fn change_catalogue_on_publish(
             if record_changed {
                 write_config_atomically(&record_path, &record_while_writing.to_json()).await?;
             }
-            if write_settings {
-                write_config_atomically(&path, &body).await?;
+            rule_changes.name_both(state).await?;
+            if write_settings && let Err(error) = write_config_atomically(&path, &body).await {
+                rule_changes.undo(state).await;
+                return Err(error);
             }
             drop(catalogue);
             // Trimming the record to what the written file holds is
@@ -2454,6 +2473,9 @@ pub(super) async fn change_catalogue_on_publish(
             if key_changed {
                 state.note_provider_keys_changed();
             }
+            let rules_renamed = rule_changes
+                .settle(state, credential_caller.caller())
+                .await;
 
             let audit = SettingsAudit {
                 before: &prior_settings,
@@ -2518,6 +2540,7 @@ pub(super) async fn change_catalogue_on_publish(
                     error.message()
                 )));
             }
+            response.rules_renamed = rules_renamed?;
             read_key_updates(state, &mut response).await;
             Ok(response)
         }
@@ -3070,6 +3093,7 @@ fn settings_response_from_saved_config(
         restart_required: true,
         can_restart: state.can_restart(),
         agent_set_addresses: Vec::new(),
+        rules_renamed: Vec::new(),
     }
 }
 

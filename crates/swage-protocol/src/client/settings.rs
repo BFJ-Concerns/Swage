@@ -1342,6 +1342,13 @@ pub struct SettingsResponse {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub agent_set_addresses: Vec<String>,
+    /// In the answer to a save that renamed a tool bundle: the topics' and
+    /// agents' files, and the definitions, whose tool rules were changed to
+    /// the new name, each named for the person. The installation's own rules
+    /// are in this document and are not listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub rules_renamed: Vec<String>,
 }
 
 /// Providers, models, generation presets and defaults the Settings page

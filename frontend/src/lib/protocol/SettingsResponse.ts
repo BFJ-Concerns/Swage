@@ -52,4 +52,11 @@ light_model?: string, generation_presets: { [key in string]: GenerationPresetCon
  * address; a change from the person that names the address makes it
  * theirs, called wherever it leads.
  */
-agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+agent_set_addresses?: Array<string>,
+/**
+ * In the answer to a save that renamed a tool bundle: the topics' and
+ * agents' files, and the definitions, whose tool rules were changed to
+ * the new name, each named for the person. The installation's own rules
+ * are in this document and are not listed.
+ */
+rules_renamed?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

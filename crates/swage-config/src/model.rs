@@ -1770,6 +1770,11 @@ pub struct ResolvedConfig {
     /// the layers are merged.
     #[serde(skip)]
     pub scoped_tool_lists: ScopedToolLists,
+    /// The tool bundles this configuration defines, kept once narrowing its
+    /// grants has put tools in their place: the deny rules of a definition
+    /// applied later still name them. Runtime-only.
+    #[serde(skip)]
+    pub narrowed_tool_bundles: Option<std::collections::BTreeMap<String, Vec<String>>>,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
     /// The declared runtime sections, such as `[judge]`, `[voice]` and
@@ -1815,6 +1820,15 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// The tool bundles a rule written for this configuration can name,
+    /// whatever has narrowed its grants since.
+    #[must_use]
+    pub fn tool_bundles(&self) -> &std::collections::BTreeMap<String, Vec<String>> {
+        self.narrowed_tool_bundles
+            .as_ref()
+            .unwrap_or(&self.runtime.tools.permissions.bundles)
+    }
+
     /// The catalogue model a session under this configuration is served by,
     /// as `swage.model()` answers it; `None` where it names no configured
     /// model and provider.
