@@ -216,9 +216,7 @@ impl super::Tool for PluginPackageTool {
             }
             Request::Remove { plugin } => {
                 let caller = ConfigChangeCaller::from_tool(NAME, context)?;
-                state
-                    .plugins
-                    .remove(&plugin, caller)
+                installation::remove(state, &plugin, caller)
                     .await
                     .map_err(service_error)?;
                 Ok(json!({ "changed": format!("Removed plugin {plugin}.") }))

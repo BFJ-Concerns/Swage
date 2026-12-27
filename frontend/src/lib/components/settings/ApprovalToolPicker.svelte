@@ -2,13 +2,14 @@
   import type { RequireApprovalEntry } from "../../protocol/RequireApprovalEntry";
   interface Props {
     tools: string[];
+    bundles?: string[];
     entries: RequireApprovalEntry[];
     onChange: (entries: RequireApprovalEntry[]) => void;
   }
-  let { tools, entries, onChange }: Props = $props();
+  let { tools, bundles = [], entries, onChange }: Props = $props();
   let selectedTool = $state("");
   const name = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry : entry.tool;
-  const available = $derived(tools.filter((tool) => !entries.some((entry) => name(entry) === tool)));
+  const available = $derived([...new Set([...tools, ...bundles])].filter((tool) => !entries.some((entry) => name(entry) === tool)));
   function timeout(entry: RequireApprovalEntry, value: string): void {
     const seconds = value === "" ? null : Number(value);
     if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds < 1)) return;
@@ -32,8 +33,8 @@
   {/each}
   <div class="tool-row">
     <select class="input" aria-label="Tool to require approval" bind:value={selectedTool}>
-      <option value="">Choose a tool</option>
-      {#each available as tool}<option value={tool}>{tool}</option>{/each}
+      <option value="">Choose a tool or bundle</option>
+      {#each available as tool}<option value={tool}>{tool}{bundles.includes(tool) ? tools.includes(tool) ? " (tool and bundle)" : " (bundle)" : ""}</option>{/each}
     </select>
     <button type="button" class="btn small" disabled={!available.includes(selectedTool)} onclick={() => {
       onChange([...entries, selectedTool]); selectedTool = "";

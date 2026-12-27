@@ -423,3 +423,35 @@ it("names no other topic on a topic's own page", async () => {
   expect(topicsApi.listTopics).not.toHaveBeenCalled();
   expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent?.trim()).toBe("Every shipped check is in force for this topic.");
 });
+
+it("lets a removed approval bundle be added back alongside newly installed tools", async () => {
+  const reading: SecuritySettingsResponse = {
+    available_tools: ["old"],
+    scope: { kind: "install" },
+    effective: {
+      local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace",
+      questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "warn",
+      require_approval: ["review"],
+    },
+    overrides: { require_approval: ["review"] }, relaxed: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body, props: {
+    choices: { catalogues: [{ catalogue: "tool", choices: [{ value: "fresh" }, { value: "shared" }] }] },
+    bundles: { review: ["fresh"], shared: ["fresh"] },
+  } });
+  await settle();
+  document.querySelector<HTMLButtonElement>('[aria-label="Remove review approval"]')!.click();
+  await settle();
+  const select = document.querySelector<HTMLSelectElement>('[aria-label="Tool to require approval"]')!;
+  expect(Array.from(select.options, option => option.value)).toEqual(["", "fresh", "shared", "review"]);
+  select.value = "review";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  select.parentElement!.querySelector("button")!.click();
+  await settle();
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({ require_approval: ["review"] });
+});

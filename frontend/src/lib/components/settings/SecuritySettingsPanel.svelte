@@ -8,6 +8,7 @@
   import type { AccessGateMode } from "../../protocol/AccessGateMode";
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
+  import { choiceValues, type SettingsChoicesResponse } from "../../settings-choices";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
@@ -18,12 +19,15 @@
   import { listed } from "../../utils/listed";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
-  let { topicId = null, onSaved, onNavigate }: {
+  let { topicId = null, choices, bundles, onSaved, onNavigate }: {
     topicId?: string | null;
+    choices?: SettingsChoicesResponse | null;
+    bundles?: Record<string, string[]>;
     onSaved?: () => void | Promise<void>;
     onNavigate?: (path: string) => void;
   } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
+  const offeredTools = $derived(choiceValues(choices, "tool"));
   let sandbox = $state("inherit");
   let network = $state("inherit");
   let approvalMode = $state("inherit");
@@ -285,7 +289,7 @@
               <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
             </select>
             {#if approvalMode === "own"}
-              <ApprovalToolPicker tools={security.available_tools} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
+              <ApprovalToolPicker tools={offeredTools ?? security.available_tools} bundles={Object.keys(bundles ?? {})} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
             {/if}
           </div>
         </div>

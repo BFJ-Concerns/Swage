@@ -617,7 +617,7 @@ impl ResolvedScope {
         }
         Ok(Reading {
             response: SecuritySettingsResponse {
-                available_tools: available_tools(state),
+                available_tools: available_tools(state, &config),
                 scope: self.file().scope.clone(),
                 effective,
                 overrides,
@@ -823,9 +823,11 @@ impl ResolvedScope {
     }
 }
 
-/// Tools currently registered with the gateway, for the approval picker.
-fn available_tools(state: &AppState) -> Vec<String> {
-    state.tool_names().into_iter().collect()
+/// The approval picker also takes bundles, including those inherited at this scope.
+fn available_tools(state: &AppState, config: &swage_config::ResolvedConfig) -> Vec<String> {
+    let mut names = state.tool_names();
+    names.extend(config.runtime.tools.permissions.bundles.keys().cloned());
+    names.into_iter().collect()
 }
 
 /// The shipped defaults every relaxation is measured against.
@@ -1676,8 +1678,15 @@ mod tests {
     #[tokio::test]
     async fn security_reading_lists_the_active_registry_for_the_picker() {
         let (state, _, _root) = fixture().await;
+        let mut config = state.active_config();
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("review".into(), vec!["file_read".into()]);
         state.replace_runtime(
-            state.active_config(),
+            config,
             state.active_provider(),
             crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
                 crate::tool::file_read::FileReadTool {
@@ -1689,7 +1698,13 @@ mod tests {
         let reading = read_security_settings(&state, SettingsScope::Install)
             .await
             .expect("reading");
-        assert_eq!(reading.available_tools, vec!["file_read"]);
+        assert!(
+            reading
+                .available_tools
+                .iter()
+                .any(|name| name == "file_read")
+        );
+        assert!(reading.available_tools.iter().any(|name| name == "review"));
     }
 
     fn save(overrides: SecurityOverrides) -> SaveSecuritySettingsRequest {
