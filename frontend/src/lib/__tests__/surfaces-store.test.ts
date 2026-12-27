@@ -872,6 +872,27 @@ describe("surfaces store", () => {
     expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
   });
 
+  it("shows a library entry as it was just changed, and keeps it so when the catalogue cannot be read again", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(libraryBody))
+      .mockImplementation(async () => new Response(
+        JSON.stringify({ code: "validation_error", message: "Refused" }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      ));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.refreshLibrary();
+    expect(store.library.map((entry) => entry.tags)).toEqual([libraryBody.entries[0].tags]);
+
+    const reading = store.refreshLibrary((entries) => entries.map((entry) => ({ ...entry, tags: ["daily"] })));
+    // At once, before the read answers.
+    expect(store.library.map((entry) => entry.tags)).toEqual([["daily"]]);
+    await reading;
+
+    expect(store.libraryRead).toBe("failed");
+    expect(store.library.map((entry) => entry.tags)).toEqual([["daily"]]);
+  });
+
   it("says the catalogue could not be read when its first read fails", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(
       JSON.stringify({ code: "validation_error", message: "Refused" }),

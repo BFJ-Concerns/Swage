@@ -1,13 +1,14 @@
 <!--
   The tags something is to carry, and the box that adds one more. A tag is
   added on its own and kept whole, so it may hold a comma: nothing typed
-  here is cut into several. Each tag has a button that takes it off again.
+  here is cut into several. It is shown in the lower case it is stored in. Each tag has a button that takes it off again.
 
   The field holds nothing itself. What is typed and what was added are the
   form's, which is told of each change and keeps them with the rest of what
   the person is writing.
 -->
 <script lang="ts">
+  import { tagAsKept } from "../tag-lists";
   import Icon from "./Icon.svelte";
 
   interface Props {
@@ -24,7 +25,7 @@
 
   let { label, tags, typed, onTyped, onAdd, onRemove }: Props = $props();
 
-  const tag = $derived(typed.trim());
+  const tag = $derived(tagAsKept(typed));
 
   // Enter adds the tag being typed, in place of sending the whole form. With
   // nothing typed it is the form's, as in any other box.
@@ -54,7 +55,7 @@
     </label>
     <button type="button" class="btn small" disabled={!tag} onclick={() => onAdd(tag)}>Add tag</button>
   </div>
-  <p class="hint">Add tags one at a time. A tag is kept as you type it, commas included.</p>
+  <p class="hint">Add tags one at a time. A tag is kept in lower case, and can hold a comma.</p>
 </div>
 
 <style>

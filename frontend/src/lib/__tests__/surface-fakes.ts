@@ -9,6 +9,7 @@ import { ApiError } from "../api/error";
 import type { SurfacesStore } from "../stores/surfaces";
 import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { ReadState } from "../stores/kept-read";
+import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 import type { WriteSurfaceModuleResponse } from "../protocol/WriteSurfaceModuleResponse";
@@ -70,7 +71,7 @@ export function fakeStore(initial: SurfaceResponse) {
       title,
       modules: [],
     })),
-    refreshLibrary: vi.fn(async () => {}),
+    refreshLibrary: vi.fn(async (_known?: (entries: LibraryEntrySummary[]) => LibraryEntrySummary[]) => {}),
     saveToLibrary: vi.fn(async () => {}),
     // A write lands unless a test says otherwise, as the next revision of
     // the module it replaced or as a new one.

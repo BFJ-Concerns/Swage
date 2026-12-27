@@ -23,6 +23,7 @@ import type { SurfacesStore } from "../stores/surfaces";
 import type { ReadState } from "../stores/kept-read";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
+import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
 import { MODULE_EDITOR, SESSION_ID, SURFACE_ID, button, fakeStore, module, refusal, settled, stale, surface, written } from "./surface-fakes";
@@ -965,6 +966,31 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
     expect(document.querySelector('[role="status"] span')?.textContent).toBe("Saved to the library as “Planning”.");
   });
 
+  it("shows a tag in the lower case the library keeps it in, and does not add another spelling of it", async () => {
+    const store = fakeStore(surface([]));
+    show(store);
+    button("Save to library").click();
+    flushSync();
+    type(field("Library description")!, "A plan");
+    const form = libraryForm()!;
+    const tags = () => Array.from(form.querySelectorAll('[aria-label="Library tags"] li > span'), (tag) => tag.textContent);
+
+    type(field("Tag to add")!, " Research ");
+    button("Add tag", form).click();
+    flushSync();
+    expect(tags()).toEqual(["research"]);
+    type(field("Tag to add")!, "RESEARCH");
+    button("Add tag", form).click();
+    flushSync();
+    expect(tags()).toEqual(["research"]);
+    // One typed and not yet added goes the same way with the save.
+    type(field("Tag to add")!, "Daily");
+    button("Save", form).click();
+    await settled();
+
+    expect(store.saveToLibrary).toHaveBeenLastCalledWith(SURFACE_ID, "Planning", "A plan", ["research", "daily"]);
+  });
+
   it("saves a surface to the library with each tag as it was added, a comma in one included", async () => {
     const store = fakeStore(surface([]));
     show(store);
@@ -1422,6 +1448,40 @@ describe("changing a library entry from the library page", () => {
     expect(update).toHaveBeenLastCalledWith("saved", {
       name: undefined, description: "For the morning call", tags: ["ops", "daily", "weekly"],
     });
+  });
+
+  it("gives the catalogue the entry as it was just saved, for a change begun before the catalogue is read again", async () => {
+    const saved = {
+      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z",
+    } as LibraryEntryResponse;
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...saved, id: "saved" });
+    onTestFinished(() => update.mockRestore());
+    const { store, form, type } = showEntry();
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    await settled();
+
+    // The form is closed, and with it what it knew of the save. The row the
+    // next change starts from has the tag, though no read has shown it yet.
+    expect(form.isConnected).toBe(false);
+    const known = store.refreshLibrary.mock.lastCall![0]!;
+    const listed: LibraryEntrySummary[] = store.library;
+    expect(known(listed)).toEqual([{ ...listed[0]!, tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z" }]);
+  });
+
+  it("adds no second spelling of a tag the entry has", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry(["research"]);
+    type("Tag to add", "Research");
+    button("Add tag", form).click();
+    flushSync();
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["research"]);
+    type("Entry name", "Morning plan");
+    button("Save", form).click();
+    await settled();
+
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: undefined });
   });
 
   it("leaves the tags alone where one taken off is put back before saving", async () => {

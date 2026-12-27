@@ -289,7 +289,12 @@
     });
     // The change is saved, whatever comes of reading the catalogue again:
     // the store reads it again itself, and on the signal the change sends.
-    await store.refreshLibrary();
+    // The catalogue has the entry as it was saved meanwhile, so a change
+    // begun before that read starts from these tags and not the older ones.
+    const { name: savedName, description: savedDescription, tags: savedTags, updated_at } = saved;
+    await store.refreshLibrary((entries) => entries.map((entry) => entry.id === entryId
+      ? { ...entry, name: savedName, description: savedDescription, tags: savedTags, updated_at }
+      : entry));
   }
 
   async function remove(entryId: string): Promise<void> {

@@ -2035,8 +2035,8 @@ Either party can preserve a useful surface in the shared library, giving it a
 name, a description of what it does and when to use it, and tags. In the web
 UI, open the surface in the surfaces pane, click **Save to library**, fill in
 the name, description and optional tags, and click **Save**. Tags are added
-one at a time, with **Add tag** or the Enter key, and each is kept as you
-typed it, so a tag can hold a comma. An agent saves
+one at a time, with **Add tag** or the Enter key, so a tag can hold a
+comma, and each is kept in lower case. An agent saves
 through `surface_write` when asked to — "save this surface to the library as
 Standup" is enough, though it needs a description too. Saving
 copies the surface's modules as they stand and opens nothing anywhere; the
@@ -2087,9 +2087,11 @@ that it was added, or why it could not be, when you next open it for that
 session. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
 description and its tags: each tag it has is shown with a control that
-takes it off, and a field adds one more at a time, kept as you typed it. A
-tag somebody else adds while you are changing an entry stays on it when
-you save. Several entries
+takes it off, and a field adds one more at a time. A tag is kept in lower
+case and can hold a comma. A tag somebody else added that the page has
+shown you stays on the entry when you save; one added in the moment
+between the page's last reading of the Library and your save can still be
+lost. Several entries
 can be open for change at once, and what you have typed for each stays
 until you save it or cancel it, through a look at the session and back as
 well; a reload starts without it. A change that is refused says so in its

@@ -71,7 +71,9 @@ export interface SurfacesStore {
   // Reread the shared catalogue — the library page's own load, and the
   // answer to a library_updated signal. It resolves when the read has
   // answered or failed and never rejects: `libraryRead` says which.
-  refreshLibrary(): Promise<void>;
+  // `known` is a change just made to the catalogue, an entry as it was
+  // saved say: it shows at once, and stays if the read cannot be made.
+  refreshLibrary(known?: (entries: LibraryEntrySummary[]) => LibraryEntrySummary[]): Promise<void>;
   // Preserve a surface in the library. Opens nothing; the catalogue refreshes.
   saveToLibrary(
     surfaceId: string,
@@ -177,8 +179,10 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     await list.read(async () => (await surfacesApi.listSurfaces(sessionId)).surfaces, known);
   }
 
-  async function refreshLibrary(): Promise<void> {
-    await catalogue.read(async () => (await surfacesApi.listLibrary()).entries);
+  async function refreshLibrary(
+    known?: (entries: LibraryEntrySummary[]) => LibraryEntrySummary[],
+  ): Promise<void> {
+    await catalogue.read(async () => (await surfacesApi.listLibrary()).entries, known);
   }
 
   // Signals were missed, and one of them may have been the only word of a

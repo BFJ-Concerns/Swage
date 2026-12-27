@@ -4087,9 +4087,14 @@ the tags as one whole list, so the form keeps the person's change as the
 tags taken off and the tags added (`EntryEdit.removed`, `added`) and
 applies it at the save to the tags the entry has by the later of the
 catalogue's reading and the form's own last save (`updated_at`): a tag
-somebody else added meanwhile is in that list and stays. Tags are entered
-one at a time and kept whole (`TagsField.svelte`), since a tag may hold a
-comma.
+somebody else added meanwhile is in that list and stays, and one added
+after the page's last reading is not, so the whole-list write drops it. A
+save gives the catalogue the entry as it was saved
+(`refreshLibrary(known)`), so a change begun before the next read starts
+from those tags. Tags are entered one at a time and kept whole
+(`TagsField.svelte`), since a tag may hold a comma, and are shown in the
+gateway's canonical form, trimmed and lower-cased (`tagAsKept` in
+`tag-lists.ts`).
 
 The store keeps the open surface, the session's list of surfaces and the
 catalogue as last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`).
