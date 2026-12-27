@@ -212,3 +212,48 @@ it("offers a final run until it finishes and requires a new choice if the schedu
     details: expect.objectContaining({ kept_until: { kind: "schedule", schedule_id: "paused" } }),
   }));
 });
+
+it("keeps what is typed when a login of that name turns up, and when the request is answered elsewhere", async () => {
+  asks(request());
+  await show();
+  type("s3cret");
+  const stored = {
+    id: "l1", name: "mail", material_kind: "password", scope_kind: "global", scope_id: null,
+    details: { agents: ["tidier"] }, status: "active",
+  };
+  asks(request({ already_stored: stored }));
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  expect(value()!.value).toBe("s3cret");
+  expect(document.body.textContent).toContain("You now have a login called mail, which Writer may not use.");
+  vi.mocked(generated.allowStoredLogin).mockRejectedValueOnce(new Error("The login has changed."));
+  button("Let Writer use mail").click();
+  await settle();
+  expect(generated.allowStoredLogin).toHaveBeenCalledWith("r1", { secret_id: "l1" });
+  expect(document.body.textContent).toContain("The login has changed.");
+  expect(value()!.value).toBe("s3cret");
+
+  asks();
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  expect(value()!.value).toBe("s3cret");
+  expect(document.body.textContent).toContain("What you typed here has not been stored.");
+  button("Store login").click();
+  await settle();
+  expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
+  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({ name: "mail", value: "s3cret" }));
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+});
+
+it("closes a draft whose request was answered elsewhere without a word to the agent", async () => {
+  asks(request());
+  await show();
+  type("s3cret");
+  asks();
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  button("Close").click();
+  await settle();
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+  expect(generated.declineLoginRequest).not.toHaveBeenCalled();
+});

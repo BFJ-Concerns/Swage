@@ -42,6 +42,16 @@
   // The request the person enters another login for, though they have one of its name.
   let another = $state<string | null>(null);
 
+  /** The forms with something typed in them, by the form's id. */
+  let edited = $state<Record<string, true>>({});
+  function onEdited(id: string, now: boolean): void {
+    if (now) edited[id] = true;
+    else delete edited[id];
+  }
+  const typing = $derived(Object.keys(edited).length > 0);
+  // The request settled some other way while its login was being typed here.
+  let settledSince = $state<string | null>(null);
+
   const request = $derived(waiting.find((asked) => !putAway.includes(asked.id)));
   const more = $derived(waiting.filter((asked) => !putAway.includes(asked.id)).length - 1);
 
@@ -81,7 +91,11 @@
     const turn = ++asked;
     try {
       const { requests } = await generated.listLoginRequests(id);
-      if (turn === asked) waiting = requests;
+      if (turn !== asked) return;
+      // What is being typed stays, though its request has been settled.
+      const overtaken = typing && request && !requests.some(({ id }) => id === request.id) ? request : undefined;
+      settledSince = overtaken?.id ?? null;
+      waiting = overtaken ? [overtaken, ...requests] : requests;
     } catch (err) {
       console.warn("Could not read the logins this session is waiting for:", err);
     }
@@ -96,6 +110,7 @@
     waiting = [];
     putAway = [];
     adding = false;
+    settledSince = null;
     void reread(id);
     const channel = openChannel();
     channel.onSignal((event) => {
@@ -117,7 +132,8 @@
   }
 
   async function store(asked: WaitingLoginRequest, draft: LoginDraft): Promise<void> {
-    await generated.storeRequestedLogin(asked.id, answer(draft));
+    if (settledSince === asked.id) await addSeparateLogin(draft);
+    else await generated.storeRequestedLogin(asked.id, answer(draft));
     settled(asked.id);
   }
 
@@ -126,8 +142,18 @@
     settled(asked.id);
   }
 
+  let allowError = $state<string | null>(null);
+  async function allowInstead(asked: WaitingLoginRequest, login: SecretResponse): Promise<void> {
+    allowError = null;
+    try {
+      await allow(asked, login);
+    } catch (err) {
+      allowError = err instanceof Error ? err.message : "That did not reach Swage. Try again.";
+    }
+  }
+
   async function decline(asked: WaitingLoginRequest): Promise<void> {
-    await generated.declineLoginRequest(asked.id);
+    if (settledSince !== asked.id) await generated.declineLoginRequest(asked.id);
     settled(asked.id);
   }
 
@@ -171,18 +197,29 @@
         <button type="button" class="btn small quiet" title="Put this away. It stays in Settings, under Logins, until you answer it." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
       </header>
       <p class="purpose">{request.purpose}</p>
-      {#if request.already_stored && another !== request.id}
+      {#if request.already_stored && another !== request.id && !typing}
         {@const login = request.already_stored}
         <StoredLoginOffer
           {login} agent={nameOf(request.agent_id)} {agents} allow={() => allow(request, login)}
           another={() => { another = request.id; }} decline={() => decline(request)}
         />
       {:else}
+        {#if settledSince === request.id}
+          <p class="notice" role="status">This request has been answered since. What you typed here has not been stored. You can store it as a login of its own.</p>
+        {:else if request.already_stored && another !== request.id}
+          {@const login = request.already_stored}
+          <p class="notice" role="status">
+            <span>You now have a login called {login.name}, which {nameOf(request.agent_id)} may not use. To store this one too, give it another name.</span>
+            <button type="button" class="btn small" onclick={() => allowInstead(request, login)}>Let {nameOf(request.agent_id)} use {login.name}</button>
+          </p>
+        {/if}
+        {#if allowError}<p class="notice error" role="alert">{allowError}</p>{/if}
         {@render privacy()}
         <LoginForm
+          {onEdited}
           start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} askedBy={request.agent_id} compact
           saveLabel="Store login" save={(draft) => store(request, draft)}
-          leaveLabel="Don’t store it" leave={() => decline(request)}
+          leaveLabel={settledSince === request.id ? "Close" : "Don’t store it"} leave={() => decline(request)}
           takesFocus={another === request.id}
         />
       {/if}

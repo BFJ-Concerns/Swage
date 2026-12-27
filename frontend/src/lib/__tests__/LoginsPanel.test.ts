@@ -232,6 +232,18 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   expect(document.body.textContent).toContain("You have no logins stored.");
 });
 
+it("says what commands that go by a login's name cannot do", async () => {
+  const byName = { save_command: 'pass insert "$SWAGE_LOGIN_NAME"', read_command: 'pass show "$SWAGE_LOGIN_NAME"', remove_command: 'pass rm "$SWAGE_LOGIN_NAME"' };
+  await open(emptySettings(), byName);
+  expect(document.body.textContent).toContain("Swage can read and remove it but not replace it");
+});
+
+it("says nothing of names where the commands go by the entry's id", async () => {
+  const byId = { save_command: 'pass insert "$SWAGE_LOGIN_ID"', read_command: 'pass show "$SWAGE_LOGIN_ID"', remove_command: 'pass rm "$SWAGE_LOGIN_ID"' };
+  await open(emptySettings(), byId);
+  expect(document.body.textContent).not.toContain("Do your commands file a login under its name?");
+});
+
 it("offers what the person's own password store keeps to be replaced and removed there", async () => {
   const settings = emptySettings();
   settings.logins = { save_command: "pass insert", read_command: "pass show", remove_command: "pass rm" };
@@ -375,4 +387,59 @@ it("offers the agents that only one topic has", async () => {
   const offered = document.querySelector("fieldset")!.textContent;
   expect(offered).toContain("Gardener (in Allotment)");
   expect(offered!.match(/Writer/g)).toHaveLength(1);
+});
+
+it("shows an entry left behind by a change that failed, and keeps the draft", async () => {
+  holds(secret({ in_own_store: true, backend_kind: "command" }));
+  await open();
+  const left = {
+    secret_id: "x1", name: "Library card", kind: "left_in_own_store", detail: "Look for the entry swage-x1 in your password store.",
+  };
+  vi.mocked(generated.listSecrets).mockResolvedValue({ secrets: [secret({ in_own_store: true, backend_kind: "command" })], problems: [left] } as never);
+  button("Replace the value of Library card").click();
+  await settle();
+  type(document.querySelector<HTMLInputElement>('[aria-label="New value for Library card"]')!, "n3w");
+  await settle();
+  vi.mocked(generated.rotateSecret).mockRejectedValueOnce(new Error("Your password store did not answer."));
+  button("Save").click();
+  await settle();
+  expect(document.body.textContent).toContain("Your password store did not answer.");
+  expect(document.body.textContent).toContain("Look for the entry swage-x1");
+  expect(document.querySelector<HTMLInputElement>('[aria-label="New value for Library card"]')!.value).toBe("n3w");
+});
+
+it("shows an entry left behind by a login that could not be added, and keeps the draft", async () => {
+  await open();
+  button("Add a login").click();
+  await settle();
+  type(field("Name"), "Work mail");
+  type(field("Password"), "hunter2");
+  const left = { secret_id: "x2", name: "Work mail", kind: "left_in_own_store", detail: "Look for the entry swage-x2." };
+  vi.mocked(generated.listSecrets).mockResolvedValue({ secrets: [], problems: [left] } as never);
+  vi.mocked(createSeparateLogin).mockRejectedValueOnce(new Error("Your password store did not answer."));
+  button("Store login").click();
+  await settle();
+  expect(document.body.textContent).toContain("Look for the entry swage-x2.");
+  expect(field("Password").value).toBe("hunter2");
+});
+
+it("keeps the answer being typed when its request is settled elsewhere, to be stored by itself", async () => {
+  asks({
+    id: "r1", session_id: "s1", agent_id: "writer", name: "mail", purpose: "To send the newsletter",
+    material_kind: "password", state: "waiting", created_at: "2026-12-01T00:00:00Z",
+  });
+  await open();
+  button("Enter mail").click();
+  await settle();
+  type(field("Password"), "hunter2");
+  asks();
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  expect(field("Password").value).toBe("hunter2");
+  expect(document.body.textContent).toContain("What you typed here has not been stored.");
+  button("Store login").click();
+  await settle();
+  expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
+  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({ name: "mail", value: "hunter2" }));
+  expect(document.querySelector('[aria-label="Logins agents are waiting for"]')).toBeNull();
 });

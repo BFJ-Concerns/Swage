@@ -55,6 +55,8 @@
   let open = $state<Record<string, Opened>>({});
   /** The requests with a form open, by id. */
   let answering = $state<Record<string, true>>({});
+  /** The requests settled some other way while their form was open here. */
+  let settledSince = $state<Record<string, true>>({});
   let adding = $state(false);
   /** The new values being typed, by login. */
   let replacements = $state<Record<string, string>>({});
@@ -71,6 +73,10 @@
   const logins = $derived(kept?.filter((secret) => secret.presented_by_swage == null) ?? []);
   const swagesOwn = $derived(kept?.filter((secret) => secret.presented_by_swage != null) ?? []);
   const ownStore = $derived(Boolean(savedStore.save_command.trim()));
+  /** A script of the person's own may go by the id with none of them saying so. */
+  const mayGoByName = $derived(
+    ownStore && ![savedStore.save_command, savedStore.read_command, savedStore.remove_command].every((command) => command.includes("SWAGE_LOGIN_ID")),
+  );
 
   $effect(() => {
     unsavedLogins = Object.keys(editedForms).length > 0 || logins.some((login) => Boolean(replacements[login.id]));
@@ -111,7 +117,10 @@
       if (turn !== asked) return;
       kept = listed.secrets;
       problems = listed.problems;
-      waiting = requests;
+      // A form somebody has open stays, though its request has been settled.
+      const overtaken = waiting.filter(({ id }) => answering[id] && !requests.some((request) => request.id === id));
+      settledSince = Object.fromEntries(overtaken.map(({ id }) => [id, true]));
+      waiting = [...requests, ...overtaken];
       loadError = null;
     } catch (err) {
       if (turn === asked) loadError = err instanceof Error ? err.message : "Your logins could not be read.";
@@ -201,6 +210,8 @@
       await load();
     } catch (err) {
       error = err instanceof Error ? err.message : failed;
+      // A change that failed can leave an entry behind in the person's own store.
+      await load();
     } finally {
       busy = false;
     }
@@ -208,7 +219,14 @@
 
   /** Save from a form, which says itself what went wrong and is put away by `finished`. */
   async function saved(act: Promise<unknown>, done: string, finished?: () => void): Promise<void> {
-    await act;
+    try {
+      await act;
+    } catch (err) {
+      // Another edit may have won, or an entry been left behind in the
+      // person's own store. The list says which; the form keeps its draft.
+      void load();
+      throw err;
+    }
     error = null;
     notice = done;
     finished?.();
@@ -220,13 +238,12 @@
     // Reopening after a conflict must show the details we compared against.
     kept = kept?.map((login) => login.id === id ? current : login) ?? null;
     const edit = loginChange(initial, draft, current);
-    try {
-      await saved(changeLogin(current, edit), `${edit.name} is changed.`, () => close(id));
-    } catch (err) {
-      // Another edit may have won between the read and the conditional write.
-      void load();
-      throw err;
-    }
+    await saved(changeLogin(current, edit), `${edit.name} is changed.`, () => close(id));
+  }
+
+  function putAwayAnswer(id: string): void {
+    delete answering[id];
+    if (settledSince[id]) waiting = waiting.filter((request) => request.id !== id);
   }
 
   function whereKept(login: SecretResponse): string | null {
@@ -282,10 +299,13 @@
             </div>
           {:else}
             <div class="below">
+              {#if settledSince[request.id]}
+                <p class="notice" role="status">This request has been answered since you opened it. What you typed here has not been stored. You can store it as a login of its own.</p>
+              {/if}
               <LoginForm
                 start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} {onEdited} askedBy={request.agent_id} saveLabel="Store login"
-                save={(draft) => saved(generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`, () => delete answering[request.id])}
-                leave={() => { delete answering[request.id]; }}
+                save={(draft) => saved(settledSince[request.id] ? addSeparateLogin(draft) : generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`, () => putAwayAnswer(request.id))}
+                leave={() => putAwayAnswer(request.id)}
               />
             </div>
           {/if}
@@ -433,6 +453,13 @@
   <p class="settings-group-lead">
     {ownStore ? "Logins you add are kept in your own store, and read from it each time one is used." : "Swage keeps logins itself, encrypted. A password manager with a command of its own can keep them instead."}
   </p>
+  {#if mayGoByName}
+    <p class="settings-group-lead">
+      Do your commands file a login under its name? Then Swage can read and remove it but not replace it, because the new one would be written over the one in use.
+      Change such a login in your password store itself, and Swage reads what is there. To replace logins here, have all three commands go by <code>SWAGE_LOGIN_ID</code>.
+      Logins you have already stored go on being read as they were.
+    </p>
+  {/if}
   <RuntimeSettingsFields panel="automation" sections={["logins"]} bind:settings {refusals} />
 </section>
 

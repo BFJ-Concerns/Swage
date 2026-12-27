@@ -120,6 +120,7 @@
   // field.
   let untakenField = $state<HTMLInputElement | null>(null);
   let unsavedLogins = $state(false);
+  const loginsShown = $derived(active && tab === "logins" && settings !== null);
   // The field whose typed text the page put back after the gateway's
   // values redrew it (keepTypedText).
   let restoredField: HTMLInputElement | null = null;
@@ -789,7 +790,7 @@
       // Navigation hides the form. Keep its draft through the last write
       // or until the person can recover a failed save.
       if (canAutosave) void untrack(persist);
-      else retainDraft = saveFailed || refusedEditsShown;
+      else retainDraft = saveFailed || refusedEditsShown || unsavedLogins;
       return;
     }
     if (!canAutosave) return;
@@ -803,7 +804,7 @@
 {#snippet saveStatus()}
   {@const unsaved = editsPending || refusedEditsShown || untakenField !== null}
   {#if unsavedLogins}
-    <span class="save-state unsaved" role="status">Login changes not saved</span>
+    <span class="save-state unsaved" role="status">{tab === "logins" ? "Login changes not saved" : "Login changes on the Logins page not saved"}</span>
   {/if}
   <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
     {#if tab === "logins"}
@@ -837,10 +838,10 @@
   {/if}
 {/snippet}
 
-{#if !active}
-  {#if failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
-{:else}
-  <div class="settings-page">
+{#if !active && failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
+{#if active || unsavedLogins}
+  <!-- A login being entered stays here, out of sight, until its page is open again. -->
+  <div class="settings-page" hidden={!active}>
     {#if editsGatewaySettings && settings}
       <div class="save-dock">
         {@render saveStatus()}
@@ -896,7 +897,14 @@
   {/if}
 
   <div class="settings-content">
-    {#if editsGatewaySettings && !settings}
+    {#if settings && (loginsShown || unsavedLogins)}
+      <div hidden={!loginsShown}>
+        <LoginsPanel bind:settings bind:unsavedLogins savedStore={(saved ?? settings).logins} {refusals} />
+      </div>
+    {/if}
+    {#if !active || loginsShown}
+      <!-- Only the logins above. -->
+    {:else if editsGatewaySettings && !settings}
       <p class="settings-empty">{error ? "" : "Loading settings…"}</p>
     {:else if tab === "providers" && settings}
       {#key restarts}
@@ -925,8 +933,6 @@
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
       <AutomationSettingsPanel bind:settings savedBundles={saved?.tools.bundles} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
-    {:else if tab === "logins" && settings}
-      <LoginsPanel bind:settings bind:unsavedLogins savedStore={(saved ?? settings).logins} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
@@ -961,6 +967,10 @@
     height: 100%;
     display: flex;
     flex-direction: column;
+  }
+
+  .settings-page[hidden] {
+    display: none;
   }
 
   .settings-scroll {

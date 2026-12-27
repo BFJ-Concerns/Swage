@@ -365,7 +365,18 @@ describe("SettingsPage", () => {
       secrets: [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
     try {
-      component = mount(SettingsPage, { target: document.body, props: { tab: "logins" } });
+      const tab = fromStore(writable<"logins" | "voice">("logins"));
+      const active = fromStore(writable(true));
+      let retained = false;
+      component = mount(SettingsPage, {
+        target: document.body,
+        props: {
+          get tab() { return tab.current; },
+          get active() { return active.current; },
+          get retainDraft() { return retained; },
+          set retainDraft(value: boolean) { retained = value; },
+        },
+      });
       await flushUi();
       expect(saveState()).toBe("Settings saved");
       flushSync(() => buttonNamed("Add a login").click());
@@ -379,6 +390,22 @@ describe("SettingsPage", () => {
       window.dispatchEvent(event);
       expect(event.defaultPrevented).toBe(true);
       expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      // Another page of Settings, and another place in the app, leave it be.
+      tab.current = "voice";
+      await flushUi();
+      expect(document.querySelector("h1")!.textContent).toBe("Voice");
+      expect(document.body.textContent).toContain("Login changes on the Logins page not saved");
+      expect(password.closest("[hidden]")).not.toBeNull();
+      active.current = false;
+      await flushUi();
+      expect(retained).toBe(true);
+      active.current = true;
+      tab.current = "logins";
+      await flushUi();
+      const kept = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+      expect(kept).toBe(password);
+      expect(kept.value).toBe("draft");
+      expect(kept.closest("[hidden]")).toBeNull();
       buttonNamed("Cancel").click();
       await flushUi();
       expect(saveState()).toBe("Settings saved");

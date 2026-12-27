@@ -48,6 +48,8 @@
       await changed();
     } catch (err) {
       error = err instanceof Error ? err.message : failed;
+      // A change that failed can leave another entry to be told of.
+      await changed();
     } finally {
       busy = false;
     }
