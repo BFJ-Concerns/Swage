@@ -440,13 +440,29 @@ pub(crate) async fn run_turn(
             }
         }
     }
-    let shutdown = || state.turn_interruption.get().cloned();
+    let shut_down = || {
+        let reason = state.turn_interruption.get().cloned();
+        TurnEnding::ShutDown(
+            reason.unwrap_or_else(|| crate::shutdown::TURN_SHUTDOWN_REASON.to_owned()),
+        )
+    };
+    let ownership = state.turn_ownership.session(turn.execution().session_id);
     let mut failed = None;
     let ending = match &error {
-        AgentError::Cancelled => match shutdown() {
-            Some(reason) => TurnEnding::ShutDown(reason),
-            None => TurnEnding::Cancelled,
-        },
+        AgentError::Cancelled => {
+            // A shutdown settles the ending of each turn before it says why,
+            // so the ending is asked for and not told from the reason alone.
+            let proposed = match state.turn_interruption.get() {
+                Some(_) => TurnState::Interrupted,
+                None => TurnState::Cancelled,
+            };
+            match ownership.conclude(request.turn_id(), proposed).await {
+                TurnState::Interrupted => shut_down(),
+                // It asked for the restart that stops it.
+                TurnState::Completed => TurnEnding::Completed,
+                _ => TurnEnding::Cancelled,
+            }
+        }
         AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut => {
             TurnEnding::Interrupted(error.to_string())
         }
@@ -462,16 +478,12 @@ pub(crate) async fn run_turn(
             // Seal the turn's ending before writing it so an acknowledged
             // Stop keeps its cancellation and a failure is published only
             // after it lands durably.
-            match state
-                .turn_ownership
-                .session(turn.execution().session_id)
+            match ownership
                 .conclude_failure(request.turn_id(), &explanation)
                 .await
             {
                 TurnState::Cancelled => TurnEnding::Cancelled,
-                TurnState::Interrupted => TurnEnding::ShutDown(
-                    shutdown().unwrap_or_else(|| crate::shutdown::TURN_SHUTDOWN_REASON.to_owned()),
-                ),
+                TurnState::Interrupted => shut_down(),
                 _ => TurnEnding::Failed(explanation),
             }
         }
@@ -699,23 +711,6 @@ async fn run_model<'a>(
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
     let tool_calls = work.tool_calls();
-    // Whatever was waited for above, a Stop accepted meanwhile ends the turn
-    // as stopped. From here one is refused, since the turn has completed.
-    let stopped = turn.is_stopped();
-    let proposed = if stopped && state.turn_interruption.get().is_some() {
-        TurnState::Interrupted
-    } else {
-        TurnState::Completed
-    };
-    let ending = state
-        .turn_ownership
-        .session(turn.execution().session_id)
-        .conclude(turn_id, proposed)
-        .await;
-    if stopped || ending != TurnState::Completed {
-        return Err(AgentError::Cancelled);
-    }
-
     let response = turn.safe_reply(&reply.current);
     storage.update_response(turn_id, &response).await?;
     storage
@@ -737,6 +732,18 @@ async fn run_model<'a>(
         storage
             .update_structured_output(turn_id, structured)
             .await?;
+    }
+    // The answer is on the record before the turn is said to have completed,
+    // so one whose answer could not be written is never recovered as a turn
+    // that has. Whatever was waited for above, a Stop accepted meanwhile ends
+    // the turn as stopped, with its whole reply. From here one is refused.
+    let ending = state
+        .turn_ownership
+        .session(turn.execution().session_id)
+        .conclude(turn_id, TurnState::Completed)
+        .await;
+    if turn.is_stopped() || ending != TurnState::Completed {
+        return Err(AgentError::Cancelled);
     }
     if let Some(id) = conversation.filter(|_| !history_changed) {
         let kept = ProgramConversation {

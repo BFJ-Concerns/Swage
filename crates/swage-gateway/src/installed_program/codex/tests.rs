@@ -135,8 +135,11 @@ struct Scripted {
     answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
     /// Stop the turn once a question is open that nobody answers.
     stops_at_an_open_question: bool,
-    /// Whether it is the gateway shutting down that stops it.
+    /// Whether it is the gateway shutting down that stops it: it settles how
+    /// the turn ends, and stops it before it has said why.
     shuts_down: bool,
+    /// Whether neither the reply nor why the turn failed can be written.
+    refuses_writes: bool,
     /// Say that the record's grants changed when a question opens, before
     /// it is answered.
     grants_change_at_a_question: bool,
@@ -159,6 +162,9 @@ struct Ran {
     storage: Arc<crate::test_support::MockStorage>,
     events: Vec<AgentEvent>,
     turn_id: Uuid,
+    state: AppState,
+    /// What holds the session for the turn.
+    owner: crate::turn::ownership::OwnedTurn,
 }
 
 impl Ran {
@@ -235,6 +241,7 @@ impl Scripted {
             answers: Vec::new(),
             stops_at_an_open_question: false,
             shuts_down: false,
+            refuses_writes: false,
             grants_change_at_a_question: false,
             context: Vec::new(),
             kept_thread: None,
@@ -283,6 +290,14 @@ impl Scripted {
         if self.fail_audit_writes {
             storage.fail_audit_writes();
         }
+        if self.refuses_writes {
+            storage.fail_next_response_write();
+            storage.fail_failure_message_writes();
+        }
+        let claim = state.turn_ownership.session(session_id).claim().await;
+        let owner = claim
+            .expect("nothing else holds the session")
+            .start(turn.id, self.cancellation.clone());
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let (client_read, client_write) = tokio::io::split(client_side);
         let (server_read, server_write) = tokio::io::split(server_side);
@@ -372,9 +387,19 @@ impl Scripted {
         let person_state = state.clone();
         let mut answers = self.answers.into_iter();
         let stops = self.stops_at_an_open_question;
-        let shuts_down = self.shuts_down;
+        let stop = {
+            let (state, cancellation) = (state.clone(), self.cancellation.clone());
+            let (shuts_down, turn_id) = (self.shuts_down, turn.id);
+            async move || {
+                if shuts_down {
+                    let session = state.turn_ownership.session(session_id);
+                    session.conclude(turn_id, TurnState::Interrupted).await;
+                    state.turn_endings_sealed.cancel();
+                }
+                cancellation.cancel();
+            }
+        };
         let grants_change = self.grants_change_at_a_question;
-        let cancellation = self.cancellation;
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(event) = events.recv().await {
@@ -403,11 +428,7 @@ impl Scripted {
                         .await
                         .unwrap_or_else(|_| panic!("the answer is taken"));
                     } else if stops {
-                        if shuts_down {
-                            let reason = "the gateway is shutting down".to_owned();
-                            person_state.turn_interruption.set(reason).unwrap();
-                        }
-                        cancellation.cancel();
+                        stop().await;
                     }
                 }
                 seen.push(event);
@@ -416,7 +437,7 @@ impl Scripted {
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Box::pin(run_turn(state, request)),
+            Box::pin(run_turn(state.clone(), request)),
         )
         .await
         .expect("scripted turn timed out");
@@ -439,6 +460,8 @@ impl Scripted {
             storage,
             events: person.await.expect("the person's side"),
             turn_id: turn.id,
+            state,
+            owner,
         }
     }
 }
@@ -3255,8 +3278,9 @@ fn call_took(input: u32, output: u32) -> Value {
         "tokenUsage":{
             "last":{"inputTokens":input,"outputTokens":output,
                 "cachedInputTokens":input / 2,"cacheWriteInputTokens":input / 10},
-            // Of the thread's whole life, and not the turn's.
-            "total":{"inputTokens":1,"outputTokens":1}
+            // Of the thread's whole life, and not the turn's: it grows with
+            // every call.
+            "total":{"inputTokens":9000 + input,"outputTokens":900 + output}
         }
     }})
 }
@@ -3879,11 +3903,38 @@ async fn a_stop_in_the_last_moments_of_a_turn_ends_it_as_stopped() {
     let turn = ran.turn().await;
     assert_eq!(turn.state, TurnState::Cancelled);
     assert_eq!(turn.assistant_response.as_deref(), Some("done"));
+    let messages = ran.storage.db.lock().await.messages.clone();
+    let replies = messages
+        .iter()
+        .filter(|message| message.role == Role::Assistant);
+    assert_eq!(replies.count(), 1, "{messages:?}");
     let (call, _) = one_command(&ran).await;
     assert_eq!(
         call.status.as_deref(),
         Some(swage_storage::store::CANCELLED_TOOL_STATUS)
     );
+}
+
+/// The session goes on from a turn whose reply could not be written, nor that
+/// it had failed, once the store takes writes again. Nobody saw its answer
+/// kept, so it is a turn that failed.
+#[tokio::test]
+async fn a_turn_whose_reply_could_not_be_written_is_not_settled_as_completed() {
+    let ran = Scripted {
+        refuses_writes: true,
+        ..Scripted::new(json!({"steps":[opening(), turn_sending(successful_turn_notifications())]}))
+    }
+    .run()
+    .await;
+    let error = ran.result.as_ref().expect_err("the reply is not written");
+    assert!(error.to_string().contains("reply write"), "{error}");
+    assert!(!ran.turn().await.state.is_terminal());
+
+    ran.storage.allow_failure_message_writes();
+    let error = swage_core::GatewayError::ConfigError(error.to_string());
+    crate::turn::turn_release::hand_off(&ran.state, ran.owner, Some(&error)).await;
+    let turn = ran.storage.db.lock().await.turns[&ran.turn_id].clone();
+    assert_eq!(turn.state, TurnState::Failed);
 }
 
 /// Codex may say that it began a turn, and what that turn started, only once

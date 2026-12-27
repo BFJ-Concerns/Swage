@@ -1127,6 +1127,11 @@ impl MockStorage {
             .store(true, Ordering::SeqCst);
     }
 
+    pub(crate) fn allow_failure_message_writes(&self) {
+        self.fail_failure_message_writes
+            .store(false, Ordering::SeqCst);
+    }
+
     fn refuse_failure_message_write(&self) -> Result<(), StorageError> {
         if self.fail_failure_message_writes.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
