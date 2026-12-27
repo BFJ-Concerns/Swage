@@ -956,7 +956,7 @@ describe("AppLayout shell navigation", () => {
       expect(picker.selectedOptions[0].textContent).toContain("Parent model");
       expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("High");
       send.click();
-      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
     },
   );
 
@@ -968,7 +968,7 @@ describe("AppLayout shell navigation", () => {
     chooseOption(picker, "");
     expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("High");
     send.click();
-    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
   });
 
   it("requires a choice when the inherited model was switched off at its source", () => {
@@ -978,7 +978,7 @@ describe("AppLayout shell navigation", () => {
     chooseOption(picker, "conversation");
     expect(send.disabled).toBe(false);
     send.click();
-    expect(startTurn).toHaveBeenCalledWith("Carry on", "conversation", null, null);
+    expect(startTurn).toHaveBeenCalledWith("Carry on", "conversation", null, null, undefined, expect.any(Function));
   });
 
   it("uses an explicit choice from the session list ahead of the previous inherited model", () => {
@@ -986,7 +986,7 @@ describe("AppLayout shell navigation", () => {
     expect(picker.selectedOptions[0].textContent).toBe("Local model");
     expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("Low");
     send.click();
-    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
   });
 
   it.each([
