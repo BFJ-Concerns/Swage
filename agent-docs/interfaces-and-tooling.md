@@ -211,26 +211,12 @@ in its place, a `description` and a `group` heading:
 | `image_reference_scheme` | `https`, `data` and `http` | A fixed list |
 
 A catalogue lists what is known and limits nothing for Swage's own settings:
-each still takes a value its catalogue lacks, such as `*`, a deny pattern or
-a model no listing names, and is validated as before. A setting declares its
-catalogue with `offers: <Catalogue>` in `settings_section!`, which emits
-`x-settings-offers` into the runtime settings schema and so into the
-generated `settings-controls.ts`; `RuntimeSettingsFields.svelte` draws any
-such field as a picker without naming the setting. A plugin's settings field
-names its catalogue in `selector` and is limited to it (see [Reply controls
-and plugin settings](#reply-controls-and-plugin-settings)). A new kind of
-choice is a new `SettingsCatalogue` variant and its arm in
-`settings::choices::read`.
-
-The pickers are `frontend/src/lib/components/choices/`: `ChoiceCombobox` (an
-editable combobox with a list box, which matches what is typed against each
-choice's name, value, description and heading), `ChoiceField` for one value
-and `ChoiceList` for several. Nothing is taken while a person types: a choice
-is taken when it is picked, and typed text on Enter or on leaving the field,
-in a `ChoiceList` only where it allows values it does not list. The Settings
-page counts text typed and not yet taken as an unsaved change and takes it
-when the page is left. It reads the choices when it opens, after each save and
-whenever settings change elsewhere, in another browser or through a plugin.
+each still takes a value its catalogue lacks, such as `*`, a deny pattern or a
+model no listing names, and is validated as before. `x-settings-offers` in the
+runtime settings schema names the catalogue of a setting that has one. A
+plugin's settings field names its catalogue in `selector` and is limited to it
+(see [Reply controls and plugin
+settings](#reply-controls-and-plugin-settings)).
 
 Renaming a bundle in Settings renames it in `tools.allow` and `tools.deny` as
 well. Where the old name is also a tool's name or holds `*`, `?` or `[`, the
@@ -696,94 +682,41 @@ Both branching and abandoning land in the session's audit trail.
 
 ## A message until it is sent
 
-The web client keeps what a person has written and not sent, and what they
-have sent that the gateway has not answered for, in the browser's IndexedDB
-(database `swage-kept`, `frontend/src/lib/kept-in-browser.ts`). The gateway
-stores none of it.
+The web client keeps a person's drafts, and messages they sent that the
+gateway has not answered for, in that browser alone. The gateway stores none
+of it, so no route or tool gives them. Pairing the page again clears them, and
+where the browser refuses storage they last until the page is closed. There is
+one draft for each conversation, shared by its threads, and one for the
+session not yet started. Where a conversation is deleted elsewhere, its unsent
+text moves to the draft of a new session.
 
-`GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
-admitted request: a name for the install and its token together, derived
-one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
-its store under that name, clears a store kept under another before
-reading it, and re-checks ownership inside every read and write transaction
-so a tab left open on an earlier install never writes into another's storage.
-A small synchronous `localStorage` write-ahead journal holds one entry for
-each record with a change pending (`swage-kept-pending:<key>`), from the
-change until its IndexedDB transaction commits. Reads lay the pending
-changes over what the database holds, so a cleared draft does not reappear
-after an immediate reload, and a store that cannot be written, as where the
-browser has no room left, can still be read. Opening the store tries each
-pending change again in a transaction of its own; one that fails stays
-pending. Each entry carries a token, and only the change that wrote it
-clears it, so one tab never clears what another has just written.
-`Shelf.together` commits several changes as one. When the journal cannot
-hold the whole transfer, Send, Queue, Send again and restoration of a
-refused message wait for IndexedDB. If that write fails too, the original
-stays in place and nothing is dispatched. Redeeming a pairing code in the
-page deletes the store and journal. Absent `kept_for`, or where the browser
-refuses storage, the page keeps the same things in memory until it is
-closed.
+The page says beside a message how it stands:
 
-- **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each conversation,
-  shared by its threads, and one for the session not yet started, as
-  `draft-text:<conversation>`, `draft-pictures:<conversation>` and, for a
-  draft that sends a failed turn's request again,
-  `draft-retry:<conversation>`. Each conversation carries a local revision so
-  a stale cross-tab read never resurrects a deleted draft. A component that
-  takes a secret does not use this store.
-- **Sent messages** (`frontend/src/lib/stores/kept-sends.ts`, `KeptSend`,
-  `sent:<client_id>`): one ledger decides who owns a kept message and when it
-  may be forgotten: only when the agent has it, when the person takes it back
-  into their draft, clears it, or sends it again, or when its conversation is
-  confirmed deleted. The agent has it once a `request_recorded` frame names
-  its `client_id`, sent as soon as storage holds the message and its
-  attachments on an admitted turn, once a turn followed continuously from the
-  live queue drain replies to it, or once the record shows it on a turn that
-  has ended. A branch copy carries the client id without the turn and cannot
-  confirm delivery. After a reconnect, an answer can cover just the other
-  inputs in the batch, so the page checks each held message by client id. A
-  turn that ends in any way (`cancelled`, `turn_failed`, `turn_interrupted`,
-  `error`, `shutdown`) with neither leaves the send kept, and its thread's
-  record decides whether it is given back. Another turn replaying drops no
-  kept send either. Its `state` is `waiting` before it is written to a socket,
-  `written` after, `held` while the gateway has it in the queue or on a turn
-  that has yet to admit it (a turn that ends `cancelled` or `interrupted`
-  hands on no queued input: it stands until another arrives, which goes after
-  it), `unconfirmed` once an idle record lacks it, and `returned` once given
-  back with a reason. A `held` message is kept with its attachments because a
-  plugin may still refuse it: `message_refused` gives it back, and so does an
-  idle record that lacks it where nobody was connected to be told. `retry_of`
-  is preserved across refusals and resends. `page` names the open page
-  responsible for a socket write. Every page checks queued and refused
-  messages against the record. A write still on its way passes to another page
-  once the sender is gone, which `frontend/src/lib/open-pages.ts` tells by the
-  browser's locks, or by asking over a `BroadcastChannel` where the page is
-  served over plain HTTP and has none. Silence may mean the page is frozen.
-  Both waiting and written messages from a silent page are checked against the
-  record and shown as uncertain if absent. A message is not called missing
-  while the record names it in `arriving`, or while a frame may still be on
-  its way from the page named by `view`. In either case, or when a running
-  turn prevents a decision about a missing message, the record is read again
-  after two seconds, as it is if the read fails. Notices are tracked per
-  message and thread. On load, startup verifies kept sends per conversation in
-  the background so one slow read never blocks the page. Each is looked for by
-  `client_id` in its thread's record before it can be offered back. A saved
-  `waiting` can outlast a socket write. Only an idle record without the
-  message lets the page restore it or a saved refusal to the composer. A
-  working conversation is checked again on `session_updated` too. The same
-  check asks whether a conversation out of view that holds a returned message
-  or a draft still exists, and moves both to the unstarted session's draft
-  where it does not. A saved picture has its own `picture:<uuid>` record.
-  Drafts and sends refer to it, so the journal can record a transfer without
-  copying the picture. The shelf removes the picture once no saved or pending
-  record refers to it. Where neither store holds the picture, `left_out:
-  ["attachments"]` tells the page to report it missing.
+| Shown | Meaning |
+|---|---|
+| **not sent yet** | It waits for the page's connection. Nothing has reached the gateway |
+| **held for the next turn** | The gateway has it in the queue, or on a turn that has yet to admit it. A plugin may still refuse it |
+| **not sent** | It was written to a connection that was lost, or its turn ended before the gateway stored it, and the conversation's record lacks it |
+| **delivery uncertain** | Another tab sent it and does not answer. Read the conversation before sending it again |
 
-The conversation socket client reports on admission which waiting
-`send_message` frames it wrote. A reconnect reads the record for every
-message sent before that connection and not among them, and the page keeps
-a conversation's socket open after the person leaves it while a message
-written there has no answer.
+A message is given back to the message box, with the reason, when it is
+refused or can't be sent.
+
+In a client of your own, give each `send_message` a `client_id` and keep its
+text and attachments until one of these settles it:
+
+- `request_recorded` names the `client_id`, or the conversation's record shows
+  it on a turn that has ended: the agent has it. A message copied to a branch
+  carries the `client_id` without the turn, and settles nothing.
+- `message_refused` names it: give the message back to the person.
+- An idle conversation's record shows it neither in its messages nor in
+  `arriving`: it did not arrive, and can be sent again. While a turn runs, or
+  `arriving` names it, read the record again before deciding.
+
+A turn that ends as `cancelled`, `turn_failed`, `turn_interrupted`, `error` or
+`shutdown` settles nothing by itself: read the record. After a reconnect,
+check each message by its own `client_id`, since an answer can cover others
+sent beside it. Keep `retry_of` on a message you send again.
 
 ## Image attachments
 

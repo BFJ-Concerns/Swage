@@ -133,11 +133,11 @@ Open `http://localhost:5173`, then **Settings → Providers**:
 2. The provider you added is open, with its **Base URL** first and its
    **API key** below. Paste the provider key into **API key** and wait for
    the saved notice: the field then says the key is stored, under a name
-   taken from the provider such as “OpenAI API key”. Settings stores an
-   encrypted governed secret and writes `api_key_secret_ref`; no key export
-   is needed. If the provider refuses the key, the field says so, and a new
-   key goes in the same field. On a later visit each provider is a closed
-   heading that opens when you choose it.
+   taken from the provider such as “OpenAI API key”. Swage stores the key
+   encrypted, and you need no environment variable for it. If the provider
+   refuses the key, the field says so, and a new key goes in the same field.
+   On a later visit each provider is a closed heading that opens when you
+   choose it.
 3. Once the provider is saved, Swage reads its model listing and offers
    every chat model it names, each on a row that opens with a switch: on,
    the model is offered wherever a model is chosen. Until you choose a

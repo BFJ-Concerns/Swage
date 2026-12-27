@@ -26,10 +26,13 @@ glibc, such as Debian or Ubuntu.
    data root:
 
    ```toml
-   [server] host = "0.0.0.0" port = 3000
+   [server]
+   host = "0.0.0.0"
+   port = 3000
    ```
 
-   A volume from an earlier installation may hold a saved address, which comes before these. `swage gateway clear-defaults` removes it.
+   A volume from an earlier installation may hold a saved address, which comes
+   before these. `swage gateway clear-defaults` removes it.
 
 3. **Publish the port to the host's loopback only**, for example with
    `-p 127.0.0.1:3000:3000`, so that no other machine can reach it.

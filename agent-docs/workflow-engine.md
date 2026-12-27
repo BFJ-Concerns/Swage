@@ -219,6 +219,8 @@ These are merged into every `agent()` / `agentStart()` call — call-site values
 override, but `undefined` at the call site falls back to the default; `null`
 clears it. `session()` takes the header's creation options, and every `send()`
 its `schema`, `maxAttempts`, `timeoutMs`, `phase`, `identity` and `minEffort`.
+The last three reach a held worker's turns from the header alone: as an option
+of `send()` itself each is refused with `HeldWorkerError`.
 
 ### Global API
 
@@ -300,15 +302,19 @@ that actually served the call, and `served_family`, that model's family where
 it is known. Continuation calls ignore `fallbackModel` and never make a
 fallback attempt.
 
-A fallback attempt is admitted against the ledger for the fallback model's
-own route before it runs. A refusal there fails the call with the requested
-model's failure and not with a budget error (*Attempt attribution*).
+A fallback after the provider failed the requested model is admitted against
+the ledger for the fallback model's own route before it runs. A refusal there
+fails the call with the requested model's failure and not with a budget error.
+A fallback taken because the requested model could not be resolved is admitted
+as the call itself, so its ledger can throw `BudgetWindDownError` or
+`BudgetExceededError` (see [Attempt attribution](#attempt-attribution)).
 
 ### Effort floor
 
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
-accepts being served at, in the `effort` vocabulary. `session()` and `send()`
-do not take it. Before the call's worker exists, `check_agent_effort_floor`
+accepts being served at, in the `effort` vocabulary. It is no option of
+`session()` or `send()`; a floor in the `defaults` header does hold for a held
+worker's turns. Before the call's worker exists, `check_agent_effort_floor`
 (`crates/swage-gateway/src/workflow/agent_call.rs`) takes the call's effort
 (`requested_effort`: the call's `effort`, else a continued session's recorded
 effort, else the model's `default_effort_in_force`, its own `default_effort`
@@ -884,42 +890,74 @@ answers a run outside it as not found. `workflow_question` posts to a run in
 any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
 (`stand_in::refuse_own_run`).
 
-The run page reads one event convention (`workflow-decisions.ts`): a
-`decision.needed` event the script itself posted, whose payload is `{ stage,
-nonce, content, options }`, is shown under *Decisions* beside the run's holds,
-and choosing an option posts `decision.answer` with
-`WorkflowDecisionEventPayload`'s `{ nonce, verdict, note?, dispositions? }`.
-Each disposition is `{ finding, disposition, note? }`, `finding` being the
-zero-based index and `disposition` one of `fix`, `accept-with-note` and
-`contract-question`. The Assembly pipelines ask again, with the reason in the
-run's log alone, where an index repeats or is out of range, an
-`accept-with-note` has no note, a `contract-question` comes with any verdict
-but `park`, a `fix` verdict asks for no fix, or a `land` leaves a severe
-finding without a disposition. The page shows structured content and, for
-Assembly triage, records each selected action with its zero-based finding
-index and any note. It displays the dispositions from the answer beside the
-original findings. The page counts the question answered once a subsequent
-`await_event` entry records a `decision.answer` with that nonce, an offered
-verdict and, if present, a string note. An optional field given as null is one
-left out, here and in the shipped pipelines. `ANSWERED_QUESTION` in the
-store's `workflow.rs` holds the same rule for the standing endpoint and
-`workflow_run_status`, whose `latest_decision_seq` names only an unanswered
-question. The question's event stays readable until the script retires it,
-with `answered` beside it. A refused triage decision raises a fresh nonce. The
-card a conversation draws for a run (`WorkflowRunStanding.svelte`) reads the
-standing endpoint. It counts open holds and unanswered script decisions
-without loading worker bodies. A run started by `workflow_run` records its
-starting turn. The thread's detached result delivery reports a run left going
-on cancellation. A run that ends after the tool returned a progress update
-gets an ending notice even if the starting turn was still in progress. A
-matching terminal result recorded on that turn suppresses the duplicate unless
-the turn was cancelled or interrupted. A run given an
-`interrupted_without_resume` account has ended for this purpose, though its
-stored state stays `interrupted`. Each notice carries `workflow_run_id` and
-serves as its own delivery receipt. A notice that arrives while a turn holds
-the thread waits for it, and is delivered as the turn is handed on
-(`deliver_as_turn_lets_go`) whether or not the turn ever opened. One that
-could not be written is tried again by the wake loop.
+### Decision questions
+
+A script can put a question to the person, or to an agent answering for them,
+as a pair of events. The run's page shows it under *Decisions* beside the
+[holds](#decision-holds), and choosing an option there posts the answer. The
+script posts `decision.needed`:
+
+```js
+await postEvent("decision.needed", {
+  stage: "triage",            // optional: where in the work it arose
+  nonce: "triage-1",          // a new one for every question
+  content: { summary: "…" },  // text or structured data
+  options: ["land", "fix", "park"],
+});
+```
+
+It then waits for `decision.answer`, whose payload echoes the nonce:
+
+```json
+{
+  "nonce": "triage-1",
+  "verdict": "land",
+  "note": "optional text",
+  "dispositions": [
+    { "finding": 0, "disposition": "accept-with-note", "note": "Known and small." }
+  ]
+}
+```
+
+Only a `decision.needed` the script itself posted, with a nonce and at least
+one option, counts as a question. It is answered once a later `await_event`
+entry records a `decision.answer` with its nonce, an offered verdict and, if
+there is a note, text. An optional field given as null is one left out.
+`workflow_run_status` gives the newest unanswered question as
+`latest_decision_seq`, and shows `answered` on the event, which stays readable
+until the script retires it.
+
+`dispositions` is for the build and documentation workflows of the Assembly
+skill, which ask what to do about each finding of a review. `finding` is the
+finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
+`contract-question`. Such a workflow refuses an answer, writes the reason to
+the run's log alone and asks again under a new nonce where:
+
+- an index repeats or is out of range, or the disposition is none of the
+  three;
+- an `accept-with-note` has no note;
+- a `contract-question` comes with a verdict other than `park`;
+- the verdict is `fix` and no finding is to be fixed, or the fix rounds are
+  used up;
+- the verdict is `land` and a severe finding has no disposition.
+
+A `land` that asks for fixes has them made and reviewed, and then asks again.
+
+### Run-ending notices
+
+A run that `workflow_run` started adds a message with a link to the run, its
+`workflow_run_id`, to the conversation that started it:
+
+- when the reply is stopped and the run goes on;
+- when the run ends after the tool had returned a progress update, even while
+  the starting turn is still at work;
+- when the gateway restarts and cannot resume the run, whose stored state
+  stays `interrupted`.
+
+An ending the tool's own result already gave is not told again, unless that
+turn was cancelled or interrupted. A notice that arrives while a turn holds
+the thread is delivered as the turn ends. One that could not be written is
+tried again.
 
 ### Awaiting events
 

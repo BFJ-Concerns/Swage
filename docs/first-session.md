@@ -94,7 +94,7 @@ An attached folder is available to all sessions in that topic. To keep
 a project separate, choose **New topic** in Settings, give it a name and
 open its **Folders** tab.
 
-The workspaces section shows an empty list and a folder field. Click
+The tab shows an empty list and a folder field. Click
 **Browse folders…** to find the directory you want this topic to work with —
 for example, the project you want agents to know about — or type its full
 path. Browsing shows the folders of the machine the gateway runs on, in the

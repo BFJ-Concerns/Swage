@@ -36,9 +36,9 @@ including its `PATH` step, before running the CLI examples on this page.
 
 ## Network binding
 
-The gateway listens on a single TCP address configured through `ServerConfig`
-(`crates/swage-config/src/model.rs`). The two knobs are **host** (default
-`127.0.0.1`) and **port** (default `3000`).
+The gateway listens on one address, set by `host` and `port` under `[server]`
+in `config.toml`. They are `127.0.0.1` and `3000` until you set them, so only
+the machine it runs on can reach it.
 
 ### Configuration
 
@@ -78,12 +78,11 @@ destination after startup. Pass `--log-file PATH` to choose another file, or
 
 ### Bind address resolution
 
-At startup the gateway parses `host:port` into a `SocketAddr` and binds a TCP
-listener to it (`startup.rs`). If `host` is not a valid IP address or the port
-is already in use, the gateway exits with a diagnostic. The runtime-metadata
-file written for CLI discovery records the address clients should use. It substitutes
-loopback for a wildcard bind and uses the actual port, including one
-assigned by the OS when configured with port `0`.
+If `host` is not an IP address or the port is already in use, the gateway
+exits and says so. With `port` `0` the system picks a free port. The gateway
+records the address clients should use, with the port it was given and, where
+it listens on every address, the loopback one, so commands such as `swage
+gateway status` find it.
 
 ### Pairing beyond loopback
 
@@ -1741,11 +1740,11 @@ These two work on the subscription of whoever is signed in to the program:
 
 Install the program on Swage's computer, sign in to it in a terminal there, as
 the user Swage runs as, then add the provider in **Settings → Providers**. Its
-heading says whether the program is signed in. Open it for **Check now**,
-which asks again, and for the models the program offers, read as you open it,
-check the sign-in or choose **Refresh models**. Swage asks the program where
-the sign-in stands and which models it offers, and never reads, keeps or
-passes on the sign-in itself. To sign out, use the program.
+heading says whether the program is signed in, and **Check now** inside asks
+again. Open it to see the models the program offers. Swage reads them when you
+open the section, check the sign-in or choose **Refresh models**. It asks the
+program where the sign-in stands and which models it offers, and never reads,
+keeps or passes on the sign-in itself. To sign out, use the program.
 
 Swage looks for each of the three programs, Codex too, on its own path. To use
 one kept elsewhere, give its full path as `command` under
@@ -2235,37 +2234,46 @@ travels to no session once its origin topic is gone. A surface's record of
 which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
-The web UI shows the catalogue on the **Library** page, reachable from the
-surfaces pane of any session and at `/library`. Opened from a session, its
-address names that session (`/library?session={id}`), so **Back to
-session** returns there after a reload as well, and so does **Sessions** in
-the rail. If that session has been deleted, the page says so and offers no
-session to add to.
-From a session the page adds an entry as one of that session's surfaces and
-opens it. Each entry is busy on its own while its surface is made. If you
-leave the page before one is made you are not taken back to it: the
-surface is in the session's list, and the Library says beside the entry
-that it was added, or why it could not be, when you next open it for that
-session. The front-door library can also remove entries. Open a session
-to add an entry as a surface. **Edit** on an entry changes its name, its
-description and its tags: each tag it has is shown with a control that
-takes it off, and a field adds one more at a time. A tag is kept in lower
-case and can hold a comma. A tag somebody else added that the page has
-shown you stays on the entry when you save; one added in the moment
-between the page's last reading of the Library and your save can still be
-lost. Several entries
-can be open for change at once, and what you have typed for each stays
-until you save it or cancel it, through a look at the session and back as
-well; a reload starts without it. A change that is refused says so in its
-own form, and one whose entry somebody removed meanwhile is shown at the
-head of the page to read and discard. The entry stays the one it was, with
-the content it saved and the day it was saved, which is the date the
-Library page and a topic's page show, and surfaces already started from it
-are not changed; an agent makes the same change through the `surface` tool
-when asked to. The audit
-trail records a `surface_library_entry_updated` event holding what the
-entry had before. A save, change or removal — from any session, by the
-user or an agent — reaches every open catalogue live, without a reload.
+The **Library** page shows the catalogue. Open it from the surfaces pane of a
+session or, on its own, at `/library`. Opened from a session, its address
+names that session (`/library?session={id}`), so **Back to session** and
+**Sessions** in the rail return there, after a reload as well. If that session
+has been deleted, the page says so.
+
+A save, change or removal, by you or an agent in any session, reaches every
+open Library page without a reload.
+
+#### Add an entry to a session
+
+Open the Library from the session and choose **Add to session** on the entry.
+It becomes one of that session's surfaces, and opens. If you leave the page
+before the surface is made, you are not taken back to it. The surface is in
+the session's list, and the Library says beside the entry that it was added,
+or why it could not be, when you next open it for that session. A Library
+opened outside a session has no **Add to session**.
+
+#### Change an entry
+
+Choose **Edit** on the entry to change its name, description and tags. Each
+tag it has is shown with a control that takes it off, and a field adds one
+more at a time. The entry keeps its content and the day it was saved, and
+surfaces already made from it are not changed. An agent makes the same change
+through the `surface` tool when asked to.
+
+Several entries can be open for change at once. What you have typed stays
+until you save or cancel it, or reload the page. A change that is refused says
+so in its own form. If somebody removes the entry meanwhile, your text is
+shown at the head of the page to read and discard. A tag somebody else added
+stays when you save, once the page has shown it to you. One added in the
+moment between the page's last reading and your save can still be lost.
+
+The audit trail records a `surface_library_entry_updated` event holding what
+the entry had before.
+
+#### Remove an entry
+
+Choose **Remove…** on the entry, then **Remove**. Surfaces already made from
+it stay in their sessions.
 
 ### Annotations
 
@@ -3942,6 +3950,8 @@ name = "sealed"
 | `request` | `call_id`, `purpose` (`listing` for a page of the model listing, `count_tokens` for counting a prompt's input tokens, `round` for a model's response, `speech` for transcribing or synthesising speech), `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, the `session_id` and `turn_id` the call serves where it serves one, `connection` (the peer the request will reach), and `evidence` (what the endpoint published at each path the package declares) | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
 | `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way is handed `unfinished` instead, where the wrapper is still reading it | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes pass nothing on: Swage does not keep the part, so the wrapper keeps what it wants to pass on later), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
 
+##### What a wrapper may see and change
+
 The endpoint origin is a URL that ends in `/`: the scheme, the host, and
 the port where it is not the scheme's own, such as
 `https://api.example.com/` or `http://127.0.0.1:8080/`. The gateway keeps
@@ -3971,6 +3981,18 @@ the visible body bytes unchanged, passes the original bytes. Changing a
 masked request body or reply part stops the call. To change only request
 headers, omit `body` from the rewrite.
 
+A request-only wrapper can put a granted secret in a writable request header.
+The transport receives the value, while subsequent wrappers and the audit
+trail receive a masked view. A body rewrite cannot carry a secret delivered to
+the invocation: one answered as `{ base64 }` stops the call, and one answered
+as `{ text }` goes on with `[REDACTED_SECRET]` in the secret's place. Where
+[an agent set the provider's
+address](agents-and-permissions.md#configuration-in-conversation) and you have
+not trusted it, `swage.readSecret` is refused in a wrapper, and the call stops
+unless the handler catches that.
+
+##### The connection a request leaves on
+
 Before any wrapper is asked, the gateway opens the connection the request
 will leave on, and every handler is handed who it reached in
 `connection`. `address` is the IP address and port, as `203.0.113.7:443`.
@@ -3997,6 +4019,8 @@ stopped it, the gateway refused a rewrite, or its caller went away first —
 has its connection closed then, even where a wrapper kept the call it was
 handed. A retry opens a connection of its own and asks the wrappers
 again.
+
+##### Evidence a provider publishes
 
 A wrapper that judges a provider by what the provider publishes about
 itself, such as attestation evidence, declares where it is published, and
@@ -4050,6 +4074,8 @@ endpoint, and one that publishes nothing there answers so. An endpoint
 that closes the connection after one answer cannot serve its evidence and
 the request on the same connection, so its calls fail with nothing sent.
 
+##### How a wrapped request is sent
+
 A wrapped request goes out on HTTP/1.1, on a connection the gateway opens
 for it alone, and takes none of the settings of the client it was built
 with. The connection is made and secured within 30 seconds, and the reply
@@ -4061,6 +4087,8 @@ each page's connection, evidence and wrapper's decision, fall within those
 not used: a wrapped call goes straight to its endpoint. No connection is
 kept for the next call, so each wrapped attempt to a hosted provider pays
 for a full TLS handshake.
+
+##### Reading the reply
 
 Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they are
 not; a wrapper may answer in either form. The parts of several calls may
@@ -4085,15 +4113,9 @@ limit, or reads a secret, and what the script kept goes with the old program;
 a call whose reply then arrives is stopped, with a reason saying the wrapper
 started afresh, rather than read by a program that never saw its request. A
 wrapper that reads a secret in `request` therefore has no program left to read
-that call's reply. A request-only wrapper can put a granted secret in a
-writable request header. The transport receives the value, while subsequent
-wrappers and the audit trail receive a masked view. A body rewrite cannot
-carry a secret delivered to the invocation: one answered as `{ base64 }` stops
-the call, and one answered as `{ text }` goes on with `[REDACTED_SECRET]` in
-the secret's place. Where [an agent set the provider's
-address](agents-and-permissions.md#configuration-in-conversation) and you have
-not trusted it, `swage.readSecret` is refused in a wrapper, and the call stops
-unless the handler catches that.
+that call's reply.
+
+##### What the package can hold
 
 A package that provides a wrapper holds no grants and provides no tools,
 adapters, slots, hooks, web actions or reply controls: its isolate is called
@@ -4101,6 +4123,8 @@ for every request to a provider and serves nothing else. Its declared secrets
 reach its handlers through `swage.readSecret`, as for any plugin. Its settings
 sections hold for every call: a section that varies by model is refused at
 install, since a wrapper is not told which model a call is for.
+
+##### Place a wrapper
 
 Declaring a wrapper places it nowhere: the **Plugins** panel lists the
 wrappers a plugin declares, and **Settings → Providers** places them, under
@@ -4158,6 +4182,8 @@ names the wrapper and what is wrong, until the file or the plugin is put
 right. Whether the plugin is enabled for the install or a topic does not
 bear on it.
 
+##### What stops a wrapped call
+
 Whatever goes wrong stops the call; nothing is ever sent round a placed
 wrapper. A wrapped request follows no redirect: a redirect comes back as
 a reply for the wrappers to read and ends the call without replaying it.
@@ -4188,65 +4214,61 @@ wrapper's own words, after which wrapper and plugin gave it, or after the
 location where variants can stand at it — and `swage.complete` hands the
 plugin that asked a `ProviderError` carrying it.
 
-Every event of a wrapped call but `provider_call_leaving` is recorded against
-the plugin with the call's id, the wrapper and revision, the provider, the
-address and the turn. A rewrite a wrapper answers is recorded as it is
-answered, as `provider_call_rewrite_proposed`. Once the gateway has checked
-every wrapper's answer and before the request leaves, it commits a
-`provider_call_rewritten` event for each accepted rewrite, with the body that
-wrapper passed on where it replaced the body and the headers it set, and, for
-a turn's attempt, a `provider_call_leaving` event, recorded against the
-attempt, holding the call's id and the headers and body of the request as it
-is ready to send (so it does not show that the request was sent), in the
-masked form a wrapper sees: headers that carry a credential are left out, and
-the provider's key, any secret delivered to a wrapper and every registered
-secret are masked, so the record is not byte for byte what went on the wire;
-the turn inspector joins that record to the attempt by its id. The attempt's
-outcome is `not_sent` where the request never reached the transport. A Stop
-once the transport has it records `interrupted`, which does not say whether
-the request reached the endpoint: the wrapper's `provider_call_stopped` or
-`provider_call_abandoned` event says how far the call got. Where that write
-fails the request is not sent. A request a wrapper let go unchanged leaves a
-`provider_call_admitted` event, so every call a placed wrapper stood around is
-recorded against the revision that decided it. Every record made before the
-request leaves (the let-go, the rewrite, the proposed rewrite, and a stop or
-an abandonment at `request`) also holds `connection`, the connection the
-request leaves on or would have left on, its TLS session included. A stop made
-before any wrapper's handler ran — the placement could not be met, a variant
-could not be chosen, or evidence could not be read — names it too, so
-`connection` does not show that a wrapper saw the request. Where a wrapper
-declares evidence and all of it was gathered, the record also holds
-`evidence`: for each source, the `provider_evidence_read` event its answer
-came from (`read_event`), when that read was made (`read_at`), the SHA-384 of
-the answer's body, and whether it was kept from an earlier call (`kept`). So
-the record shows what each decision was made on. A stop or an abandonment that
-came before the gathering finished holds no `evidence`; the reads made by then
-are recorded with the call's id.
+##### The record of a wrapped call
 
-A `provider_call_stopped` event records each stop a wrapper or its placement
-makes, with whether it came before the request was sent or while its reply was
-read, and the reason. A rewrite the gateway itself refuses — one that sets a
-protected header or changes masked bytes — stops the call with that reason as
-the turn's failure, and is recorded as a stop against the wrapper that made
-the refused change: the last to set the refused header, the last to change the
-body, or the first, nearest the endpoint, to change the bytes of the refused
-reply part. Each part of a reply that a wrapper rewrote leaves a
-`provider_call_reply_rewritten` event for that wrapper, committed before the
-adapter reads the changed bytes, so a stream rewritten throughout leaves many.
-It holds the bytes the wrapper passed on and, for a part of the body, the
-bytes it was handed. A rewrite that never reached the adapter, because a
-wrapper further on stopped the call or the rewrite was refused, leaves the
-same record as a `provider_call_reply_rewrite_proposed` event. A call that
-ended with nothing else saying how — its caller went away, its request could
-not be sent, or its reply failed — leaves a `provider_call_abandoned` event
-for each wrapper it reached, with how far the call got and whether a transport
-failure or the caller letting go ended it. A wrapper is reached once its
-evidence begins to be read, before its handler is entered. A call that ends
-while its request waits for its connection to take it ended before it was
-dispatched, and says so. A call's events are written in order, and a Stop, a
-dropped caller or a shutdown does not cut them short. A registered secret is
-masked from recorded headers and bytes as they decode, in base64 or cut across
-two parts of a reply.
+Each event is filed against the plugin and names the call's id, the wrapper
+and its revision, the provider, the address and the turn. The exception is
+`provider_call_leaving`, which is filed against the turn's attempt, and which
+the turn inspector joins to that attempt.
+
+| Event | Written | Holds |
+|---|---|---|
+| `provider_evidence_read` | For each read of a declared source | See [Evidence a provider publishes](#evidence-a-provider-publishes) |
+| `provider_call_admitted` | Before the request leaves, for each wrapper that let it go unchanged | `connection` and `evidence` |
+| `provider_call_rewrite_proposed` | As a wrapper answers with a rewrite | The rewrite as answered, `connection` and `evidence` |
+| `provider_call_rewritten` | Before the request leaves, for each rewrite, once every wrapper's answer is checked | The body the wrapper passed on, where it replaced it, the headers it set, `connection` and `evidence` |
+| `provider_call_leaving` | With those, for a turn's attempt | The call's id, and the headers and body of the request as it is ready to send. It does not show that the request was sent |
+| `provider_call_stopped` | For each stop a wrapper, its placement or the gateway makes | The reason, and whether it came before the request was sent or while the reply was read. Before the request leaves, `connection` and `evidence` too |
+| `provider_call_reply_rewritten` | For each part of a reply a wrapper rewrote, before the adapter reads it, so a stream rewritten throughout leaves many | The bytes the wrapper passed on and, for a part of the body, the bytes it was handed |
+| `provider_call_reply_rewrite_proposed` | For a rewritten part that never reached the adapter, because a wrapper further on stopped the call or the rewrite was refused | The same |
+| `provider_call_abandoned` | For each wrapper the call reached, where it ended with nothing else saying how: its caller went away, its request could not be sent, or its reply failed | How far the call got, and whether a transport failure or the caller letting go ended it. Before the request leaves, `connection` and `evidence` too |
+
+**`connection`** is the connection the request leaves on or would have left
+on, its TLS session included. A stop made before any wrapper's handler ran
+names it too — the placement could not be met, a variant could not be chosen,
+or evidence could not be read — so it does not show that a wrapper saw the
+request.
+
+**`evidence`** is there where the wrapper declares sources and all of them
+were gathered. For each it gives the `provider_evidence_read` event the answer
+came from (`read_event`), when that read was made (`read_at`), the SHA-384 of
+the answer's body, and whether it was kept from an earlier call (`kept`). A
+stop or an abandonment that came before the gathering finished holds none; the
+reads made by then are recorded with the call's id.
+
+**What is masked.** Headers that carry a credential are left out. The
+provider's key, any secret delivered to a wrapper and every registered secret
+are masked, in base64 and cut across two parts of a reply as well, so the
+record is not byte for byte what went on the wire.
+
+**What an attempt's outcome says.** It is `not_sent` where the request never
+reached the transport. A Stop once the transport has it records `interrupted`,
+which does not say whether the request reached the endpoint. The wrapper's
+`provider_call_stopped` or `provider_call_abandoned` event says how far the
+call got.
+
+**Whose stop it is.** A rewrite the gateway refuses, because it sets a
+protected header or changes masked bytes, stops the call with that reason as
+the turn's failure. It is filed against the wrapper that made the refused
+change: the last to set the refused header, the last to change the body, or
+the first, nearest the endpoint, to change the bytes of the refused reply
+part.
+
+A request is not sent where its record cannot be written. A wrapper counts as
+reached once its evidence begins to be read, before its handler is entered. A
+call that ends while its request waits for its connection to take it ended
+before it was dispatched, and says so. A call's events are written in order,
+and a Stop, a dropped caller or a shutdown does not cut them short.
 
 #### Replacing Copy message or Download transcript
 

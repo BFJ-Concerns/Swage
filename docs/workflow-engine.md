@@ -25,13 +25,12 @@ off when it resumes, without repeating finished work. The live budget
 reads are the exception; see [Budget reads](#budget-reads).
 
 When your agent starts a run, its card in the conversation follows its
-progress. **Stop** ends the reply and leaves the run going. If you want to
-end that run too, choose **Cancel run** beside the notice. If the agent
-starts a run and gets back a progress update, Swage adds a message with
-a link to the result when the run ends, even if it finishes while the
-agent is still replying. The message does not start another reply.
-The run page names the model that answered each
-worker call where Swage recorded one.
+progress. **Stop** ends the reply and leaves the run going. A notice in the
+conversation then says that the run was still in progress, with **Cancel run**
+beside it to end the run too. If the agent goes on without waiting for the run
+to finish, a message with a link to the run appears when it ends, even while
+the agent is still replying. It does not start another reply. The run page
+names the model that answered each worker call where Swage recorded one.
 
 ## Run lifecycle
 
@@ -158,9 +157,7 @@ name models of two families to have the check cross families. Its
 `cross_family` is `true` only where both sides' work came back for each piece
 they were both given, from models of known families that differ. A piece only
 one reader answered for, or one where another family's model stood in, does
-not make it true. `grounding`
-clears a candidate to shed only where the models that answered as its finder
-and its verifier were of different families.
+not make it true.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
@@ -254,9 +251,9 @@ arrives at the same counts.
 Await `agent(prompt, options)` to get the agent's output. `agentStart(prompt, options)` dispatches a call
 and returns a handle immediately. Await its `.result` promise to get the same
 result as `agent()`. On success the handle sets `.done` and updates
-`.session`, `.answeredBy` and `.workingDirectory` from the response. The latter is the
-host-resolved directory where the child ran, including a provisioned isolated
-worktree. `wait({ watches, timerMs })` races a set of handles against a
+`.session`, `.answeredBy` and `.workingDirectory` from the response.
+`.workingDirectory` is the directory the child ran in, a worktree made for it
+included. `wait({ watches, timerMs })` races a set of handles against a
 journalled timer and reports the first handle to complete or the timer
 when it fires first.
 
@@ -717,12 +714,23 @@ The page shows the whole question, including a structured restatement or
 review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
 
-In Assembly triage, choose an action beside each finding you want to
-address. **Fix** requests repairs and another review. To land, accept each
-severe finding with a note. A contract question requires parking the run.
-The page shows the recorded actions and reasons beside the findings. A
-fresh round has its own choices. For other event formats, post the event
-yourself or ask an agent.
+Assembly is a shipped skill, switched off until you switch it on, whose
+workflows build a piece of work and have it reviewed. When a review has
+findings, the run asks you what to do. Choose one of these beside each
+finding:
+
+- **Fix** sends it back to be repaired and reviewed again, after which the run
+  asks you afresh.
+- **Accept with a note** leaves it as it is, with your reason on record.
+- **Contract question** says it can't be settled without a decision about what
+  was asked for.
+
+Then choose an answer for the whole. **fix** starts the repairs. **land**
+finishes the work, once each severe finding is accepted with a note. **park**
+stops the run there, and is the only answer that goes with a contract
+question. The page shows what was chosen, and why, beside each finding.
+
+For events in any other form, post the event yourself or ask an agent.
 
 ### Wake-gate evaluation
 
