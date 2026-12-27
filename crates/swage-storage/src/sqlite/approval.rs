@@ -380,19 +380,23 @@ fn spend_uses_of(
     })
 }
 
+/// The questions whose yes waits for its work to take it up.
+fn unused_answers(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<ApprovalRequest>> {
+    conn.prepare(&format!(
+        "SELECT {APPROVAL_COLUMNS} FROM session_questions
+         WHERE state = 'approved' AND used_at IS NULL AND owner_session_id IS NOT NULL"
+    ))?
+    .query_map([], row_to_approval)?
+    .collect()
+}
+
 /// Take back the single use of each yes that waits for its work to take it
 /// up, where it was given to a question `ended` holds of.
 pub(super) fn spend_unused_answers(
     conn: &rusqlite::Connection,
     ended: impl Fn(&ApprovalRequest) -> bool,
 ) -> rusqlite::Result<()> {
-    let given: Vec<ApprovalRequest> = conn
-        .prepare(&format!(
-            "SELECT {APPROVAL_COLUMNS} FROM session_questions
-             WHERE state = 'approved' AND used_at IS NULL AND owner_session_id IS NOT NULL"
-        ))?
-        .query_map([], row_to_approval)?
-        .collect::<rusqlite::Result<_>>()?;
+    let given = unused_answers(conn)?;
     for question in given.iter().filter(|question| ended(question)) {
         conn.execute(
             "UPDATE approval_requests SET used_at = ?1 WHERE id = ?2",
@@ -916,6 +920,17 @@ impl ApprovalStore for SqliteStorage {
             tx.commit()?;
             answer.used_at = Some(now);
             Ok(Some(answer))
+        })
+        .await
+    }
+
+    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        self.with_conn(|conn| unused_answers(conn)).await
+    }
+
+    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            spend_unused_answers(conn, |question| ids.contains(&question.id))
         })
         .await
     }

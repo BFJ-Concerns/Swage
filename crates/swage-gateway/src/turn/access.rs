@@ -686,31 +686,33 @@ impl TurnAccess {
     }
 
     /// Have `tool`, which the turn's own grants reach, for the call that was
-    /// just made of it, where another run handed on the work: what a
-    /// conversation was given is for the person's own work in it, so a tool
-    /// that run did not have is had as that run would have had it.
+    /// just made of it, where it waits for a yes all the same.
     pub(crate) async fn have_granted_tool(
         &self,
         reviewed: bool,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
-        let tool = call.tool.name();
-        let waits = self.granted_tool_waits(tool)
-            || (self
-                .tools_listed_since()
-                .iter()
-                .any(|listed| listed == tool)
-                && self.now().await.standing(&tool_named(tool)) != Standing::Has);
-        if waits {
+        if self.granted_tool_waits(call.tool.name()).await {
             self.have_tool(reviewed, call).await?;
         }
         Ok(())
     }
 
-    /// Whether the run that handed on the work would have had to ask for
-    /// `name`, a tool the turn's own grants reach, and this one has not had
-    /// it yet.
-    pub(crate) fn granted_tool_waits(&self, name: &str) -> bool {
+    /// Whether `name`, a tool the turn's own grants reach, waits for a yes
+    /// this turn has not had: the person has listed it since the turn began,
+    /// or the run that handed on the work would have had to ask for it. What a
+    /// conversation was given is for the person's own work in it, so a tool
+    /// that run did not have is had as that run would have had it.
+    pub(crate) async fn granted_tool_waits(&self, name: &str) -> bool {
+        self.waited_for_it_where_handed_on(name)
+            || (self
+                .tools_listed_since()
+                .iter()
+                .any(|listed| listed == name)
+                && self.now().await.standing(&tool_named(name)) != Standing::Has)
+    }
+
+    fn waited_for_it_where_handed_on(&self, name: &str) -> bool {
         let Some(handed_on) = &self.handed_on else {
             return false;
         };

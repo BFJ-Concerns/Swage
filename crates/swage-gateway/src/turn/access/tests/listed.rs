@@ -186,3 +186,52 @@ async fn a_tool_the_person_lists_is_asked_about_at_the_next_call() {
     assert_eq!(questions(&turn), 1);
     turn.end().await;
 }
+
+/// A yes the person gave while nothing waited on it is one given before.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_a_thing_ends_the_yes_no_work_has_taken_up() {
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let storage = &turn.state.storage;
+    let session_id = turn.ctx.session_id().parse().unwrap();
+    let yes_to = async |tool: &str| {
+        let question = swage_storage::NewApprovalRequest {
+            owner: swage_protocol::client::question::QuestionOwner::Session(session_id),
+            agent_id: "agent".into(),
+            subject: QuestionSubject::ToolCall {
+                tool: tool.into(),
+                action: None,
+            },
+            offered: vec![AnswerScope::Once],
+            tool_name: Some(tool.into()),
+            tool_arguments: Some(json!({})),
+            hook_name: None,
+            prompt: "May it?".into(),
+            context: None,
+            timeout_at: None,
+            timeout_policy: Default::default(),
+            place: None,
+        };
+        let asked = storage.create_approval(question).await.unwrap();
+        let yes = swage_storage::model::SessionQuestionDecision::Allow {
+            scope: AnswerScope::Once,
+            remember: Vec::new(),
+            reason: None,
+        };
+        storage
+            .decide_session_question(session_id, asked.id, yes)
+            .await
+            .unwrap();
+        asked.id
+    };
+    yes_to("mail").await;
+    let other = yes_to("shell").await;
+
+    save(&turn.state, json!({ "require_approval": ["mail"] })).await;
+
+    let unused = storage.unused_answers().await.unwrap();
+    let left: Vec<_> = unused.iter().map(|question| question.id).collect();
+    assert_eq!(left, [other]);
+    turn.end().await;
+}

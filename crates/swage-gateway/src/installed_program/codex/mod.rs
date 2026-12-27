@@ -40,6 +40,7 @@ use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
 use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
 use super::program::{CallUsage, Failure, Heard, Task, Worker, count};
+use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
 use super::{ProgramTurn, record_audit};
 use crate::state::{AppState, codex_app_server};
 use crate::turn::GrantedReach;
@@ -464,9 +465,16 @@ async fn confinement(
         })?),
         None => None,
     };
-    Confinement::of(turn, sandbox.as_ref(), |tool| {
-        reach.is_some_and(|reach| reach.access().granted_tool_waits(tool))
-    })
+    let mut waiting = Vec::new();
+    if let Some(reach) = reach {
+        let access = reach.access();
+        for tool in [COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL] {
+            if access.granted_tool_waits(tool).await {
+                waiting.push(tool);
+            }
+        }
+    }
+    Confinement::of(turn, sandbox.as_ref(), |tool| waiting.contains(&tool))
 }
 
 /// Codex's own failures, in the turn's terms.

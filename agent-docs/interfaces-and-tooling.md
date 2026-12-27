@@ -1639,11 +1639,12 @@ What Codex may do without a request is `Confinement`
   the raw events the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
-  turn runs. When `SandboxGrants` changes, the reach is derived again
-  (`holds_too_much`): one that closes a place the profile leaves open to
-  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), between
-  two requests to Codex as during one, and any other change is in the profile
-  of the next turn. Until then a folder the run
+  turn runs. When `SandboxGrants` changes, the `Confinement` is derived again
+  (`lost_access`): one that closes a place or the network the profile leaves
+  open to Codex's commands, or that has the person asked about something Codex
+  does without a request, stops Codex and fails the turn (`AccessWithdrawn`),
+  between two requests to Codex as during one. Any other change is in the
+  profile of the next turn. Until then a folder the run
   took through the session's `shell` is Codex's as soon as its model names it.
 
 `require_approval` is empty by default, so by default only a request to

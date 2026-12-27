@@ -169,6 +169,9 @@ struct Scripted {
     /// Say that the record's grants changed when a question opens, before
     /// it is answered.
     grants_change_at_a_question: bool,
+    /// A tool the person puts on the list of what waits for their yes, and
+    /// when.
+    lists: Option<(&'static str, Listed)>,
     /// What the turn is given of the conversation.
     context: Vec<ChatMessage>,
     /// The Codex thread that served the turn before this one, and how it was
@@ -180,6 +183,27 @@ struct Scripted {
     /// The program the turn has to start, in place of a server already
     /// running.
     starts: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// After the turn read its settings, and before Codex starts on it.
+    BeforeCodexStarts,
+    /// Once Codex has said something in it.
+    WhileCodexWorks,
+}
+
+/// The person has `tool` wait for their yes from now on, everywhere.
+async fn put_on_the_list(state: &AppState, tool: &str) {
+    crate::turn::access::listed::put_on_the_list(
+        state,
+        &swage_protocol::client::security_settings::SettingsScope::Install,
+        Vec::new(),
+        vec![tool.to_owned()],
+        "operator_http",
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool} is listed"));
 }
 
 struct Ran {
@@ -272,6 +296,7 @@ impl Scripted {
             shuts_down: false,
             refuses_writes: false,
             grants_change_at_a_question: false,
+            lists: None,
             context: Vec::new(),
             kept_thread: None,
             same_server: true,
@@ -368,6 +393,12 @@ impl Scripted {
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let failure_wording = crate::turn::TurnFailureWording::new("fake-codex", None);
         let access = crate::turn::TurnAccess::of_test_turn(&state, &self.config).under(self.limits);
+        if let Some((tool, Listed::BeforeCodexStarts)) = self.lists {
+            put_on_the_list(&state, tool).await;
+        }
+        let mut lists = (self.lists)
+            .filter(|(_, when)| *when == Listed::WhileCodexWorks)
+            .map(|(tool, _)| tool);
         let mut agent = swage_agent::AgentBuilder::new()
             .config(self.config)
             .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
@@ -443,6 +474,11 @@ impl Scripted {
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(event) = events.recv().await {
+                if matches!(event, AgentEvent::Token { .. })
+                    && let Some(tool) = lists.take()
+                {
+                    put_on_the_list(&person_state, tool).await;
+                }
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                     asked.store(true, std::sync::atomic::Ordering::SeqCst);
                     if grants_change {
@@ -2849,6 +2885,74 @@ async fn a_grant_withdrawn_mid_turn_stops_codex() {
     .run()
     .await;
     assert_eq!(ran.result.expect("the turn completes").response, "done");
+}
+
+/// Codex carries out commands and patches with no request, so a turn that
+/// began with leave for one is stopped once the person has it wait for their
+/// yes. The next one asks.
+#[tokio::test]
+async fn a_tool_listed_while_codex_works_unasked_stops_it() {
+    for tool in ["shell", "file_edit", "file_write"] {
+        let ran = Scripted {
+            dispatcher: attended_workspace(permissions(&["*"], &[])),
+            lists: Some((tool, Listed::WhileCodexWorks)),
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                under("on-request", turn_sending([
+                    json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"working"}}),
+                ])),
+                interrupted(),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(
+            matches!(ran.result, Err(AgentError::AccessWithdrawn)),
+            "{tool}: {:?}",
+            ran.result
+        );
+        assert!(ran.questions().is_empty(), "{tool}");
+    }
+}
+
+/// One that asks about everything it does goes on, and the person is asked
+/// about each request.
+#[tokio::test]
+async fn a_tool_listed_before_codex_starts_is_asked_about_once_for_each_action() {
+    let changes = |kind| json!([{"path":"/work/a","kind":{"type":kind},"diff":"@@"}]);
+    let command = json!({"keepOpen":true,"steps":[
+        opening(),
+        under("untrusted", turn_sending(asks_to_run("command", "make"))),
+        answered("command", "accept", asks_to_run("again", "make")),
+        answered("again", "accept", successful_turn_notifications()),
+    ]});
+    for (tool, scenario, questions) in [
+        ("shell", command, 2),
+        ("file_edit", patch_answered(&changes("update"), "accept"), 1),
+        ("file_write", patch_answered(&changes("add"), "accept"), 1),
+        // What was not listed goes on with nobody asked.
+        (
+            "file_write",
+            patch_answered(&changes("update"), "accept"),
+            0,
+        ),
+    ] {
+        let ran = Scripted {
+            dispatcher: attended_workspace(permissions(&["*"], &[])),
+            lists: Some((tool, Listed::BeforeCodexStarts)),
+            answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once); questions],
+            ..Scripted::new(scenario)
+        }
+        .run()
+        .await;
+        assert_eq!(
+            ran.result.as_ref().expect("completes").response,
+            "done",
+            "{tool}"
+        );
+        assert_eq!(ran.questions().len(), questions, "{tool}");
+        assert!(ran.questions().iter().all(|(asked, _)| asked == tool));
+    }
 }
 
 /// A grant withdrawn just as a reply that has to be asked for again ends

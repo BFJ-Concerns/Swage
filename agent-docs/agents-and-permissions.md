@@ -1007,10 +1007,14 @@ Three things make a call wait for the person's yes, whoever attends:
 
 To list a thing, or a tool under `require_approval`, ends the yeses given
 before (`turn/access/listed.rs`): each remembered answer that opens it is
-forgotten, whole where it reaches wider than the topic whose list changed, and a
+forgotten, whole where it reaches wider than the topic whose list changed, a
+yes left on its question for the work to use once is ended
+(`end_unused_answers`), and a
 turn that has it loses it at its next use. What is listed while a turn runs is
 kept in `AppState::listed_meanwhile`, since the turn goes on under the
-configuration it began with. A login's mark does the same for the login.
+configuration it began with. A listed tool is met by
+`TurnAccess::granted_tool_waits`, for a call of the session's tools as for what
+a program does itself. A login's mark does the same for the login.
 
 `RunAccess::asks` holds the list as a turn reads it. `RunAccess::apart` holds
 the private places whether or not they are listed, so a folder around one

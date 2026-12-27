@@ -882,7 +882,10 @@ everything inside it and a website with every address on that host. What you put
 on the list closes from then on, to work already going on too and where a
 setting or an answer you gave before had opened it. A yes you give after that
 opens it as far as you say. To be asked about a tool, put it in
-`require_approval`, which can also set how long its question waits. A Docker
+`require_approval`, which can also set how long its question waits. That too
+holds from then on. Codex cannot be made to ask halfway through a turn, so
+where it could run commands or change files unasked, its turn is stopped and
+the next one asks. A Docker
 or Podman socket you add to **Local sockets** yourself is allowed by that, and
 is not asked about again unless you name that socket on the list.
 

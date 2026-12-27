@@ -8,7 +8,7 @@
 //! reach of the session's own commands, and the review a call of the
 //! session's tool would meet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -66,6 +66,12 @@ pub(super) struct Confinement {
     /// Whether it runs commands, which act within `places` without a request.
     /// A patch is applied so only where they may write.
     runs_commands: bool,
+    /// The tools of the session the person is asked nothing about.
+    allowed: BTreeSet<&'static str>,
+    /// Those of them whose actions Codex may carry out with no request.
+    unasked: BTreeSet<&'static str>,
+    /// Whether its commands have the network.
+    network: bool,
     /// How far each place is open to it at most: `config` says less of some.
     places: BTreeMap<PathBuf, Access>,
     /// How far each place is open to the session, whose own judgement gives
@@ -108,6 +114,13 @@ impl Confinement {
         let writes = command != Stance::Refused
             && (asks_first || patches.iter().all(|patch| *patch == Stance::Allowed));
         let runs_commands = command != Stance::Refused;
+        let allowed: BTreeSet<_> = [COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL]
+            .into_iter()
+            .filter(|tool| stance(tool) == Stance::Allowed)
+            .collect();
+        // Some commands it never asks about, whatever it is told.
+        let mut unasked = allowed.clone();
+        unasked.retain(|tool| *tool == COMMAND_TOOL || (writes && !asks_first));
         let places = places_open(reach, writes);
         // Codex cannot keep a command with the network from one address on
         // it, and the gateway takes a request from this machine as the
@@ -153,6 +166,9 @@ impl Confinement {
             },
             config,
             runs_commands,
+            allowed,
+            unasked,
+            network,
             places,
             session: reach.map(places_of).unwrap_or_default(),
             given: Mutex::default(),
@@ -170,15 +186,18 @@ impl Confinement {
         access(&self.places, path) == Access::Hidden
     }
 
-    /// Whether `now` closes to Codex any place that this leaves open to it,
-    /// or that it was given since.
+    /// Whether `now` closes to Codex anything that this leaves open to it: a
+    /// place, one it was given since among them, the network, or an action it
+    /// carries out with no request, about which the person is now asked.
     pub(super) fn opens_more_than(&self, now: &Self) -> bool {
         self.runs_commands
-            && (self
-                .places
-                .keys()
-                .chain(now.places.keys())
-                .any(|place| access(&self.places, place) > access(&now.places, place))
+            && (!self.unasked.is_subset(&now.allowed)
+                || (self.network && !now.network)
+                || self
+                    .places
+                    .keys()
+                    .chain(now.places.keys())
+                    .any(|place| access(&self.places, place) > access(&now.places, place))
                 || self.gave_more_than(&now.session))
     }
 
@@ -364,6 +383,9 @@ mod tests {
             approval_policy: "on-request",
             config: Value::Null,
             runs_commands,
+            allowed: BTreeSet::new(),
+            unasked: BTreeSet::new(),
+            network: false,
             places: places
                 .iter()
                 .map(|(place, access)| (PathBuf::from(place), *access))
@@ -414,6 +436,9 @@ mod tests {
             approval_policy: "untrusted",
             config: Value::Null,
             runs_commands: true,
+            allowed: BTreeSet::new(),
+            unasked: BTreeSet::new(),
+            network: false,
             places: places_open(Some(reach), false),
             session: places_of(reach),
             given: Mutex::default(),

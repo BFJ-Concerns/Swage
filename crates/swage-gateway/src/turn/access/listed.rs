@@ -2,7 +2,8 @@
 //! run.
 //!
 //! To say that a thing waits is to mean from now on: the yeses given before
-//! are forgotten, and a turn that has the thing loses it at its next use. A
+//! are forgotten, one no work has taken up yet among them, and a turn that has
+//! the thing loses it at its next use. A
 //! turn runs under the configuration it was started with, so what is listed
 //! after that is kept here for the turns already running
 //! ([`TurnAccess::list`]). A login has a mark of its own (`crate::login`).
@@ -109,6 +110,20 @@ pub(crate) async fn put_on_the_list(
             crate::question::close_what_it_opened(state, answer).await;
         }
     }
+    // A yes for one time, given while nothing waited on it, is no remembered
+    // answer and waits on its question for the work to take it up.
+    let mut unused = Vec::new();
+    for question in (state.storage.unused_answers().await).map_err(unread)? {
+        if (question.subject.allows().iter())
+            .any(|allowed| listed.iter().any(|thing| opens(allowed, thing)))
+            && is_asked_within(state, question.session_id, scope).await
+        {
+            unused.push(question.id);
+        }
+    }
+    if !unused.is_empty() {
+        (state.storage.end_unused_answers(unused).await).map_err(unread)?;
+    }
     // A site can be open by a page the person handed back, with no answer
     // kept about it.
     if let Some(browser) = state.browser_runtime.host().await {
@@ -144,13 +159,35 @@ async fn reaches_into(state: &AppState, answer: &RememberedAnswer, scope: &Setti
     };
     match &answer.remembered_for {
         RememberedFor::Topic { topic_id: of } => of == topic_id,
-        // One that cannot be read is taken to be in the topic.
-        RememberedFor::Session { session_id } => !matches!(
-            state.storage.get_session(*session_id).await,
-            Ok(Some(session)) if session.topic_id != *topic_id
-        ),
+        RememberedFor::Session { session_id } => {
+            is_asked_within(state, Some(*session_id), scope).await
+        }
         _ => true,
     }
+}
+
+/// Whether what `session_id` asks for is asked for within `scope`. One that
+/// cannot be read is taken to be.
+async fn is_asked_within(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    scope: &SettingsScope,
+) -> bool {
+    let (SettingsScope::Topic { topic_id }
+    | SettingsScope::Agent {
+        topic_id: Some(topic_id),
+        ..
+    }) = scope
+    else {
+        return true;
+    };
+    let Some(session_id) = session_id else {
+        return true;
+    };
+    !matches!(
+        state.storage.get_session(session_id).await,
+        Ok(Some(session)) if session.topic_id != *topic_id
+    )
 }
 
 impl TurnAccess {

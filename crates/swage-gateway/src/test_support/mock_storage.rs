@@ -4974,6 +4974,31 @@ impl ApprovalStore for MockStorage {
         Ok(true)
     }
 
+    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let db = self.db.lock().await;
+        Ok(db
+            .approvals
+            .values()
+            .filter(|answer| {
+                answer.state == ApprovalState::Approved
+                    && answer.used_at.is_none()
+                    && matches!(answer.owner, QuestionOwner::Session(_))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        for id in ids {
+            if let Some(answer) = db.approvals.get_mut(&id) {
+                answer.used_at.get_or_insert_with(chrono::Utc::now);
+            }
+        }
+        Ok(())
+    }
+
     async fn use_answer(
         &self,
         sessions: Vec<Uuid>,

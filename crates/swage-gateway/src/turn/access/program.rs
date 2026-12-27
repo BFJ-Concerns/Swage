@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use swage_agent::context::AgentToolContext;
@@ -39,6 +40,10 @@ pub(crate) struct ProgramAction<'a> {
     arguments: Value,
     /// Cancelled once the program waits for no answer about it.
     gone: CancellationToken,
+    /// Whether it was given the tool. One yes to a tool the person asked to
+    /// be asked about is this action's alone, and the run's account does not
+    /// show it.
+    has_the_tool: AtomicBool,
 }
 
 /// Whether an action goes on to a review as a call of the session's tool.
@@ -68,6 +73,7 @@ impl<'a> ProgramAction<'a> {
             id: id.to_owned(),
             arguments,
             gone: gone.clone(),
+            has_the_tool: AtomicBool::new(false),
         })
     }
 
@@ -103,12 +109,13 @@ impl<'a> ProgramAction<'a> {
         }
     }
 
-    /// Have the session's tool that does the same, which another run that
-    /// handed on the work may have lacked
-    /// ([`TurnAccess::have_granted_tool`]). The outer error ends the turn.
+    /// Have the session's tool that does the same, which can wait for a yes
+    /// though the session was given it ([`TurnAccess::granted_tool_waits`]). The outer error ends the turn.
     pub(crate) async fn have_the_tool(&self) -> Result<Result<(), ToolError>, AgentError> {
         let access = self.reach.access();
-        if !access.granted_tool_waits(self.tool.name()) {
+        if self.has_the_tool.load(Ordering::SeqCst)
+            || !access.granted_tool_waits(self.tool.name()).await
+        {
             return Ok(Ok(()));
         }
         // A review that puts the action to the person anyway stands for this
@@ -119,10 +126,13 @@ impl<'a> ProgramAction<'a> {
                 Err(ToolError::RequiresApproval { .. })
             )
         });
-        self.settling(
-            |ctx| async move { access.have_granted_tool(reviewed, self.call(&ctx)).await },
-        )
-        .await
+        let had = self
+            .settling(
+                |ctx| async move { access.have_granted_tool(reviewed, self.call(&ctx)).await },
+            )
+            .await?;
+        self.has_the_tool.store(had.is_ok(), Ordering::SeqCst);
+        Ok(had)
     }
 
     /// Have the tool, and each of `wanted`, a path the action touches and

@@ -2109,6 +2109,14 @@ pub trait ApprovalStore: Send + Sync {
         call: Option<(String, serde_json::Value)>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
 
+    /// The questions whose yes waits for their work to take it up once
+    /// ([`Self::use_answer`]).
+    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError>;
+
+    /// End each yes given to the questions `ids` that no work has taken up,
+    /// so that none can.
+    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError>;
+
     /// Give back answers taken with [`Self::use_answer`] for a call that then
     /// did not run, to be used when it does.
     async fn give_back_answers(&self, _ids: Vec<Uuid>) -> Result<(), StorageError> {
@@ -4794,6 +4802,12 @@ mod tests {
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
         ) -> Result<Option<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn end_unused_answers(&self, _: Vec<Uuid>) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn decide_session_question(
