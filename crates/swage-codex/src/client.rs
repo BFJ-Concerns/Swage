@@ -8,10 +8,15 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Mutex, mpsc, oneshot},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{JsonRpcError, RequestId};
+
+/// How long the person is given to finish a sign-in. The server says nothing
+/// of one they gave up.
+const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -61,6 +66,9 @@ struct Routes {
     workers: HashMap<String, String>,
     /// The threads started over this connection.
     started: HashSet<String>,
+    /// The sign-ins begun over this connection and not finished, with when
+    /// each began. Only the server that began one can finish it.
+    sign_ins: HashMap<String, Instant>,
     next_listener: u64,
     closed: bool,
 }
@@ -113,10 +121,17 @@ impl Routes {
     /// Hand `event` to the listener of the thread it names, giving it back
     /// where nobody is listening.
     fn deliver(&mut self, event: ThreadEvent) -> Result<(), ThreadEvent> {
-        if let ThreadEvent::Notification(notification) = &event
-            && notification.method == "turn/started"
-        {
-            self.note_turn(&notification.params);
+        if let ThreadEvent::Notification(notification) = &event {
+            let params = &notification.params;
+            let method = notification.method.as_str();
+            match method {
+                "turn/started" => self.note_turn(params),
+                "account/login/completed" => match params["loginId"].as_str() {
+                    Some(id) => drop(self.sign_ins.remove(id)),
+                    None => self.sign_ins.clear(),
+                },
+                _ => {}
+            }
         }
         let params = match &event {
             ThreadEvent::Notification(notification) => &notification.params,
@@ -260,10 +275,23 @@ impl AppServerClient {
         }
     }
 
-    /// Whether any thread is being listened to, as one is for as long as a
-    /// turn runs on it.
-    pub fn is_listened_to(&self) -> bool {
-        !lock(&self.routes).listeners.is_empty()
+    /// Whether the server is needed for something under way: a thread is
+    /// being listened to, as one is for as long as a turn runs on it, or the
+    /// person is signing in.
+    pub fn is_in_use(&self) -> bool {
+        let mut routes = lock(&self.routes);
+        routes
+            .sign_ins
+            .retain(|_, began| began.elapsed() < SIGN_IN_LIMIT);
+        !routes.listeners.is_empty() || !routes.sign_ins.is_empty()
+    }
+
+    /// Remember that the server began the sign-in `id`, until it says that it
+    /// is over.
+    pub fn note_sign_in(&self, id: &str) {
+        lock(&self.routes)
+            .sign_ins
+            .insert(id.to_owned(), Instant::now());
     }
 
     /// Remember that `thread_id` was started over this connection, with what

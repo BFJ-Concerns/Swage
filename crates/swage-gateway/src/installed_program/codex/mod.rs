@@ -185,6 +185,8 @@ pub async fn start_sign_in(
         .and_then(Value::as_str)
         .ok_or("sign-in response omitted loginId")?
         .to_string();
+    // Only this process can finish it.
+    client.note_sign_in(&login_id);
     match request.method {
         SignInMethod::Browser => Ok(StartProviderSignInResponse::Browser {
             auth_url: response

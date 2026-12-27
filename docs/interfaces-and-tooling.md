@@ -1647,7 +1647,8 @@ Codex is signed in.
 Swage runs one Codex, on one sign-in. A second Codex provider that names
 another program or sign-in folder in the configuration file is refused. When
 you change the program or the folder, the next turn starts the one you named,
-and a turn already running finishes on the one it began with.
+and a turn already running, or a sign-in you are in the middle of, finishes on
+the one it began with.
 
 A Codex model serves conversations only. Work that asks a model for one
 completion, and an agent a conversation delegates to, is refused on it, so
