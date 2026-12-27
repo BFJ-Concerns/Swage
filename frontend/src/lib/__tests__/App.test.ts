@@ -2056,6 +2056,7 @@ describe("ambient channel control path", () => {
         JSON.stringify({
           run: { id: "run-route", script_name: "Nightly ledger review", state: "running", interruptions: [] },
           journal: [],
+          holds: [],
         }),
         { status: 200 },
       ),
@@ -2069,7 +2070,7 @@ describe("ambient channel control path", () => {
   });
   function runResponse(id: string, state = "running") {
     const ended = ["completed", "failed", "cancelled"].includes(state);
-    return new Response(JSON.stringify({ run: { id, state, interruptions: [], created_at: "2026-09-02T10:00:00Z", terminal_account: ended ? { ending: state === "failed" ? { ending: "threw", error: "timer threw" } : state === "cancelled" ? { ending: "cancelled" } : { ending: "returned" }, workers: { done: [], failed: [], cut_short: [], unsettled: [] }, settled_at: "2026-09-02T10:05:00Z" } : null }, journal: [] }), { status: 200 });
+    return new Response(JSON.stringify({ run: { id, state, interruptions: [], created_at: "2026-09-02T10:00:00Z", terminal_account: ended ? { ending: state === "failed" ? { ending: "threw", error: "timer threw" } : state === "cancelled" ? { ending: "cancelled" } : { ending: "returned" }, workers: { done: [], failed: [], cut_short: [], unsettled: [] }, settled_at: "2026-09-02T10:05:00Z" } : null }, journal: [], holds: [] }), { status: 200 });
   }
 
   function openRunView(id: string) {

@@ -118,7 +118,7 @@ pub(super) fn is_agent_call_admission_refusal(entry: &WorkflowJournalRecord) -> 
 }
 
 /// A refusal to redispatch can be recorded on a call whose earlier attempt ran.
-pub(super) fn has_workflow_worker(entry: &WorkflowJournalRecord) -> bool {
+pub(crate) fn has_workflow_worker(entry: &WorkflowJournalRecord) -> bool {
     entry.kind == "agent_call"
         && (!is_agent_call_admission_refusal(entry) || entry.dispatch_attempts.is_some())
 }
@@ -559,6 +559,12 @@ pub(super) fn journal_wire(
             } => Some((session_id, thread_id, turn_id, served_model)),
             _ => None,
         });
+        // What answered is read from the settled result alone: a call that
+        // never settled has no model that answered it.
+        let served_family = result.as_ref().and_then(|result| match result {
+            WorkflowJournalResult::AgentCall { served_family, .. } => served_family.clone(),
+            _ => None,
+        });
         let usage = match status {
             WorkflowJournalEntryStatus::Completed => stored_result
                 .and_then(|result| result.get("usage"))
@@ -639,6 +645,7 @@ pub(super) fn journal_wire(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or(agent_result.and_then(|(_, _, _, served_model)| (*served_model).clone())),
+            served_family,
             worktree: result.as_ref().and_then(|result| match result {
                 WorkflowJournalResult::AgentCall { worktree, .. } => worktree.clone(),
                 _ => None,

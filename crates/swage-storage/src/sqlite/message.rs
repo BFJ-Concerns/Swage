@@ -19,7 +19,7 @@ use crate::store::MessageStore;
 
 /// Column order consumed by `row_to_message`.
 const MESSAGE_COLUMNS: &str = "id, thread_id, turn_id, role, content, position, agent_id,
-                        tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id";
+                        tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, workflow_run_id";
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let id: String = row.get(0)?;
@@ -34,6 +34,10 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let role: String = row.get(3)?;
 
     Ok(Message {
+        workflow_run_id: row
+            .get::<_, Option<String>>(15)?
+            .map(read_uuid)
+            .transpose()?,
         id: parse_uuid(&id)?,
         client_id: client_id.as_deref().map(parse_uuid).transpose()?,
         thread_id: parse_uuid(&thread_id)?,
@@ -134,6 +138,7 @@ pub(super) fn append_message_row(
     )?;
 
     Ok(Message {
+        workflow_run_id: None,
         id,
         client_id: message.client_id,
         thread_id: message.thread_id,
@@ -246,6 +251,7 @@ impl MessageStore for SqliteStorage {
             )?;
 
             Ok(Message {
+                workflow_run_id: None,
                 id,
                 client_id: None,
                 thread_id: message.thread_id,
@@ -538,7 +544,7 @@ impl MessageStore for SqliteStorage {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT m.id, m.thread_id, m.turn_id, m.role, m.content, m.position, m.agent_id,
-                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered, m.transcript_only, m.client_id
+                        m.tool_call_id, m.tool_name, m.created_at, m.attachments, m.origin, m.delivered, m.transcript_only, m.client_id, m.workflow_run_id
                  FROM messages m
                  JOIN threads t ON m.thread_id = t.id
                  WHERE t.session_id = ?1

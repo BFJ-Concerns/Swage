@@ -463,6 +463,7 @@ pub(super) async fn answer_open_hold(state: &AppState, hold_id: Uuid) {
         AnswerWorkflowRunHoldRequest {
             hold_id,
             verdict: "ship".into(),
+            note: None,
         },
         None,
         RunEventSource {

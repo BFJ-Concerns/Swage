@@ -363,12 +363,20 @@ impl WorkflowHostCalls {
                     .map(|(session_id, thread_id)| {
                         json!({"session_id": session_id, "thread_id": thread_id})
                     });
+                // Who answered is what the host recorded for this call, live
+                // or replayed. Only a call that answered carries it, which is
+                // how the shim tells an answer from an absence.
+                let answered_by = json!({
+                    "model": result.served_model,
+                    "family": result.served_family,
+                });
                 let value = if request.identity == Some(true) {
                     json!({
                         "label": request.label,
                         "phase": request.phase,
                         "output": result.output,
                         "failure": null,
+                        "answeredBy": answered_by,
                     })
                 } else {
                     result.output
@@ -378,6 +386,7 @@ impl WorkflowHostCalls {
                     "value": value,
                     "session": session,
                     "working_directory": result.working_directory,
+                    "answered_by": answered_by,
                 })
                 .to_string()
             }
@@ -392,6 +401,7 @@ impl WorkflowHostCalls {
                         "phase": request.phase,
                         "output": null,
                         "failure": {"message": message},
+                        "answeredBy": null,
                     })
                 } else {
                     Value::Null
