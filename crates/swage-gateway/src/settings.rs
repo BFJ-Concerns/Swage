@@ -21,6 +21,7 @@ pub(crate) mod listing_refresh;
 pub mod model_check;
 mod model_listing;
 pub(crate) mod scope_files;
+mod tool_rules;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
@@ -1490,6 +1491,13 @@ fn apply_runtime_edits(
     fn value(of: &impl Serialize) -> Result<Value, ApiError> {
         serde_json::to_value(of).map_err(|error| ApiError::validation(error.to_string()))
     }
+    if let (Some(read), Some(edit)) = (&baseline.tools, &draft.tools) {
+        tool_rules::check_bundle_edits(
+            &read.permissions.bundles,
+            &edit.permissions.bundles,
+            &running.tools.permissions.bundles,
+        )?;
+    }
     let (running, baseline) = (value(running)?, value(baseline)?);
     let Value::Object(draft) = value(draft)? else {
         return Err(ApiError::validation(
@@ -1755,61 +1763,6 @@ async fn change_settings_adopting(
         || {},
     ))
     .await
-}
-
-/// Check only changes, so a pattern kept by an older installation does
-/// not block unrelated saves. Topic and agent rules can refer to a bundle
-/// they inherit from the installation.
-fn check_tool_rules(
-    root: &std::path::Path,
-    previous: &swage_config::ResolvedConfig,
-    next: &swage_config::ToolPermissionConfig,
-) -> Result<(), ApiError> {
-    let before = &previous.runtime.tools.permissions;
-    for entry in &next.deny {
-        if !before.deny.contains(entry)
-            && entry.contains(['*', '?', '['])
-            && let Err(error) = glob::Pattern::new(entry)
-        {
-            return Err(ApiError::validation(format!(
-                "Tool deny rule '{entry}' is not a valid pattern ({error}). Use * for any text or ? for one character."
-            )));
-        }
-    }
-    if !before
-        .bundles
-        .keys()
-        .any(|name| !next.bundles.contains_key(name))
-    {
-        return Ok(());
-    }
-    crate::security_settings::protect_approval_bundles(
-        &before.bundles,
-        &next.bundles,
-        &before.require_approval,
-    )?;
-    let mut updated = previous.clone();
-    updated.runtime.tools.permissions = next.clone();
-    for layer in scope_files::scope_layers(root) {
-        let overlay = |config| {
-            swage_config::overlay_scope_configuration(
-                config,
-                root,
-                &layer.scope,
-                layer.agent.as_deref(),
-            )
-            .map(|resolved| resolved.runtime.tools.permissions)
-            .map_err(|error| ApiError::validation(error.to_string()))
-        };
-        let prior = overlay(previous.clone())?;
-        let after = overlay(updated.clone())?;
-        crate::security_settings::protect_approval_bundles(
-            &prior.bundles,
-            &after.bundles,
-            &after.require_approval,
-        )?;
-    }
-    Ok(())
 }
 
 /// The save every settings change goes through. Beside the document it
@@ -2293,11 +2246,13 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 config_write_pause::wait(&path).await;
             }
-            check_tool_rules(
-                &state.config_root,
-                &previous_config,
+            let catalogue = tool_rules::check_tool_rules(
+                state,
+                &previous_config.runtime.tools.permissions,
                 &runtime_config.runtime.tools.permissions,
-            )?;
+                &prior_file.runtime.tools.permissions,
+                &written.runtime.tools.permissions,
+            ).await?;
             let refused =
                 scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
             if !refused.is_empty() {
@@ -2334,6 +2289,7 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 write_config_atomically(&path, &body).await?;
             }
+            drop(catalogue);
             // Trimming the record to what the written file holds is
             // cleanup: what it was written as covers both files. Where the
             // file was written, the change is published and recorded
@@ -3561,6 +3517,7 @@ pub(crate) fn endpoint_origin(url: &reqwest::Url) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod bundle_tests;
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
     use swage_core::ScopeLocation;

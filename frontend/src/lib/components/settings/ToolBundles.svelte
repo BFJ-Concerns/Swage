@@ -12,6 +12,8 @@
     /** The id of the words that name the whole set of bundles. */
     labelledBy: string;
     bundles: Record<string, string[]>;
+    /** A failed or pending save still owns the names in the last reading. */
+    savedBundles?: Record<string, string[]>;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
     toolNames: ReadonlySet<string>;
@@ -24,28 +26,69 @@
      */
     waitingForYes?: readonly string[];
     /** Lists that would follow a rename onto a tool of the same name. */
-    rules?: readonly (readonly string[])[];
+    rules?: { allow: readonly string[]; deny: readonly string[] };
     /** The bundles as changed, and the renaming where the change was one. */
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, tools, toolNames, known, waitingForYes = [], rules = [], onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedBundles = {}, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
   // Why the last name given was not taken, and for which bundle; "" is the new one.
-  let refused = $state<{ bundle: string; message: string } | null>(null);
+  let attempted = $state<{ bundle: string; name: string } | null>(null);
+  // A save can free the requested name while the page is still open.
+  const refused = $derived.by(() => {
+    if (!attempted) return null;
+    const { bundle, name } = attempted;
+    if (bundle && !Object.hasOwn(bundles, bundle)) return null;
+    const message = nameProblem(name, bundle || undefined);
+    return message ? { bundle, message } : null;
+  });
 
-  // A name a bundle may take: not blank, and no other bundle's.
+  function stillSaved(name: string): boolean {
+    return Object.hasOwn(savedBundles, name) && !Object.hasOwn(bundles, name);
+  }
+
+  // A rename also moves the allow and deny entries. Putting a copy
+  // back under the old name would leave those entries on the new one.
+  function canRestore(name: string): boolean {
+    return stillSaved(name) && names.every(key => Object.hasOwn(savedBundles, key));
+  }
+
+  function restore(name: string): void {
+    if (!canRestore(name)) return;
+    adding = "";
+    attempted = null;
+    onchange({ ...bundles, [name]: [...savedBundles[name]] });
+  }
+
   function nameProblem(name: string, renaming?: string): string | null {
     if (name === "") return "A bundle needs a name.";
     if (/[*?[]/.test(name)) return "Choose a bundle name without pattern characters (*, ? or [).";
-    if (renaming && !known && rules.some((list) => list.includes(renaming))) {
+    if (stillSaved(name)) {
+      // Returning the original tools to their name undoes the rename.
+      // Anything else would turn it into a membership edit in the draft.
+      const undo = renaming && !Object.hasOwn(savedBundles, renaming)
+        && bundles[renaming].length === savedBundles[name].length
+        && savedBundles[name].every(tool => bundles[renaming].includes(tool));
+      if (!undo) return `${name} is still a saved bundle. Save its rename or removal before reusing the name.`;
+    }
+    if (renaming && !known && Object.values(rules).some((list) => list.includes(renaming))) {
       return "Wait for the tool list or try loading it again before renaming this bundle. A tool may share either name.";
     }
-    if (renaming && toolNames.has(name)
-        && rules.some((list) => list.includes(renaming) && !list.includes(name))) {
-      return `Choose another name. Moving this rule to ${name} would change access to the tool called ${name}.`;
+    if (renaming) {
+      for (const [rule, entries] of Object.entries(rules)) {
+        if (toolNames.has(name) && entries.includes(renaming) && !entries.includes(name)) {
+          return `Choose another name. Moving the ${rule} rule for ${renaming} to ${name} would change access to the tool called ${name}.`;
+        }
+        if (entries.includes(name) && !entries.includes(renaming)) {
+          return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
+        }
+      }
+      if (waitingForYes.includes(name)) {
+        return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
+      }
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
@@ -55,7 +98,7 @@
     if (!adding.trim()) return;
     const name = adding.trim();
     const problem = nameProblem(name);
-    refused = problem ? { bundle: "", message: problem } : null;
+    attempted = problem ? { bundle: "", name } : null;
     if (problem) return;
     adding = "";
     onchange({ ...bundles, [name]: [] });
@@ -65,21 +108,22 @@
     const to = field.value.trim();
     if (to === from || waitingForYes.includes(from)) {
       field.value = from;
-      refused = null;
+      attempted = null;
       return;
     }
     const problem = nameProblem(to, from);
-    refused = problem ? { bundle: from, message: problem } : null;
+    attempted = problem ? { bundle: from, name: to } : null;
     if (problem) {
       field.value = from;
       return;
     }
+    if (adding.trim() === to) adding = "";
     onchange(Object.fromEntries(Object.entries(bundles).map(([name, held]) => [name === from ? to : name, held])), { from, to });
   }
 
   function remove(name: string): void {
     if (waitingForYes.includes(name)) return;
-    refused = null;
+    attempted = null;
     onchange(Object.fromEntries(Object.entries(bundles).filter(([other]) => other !== name)));
   }
 </script>
@@ -140,7 +184,12 @@
     />
     <button type="submit" class="btn small" disabled={adding.trim() === ""}>Add bundle</button>
   </form>
-  {#if refused?.bundle === ""}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
+  {#if refused?.bundle === ""}
+    <small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>
+    {#if canRestore(adding.trim())}
+      <button type="button" class="btn small" onclick={() => restore(adding.trim())}>Restore saved bundle {adding.trim()}</button>
+    {/if}
+  {/if}
 </div>
 
 <style>
