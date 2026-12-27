@@ -2830,9 +2830,19 @@ gateway. If a path now leads to a different directory, restart leaves
 the gateway running. For a gateway from 0.0.2, which took no directory
 lock, restart checks which database that process has open.
 
-A supervised restart checks the data root selected by the systemd unit
-for its next start. If Swage cannot establish that root or recognise its
-store, the running service continues.
+### Restarting a systemd service
+
+`swage gateway restart` first works out which data root the unit's next start
+would open. If it cannot, or does not recognise the store there, the running
+service continues. For the same reason it refuses a unit whose `ExecStart`
+does not run the gateway directly, and one that:
+
+- sets `ExecStartPre`, `ExecCondition`, `ExecStop`, `ExecStopPost`,
+  `RootDirectory`, `RootImage`, `PAMName`, `RuntimeDirectory`, `BindPaths`,
+  `BindReadOnlyPaths`, `TemporaryFileSystem` or `MountImages`;
+- switches on `DynamicUser`, `RootEphemeral` or `ProtectHome`.
+
+Restart such a service with `systemctl`.
 
 ### What a restart does to running turns
 
@@ -3396,7 +3406,9 @@ swage.provide.tool("echo", async (params, context) => {
 
 A handler's return value is the tool's result. To hand the model an image,
 return it under `images`, as a file the call saved or as base64 `data` with
-its `media_type` (see [Images in tool results](#images-in-tool-results)).
+its `media_type` (see [Images in tool results](#images-in-tool-results)). What
+a script can ask of the gateway while it runs, such as a model completion, is
+under [Host calls](#host-calls).
 
 Install a package by its path on the gateway host under **Settings →
 Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
@@ -3425,59 +3437,62 @@ history. A plugin with no active revision is marked **No active revision**.
 It serves nothing, and its enablement choices still apply when you install a
 package with the same name.
 
-A script plugin runs in a V8 isolate of its own inside the gateway,
-with its own heap and execution-time limits and no ambient access: it
-registers a handler per tool with `swage.provide.tool(name, handler)`, and
-reaches the session only through the host API — `swage.callTool(name,
-arguments)` under the `tools` grant, which runs the named tool through the
-session's own dispatcher with the session's grants, approvals and record, and
-`swage.log(message)`. `callTool` reaches built-in tools only: naming a tool
-any plugin provides is refused, since plugins' tools are the model's to call,
-not another plugin's. The same holds in a reply control's handler. A handler's parameters are the model's arguments; its
-second argument carries the session, agent, call id and working directory,
-and the plugin's saved `settings`.
-A call ends when the isolate is idle, not when the handler's promise
-settles: work a handler starts and does not await still completes inside
-that call, and a failure in it is that call's failure. An isolate that
-crosses a limit is terminated, the termination recorded as
-`plugin_terminated` with what it was serving — a tool, a slot, a hook
-point or a reply control, the last with the control's name and the
-invocation's id — and the plugin starts afresh on its next call. If removal interrupts
-a running isolate tool or reply control, its caller is told that the plugin
-was removed. The limits are the manifest's `[limits]`:
-`heap_mib` (64 by default, and at least 4, the least the engine starts in)
-and `continuous_execution_secs` (5 by default).
+A script plugin runs in a V8 isolate of its own inside the gateway, with its
+own heap and execution-time limits and no ambient access: it registers a
+handler per tool with `swage.provide.tool(name, handler)`, and reaches the
+session only through the [host calls](#host-calls). `swage.callTool(name,
+arguments)`, under the `tools` grant, runs the named tool through the
+session's own dispatcher with the session's grants, approvals and record.
+`callTool` reaches built-in tools only: naming a tool any plugin provides is
+refused, since plugins' tools are the model's to call, not another plugin's.
+The same holds in a reply control's handler. A handler's parameters are the
+model's arguments; its second argument carries the session, agent, call id and
+working directory, and the plugin's saved `settings`.
+
+One isolate serves every session the plugin is enabled in, one call at a time,
+so a call waits for the one before it and the script's globals are shared
+between sessions. The script is loaded afresh, and its globals lost, after an
+error nothing caught, a stop, a crossed limit or a call that read a secret. A
+call ends when the isolate is idle, not when the handler's promise settles:
+work a handler starts and does not await still completes inside that call, and
+a failure in it is that call's failure. An isolate that crosses a limit is
+terminated, the termination recorded as `plugin_terminated` with what it was
+serving: a tool, slot, hook point, reply control, provider adapter or provider
+call wrapper. If removal interrupts a running isolate tool or reply control,
+its caller is told that the plugin was removed. The limits are the manifest's
+`[limits]`: `heap_mib` (64 by default, and at least 4, the least the engine
+starts in) and `continuous_execution_secs` (5 by default).
 
 A plugin that needs a real runtime — packages, native code, a long-lived
-driver — declares a `[process]` instead of a script: a command in the
-package the gateway starts for a session on its first call to one of the
-plugin's tools, keeps for that session, and stops when the session closes,
-after `idle_secs` without a call (300 by default), when a newer revision of
-the plugin is installed, when the plugin is removed, when what it may reach
-changes, or when the gateway stops. What it may reach changes when you save
-the sandbox's settings, switch the session's permissions, change a topic's
-folders, or forget a folder or running without the sandbox that you had
-allowed. The process then stops at once or, if
-the session is in a turn, within a minute of that turn ending. It starts under
-the new limits when the plugin is next called. A process whose limits no longer
-match the session's also stops as the session's next turn starts, or when that
-turn cannot run because the sandbox did not start.
-Each stop is announced to the process with its reason (`session_closed`,
-`idle`, `superseded`, `removed`, `boundary_changed` or
-`gateway_stopping`). The audit trail records a start as
-`plugin_process_started`, an orderly stop as `plugin_process_stopped` with
-its reason, and a process that ends on its own as
-`plugin_process_exited`. Where the sandbox's
-network is `proxy`, the process has the network only while a turn that called
-it runs: its connections are cut when that turn ends or is stopped, or when
-another turn calls it, and each call opens the network again under the hosts
-allowed then. The process runs under the same
-boundary the session's turn runs its commands under — the sandbox with its
-filesystem rules, the permitted fallback's rules alone, or none where the
-turn itself has none — with a clean environment, and speaks the
-plugin-process contract over the Unix socket named in
-`SWAGE_PLUGIN_SOCKET`, described under [Process
-messages](#process-messages).
+driver — declares a `[process]` instead of a script. It provides tools and
+nothing else. A `[process]` names a command in the package, which the gateway
+starts for a session on its first call to one of the plugin's tools, keeps for
+that session, and stops when the session closes, after `idle_secs` without a
+call (300 by default), when a newer revision of the plugin is installed, when
+the plugin is removed, when what it may reach changes, or when the gateway
+stops. What it may reach changes when you save the sandbox's settings, switch
+the session's permissions, change a topic's folders, or forget a folder or
+running without the sandbox that you had allowed. The process then stops at
+once or, if the session is in a turn, within a minute of that turn ending. It
+starts under the new limits when the plugin is next called. A process whose
+limits no longer match the session's also stops as the session's next turn
+starts, or when that turn cannot run because the sandbox did not start. Each
+stop is announced to the process with its reason (`session_closed`, `idle`,
+`superseded`, `removed`, `boundary_changed` or `gateway_stopping`). The audit
+trail records a start as `plugin_process_started`, an orderly stop as
+`plugin_process_stopped` with its reason, and a process that ends on its own
+as `plugin_process_exited`. Where the sandbox's network is `proxy`, the
+process has the network only while a turn that called it runs: its connections
+are cut when that turn ends or is stopped, or when another turn calls it, and
+each call opens the network again under the hosts allowed then. The process
+runs under the same boundary the session's turn runs its commands under — the
+sandbox with its filesystem rules, the permitted fallback's rules alone, or
+none where the turn itself has none — with a clean environment, and speaks the
+plugin-process contract over the Unix socket named in `SWAGE_PLUGIN_SOCKET`,
+described under [Process messages](#process-messages). Its standard input and
+output are discarded. In the sandbox it can read the directory that holds its
+command and not the rest of the package, so keep the command at the top of the
+package.
 
 ```toml
 name = "driver"
@@ -3499,9 +3514,20 @@ parameters = { type = "object", properties = { url = { type = "string" } }, requ
 A plugin is enabled for the whole install or for one topic; in a scope that
 does not enable it the plugin serves nothing — a session there does not see
 its tools, and a turn there runs none of its slots, hooks or placements. A
-topic's own answer overrides the install's for that topic. A package whose
-tool takes the name of a built-in tool is refused when it is installed, and
-the refusal names the tool.
+topic's own answer overrides the install's for that topic. A [provider call
+wrapper](#around-every-provider-call) is the exception: enablement does not
+bear on it.
+
+Installing a package is refused, with the reason, where:
+
+- a tool has the name of a built-in tool, or of another plugin's tool, unless
+  both packages [share it](#installing-from-a-conversation) by listing
+  `tools.<name>` in `variant_of`;
+- it holds a symbolic link anywhere, as `node_modules/.bin` and Python virtual
+  environments do;
+- a name breaks the rules. Plugin, provider and wrapper names use lower-case
+  letters, digits and hyphens. Tool, slot, hook, reply control and web action
+  names use lower-case letters, digits and `_`, and start with a letter.
 
 A tool that takes its action as an argument can declare
 `action_argument = "<parameter name>"` in its `[[provides.tools]]` entry.
@@ -3511,8 +3537,10 @@ then applies to the named action alone. A tool that omits
 `action_argument` is approved as a whole.
 
 An install enables the plugin in the same act, so a package installed to be
-used needs no second step. `POST /api/plugins` takes `source_path` and
-`enable`, where the plugin is enabled once installed:
+used needs no second step, unless it holds a provider call wrapper: that one
+is enabled nowhere, whatever the request says, and takes effect once you
+[place it](#around-every-provider-call) and restart. `POST /api/plugins` takes
+`source_path` and `enable`, where the plugin is enabled once installed:
 
 | `enable` | Enables the plugin for |
 |---|---|
@@ -3618,21 +3646,21 @@ The tool calls the service the HTTP routes call, so its changes meet the same
 checks and leave the same audit events: `plugin_installed`, `plugin_enabled`,
 `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked`.
 Those events name the calling session. `list` is an observation. `install` and
-`enable` bring in code that runs outside the sandbox, and `grant_secret` lets
-that code read a credential, so in a session that reviews actions the person
-is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
-and `revoke_secret` are reviewed like any other action. An unattended turn, or
-a session that skips questions, asks nothing. The question for an install or
-enablement names what the call would bring in, read from the package or the
-installed plugin at that moment: the plugin's name, version and description,
-whether it is new or replaces a serving revision, how it runs, its grants,
-tools and hooks, the steps and hooks it places in the turn, the browser
-controls it can replace and the setting for each in that scope, the secrets
-it asks for, and the scope it would be enabled for. A disable question names the
-scope, and says so where topics that enable the plugin themselves keep it. A
-question about a grant names the plugin and the secret. A person who rejects
-the call leaves nothing changed. The tool is outside the `configuration`
-bundle, so an agent granted that bundle does not receive it.
+`enable` can bring in a script, which runs outside the sandbox, and
+`grant_secret` lets one read a credential, so in a session that reviews
+actions the person is asked before each one runs, even in a sandboxed turn;
+`disable`, `remove` and `revoke_secret` are reviewed like any other action. An
+unattended turn, or a session that skips questions, asks nothing. The question
+for an install or enablement names what the call would bring in, read from the
+package or the installed plugin at that moment: the plugin's name, version and
+description, whether it is new or replaces a serving revision, how it runs,
+its grants, tools and hooks, the steps and hooks it places in the turn, the
+browser controls it can replace and the setting for each in that scope, the
+secrets it asks for, and the scope it would be enabled for. A disable question
+names the scope, and says so where topics that enable the plugin themselves
+keep it. A question about a grant names the plugin and the secret. A person
+who rejects the call leaves nothing changed. The tool is outside the
+`configuration` bundle, so an agent granted that bundle does not receive it.
 
 Some of the gateway's own parts are plugins it ships: a package compiled
 into the binary (`shipped/plugins/<name>/`) that the gateway installs at
@@ -3651,13 +3679,16 @@ the succession step: it sends the step's request to the model under its
 fills the curator slot: it has the host run the pass's turn over the brief
 under its `run_turn` grant and answers the pass that turn recorded.
 
-A package lists its shared functions in the top-level `variant_of` array.
-A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>`, `web_actions.<name>`, `hooks.<point>.<function>` or, for a provider
-call wrapper, `provider_wrappers.<name>`. Where several
+A package lists its shared functions in the top-level `variant_of` array. A
+location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
+`reply_controls.<name>`, `web_actions.<name>`, `hooks.<point>.<function>` or,
+for a provider call wrapper, `provider_wrappers.<name>`. Where several
 installed packages declare the same location, a session sees one tool,
-provider adapter, reply control, web action or hook there, from the package it has
-chosen. This manifest fragment makes the package a candidate for both slots. A
+provider adapter, reply control, web action or hook there, from the package it
+has chosen. A location must name something the package provides. Packages that
+share a tool must declare the same description, parameters and
+`action_argument`; those that share a reply control, the same label and text
+input. This manifest fragment makes the package a candidate for both slots. A
 session can select it for either slot independently.
 
 ```toml
@@ -3840,12 +3871,14 @@ completion_path = "generate"
 
 Once such a plugin is installed, **Settings → Providers → Add provider**
 offers **Plugin adapter**: choose the adapter, enter a provider name and the
-endpoint's base URL, then add a key and models as for any other provider.
-In `config.toml` the entry is `protocol = "plugin"` with `adapter =
-"<plugin>/<provider>"` and a `base_url`, both required. The adapter is
-looked up at every round, so an upgrade or a change of enablement applies
-from the next one. A round whose session is in a topic where the plugin is
-not enabled fails with an error naming the plugin, and nothing is sent.
+endpoint's base URL, then add a key and models as for any other provider. In
+`config.toml` the entry is `protocol = "plugin"` with `adapter =
+"<plugin>/<provider>"` and a `base_url`, both required. Where the package
+lists `providers.<name>` in `variant_of`, write `adapter = "providers.<name>"`
+instead. The adapter is looked up at every round, so an upgrade or a change of
+enablement applies from the next one. A round whose session is in a topic
+where the plugin is not enabled fails with an error naming the plugin, and
+nothing is sent.
 
 #### Around every provider call
 
@@ -4509,41 +4542,42 @@ the curator off in Settings does. A sweep already under way finishes the
 pass it is running and starts no other. An instruction from the Memory tab
 still runs.
 
-A hook's handler receives the event and answers with what to do:
-`{ action: "continue" }` (or nothing), `{ action: "veto", reason }`, or
-`{ action: "rewrite", event }`, where `event` has the shape the handler
-received. At `message_inbound` that is `{ content }`, the message's text; at
-`tool_call` it is `{ name, arguments }`, the call with every registered
-secret value masked, and each part of a rewritten event left as it was
-handed over goes on to the tool as the model wrote it. An answer of another
-shape, or an action beyond the attachment's mode, is not used: the event
-goes on as it was, and a `plugin_hook_answer_unused` audit event names the
-plugin, the point and what was wrong. A hook whose handler cannot be
+A hook's handler receives the event and answers with what to do: `{ action:
+"continue" }` (or nothing), `{ action: "veto", reason }`, or `{ action:
+"rewrite", event }`, where `event` has the shape the handler received. At
+`message_inbound` that is `{ content }`, the message's text; at `tool_call` it
+is `{ name, arguments }`, the call with every registered secret value masked,
+and each part of a rewritten event left as it was handed over goes on to the
+tool as the model wrote it. At `turn_start` it is `{ sessionId, turnId }`, and
+at `turn_end` `{ sessionId, turnId, state }`, with the state `completed`,
+`refused`, `incomplete`, `failed`, `cancelled` or `interrupted`. An answer of
+another shape, or an action beyond the attachment's mode, is not used: the
+event goes on as it was, and a `plugin_hook_answer_unused` audit event names
+the plugin, the point and what was wrong. A hook whose handler cannot be
 reached, throws, is terminated at a limit or is stopped with its turn also
-leaves the event as it was, and a `plugin_hook_failed` audit event names
-the plugin, the point, the turn and why. A Stop is recorded with when it
-came: before a directly attached hook's handler started, while the handler
-ran, or as it answered, in which case its answer, a rewrite or veto
-included, is not applied. A hook whose tool call was stopped before the
-hook came to an outcome is recorded as failed for that reason. A hook at
-a shared-function position is recorded as `plugin_hook_admitted` only
-once its handler has run; one not run is `plugin_hook_skipped`, with why:
-no package serves it in the topic, the session's variant for it could not
-be chosen, its plugin was switched off, its plugin could not be reached
-or reloaded, or the turn was stopped before the handler started, while it
-waited for the plugin to finish another call included.
+leaves the event as it was, and a `plugin_hook_failed` audit event names the
+plugin, the point, the turn and why. A Stop is recorded with when it came:
+before a directly attached hook's handler started, while the handler ran, or
+as it answered, in which case its answer, a rewrite or veto included, is not
+applied. A hook whose tool call was stopped before the hook came to an outcome
+is recorded as failed for that reason. A hook at a shared-function position is
+recorded as `plugin_hook_admitted` only once its handler has run; one not run
+is `plugin_hook_skipped`, with why: no package serves it in the topic, the
+session's variant for it could not be chosen, its plugin was switched off, its
+plugin could not be reached or reloaded, or the turn was stopped before the
+handler started, while it waited for the plugin to finish another call
+included.
 
-The hooks at `turn_end` are told of every turn that ended, with the state
-it ended in: one that ran to its end, one the person stopped, one an
-inbound hook vetoed (each refused message of a queued batch has a turn of
-its own, and each is told), and one that ended early on a failure before
-or after its agent ran. A delegated child's turn is told the same way:
-one stopped, one dropped with its stopped parent, and one that failed
-before its agent ran, an output schema that does not compile included.
-A memory curation pass's turn is told once the
-whole pass has settled, so a step before or after the curator that fails
-the pass is reflected in the state the hook sees. Stopping a turn does not
-stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
+The hooks at `turn_end` are told of every turn that ended, with the state it
+ended in: one that ran to its end, one the person stopped, one an inbound hook
+vetoed (each refused message of a queued batch has a turn of its own, and each
+is told), and one that ended early on a failure before or after its agent ran.
+A delegated child's turn is told the same way: one stopped, one dropped with
+its stopped parent, and one that failed before its agent ran, an output schema
+that does not compile included. A memory curation pass's turn is told once the
+whole pass has settled, so a step before or after the curator that fails the
+pass is reflected in the state the hook sees. Stopping a turn does not stop
+its `turn_end` hooks. The hooks at `turn_end` are not told in these cases:
 
 - A turn whose hooks were not yet resolved when it ended, and whose
   session, topic, configuration or turn graph cannot be read then.
@@ -4551,15 +4585,17 @@ stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
   An end hook that reaches its plugin after the gateway has closed plugin
   calls is not run, and is recorded as failed with "the gateway is
   shutting down".
-- A delegated child whose history could not be written before its context
-  was assembled is recorded failed and tells no hook.
+- A delegated child whose history could not be written before its context was
+  assembled is recorded failed and tells no hook.
+- A turn ended because its conversation or topic is being deleted.
+- A hook whose plugin was switched off for the topic while the turn ran.
 
 The hooks and branches in a revision follow these rules:
 
-- Hooks must use an installed, serving plugin that provides the hook at
-  that point. Attach each plugin at most once per point and use its
-  declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
-  A hook at `turn_start` or `turn_end` attaches in `observe` mode alone,
+- Hooks must use an installed, serving plugin that provides the hook at that
+  point. Attach each plugin directly at most once per point and use its
+  declared mode or a narrower one (`observe`, then `rewrite`, then `veto`). A
+  hook at `turn_start` or `turn_end` attaches in `observe` mode alone,
   whatever its plugin declares.
 - A hook can instead name a shared function with `function` (lower-case
   letters, digits and `_`, starting with a letter, unique at its point).
@@ -4578,10 +4614,10 @@ The hooks and branches in a revision follow these rules:
   rules. Its step ID must be unique across the graph. A succession
   body with before or after steps cannot have a shadow.
 
-**Settings → Turn graph** shows the active revision and revision history,
-and above them the steps and hooks installed plugins place themselves, with
-what became of each.
-The API offers these operations:
+**Settings → Turn graph** shows the active revision and revision history, and
+above them the steps and hooks installed plugins place themselves, with what
+became of each. **Use this revision** puts an earlier revision back into
+service. The API offers these operations:
 
 | Request | Operation |
 |---|---|
@@ -4636,49 +4672,48 @@ workflow:
   model call is sent. The returned messages follow the context-program
   slot's message rules. A step that fails, or returns messages a provider
   would refuse, leaves the assembled messages in place.
-- **Before and after `model_call`.** A before step receives the messages
-  each round is about to send as a `ModelRequest` (`{ messages }`) and
-  returns the messages the round sends. A message comes back in the shape
-  it was given, edited or not, or as text the step wrote
-  (`{ role, content }`, never a tool result). The returned messages need
-  at least one message and every tool round whole. The turn goes on from
-  them, so an edit made on one round stays made on the next, which also
-  carries that round's reply and tool results. The model, its limits and
-  the tools offered stay the turn's, and the stored calls, results and
-  reply are unchanged. An assistant message, in either shape, may carry
-  `supplied_reasoning`: text the model is sent as the reasoning that led to
-  that message, in its provider's own form, where the model accepts
-  supplied reasoning (see
-  [Reasoning a plugin supplies](#reasoning-a-plugin-supplies)). A step
-  learns whether it does, and why, from `swage.model()`. Where the model
-  does not, the round leaves the reasoning out. The message keeps it, so
-  the next round's step receives what it returned. Supplied reasoning on a message
-  that is not the assistant's, or beside the model's own `reasoning` on the
-  same message, is refused: clear `reasoning` to supply it in its place.
-  The inspector's provider request shows the reasoning as it was sent.
-  A user message, in either shape, may carry `delivered: true`: it is
-  material delivered to the agent, such as a delegated agent's result or
-  a notice, and not someone's message to it. A message the step received
-  keeps the mark when handed back as it came. A step sets it on a user
-  message it writes that nobody sent the agent, such as reference
-  material, and leaves a request unmarked. A conversation cut down to fit
-  opens on an unmarked user message, kept ahead of the latest messages
-  where the cut falls after it, and on a marked one only where no user
-  message is unmarked. The mark is refused on a
-  message under another role, and no provider is sent it.
-  A before step runs on every round, the first
-  included, after the steps after `context_program`. A before step that fails,
-  or returns messages that break these rules, leaves the messages as it
-  received them.
+- **Before and after `model_call`.** A before step receives the messages each
+  round is about to send as a `ModelRequest` (`{ messages }`) and returns the
+  messages the round sends. A message comes back in the shape it was given,
+  edited or not, or as text the step wrote (`{ role, content }`, never a tool
+  result). The returned messages need at least one message and every tool
+  round whole. The turn goes on from them, so an edit made on one round stays
+  made on the next, which also carries that round's reply and tool results.
+  The model, its limits and the tools offered stay the turn's, and the stored
+  calls, results and reply are unchanged. An assistant message, in either
+  shape, may carry `supplied_reasoning`: text the model is sent as the
+  reasoning that led to that message, in its provider's own form, where the
+  model accepts supplied reasoning (see [Reasoning a plugin
+  supplies](#reasoning-a-plugin-supplies)). A step learns whether it does, and
+  why, from `swage.model()`. Where the model does not, the round leaves the
+  reasoning out. The message keeps it, so the next round's step receives what
+  it returned. Supplied reasoning on a message that is not the assistant's, or
+  beside the model's own `reasoning` on the same message, is refused: clear
+  `reasoning` to supply it in its place. The inspector's provider request
+  shows the reasoning as it was sent. A user message, in either shape, may
+  carry `delivered: true`: it is material delivered to the agent, such as a
+  delegated agent's result or a notice, and not someone's message to it. A
+  message the step received keeps the mark when handed back as it came. A step
+  sets it on a user message it writes that nobody sent the agent, such as
+  reference material, and leaves a request unmarked. A conversation cut down
+  to fit opens on an unmarked user message, kept ahead of the latest messages
+  where the cut falls after it, and on a marked one only where no user message
+  is unmarked. The mark is refused on a message under another role, and no
+  provider is sent it. A before step runs on every round, the first included,
+  after the steps after `context_program`. A turn on Codex or another
+  installed program runs it once, over the context the program is handed. A
+  before step that fails, or returns messages that break these rules, leaves
+  the messages as it received them.
 
-  An after step receives each round's reply as a
-  `ModelReply` (`{ text, tool_calls, finish_reason }`) and returns the reply
-  the turn goes on with: the text the person sees and the record keeps, and
-  the calls that run, each under the session's grants and approvals as if
-  the model had raised it. A step may drop, rewrite or add a call. Every
-  call needs a tool name and an ID unique in the reply, and
-  `finish_reason` may not change. While a step is served after the model
-  call, a round's text is held back until the step returns. A step that
+  An after step receives each round's reply as a `ModelReply` (`{ text,
+  tool_calls, finish_reason }`) and returns the reply the turn goes on with:
+  the text the person sees and the record keeps, and the calls that run, each
+  under the session's grants and approvals as if the model had raised it. A
+  step may drop, rewrite or add a call. On Codex or another installed program,
+  and on a round the provider cut short, the reply comes without calls and the
+  step may add none. Every call needs a tool name and an ID unique in the
+  reply, and `finish_reason` may not change. While a step is served after the
+  model call, a round's text is held back until the step returns. A step that
   fails, or returns a reply that breaks these rules, leaves the reply as it
   received it.
 - **Before and after `curator`.** A before step receives a pass's brief
@@ -4690,68 +4725,70 @@ workflow:
   curator's reply stands. Whatever fills the body, the pass is a turn of
   the curator definition, because that definition alone writes memory.
 
-The curator slot's body receives the pass's brief as `CuratorInput`
-(`{ brief }`) and returns the pass as `CuratorOutput` (`{
-curator_session_id, turn_id, reply, entries_written }`). A plugin filling
-it, drawn through `slot.curator` as for any slot, runs the pass with
-`swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
-host runs the pass's one turn in the curator session, as the curator
-definition, with `message` as what the curator is sent. The definition fixes
-the turn's tools. The pass chooses its model before the first step. The turn,
-the steps and any call to `swage.complete` that leaves the model unnamed
-use that choice throughout the pass. When given, `instructions` replace the
-definition's instructions for that turn alone. With none given, the turn
-runs under the definition's own, the variant drawn at
-`prompts.memory_curator` and recorded; with its own, no draw is recorded.
-The call answers the turn as recorded, `PluginTurnReply` (`{ session_id,
-turn_id, reply, tool_calls }`, each call `{ name, arguments, succeeded }`
-with its arguments as recorded, every registered secret masked),
-from which the body builds its `CuratorOutput`: `entries_written` is the
-`reference` of each `memory_write` that succeeded, in call order. The
-answer's session, turn and pages must match the host's record of the turn,
-or the pass fails. A pass is one turn: a second `swage.runTurn` in the same
-invocation is refused, and so is a turn that would call back into the
-plugin asking for it — one whose path runs a hook or step of the same
-plugin, since an isolate serves one call at a time. For the same reason
-the plugin's own provider adapter refuses the turn's model calls, so the
-turn fails rather than waits. Where you have switched the named curator
-plugin off, the curator runs no pass there: no conversation is curated
-and an instruction from the Memory tab is refused. A plugin that is on
-but not serving, or that ends without running the turn, gives way to the
-built-in curator, which runs the turn over the brief itself; once the turn has
-started, a plugin that then fails fails the pass, and nothing runs the
-turn again. Each `memory_curated` audit event records under `curator`
-what the revision names, what served (`builtin` or `plugin <name>`), and why
-the named one did not serve, when it did not. Where the graph has a
-`curator` step, the body's visit is also recorded as a `turn_graph_step`
-audit event, as every step's is, whether the pass finished or failed: what served it, the brief it was handed, and
-the pass it made or why it failed, a plugin that threw or answered with a
-pass its turn contradicts included. A graph that omits `curator` has no
-step to record, so an instruction from the Memory tab that runs there and
-finishes is recorded by its `memory_curated` event alone, and one that
-fails writes no such event. The shapes are in the
-`plugin-isolate` schema under `crates/swage-protocol/schema/`.
+The curator slot's body receives the `CuratorInput` and returns the
+`CuratorOutput`. A plugin filling it, drawn through `slot.curator` as for any
+slot, runs the pass with `swage.runTurn({ message, instructions? })` under the
+`run_turn` grant: the host runs the pass's one turn in the curator session, as
+the curator definition, with `message` as what the curator is sent. The
+definition fixes the turn's tools. The pass chooses its model before the first
+step. The turn, the steps and any call to `swage.complete` that leaves the
+model unnamed use that choice throughout the pass. When given, `instructions`
+replace the definition's instructions for that turn alone. With none given,
+the turn runs under the definition's own, the variant drawn at
+`prompts.memory_curator` and recorded; with its own, no draw is recorded. The
+call answers the turn as recorded, `PluginTurnReply` (`{ session_id, turn_id,
+reply, tool_calls }`, each call `{ name, arguments, succeeded }` with its
+arguments as recorded, every registered secret masked), from which the body
+builds its `CuratorOutput`: `entries_written` is the `reference` of each
+`memory_write` that succeeded, in call order. The answer's session, turn and
+pages must match the host's record of the turn, or the pass fails. It also
+fails where a `memory_write` failed and no later write to that entry
+succeeded. A pass is one turn: a second `swage.runTurn` in the same invocation
+is refused, and so is a turn that would call back into the plugin asking for
+it — one whose path runs a hook or step of the same plugin, since an isolate
+serves one call at a time. For the same reason the plugin's own provider
+adapter refuses the turn's model calls, so the turn fails rather than waits.
+Where you have switched the named curator plugin off, the curator runs no pass
+there: no conversation is curated and an instruction from the Memory tab is
+refused. A plugin that is on but not serving, or that ends without running the
+turn, gives way to the built-in curator, which runs the turn over the brief
+itself; once the turn has started, a plugin that then fails fails the pass,
+and nothing runs the turn again. Each `memory_curated` audit event records
+under `curator` what the revision names, what served (`builtin` or `plugin
+<name>`), and why the named one did not serve, when it did not. Where the
+graph has a `curator` step, the body's visit is also recorded as a
+`turn_graph_step` audit event, as every step's is, whether the pass finished
+or failed: what served it, the brief it was handed, and the pass it made or
+why it failed, a plugin that threw or answered with a pass its turn
+contradicts included. A graph that omits `curator` has no step to record, so
+an instruction from the Memory tab that runs there and finishes is recorded by
+its `memory_curated` event alone, and one that fails writes no such event. The
+shapes are in the `plugin-isolate` schema under
+`crates/swage-protocol/schema/`.
 
-A saved workflow's workers, in a step or in any run a conversation starts,
-and in every workflow such a run composes, run under that conversation's
+A saved workflow's workers, in a step or in any run a conversation starts, and
+in every workflow such a run composes, run under that conversation's
 permission preset. A workflow serving a step is cancelled when its turn is
-stopped. Its workers' turns, and those of every workflow it composes, run
-without that step, so their own turns do not start it again. An agent such
-a worker delegates to runs the whole graph, that step included, and so do
-the workers of a workflow filling `succession`. A plugin's step reads, with `swage.readSecret`, a
-secret its serving revision is granted, as a slot body does, and each
-delivery is recorded. A secret it holds no grant for is refused. A step
-that has read a secret cannot change which tool calls run: before
-`tool_dispatch` it must hand on the call as given, and after
-`model_call` it must keep the reply's calls. The value it returns is
-masked like any plugin result. The `turn_graph_step` audit events
+stopped, or after 120 seconds, which counts as the step failing. Its workers'
+turns, and those of every workflow it composes, run without that step, so
+their own turns do not start it again. An agent such a worker delegates to
+runs the whole graph, that step included, and so do the workers of a workflow
+filling `succession`. Every added step is handed its input with registered
+secret values masked, and each part it returns unchanged goes on with the real
+value.
+
+A plugin's step reads, with `swage.readSecret`, a secret its serving revision
+is granted, as a slot body does, and each delivery is recorded. A secret it
+holds no grant for is refused. A step that has read a secret cannot change
+which tool calls run: before `tool_dispatch` it must hand on the call as
+given, and after `model_call` it must keep the reply's calls. The value it
+returns is masked like any plugin result. The `turn_graph_step` audit events
 identify the captured graph revision, turn, site, step, implementation,
-outcome, the input the step received and its result for every site. A
-step a plugin placed carries `placed_by`, the plugin and revision that
-declared it. A
+outcome, the input the step received and its result for every site. A step a
+plugin placed carries `placed_by`, the plugin and revision that declared it. A
 failed visit records the selected `failure_action`, whether a notice was
-`reported`, and whether the failure `stopped` the reply. It keeps the
-notice beside the internal diagnosis.
+`reported`, and whether the failure `stopped` the reply. It keeps the notice
+beside the internal diagnosis.
 
 A reply's caller may select `report` or `stop` by added step ID at any
 site it visits. Steps without a selection use the site rules above. A
@@ -4762,29 +4799,42 @@ the curator's own pass. An operator calling `POST /api/memory/instructions`
 can set `on_step_failure` for that pass. Its successful response includes
 any `step_failure_notices`.
 
-A notice uses the reason the step gave, with registered secrets masked.
-A failure without a public reason uses a generic message. The conversation
-keeps the notice with the reply. A dependency failure ends the turn as
-**Failed** with that reason and preserves any work that already ran.
+A notice uses the reason the step gave, with registered secrets masked. A
+failure without a public reason uses a generic message. The conversation keeps
+the notice with the reply. A dependency failure ends the turn as **Failed**
+with that reason and preserves any work that already ran.
 
-Any plugin, without a grant, reads the model the conversation has selected
-with `swage.model()`, in a slot body (the context program's included), a
-step, a hook, a reply control or a tool: `{ model,
-accepts_supplied_reasoning, drops_earlier_reasoning, reads_images,
-supports_tools }`, the model by its catalogue name and each answer as
-`{ answer, source, why }`: `source` is `model`, `listing` or
-`protocol_default` (see
-[What a model listing declares](#what-a-model-listing-declares)), `check`
-where Swage found the answer by asking the model, or `not_known` where it
-asked and could not tell, in which case `answer` is the protocol's default
-and not a finding; and `why` is
-a sentence the plugin may show a person. The conversation's requests name
-its selected model and go only to the provider configured for that model,
-so where that provider fails, no other model answers in its place. Each
-request's `completion` audit event names the model that served it. Like every call to the host, `swage.model()` is
-refused once the invocation has read a secret, so read the model before the
-secret. A provider adapter serves no one conversation,
-so there it is refused with `HostCapabilityError`.
+#### Host calls
+
+A script reaches the gateway through these functions of `swage`. One whose
+grant the manifest does not name is not defined.
+
+| Function | Needs |
+|---|---|
+| `swage.log(message)`, while a call is being served | Nothing. At the top of the script it fails the load |
+| `swage.model()` | Nothing |
+| `swage.callTool(name, arguments)` | The `tools` grant |
+| `swage.complete(request)` | The `model` grant |
+| `swage.context(request)` | The `context` grant |
+| `swage.runTurn(request)` | The `run_turn` grant |
+| `swage.readSecret(name)` | A `[[secrets]]` entry, and the secret granted to it |
+
+`swage.model()` reads the model the conversation has selected, in a slot body
+(the context program's included, the memory curator's not), a step, a hook, a
+reply control or a tool: `{ model, accepts_supplied_reasoning,
+drops_earlier_reasoning, reads_images, supports_tools }`, the model by its
+catalogue name and each answer as `{ answer, source, why }`: `source` is
+`model`, `listing` or `protocol_default` (see [What a model listing
+declares](#what-a-model-listing-declares)), `check` where Swage found the
+answer by asking the model, or `not_known` where it asked and could not tell,
+in which case `answer` is the protocol's default and not a finding; and `why`
+is a sentence the plugin may show a person. The conversation's requests name
+its selected model and go only to the provider configured for that model, so
+where that provider fails, no other model answers in its place. Each request's
+`completion` audit event names the model that served it. Like every call to
+the host, `swage.model()` is refused once the invocation has read a secret, so
+read the model before the secret. A provider adapter serves no one
+conversation, so there it is refused with `HostCapabilityError`.
 
 With the `model` grant, a slot body, step, hook, reply control or tool can
 call `swage.complete({ messages, model?, max_tokens?, temperature? })`.
@@ -4801,60 +4851,61 @@ has stopped go ahead.
 
 The reply contains `{ content, model, input_tokens, output_tokens, cost,
 finish_reason, provider_stop_reason? }`. The reply's `model` is the
-provider-facing model ID. `finish_reason` is `length` for a reply cut at
-its output limit, or `refusal` or `content_filter` when the provider
-refused or filtered it. `provider_stop_reason` carries the provider's own
-words when supplied.
+provider-facing model ID. `finish_reason` is `length` for a reply cut at its
+output limit, or `refusal` or `content_filter` when the provider refused or
+filtered it. `provider_stop_reason` carries the provider's own words when
+supplied.
+
+#### What the succession and context slots are handed
 
 The succession slot receives the summariser's request as the same input
 fields, with the catalogue key in `model`. Its completions become the
 compaction record's summary calls, each with its request and reply. A
-completion that is cut, refused or filtered fails the pass with the
-reason and the provider's words. The turn falls back as it does when the
-gateway's own summary is cut. The context-program
-slot receives the turn's elements with their messages in the
-conversation's own shape and answers with messages handed back as given
-or composed afresh as `{ role, content }` text; a message in neither
-shape fails the slot and the gateway's own assembly serves. Under the `context`
-grant, `swage.context({ operation })` counts messages (`count_messages`),
-compacts history to a budget (`compact_history`) or runs the configured
-named assembly (`named_assembly`); the operations take messages in the
-same two shapes. What the turn's report records of the slot is the
-gateway's own account: each element as the gateway supplied it, a
-compaction only where the composition carries what the compaction
-answered, and the named assembly's account where the composition carries
-that assembly. A report the plugin returns chooses which supplied elements
-it carried and what it declared left out, and adds its warnings. A hook at
-`tool_call` sees the model's call before the dispatcher's gates, and a
-rewritten call meets them as if the model had raised it — an approval
-asked for is of the rewritten call, and the rewrite is recorded as
-`tool_call_rewritten` against the call the model raised. The hook is
-handed the call with registered secret values masked, and the record holds
-them masked before and after the rewrite. A rewrite that keeps the tool
-sends on, unmasked, each value it handed back as it was given; one that
-names another tool sends the call with every registered secret value
-masked, whether the hook kept it or wrote it, so no secret reaches a tool
-the model did not send it to. The same holds for a step before
-`tool_dispatch` that changes the call's tool, and for a call a step after
-`model_call` moves to another tool or adds. However many hooks and steps
-a call passes through, the tool it ends on is measured against the one
-the model named, not the one the hook or step before it named. A
-call a hook refuses is recorded as `tool_call_refused` under the hook's
-plugin, with the call's id, where the hook is attached and its reason; the
-model is told the reason alone. The same hook
-sees each call a `python_execute` program makes through the `swage` module,
-in a delegated child's turn as well; an approval or location answer then
-runs that call as the hook left it. The audit trail's settled `tool_call`
-event names what ran in place of a rewritten call under `admitted_as`, and
-its summary reads `tool <raised> ran as <admitted>` when the tool changed.
-A plugin's own calls through `swage.callTool`, and Python a plugin runs that
-way, are not hooked. Each turn captures the active
-revision when it starts. Under **Turn graph**, the context inspector shows
-that revision and the configured and serving implementations for context
-programme and succession, with any fallback reason. It shows whether
-succession was removed or did not run. The hook lists reflect availability
-at turn setup. A listed tool-call hook, for example, may have had no tool
-call to handle.
+completion that is cut, refused or filtered fails the pass with the reason and
+the provider's words. The turn falls back as it does when the gateway's own
+summary is cut. The context-program slot receives the turn's elements with
+their messages in the conversation's own shape and answers with messages
+handed back as given or composed afresh as `{ role, content }` text; a message
+in neither shape fails the slot and the gateway's own assembly serves. Under
+the `context` grant, `swage.context({ operation })` counts messages
+(`count_messages`), compacts history to a budget (`compact_history`) or runs
+the configured named assembly (`named_assembly`); the operations take messages
+in the same two shapes. What the turn's report records of the slot is the
+gateway's own account: each element as the gateway supplied it, a compaction
+only where the composition carries what the compaction answered, and the named
+assembly's account where the composition carries that assembly. A report the
+plugin returns chooses which supplied elements it carried and what it declared
+left out, and adds its warnings.
+
+#### Calls a hook or step changes
+
+A hook at `tool_call` sees the model's call before the dispatcher's gates, and
+a rewritten call meets them as if the model had raised it — an approval asked
+for is of the rewritten call, and the rewrite is recorded as
+`tool_call_rewritten` against the call the model raised. The record holds
+registered secret values masked before and after the rewrite. A rewrite that
+names another tool sends the call with every registered secret value masked,
+whether the hook kept it or wrote it, so no secret reaches a tool the model
+did not send it to. The same holds for a step before `tool_dispatch` that
+changes the call's tool, and for a call a step after `model_call` moves to
+another tool or adds. However many hooks and steps a call passes through, the
+tool it ends on is measured against the one the model named, not the one the
+hook or step before it named. A call a hook refuses is recorded as
+`tool_call_refused` under the hook's plugin, with the call's id, where the
+hook is attached and its reason; the model is told the reason alone. The same
+hook sees each call a `python_execute` program makes through the `swage`
+module, in a delegated child's turn as well; an approval or location answer
+then runs that call as the hook left it. The audit trail's settled `tool_call`
+event names what ran in place of a rewritten call under `admitted_as`, and its
+summary reads `tool
+<raised> ran as <admitted>` when the tool changed. A plugin's own calls
+through `swage.callTool`, and Python a plugin runs that way, are not hooked.
+Each turn captures the active revision when it starts. Under **Turn graph**,
+the context inspector shows that revision and the configured and serving
+implementations for context programme and succession, with any fallback
+reason. It shows whether succession was removed or did not run. The hook lists
+reflect availability at turn setup. A listed tool-call hook, for example, may
+have had no tool call to handle.
 
 ```toml
 [[provides.slots]]

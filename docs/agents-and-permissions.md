@@ -109,11 +109,14 @@ Denies and narrower agent or delegation grants still apply. An agent that
 lacks this tool cannot grant itself access.
 
 Definitions are global by default. Ask for a topic-specific definition to
-limit it to the conversation's topic; the tool cannot target another topic.
-In a conversation without a topic, this option limits it to the general
-scope. A topic-specific definition hides a global definition with the same id
-there. Say which scope you mean when editing or deleting one. Deleting is
-permanent, though the definition can be recreated.
+limit it to the conversation's topic; the tool cannot target another topic. In
+a conversation without a topic, this option limits it to the general scope. A
+topic-specific definition hides a global definition with the same id there.
+Say which scope you mean when editing or deleting one. Deleting is permanent,
+though the definition can be recreated. The
+[schedules](interfaces-and-tooling.md#schedules) that run as a deleted agent
+stop running until it is restored where it was; the agent that deletes it
+tells you which.
 
 Tool permissions can only narrow what the configuration grants. The shipped
 **Assistant** and **Memory curator** cannot be changed or deleted through
@@ -129,20 +132,24 @@ model of its own, or the task the turn runs names one. A task's model that
 is no longer offered is refused the same way, naming the task.
 Approval requirements belong in configuration files, not in a definition.
 
-After creating or editing, reload the page. Open **Settings → Agents** to
-read the definition's instructions, model preference, tool permissions,
-skills and output contract, and any [tools it names but does not
-get](#tools-a-definition-names-but-does-not-get). Its name is also available
-under **Agent** in the new-session picker for the scope where it is visible.
-Creating a definition does not switch the conversation you are in to that agent.
+Open **Settings → Agents** to read the definition's instructions, model
+preference, tool permissions, skills and output contract, and any [tools it
+names but does not get](#tools-a-definition-names-but-does-not-get). Its name
+is also available under **Agent** in the new-session picker for the scope
+where it is visible. Creating a definition does not switch the conversation
+you are in to that agent. If the page was already open when an agent made the
+change, leave it and open it again to see it.
 
 Every creation, edit and deletion records the whole definition before and
-afterwards. In **Activity**, choose **Record** and then **Setting
-changes**. Expand **The whole state before and after** to see both.
+afterwards. In **Activity**, choose **Record** and then **Setting changes**.
+Expand **Full state before and after** to see both.
 
-**Through the API.** `POST /api/operator/agent-definitions` creates a
-definition; `PUT /api/operator/agent-definitions/{agent_id}` replaces one.
-A complete creation request:
+**Through the API.** `POST /api/operator/agent-definitions` and `PUT
+/api/operator/agent-definitions/{agent_id}` both save a whole definition: one
+that already has that id in that scope is replaced without a warning, and a
+field you leave out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}`, with `topic_id` in the query for
+a topic's own, deletes one. A complete request to `POST`:
 
 ```json
 {
@@ -185,14 +192,22 @@ out](#tools-a-wildcard-leaves-out).
 
 | Tool | What it reads or changes |
 |---|---|
-| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as, which a session that reviews actions asks you about first, as with `topic`. |
-| `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort for a model that is served no effort control. |
-| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
-| `security_settings` | The installation or topic security settings, including the preset for new sessions. A wildcard grant excludes it. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. An agent that was handed its work, and one in a turn nobody attends, as on a schedule, make that change without asking. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
+| `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as. |
+| `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images, whether it takes tools, whether it can make several tool calls in one reply, and which reasoning control it has. For each value in force it says where it comes from: the model's own setting, the provider's settings, the provider's model listing, what Swage found by asking the model, or the protocol's default. It says so where asking the model settled nothing. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort that no request to the model would carry. |
+| `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions. It can change those settings and clear overrides so they inherit again. It reads the permission preset of the session it runs in and cannot change it. The gateway token check is installation-wide. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, ask a model a few small questions to find out what it can do, and restart the gateway where Settings offers to. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A wildcard grant excludes it, because it can change which tools agents are allowed and which model judges a request. |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. A wildcard grant excludes it, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. A wildcard grant excludes it, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
+
+Some of these changes widen what later work can reach, so a session that
+reviews actions asks you before each, even in a sandboxed turn: attaching,
+trusting or relinking a folder, choosing the starting agent, listing the
+machine's folders, and changing which plugins stand around provider calls,
+whose code runs outside the sandbox. It does not ask where an answer you had
+remembered already covers the call, nor in a turn nobody attends: a helper's,
+a schedule's, or one started from a linked chat.
 
 ### What `settings` leaves to you
 
@@ -237,23 +252,26 @@ removes it. It changes no conversation's agent or permissions, and sends no
 message. An agent cannot stop or delete the conversation it is running in.
 
 Three tools let an agent act in your place in another conversation or in a
-workflow run, where what it does runs with that conversation's or run's agents
-and permissions rather than its own. No shipped bundle holds any of them and a
+workflow run, where what it does runs with that conversation's or run's agent
+and tools rather than its own. No shipped bundle holds any of them and a
 wildcard never grants them: see [Tools a wildcard leaves
-out](#tools-a-wildcard-leaves-out). In a session that reviews actions, each
-change is asked about first, even in a sandboxed turn.
+out](#tools-a-wildcard-leaves-out). Each change is asked about first in the
+turns that [the changes above](#configuration-in-conversation) are.
 
 - `conversation_turn` sends a message to another conversation. With
   `conversation`'s branching it does there what **Edit message**, **Ask
   again** and **Try again** do in the web UI. It also runs a control a plugin
-  offers on a reply.
-- `pending_question` lists the questions conversations are waiting on you
-  to answer, as Activity shows them, and answers one, with any scope the
-  question offers. An answer it remembers never applies to the agent's own
-  work, so the agent's own later questions are still put to you; the
-  remembered answers in Settings say whose work each such answer leaves
-  out. It cannot allow a conversation's switch to unrestricted: that
-  question waits for you.
+  offers on a reply. The turn it starts counts as unattended: nobody is asked
+  about its calls, and a folder or site beyond the conversation's grants is
+  refused unless something already allows it. It runs under the conversation's
+  permission preset or the agent's, whichever allows less.
+- `pending_question` lists the questions conversations are waiting on you to
+  answer, as Activity shows them, and answers one, with any scope the question
+  offers. An answer it remembers never applies to the agent's own work, so the
+  agent's own later questions are still put to you; the remembered answers in
+  Settings say whose work each such answer leaves out. It cannot allow a
+  conversation's switch to unrestricted, or answer for you a request to use a
+  browser page yourself: those wait for you.
 - `workflow_question` answers a question a workflow run is waiting on, in
   any topic: a [decision hold](workflow-engine.md#decision-holds), with one
   of its verdicts, or an event the script is waiting for. The agent reads
@@ -309,30 +327,31 @@ stored, one you have since given a value of your own, or one read from the
 gateway's environment or a file, is yours to grant on the Plugins page,
 because a plugin's code reads what it is granted and an agent can install the
 plugin it grants to. A plugin runs code outside the sandbox in every turn
-where it is enabled, so in a session that reviews actions the person is asked
-before each install, enablement or secret grant, even in a sandboxed turn. The
-question for an install or enablement says how the plugin runs, its grants,
-tools, hooks, placements and secrets. It names the browser controls the
-plugin can replace and the setting for each in the requested scope. For
-the conversation’s topic it also shows any different choice configured
-for the conversation’s agent. A disablement,
-a removal or taking a grant away is reviewed like any other action. See
-[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+where it is enabled, so you are asked before each install, enablement or
+secret grant in the turns that [the changes
+above](#configuration-in-conversation) are asked about in. The question for an
+install or enablement says how the plugin runs, its grants, tools, hooks,
+placements and secrets. It names the browser controls the plugin can replace
+and the setting for each in the requested scope. For the conversation’s topic
+it also shows any different choice configured for the conversation’s agent. A
+disablement, a removal or taking a grant away is reviewed like any other
+action. See [Installing from a
+conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, rotates, revokes, restores and checks them. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
-`agent`, an owner Swage gives to no secret anyone else stores. No answer
-gives the agent a value, one it had generated included, and no page shows you
-one, so a generated value is used only through the secret: by a plugin
-granted it, or by a tool given its `secret://` reference. Registering a
-secret read from the gateway's environment or a file on its host, or changing
-where one is read from, stays yours. It can rotate a managed secret you
-stored by giving its new value, so it can put a new key you give it in place.
-A secret an agent stored becomes yours once you give it a new value, and any
-plugin an agent had granted it to loses the grant. A wildcard grant excludes
-this tool, because a rotated or restored secret changes whose account a
-service is used on.
+`agent`, an owner Swage gives to no secret anyone else stores. No answer gives
+the agent a value, one it had generated included, and nobody is shown a value
+an agent had generated, so it is used only through the secret: by a plugin
+granted it, or by a tool given its `secret://` reference. Registering a secret
+read from the gateway's environment or a file on its host, or changing where
+one is read from, stays yours. It can rotate a managed secret you stored by
+giving its new value, so it can put a new key you give it in place. A secret
+an agent stored becomes yours once you give it a new value, and any plugin an
+agent had granted it to loses the grant. A wildcard grant excludes this tool,
+because a rotated or restored secret changes whose account a service is used
+on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
@@ -365,11 +384,11 @@ conversation, setting a branch aside, stopping a turn and creating a surface,
 in the record of the conversation they were done to. Each names the agent and
 its conversation where an agent did it.
 
-Resuming a workflow run and choosing the surfaces new sessions in a topic open
-with are in the audit trail, but the record does not say whether you or an
-agent asked for them. Starting a conversation and restarting the gateway have
-no record of their own, whether an agent or you do it. For all of these, an
-agent's call is still in the record of its own turn.
+Resuming a workflow run is in the audit trail, but the record does not say
+whether you or an agent asked for it. Nor does the record of what Swage found
+by asking a model what it can do. Starting a conversation and restarting the
+gateway have no record of their own, whether an agent or you do it. For all of
+these, an agent's call is still in the record of its own turn.
 
 ## Effort
 
@@ -383,86 +402,86 @@ adapter re-interprets the intent.
 
 Effort can be set in three places, checked in this order:
 
-1. **Per-turn override** — passed explicitly by workflow dispatches and
-   delegated turns.
+1. **Per-turn override**, passed by a workflow or for work handed to another
+   agent. A helper on the conversation's model starts at the effort chosen for
+   the conversation. One on another model, or whose conversation chose none,
+   starts at its model's default.
 2. **Session level** — the effort chosen for the session, stored in its
    metadata and used for every turn in that session unless overridden. The
-   session-creation request's `effort` field sets it,
-   `GET /api/conversations/{id}/effort` reads it, and
-   `PUT /api/conversations/{id}/effort` changes or clears it at any point;
-   a change reaches the session's next turn, never one already running.
-   The composer's **Effort** menu does both: before the first message it
-   goes with the session's creation, afterwards each choice is applied at
-   once. **Model's default** leaves it unset, and names beside it the
-   level that default comes to for the composer's chosen model, or says
-   that it is not known where neither the model's entry nor its listing
-   gives one. An agent granted
-   `session_effort` can read and change its own session's effort the same
-   way, and tells you first where the change costs the prompt cache. Every
-   change is recorded in the audit trail with the effort before and after
-   it.
+   session-creation request's `effort` field sets it, `GET
+   /api/conversations/{id}/effort` reads it, and `PUT
+   /api/conversations/{id}/effort` changes or clears it at any point; a change
+   reaches the session's next turn, never one already running. The composer's
+   **Effort** menu does both: before the first message it goes with the
+   session's creation, afterwards each choice is applied at once. **Model
+   default** leaves it unset, and names in brackets the level that default
+   comes to for the composer's chosen model, or **unknown** where neither the
+   model's entry nor its listing gives one. An agent granted `session_effort`
+   can read and change its own session's effort the same way, and tells you
+   first where the change costs the prompt cache. Every change is recorded in
+   the audit trail with the effort before and after it.
 3. **Model default** — the `default_effort` field on a model's catalogue
    entry, or, where the entry sets none, the default level the provider's
    [model listing](interfaces-and-tooling.md#what-a-model-listing-declares)
    declares, unless the model's effort control excludes that level. Used at
    turn time when neither the call nor the session supplies effort.
 
-Only an effort the person chose is stored with the session. A model's
-default effort is read from whichever model serves each turn, so a session
-whose model is replaced takes the new model's default.
+When none of these supplies a value, no effort control is sent.
 
-The composer's **Effort** menu offers what the composer's chosen model
-takes: **Off** and **On** for a model whose reasoning only switches, the
-model's own levels where it has levels, and no menu where the model takes
-no effort setting or nothing describes the model. A session's effort that
-its model does not offer, or whose model nothing describes, is still shown
-so that it can be cleared. Before a session exists, choosing another model
-returns a choice the new model does not take to **Model's default**. For a
-session under way, choosing another model in the composer changes nothing
-yet: the message sent with it makes that model the session's, and the
-gateway then returns a stored effort the new model does not take to the
-model's default, in the audit trail like any other change. Choosing the
-session's own model again keeps its effort, shown as not offered where
-that model lacks it, so that it can be cleared. A session open in more
-than one place follows a change made in any of them, and a change still on
-its way when you leave and return to the session shows how it ended.
+Only an effort the person chose is stored with the session. A model's default
+effort is read from whichever model serves each turn, so a session whose model
+is replaced takes the new model's default.
 
-On some providers a request at another effort than the one before loses
-the provider's prompt cache, so the next request pays for the whole
-conversation again. Where the session's model says so, or nothing
-describes the model, the composer asks before changing the effort of a
-session under way, and changes it only once the person confirms; choosing
-another model drops a question still open. With another model chosen in
-the composer but not yet sent, the change still reaches the session at
-once, on the model it is on, so the composer asks where that model's cache
-would be lost. While a change is on its way the composer shows **Changing
-the effort…** and holds the message until it has landed, so a reply never
-starts at the effort you have just changed; if the change fails, the
-message stays in the composer unsent. Whether a model says so is its
-`effort_change_costs_cache` capability, set on the model's row in
+The composer's **Effort** menu offers what the composer's chosen model takes:
+**Reasoning off** and **On** for a model whose reasoning only switches, the
+model's own levels where it has levels, and no menu where the model takes no
+effort setting or nothing describes the model. A session's effort that its
+model does not offer, or whose model nothing describes, is still shown so that
+it can be cleared. Before a session exists, choosing another model returns a
+choice the new model does not take to **Model default**. For a session under
+way, choosing another model in the composer changes nothing yet: the message
+sent with it makes that model the session's, and the gateway then returns a
+stored effort the new model does not take to the model's default, in the audit
+trail like any other change. Choosing the session's own model again keeps its
+effort, shown as not offered where that model lacks it, so that it can be
+cleared. A session open in more than one place follows a change made in any of
+them, and a change still on its way when you leave and return to the session
+shows how it ended.
+
+On some providers a request at another effort than the one before loses the
+provider's prompt cache, so the next request pays for the whole conversation
+again. Where the session's model says so, or nothing describes the model, the
+composer asks before changing the effort of a session under way, and changes
+it only once the person confirms; choosing another model drops a question
+still open. With another model chosen in the composer but not yet sent, the
+change still reaches the session at once, on the model it is on, so the
+composer asks where that model's cache would be lost. While a change is on its
+way the composer shows **Updating effort…** and you cannot send, so a reply
+never starts at the effort you have just changed. Your message stays in the
+box; send it once the change has landed or failed. Whether a model says so is
+its `effort_change_costs_cache` capability, set on the model's row in
 **Settings → Providers** (**Prompt cache after an effort change**) or under
 `[models.entries.<model>.capabilities]`. Where the row sets nothing, the
-provider's model listing can answer for the model (see [What a model
-listing declares](interfaces-and-tooling.md#what-a-model-listing-declares)).
-Where neither does, the answer is yes for a Claude model wherever it is served — on Anthropic, or
-relayed by OpenRouter (`anthropic/claude-…`), Bedrock
-(`anthropic.claude-…`, or a regional profile such as
-`us.anthropic.claude-…`), Vertex AI or any other endpoint, whichever API
-it speaks — since Anthropic's prompt cache keeps no message across a
-change to a request's thinking settings, and no for every other model.
+provider's model listing can answer for the model (see [What a model listing
+declares](interfaces-and-tooling.md#what-a-model-listing-declares)). Where
+neither does, the answer is yes for every model on a provider that speaks
+Anthropic's API, and for a Claude model wherever else it is served, such as
+OpenRouter (`anthropic/claude-…`), Bedrock (`anthropic.claude-…`, or a
+regional profile such as `us.anthropic.claude-…`) or Vertex AI, since
+Anthropic's prompt cache keeps no message across a change to a request's
+thinking settings. For any other model it is no.
 
-When none of these supplies a value, no effort control is sent. A default
-effort is sent only where the model is served an effort control; one the
-model's provider listing no longer gives it is kept, shown unavailable in
+A default effort is sent only where the model is served an effort control; one
+the model's provider listing no longer gives it is kept, shown unavailable in
 Settings, and sent as none.
 
 The web UI's **Settings → Providers** panel shows a **Default effort**
-dropdown on each model that is served an effort control, or that has a
-default of its own. It offers the levels the model's control takes as
-asked, and a first choice that leaves the default to the listing: **From
-listing** with the listed level where the listing declares one, **No
-effort** otherwise. A level the model is no longer served stays shown as
-unavailable while it is set. The same setting can be written in
+dropdown on each model that is served an effort control, or that has a default
+of its own. It offers the levels the model's control takes as asked. Its first
+choice, **Model default**, sets none: it names the listing's level, as in
+**Model default (High from listing)**, where the listing declares one, and
+otherwise no effort is sent. A level the model is no longer served stays shown
+as unavailable while it is set. The same setting can be written in
 `config.toml`:
 
 ```toml
@@ -477,9 +496,11 @@ default_effort = "high"
 Each model has an effort control — an `EffortCapability` — taken from, in
 order: the catalogue entry's own `capabilities.effort`; what the provider's
 model listing declares; and, where neither declares one, the provider
-adapter's built-in declaration for the models it serves. A declared control
-the provider's requests cannot carry gives the model no effort control.
-A control takes one of four shapes:
+adapter's built-in declaration for the models it serves. Where the entry sets
+none and the listing says only that the model reasons, the built-in
+declaration comes before the listing. A declared control the provider's
+requests cannot carry gives the model no effort control. A control takes one
+of five shapes:
 
 - **Named levels** — the control takes specific levels from a fixed set and
   optionally supports a true disable (`off`).
@@ -487,14 +508,17 @@ A control takes one of four shapes:
   six non-off levels spread monotonically across the declared range. `off`
   is handled separately — it sends the model's own disable when available,
   or clamps to the minimum budget otherwise.
-- **Switch** — the control only switches reasoning on or off: every level
-  but `off` switches it on at the model's own depth, and `off` switches it
-  off. On an OpenAI-compatible provider it needs a request field that
-  carries the switch (see
-  [Where a request carries effort](interfaces-and-tooling.md#where-a-request-carries-effort));
-  OpenRouter switches it through its own `reasoning.enabled` where the
-  model names no field; a plugin adapter is handed the switch as it is.
-  Other providers cannot carry it.
+- **Switch** — the control only switches reasoning on or off: every level but
+  `off` switches it on at the model's own depth, and `off` switches it off. On
+  an OpenAI-compatible provider it needs a request field that carries the
+  switch (see [Where a request carries
+  effort](interfaces-and-tooling.md#where-a-request-carries-effort));
+  OpenRouter switches it through its own `reasoning.enabled` where the model
+  names no field; a plugin adapter is handed the switch as it is. Other
+  providers cannot carry it.
+- **Off only** — reasoning can be switched off and nothing else can be asked
+  for. Any other level is left out of the request, and the turn's record says
+  so.
 - **None** — no effort control exists; the intent is omitted.
 
 The resolution rules are:
@@ -514,37 +538,56 @@ The resolution rules are:
 | Adapter | Levels | Can disable |
 |---|---|---|
 | Anthropic | Per model, as Anthropic documents it: `low` to `max` with `xhigh` on Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, and Opus 4.7 and 4.8; `low` to `max` without `xhigh` on Mythos Preview, Opus 4.6 and Sonnet 4.6; `low` to `high` on Opus 4.5. A Claude model not on Anthropic's list has no control | Yes, except on Fable, Mythos (Preview included), Opus 5.5 and Sonnet 5.5 |
-| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `o1`, `o3` or `o4`, and `gpt-6` itself or ids starting `gpt-6.` or `gpt-6-`; other models declare no control) |
-| Responses (OpenAI) | Same as Chat Completions | Same |
+| Chat Completions and Responses (OpenAI), OpenRouter | Per model: see [OpenAI's models](#openais-models). Other models declare no control | Per model |
 | Google | Budget: ids starting `gemini-2.5-flash-lite` `512`–`24576` tokens, other ids starting `gemini-2.5-flash` `1`–`24576` tokens | Yes (those ids only; other Google models declare no control) |
-| Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |
+| Codex | Those of `low`, `medium`, `high` and `xhigh` that [OpenAI's models](#openais-models) gives the model | No |
 | Antigravity, Claude subscription | None of its own: the program's list of models says which levels each takes | No |
 | Plugin | None of its own: a plugin adapter's `models()` declares each model's control, as a listing does | — |
 
-A catalogue entry's `capabilities.effort` overrides both the listing's
-declaration and the adapter's for that model, so an operator can declare a
-custom capability for a self-hosted or proxied endpoint.
+#### OpenAI's models
 
-Loading the configuration refuses a model row whose own
-`capabilities.effort` declares a shape its provider's requests cannot
-carry, naming the row. Named levels go with an Anthropic, OpenAI (Chat
-Completions or Responses) or OpenRouter provider, and a thinking budget
-with a Google one. A switch goes with OpenRouter, or with an
-OpenAI-compatible provider when the row names the request field that
-switches it. On an OpenAI-compatible provider, a row that declares a
-switch and names no request field at all is not refused, and the model
-has no effort control until the provider's listing names the field; one
-that names its effort's fields but no switch field is refused. A plugin adapter's provider takes every shape, and a
-Codex, Antigravity or Claude subscription provider named levels without `off`. A control the provider's listing
-declares is never refused this way: one the provider cannot carry gives
-the model no control.
+| Model id | Levels | Can disable |
+|---|---|---|
+| `gpt-5`, `gpt-5-mini`, `gpt-5-nano` | `minimal` to `high` | No |
+| `gpt-5-pro` | `high` | No |
+| `gpt-5.1` | `low` to `high` | Yes |
+| `gpt-5.2`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`, `gpt-5.5` | `low` to `xhigh` | Yes |
+| `gpt-5.2-pro`, `gpt-5.4-pro`, `gpt-5.5-pro` | `medium` to `xhigh` | No |
+| `gpt-5-codex`, `gpt-5.1-codex`, `gpt-5.1-codex-mini`, `o1`, `o3`, `o3-mini`, `o4-mini` | `low` to `high` | No |
+| `gpt-5.1-codex-max`, `gpt-5.2-codex`, `gpt-5.3-codex` | `low` to `xhigh` | No |
+| `gpt-5.6`, `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-5.6-sol`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-terra` | `low` to `max` | Yes |
+| `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.3-astra` | `low` to `max` | No |
+
+An id with `openai/` before it or a date such as `-2026-01-31` after it counts
+as the model it names.
+
+#### Declaring a model's control
+
+A catalogue entry's `capabilities.effort` overrides both the listing's
+declaration and the adapter's for that model, so you can declare the control
+of a self-hosted or proxied model. **Change supported effort** on the model's
+row in **Settings → Providers** sets it too.
+
+Loading the configuration refuses a model row whose own `capabilities.effort`
+declares a shape its provider's requests cannot carry, naming the row. Named
+levels go with an Anthropic, OpenAI (Chat Completions or Responses) or
+OpenRouter provider, and a thinking budget with a Google one. Off only goes
+with any of these. A switch goes with OpenRouter, or with an OpenAI-compatible
+provider when the row names the request field that switches it. On an
+OpenAI-compatible provider, a row that declares a switch and names no request
+field at all is not refused, and the model has no effort control until the
+provider's listing names the field; one that names its effort's fields but no
+switch field is refused. A plugin adapter's provider takes every shape, and a
+Codex, Antigravity or Claude subscription provider named levels without `off`.
+A control the provider's listing declares is never refused this way: one the
+provider cannot carry gives the model no control.
 
 A default effort is refused when the configuration loads only where the
-entry's own `capabilities.effort` gives the model no control its provider's
-requests carry. Where the control comes from the listing or the adapter,
-which can change without you, a default over no control is kept and sent as
-none. Setting or changing a default effort in Settings, or through
-`model_provider`, on a model that is served no effort control is refused.
+entry's own `capabilities.effort` means no request would carry it: the entry
+gives the model no control, or Off only with a default other than `off`.
+Setting or changing a default effort in Settings, or through `model_provider`,
+is refused by the same test against the control in force, wherever that comes
+from.
 
 ### Audit trail
 
@@ -563,18 +606,19 @@ curator** (`memory-curator`). The curator is visible in agent settings but
 cannot be selected for a new session. A shipped workflow's internal roles
 are not standalone agent definitions.
 
-After a reload, the new-session picker lists the default plus authored
-definitions available in the chosen topic: the topic's own alongside the
-global ones, or in **General**, General's own alongside the global ones. A
-topic's own definition, or General's, hides a global definition with the same
-id. The `agent_id` field when creating a conversation selects the default or a
-visible authored definition; other choices are refused. The same rule governs
-every other place a caller names an agent to run: a delegation from a
-conversation, a delegate message sent to `POST /api/messages`, and a
-workflow's `agent()` call or held worker that names an agent. A name that is
-not an agent id, not visible in the scope, or the memory curator is refused
-before the agent's files are read. A workflow call that names no agent runs
-the workflow's own bare worker.
+The new-session picker lists the starting agent first, then every other agent
+you can choose in the topic, **Assistant** among them: the topic's own
+alongside the global ones, or in **General**, General's own alongside the
+global ones. A topic's own definition, or General's, hides a global definition
+with the same id. The `agent_id` field when creating a conversation takes the
+id of any agent in that list, `assistant` for Assistant, or `default` for the
+starting agent, which is also what leaving it out gives; other choices are
+refused. The same rule governs every other place a caller names an agent to
+run: a delegation from a conversation, a delegate message sent to `POST
+/api/messages`, and a workflow's `agent()` call or held worker that names an
+agent. A name that is not an agent id, not visible in the scope, or the memory
+curator is refused before the agent's files are read. A workflow call that
+names no agent runs the workflow's own bare worker.
 
 ## Operator guidance (`AGENTS.md`)
 
@@ -628,12 +672,14 @@ provider_type = "searxng"
 base_url = "http://localhost:8080"
 ```
 
-SearxNG is the only supported backend. `provider_type` and `base_url` are the
-only search configuration fields; `base_url` names your SearxNG instance.
-Unsupported provider types and unrecognised keys are refused when
-configuration loads and when settings are saved. The web search provider can
-also be edited in the web UI under **Settings**; saved changes apply to new
-turns.
+Swage asks the instance for JSON, so its own settings must allow the `json`
+format; where they do not, every search fails. SearxNG is the only supported
+backend. `provider_type` and `base_url` are the only search configuration
+fields; `base_url` names your SearxNG instance. Unsupported provider types and
+unrecognised keys are refused when configuration loads and when settings are
+saved. To set it in the web UI, open **Settings → Tools**, switch on **Enable
+web search** under **Web search** and give the **Base URL**. Saved changes
+apply to new turns.
 
 ## Tool permission model
 
@@ -645,16 +691,18 @@ reviewed and confined.
 
 - **Workspace** (the default) runs commands inside the per-turn sandbox and
   asks before the agent reaches a location outside its workspace or opens a
-  site the browser has not been allowed, including one a page redirects
-  to or a form submits to. The page's request proceeds once you allow it.
-  If you stop the turn while the question waits, or the question runs out
-  of time, the page stays on what it had loaded, and the agent's next
-  browser step starts at once. The agent is told what happened with the
-  next page a browser step reads back.
-  Turning the sandbox off in Security changes only the sandbox: commands
-  then run unconfined, and nothing more asks than with it on. A turn meant
-  to run sandboxed that runs without it — the sandbox could not start —
-  asks before each call that can change something.
+  site the browser has not been allowed, including one a page redirects to or
+  a form submits to. The page's request proceeds once you allow it. If you
+  stop the turn while the question waits, or the question runs out of time,
+  the page stays on what it had loaded, and the agent's next browser step
+  starts at once. The agent is told what happened with the next page a browser
+  step reads back. Turning the sandbox off in Security changes only the
+  sandbox: commands then run unconfined, and nothing more asks than with it
+  on. A turn meant to run sandboxed that runs without it — the sandbox could
+  not start — asks before each call that can change something. With the
+  sandbox or without, it asks before a call that widens what later work can
+  reach, such as installing a plugin (see [Configuration in
+  conversation](#configuration-in-conversation)).
 - **Read-only** refuses every call that would change something — file edits,
   commands, browser actions — and any location outside the workspace or new
   site, except a site whose page
@@ -673,11 +721,12 @@ every other question and to every client the conversation is open in, until
 you answer it; "don't ask again" is remembered like any other answer. Each
 switch, and each refusal, is recorded in the audit trail. A switch to
 read-only, or away from unrestricted, stops the turn the conversation is
-running, and the conversation says that the change stopped it. After a switch, a
-browser page the session left open is held to the new preset: a site it
-opened under the old one is decided again, unless the browser's allowed
-sites or a remembered answer cover it. A process a plugin kept for the
-session stops, and starts under the new preset when it is next needed.
+running, and the conversation says that the change stopped it. After a switch,
+a browser page the session left open is held to the new preset: a site it
+opened under the old one is decided again, unless the browser's allowed sites
+or a remembered answer cover it, or you handed its page back to the agent
+yourself. A process a plugin kept for the session stops, and starts under the
+new preset when it is next needed.
 
 What an agent starts is held to the preset of the session the agent is
 working in, as that preset stands when the work starts:
@@ -694,9 +743,10 @@ working in, as that preset stands when the work starts:
 - **A schedule an agent made or changed** follows the session it did that in
   each time it runs, and so does the script it runs first.
 
-Switch a helper's own session yourself and your choice stands for that
-helper. Work already under way when you switch the session that started it
-finishes under the preset it began with. To end it sooner, stop it.
+Switch a helper's own session yourself and your choice stands for that helper.
+A switch that stops the conversation's turn stops the helpers that turn
+started too. Other work already under way finishes under the preset it began
+with; to end it sooner, stop it.
 
 ### Skipping questions
 
@@ -728,11 +778,11 @@ program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
 `python_execute` call. A turn nobody attends, or one that skips questions,
 reviews neither. A [schedule's
-script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
-does not run at all. This default is defined in `ToolPermissionConfig::default()`;
-a `require_approval` list in a global, topic or agent config file replaces it
-rather than adding to it. An agent definition's permission overlay narrows
-grants only; an explicit `require_approval` field is refused before saving.
+script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a
+review does not run at all. A `require_approval` list in a global, topic or
+agent config file replaces it rather than adding to it. An agent definition's
+permission overlay narrows grants only; an explicit `require_approval` field
+is refused before saving.
 
 ### Tools a wildcard leaves out
 
@@ -801,10 +851,11 @@ rename the bundle, list them individually in the approval rule first.
 
 The other settings that name something the installation holds work the same
 way: the judge's model, the context assembly, the voice provider and its two
-models, and the schemes an image reference may arrive under. Each still takes
-a name its list does not hold, such as a model no provider's listing names.
-Text typed into one of these fields is taken when you press Enter or leave the
-field.
+models, and the schemes an image reference may arrive under. Each takes a name
+its list does not hold, except that a context assembly nobody has written is
+refused. A judge's model that is not among your models is saved but judges
+nothing. Text typed into one of these fields is taken when you press Enter or
+leave the field.
 
 ### Tools a definition names but does not get
 
@@ -877,7 +928,8 @@ same way.
 Each delegation records the sending agent in the child's lineage. When the
 child's turn starts, every agent in that lineage bounds it: each ancestor's
 own configuration, including its agent definition's permission overlay, can
-only take tools away from the child.
+only take tools away from the child. A task definition an ancestor ran under,
+and a list of tools a workflow gave it, bound the child the same way.
 
 ### Bundle expansion before intersection
 
@@ -1319,7 +1371,7 @@ you also choose how far your answer reaches.
 
 | Question | When it is asked |
 |---|---|
-| A tool's call | The tool is on the `require_approval` list, a hook asked for a review, or the call is one a session that reviews actions always asks about, such as installing a plugin (see [Configuration in conversation](#configuration-in-conversation)) |
+| A tool's call | The tool is on the `require_approval` list, a hook asked for a review, the call is one a session that reviews actions always asks about, such as installing a plugin (see [Configuration in conversation](#configuration-in-conversation)), or the call can change something and the turn runs without a sandbox that is switched on but could not start |
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
 | A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
 | Running without the sandbox | The sandbox could not start (see above) |
@@ -1344,28 +1396,29 @@ everywhere. Switching to unrestricted is allowed once or everywhere.
 Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
 Security.
 
-A remembered answer covers what you were asked and nothing more. Allowing
-one tool says nothing about another tool, or about a location. Trusting a
-skill covers loading it and running its scripts directly, for the version
-you were shown: changing any file in the skill's folder asks again.
-Allowing a secret on a website covers that secret on that site alone, and
-allowing the browser to type never covers typing a secret. Allowing a
-location for reading does not allow writing to it: the first write there
-asks again. Allowing it for writing allows reading as well. A location
-answer covers the directory you were asked about and everything inside it,
-for commands the agent runs in the sandbox as well as for its file tools,
-with two limits. A private place inside it (Swage's own data root, or a
-store of keys and credentials) is asked about on its own; allowing that
-place itself opens it. A read-only attachment blocks a remembered write
-grant where that attachment governs the path, even when the attachment is
-untrusted. Swage checks the deepest covering attachment that is trusted or
-read-only. A more specific trusted writable attachment can grant writes
-inside its own folder. A question about a single file outside the granted
-locations asks about the folder that holds it, so allowing it allows that
-whole folder; a private file the
-folder's answer would not open, such as `~/.netrc`, is asked about by its
-own path. An agent you
-delegate to in a topic uses the answers given for that topic or everywhere.
+A remembered answer covers what you were asked and nothing more. Allowing one
+tool says nothing about another tool, or about a location. Some tools are
+asked about one action at a time, such as a click in the browser or one
+operation of `settings`: the button names the action, and the answer covers
+that action alone. Trusting a skill covers loading it and running its scripts
+directly, for the version you were shown: changing any file in the skill's
+folder asks again. Allowing a secret on a website covers that secret on that
+site alone, and allowing the browser to type never covers typing a secret.
+Allowing a location for reading does not allow writing to it: the first write
+there asks again. Allowing it for writing allows reading as well. A location
+answer covers the directory you were asked about and everything inside it, for
+commands the agent runs in the sandbox as well as for its file tools, with two
+limits. A private place inside it (Swage's own data root, or a store of keys
+and credentials) is asked about on its own; allowing that place itself opens
+it. A read-only attachment blocks a remembered write grant where that
+attachment governs the path, even when the attachment is untrusted. Swage
+checks the deepest covering attachment that is trusted or read-only. A more
+specific trusted writable attachment can grant writes inside its own folder. A
+question about a single file outside the granted locations asks about the
+folder that holds it, so allowing it allows that whole folder; a private file
+the folder's answer would not open, such as `~/.netrc`, is asked about by its
+own path. An agent you delegate to in a topic uses the answers given for that
+topic or everywhere.
 
 The question shows the arguments of the call you are deciding about. Where the
 call would type a stored secret, it also names the secret and the address of
@@ -1380,9 +1433,10 @@ every answer, and every remembered answer is in the audit trail.
 
 **Settings → Security** lists every answer the install remembers under
 **Allowed without asking**, with where each applies; a topic's own Security
-tab lists those given for that topic. **Forget** removes one: Swage asks
-again from the next turn, and a forgotten location also leaves a running
-turn's sandbox from its next command.
+tab lists those given for that topic and for single sessions in it. **Forget**
+removes one: Swage asks again from the next turn. A forgotten location also
+leaves a running turn's sandbox from its next command, and a forgotten site is
+asked about at the browser's next move there.
 
 ### Timeout behaviour
 
@@ -1430,41 +1484,44 @@ The object form accepts `tool` (required), `timeout` (seconds), and
 
 ### Requests beyond the grants
 
-A tool call that asks for a location outside the session's granted
-locations is decided before it runs. In a session nobody attends — a turn
-started by the API, a schedule, a workflow or a delegation — the request is
-refused unless a judge allows it, and the agent is told why: with no judge
-configured, the refusal says so. An attended session asks the person, as
-above.
+A tool call that asks for a location outside the session's granted locations
+is decided before it runs. In a turn nobody attends — one started by a script,
+a schedule, a workflow, a delegation, another conversation's agent or a
+message in a linked chat — the request is refused unless a judge allows it.
+The agent is told to work within its folders, or to say in its reply which
+location it needs and why. An attended session asks the person, as above.
 
-Swage's own data root — its database, memory pages and secret store — and
-the places in your home that hold keys and credentials (`~/.ssh`,
-`~/.gnupg`, cloud and cluster credentials, token files) count as outside
-the granted locations even when an attached workspace contains them: the
-file tools ask before reading or writing there, and the question says what
-the place holds. A sandboxed command does not see them either: they are
-masked out of its view. An answer naming the private place itself opens it,
-to file tools and commands alike, as any other location answer does; an
-answer for a folder that contains it does not.
+Swage's own data root — its database, memory pages and secret store — and the
+places in your home that hold keys and credentials (`~/.ssh`, `~/.gnupg`,
+cloud and cluster credentials, token files) count as outside the granted
+locations even when an attached workspace contains them: the file tools ask
+before reading or writing there, and the question says what the place holds. A
+sandboxed command does not see them either: they are masked out of its view.
+Only an answer naming the private place itself opens it (see [How far an
+answer reaches](#how-far-an-answer-reaches)).
 
-A judge is a model named in settings, off by default:
+A judge is a model that decides such requests, off by default. Choose one
+under **Settings → Tools**, as the **Judge model** under **Questions an agent
+asks you**, or in the install's `config.toml`; a topic's or an agent's file
+does not set it:
 
 ```toml
 [judge]
 model = "claude-haiku"   # a model catalogue key or alias
 ```
 
-Given the tool, its arguments, the agent's stated justification and the
-task the turn is doing, the judge answers yes or no with a reason. In an
-unattended session it decides alone, and anything but a clear yes — a no,
-an unreadable reply, a judge that could not be reached — refuses. In an
-attended session the person is asked unless the judge is confident. A yes
-lets that one request through and adds nothing to the session's grants.
-Every judgement is recorded as a `request_judged` audit event with the
-tool, the arguments, the justification, the verdict and the reason. Under
-`sandbox.network = "proxy"` the same judge decides a host the listed hosts
-do not cover. The judge's instruction is the `prompts.request_judge`
-experiment location.
+Given the tool, its arguments, the agent's stated justification and the task
+the turn is doing, the judge answers yes or no with a reason. In an unattended
+session it decides alone, and anything but a clear yes — a no, an unreadable
+reply, a judge that could not be reached — refuses. In an attended session a
+confident yes or no settles the request, and otherwise the person is asked. A
+file call a Python program makes never goes to the judge: an attended session
+asks the person, and an unattended one refuses it. A yes lets that one request
+through and adds nothing to the session's grants. Every judgement is recorded
+as a `request_judged` audit event with the tool, the arguments, the
+justification, the verdict and the reason. Under `sandbox.network = "proxy"`
+the same judge decides a host the listed hosts do not cover. The judge's
+instruction is the `prompts.request_judge` experiment location.
 
 ## Context configuration
 
@@ -1483,10 +1540,10 @@ the global setting, and an agent-level file can override the topic's.
 | `diagnosis_reader_model` | unset (session's model) | Model for the diagnosis readers during wall succession |
 | `diagnosis_synthesis_model` | unset (session's model) | Model for the diagnosis synthesis during wall succession |
 
-The Settings page validates these values before saving: a
-`compaction_threshold` with a non-positive count is rejected, and a diagnosis
-model name that does not match any model entry or alias in the configuration
-being saved is rejected.
+**Settings → Tools** has the assembly, its timeout and the budget, under
+**What a turn is given**; the rest are set in a `config.toml`. A
+`compaction_threshold` whose count is not above zero is refused. A diagnosis
+model that names no model or alias is reported when a diagnosis runs.
 
 ## Voice configuration
 
@@ -1504,12 +1561,12 @@ speech_model = "tts-1"              # sent to /audio/speech
 ```
 
 The last two keys each name a model id the provider serves for that audio
-task. When a capability is unavailable — because several providers could serve
-voice and none is named, the named provider is absent, its credentials are
-unavailable, its protocol has no audio API, or a model id is unset — `GET
-/api/voice/capabilities` reports it with an `unavailable_reason` naming what
-to address (see [Interfaces and tooling — Voice
-capabilities](interfaces-and-tooling.md#voice-capabilities)).
+task. Speech also has to be tried once before Swage offers it: choose **Test
+speech model** under **Settings → Voice**, which saves the page too. A speech
+request that fails takes it away again until one succeeds. When a capability
+is unavailable, `GET /api/voice/capabilities` reports it with an
+`unavailable_reason` naming what to address (see [Interfaces and tooling —
+Voice capabilities](interfaces-and-tooling.md#voice-capabilities)).
 
 The provider and both ids can be edited in the web UI under
 **Settings → Voice**, which also states the prerequisite (a provider with
