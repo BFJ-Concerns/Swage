@@ -47,18 +47,40 @@ and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
-override, `null` clears it so the scope beneath decides, and a supplied
-list replaces the stored one. A `local_sockets` or `egress_hosts` entry that
-could never name a socket or a host is refused. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the registered and
-serving plugin tool names the approval picker offers; a save checks only
-that no entry is blank, and an entry may also name a bundle, which applies
-to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
-the settings in force plus two read-only ones: `questions_skipped`, true when
-`dangerously_skip_permissions` is set for the scope or the gateway, and
-`environment_passthrough`), the
-scope's own `overrides`, and `relaxed`: each check below the shipped default
-with the scope that relaxed it. An allowed local socket is one
+override and `null` clears it so the scope beneath decides. A `local_sockets`
+or `egress_hosts` entry that could never name a socket or a host is refused.
+
+For list edits, `GET` the same scope first. In the `PUT` body, copy each
+list you change (`local_sockets`, `egress_hosts`, `require_approval`) into
+`list_baseline` under its own name, exactly as it appears in `overrides`
+(even `[]`) or, where that field is absent, in `effective`. Send the edited
+array at the top level, preserving unchanged approval fields including
+`timeout` and `timeout_policy`, or send `null` there to reset the override.
+Swage applies the differences separately to the running installation and
+its file, which can hold changes waiting for a restart. A conflict (409)
+stops the whole save. Read again and rebuild the edit and baseline from
+the fresh response. Where that would undo another edit, ask which to keep
+before saving.
+
+HTTP clients can deliberately replace a whole list by supplying it without
+a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
+requires a baseline for every list edit and reset.
+
+Both routes return a `SecuritySettingsResponse` with the following fields.
+
+- `scope` identifies the installation or topic.
+- `available_tools` lists tool and bundle names for approval rules. A bundle
+  rule applies to its member tools. A save refuses a blank name but accepts
+  names outside the list.
+- `effective` (`EffectiveSecurityChecks`) gives the settings in force,
+  including two read-only fields. `questions_skipped` is true when
+  `dangerously_skip_permissions` is set for the scope or the gateway.
+  `environment_passthrough` lists the gateway variables passed to commands.
+- `overrides` holds the scope's own saved settings.
+- `relaxed` names each check below its shipped default and the scope that
+  relaxed it.
+
+An allowed local socket is one
 (`local_sockets`, where the sandbox is on), and so is a variable of the
 gateway's environment passed to commands (`command_environment`); a save's
 summary tells a change to either by what joined and left the list. A save that changes the scope's overrides writes one
