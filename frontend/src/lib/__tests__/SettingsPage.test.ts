@@ -1457,6 +1457,37 @@ describe("SettingsPage", () => {
     }));
   });
 
+  it("updates available provider keys and plugin adapters on each settings reading", async () => {
+    const revision = writable(0);
+    const live = fromStore(revision);
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    const key = () => document.querySelector<HTMLSelectElement>('select[aria-label="Use another saved key for Homelab proxy"]');
+    expect(document.body.textContent).not.toContain("Plugin adapter");
+    const managed_backend = { status: "ready" as const, detail: "", key_source: null };
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{
+      id: "chosen", name: "Added key", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider",
+      backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
+    }], problems: [], managed_backend });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
+    revision.set(1);
+    await flushUi();
+    expect(buttonContaining("Plugin adapter")).toBeDefined();
+    expect(key()?.textContent).toContain("Added key");
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [], problems: [], managed_backend });
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([]));
+    revision.set(2);
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Plugin adapter");
+    expect(key()?.textContent ?? "").not.toContain("Added key");
+  });
+
   it("adds a provider served by the installed plugin adapter chosen for it", async () => {
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([
       pluginWithProviders("catalogue-provider", ["catalogue"]),
@@ -1631,6 +1662,32 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
+  it("keeps local wrapper removals and moves alongside a new remote revision and addition", async () => {
+    const wrap = (name: string) => ({ plugin: name, wrapper: name, revision: 1 });
+    const [a, b, c, d] = ["a", "b", "c", "d"].map(wrap);
+    const newer = { ...a, revision: 2 };
+    const file = "provider-calls.toml";
+    const remote = { file, saved: [newer, d, b, c], restart_required: true, offered: [newer, b, c, d] };
+    vi.mocked(settingsApi.fetchProviderWrappers)
+      .mockResolvedValueOnce({ file, saved: [a, b, c], restart_required: false, offered: [a, b, c] })
+      .mockResolvedValue(remote);
+    vi.mocked(settingsApi.saveProviderWrappers)
+      .mockRejectedValueOnce(new Error("The saved list changed."))
+      .mockResolvedValue({ ...remote, saved: [c, d, newer] });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove b · b"]')!.click();
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('[aria-label="Move c · c up"]')!.click();
+    await flushUi();
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([c, a], [a, b, c]);
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([c, d, newer], remote.saved);
+  });
+
   it("follows a save and a restart made elsewhere, and says when the list it changed has moved on", async () => {
     const attested = { plugin: "attested-calls", wrapper: "attested", revision: 2 };
     const sealed = { plugin: "sealed-calls", wrapper: "sealed", revision: 3 };
@@ -1654,17 +1711,23 @@ describe("SettingsPage", () => {
     await flushUi();
 
     // Another page places a wrapper while this one's change is unsaved.
-    read([attested], true);
+    const fresh = { plugin: "fresh-calls", wrapper: "fresh", revision: 1 };
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValue({ file, saved: [attested], restart_required: true, offered: [attested, sealed, fresh] });
     revision.update((count) => count + 1);
     await flushUi();
     expect(placement.textContent).toContain("Restart Swage to apply it");
+    expect(choices.textContent).toContain("fresh · fresh-calls");
     expect(saved()).toEqual(["sealed · sealed-calls · revision 3"]);
     vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(new Error("Nothing was saved: the saved list has changed."));
     buttonNamed("Save").click();
     await flushUi();
     expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([sealed], []);
     expect(placement.textContent).toContain("Nothing was saved: the saved list has changed.");
-    expect(saved()).toEqual(["attested · attested-calls · revision 2"]);
+    expect(saved()).toEqual(["attested · attested-calls · revision 2", "sealed · sealed-calls · revision 3"]);
+    vi.mocked(settingsApi.saveProviderWrappers).mockResolvedValueOnce({ file, saved: [attested, sealed], restart_required: true, offered: [attested, sealed] });
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([attested, sealed], [attested]);
 
     // And restarts Swage, which this page hears of as it reconnects.
     read([attested], false);
