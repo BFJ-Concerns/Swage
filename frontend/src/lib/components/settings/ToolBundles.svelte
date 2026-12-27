@@ -13,6 +13,7 @@
     labelledBy: string;
     bundles: Record<string, string[]>;
     /** A failed or pending save still owns the names in the last reading. */
+    savedName: (name: string) => string | undefined;
     savedBundles?: Record<string, string[]>;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
@@ -31,7 +32,7 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, savedBundles = {}, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedName, savedBundles = {}, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -69,7 +70,7 @@
     if (stillSaved(name)) {
       // Returning the original tools to their name undoes the rename.
       // Anything else would turn it into a membership edit in the draft.
-      const undo = renaming && !Object.hasOwn(savedBundles, renaming)
+      const undo = renaming && savedName(renaming) === name
         && bundles[renaming].length === savedBundles[name].length
         && savedBundles[name].every(tool => bundles[renaming].includes(tool));
       if (!undo) return `${name} is still a saved bundle. Save its rename or removal before reusing the name.`;

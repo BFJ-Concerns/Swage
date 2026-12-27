@@ -71,6 +71,9 @@
   // goes with it as the reading its edits are measured against.
   let settings = $state<SettingsResponse | null>(null);
   let saved = $state<SettingsResponse | null>(null);
+  // A refused rename can outlive the Tools tab. Keep its earlier names
+  // until a save tells us which name the gateway now holds.
+  const bundleNames = new Map<string, string[]>();
   let savedRequest = $state("");
   let isPersisting = $state(false);
   let failedSave = $state<{ draft: string; message: string } | null>(null);
@@ -680,6 +683,9 @@
       stored.providers = providersForSave(answer, answer);
       adoptCatalogue(stored, request, answer);
       Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
+      for (const name of bundleNames.keys()) {
+        if (Object.hasOwn(answer.tools.bundles, name)) bundleNames.delete(name);
+      }
       saved = answer;
       savedRequest = requestKey(stored);
       await onSettingsSaved?.();
@@ -915,7 +921,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedBundles={saved?.tools.bundles} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {bundleNames} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

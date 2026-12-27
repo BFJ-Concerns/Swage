@@ -3575,6 +3575,34 @@ describe("SettingsPage", () => {
     expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], reading: ["file_edit"] });
   });
 
+  it("restores the rules after removing a refused rename and putting the saved bundle back", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading"];
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(save.mock.calls[0][0].tools?.deny).toEqual(["looking"]);
+    pick("Add to Tool deny rules", "browser_*");
+    renameBundle("looking", "checking");
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    save.mockClear();
+    await waitForSaveCall();
+    const tools = save.mock.calls[0][0].tools;
+    expect(tools?.bundles).toEqual({ reading: ["file_read"] });
+    expect(tools?.deny).toEqual(["reading", "browser_*"]);
+    expect(tools?.allow).toEqual(["reading"]);
+  });
+
   it("leaves a name held by an approval rule free of a new bundle", async () => {
     const initial = emptySettings();
     initial.tools.require_approval = ["shell"];
