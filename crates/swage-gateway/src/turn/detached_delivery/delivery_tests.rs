@@ -972,3 +972,303 @@ async fn a_run_ending_before_the_reply_is_reported_unless_its_launch_returned_th
     expected.sort();
     assert_eq!(reported, expected);
 }
+
+/// Holds a message at the inbound hook until told how to answer it.
+struct HeldInbound {
+    reached: tokio::sync::Notify,
+    refuse: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Hook for HeldInbound {
+    fn name(&self) -> &str {
+        "held-inbound"
+    }
+
+    async fn execute(&self, event: &HookEvent) -> HookOutcome {
+        if matches!(event, HookEvent::BeforeInbound { .. }) {
+            self.reached.notify_one();
+            self.refuse.notified().await;
+            return HookOutcome::Block("not now".into());
+        }
+        HookOutcome::Continue
+    }
+}
+
+/// A run ends while the conversation is preparing its next reply, and that
+/// reply never starts. The ending is told as the turn lets the conversation
+/// go: nothing else is coming to tell it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_ends_before_a_reply_that_never_starts_is_reported() {
+    use swage_storage::WorkflowStore;
+    for stopped in [false, true] {
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage.create_session(new_session(topic.id)).await.unwrap();
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let hook = Arc::new(HeldInbound {
+            reached: Default::default(),
+            refuse: Default::default(),
+        });
+        let mut hooks = HookRegistry::new();
+        hooks.register(HookRegistration::new(hook.clone()));
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(MockProvider::new(vec![])),
+            crate::fixtures::unsandboxed_config_with_approvals(vec![]),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            Some(Arc::new(hooks)),
+        );
+        let starting = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("Research".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let run = storage
+            .create_workflow_run_for_turn(
+                swage_storage::NewWorkflowRun {
+                    dispatching_session_id: Some(session.id),
+                    ..swage_storage::fixtures::new_workflow_run(topic.id)
+                },
+                Some(starting.id),
+            )
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(starting.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        crate::turn_queue::queue_input(
+            &state,
+            session.id,
+            thread.id,
+            crate::turn::TurnInput::text("And then?"),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(crate::test_support::HANG_BOUND, hook.reached.notified())
+            .await
+            .expect("the message reaches the hook");
+        storage
+            .update_workflow_run_state(run.id, "failed", None, None, None)
+            .await
+            .unwrap();
+        deliver_workflow_arrivals(&state, Some(run.id)).await;
+        let told = async || {
+            storage
+                .list_messages_by_thread(thread.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|message| message.workflow_run_id == Some(run.id))
+                .count()
+        };
+        assert_eq!(told().await, 0, "the reply being prepared comes first");
+        if stopped {
+            crate::turn::cancel_turn(&state, session.id).await.unwrap();
+        } else {
+            hook.refuse.notify_one();
+        }
+        tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            while state.session_is_occupied(session.id).await {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reply lets the conversation go");
+        assert_eq!(told().await, 1, "stopped: {stopped}");
+        deliver_workflow_arrivals(&state, None).await;
+        assert_eq!(told().await, 1, "stopped: {stopped}");
+    }
+}
+
+/// A reply stopped before it wrote anything leaves the notice that its run
+/// goes on as the only word of it. An open view gets that notice once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_stopped_without_text_announces_its_continuing_run_once() {
+    use swage_storage::WorkflowStore;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::EmptyPendingProvider {
+            stream_polled: polled.clone(),
+        }),
+        crate::fixtures::unsandboxed_config_with_approvals(vec![]),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    // A connected client is sent both of these over its one connection.
+    let mut broadcast = state.broadcast.subscribe();
+    let (listener, mut events) = tokio::sync::mpsc::unbounded_channel();
+    state.listen_to_session(session.id, listener).await;
+    crate::turn_queue::queue_input(
+        &state,
+        session.id,
+        thread.id,
+        crate::turn::TurnInput::text("Research"),
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(crate::test_support::HANG_BOUND, polled.notified())
+        .await
+        .expect("the reply starts");
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let run = storage
+        .create_workflow_run_for_turn(
+            swage_storage::NewWorkflowRun {
+                dispatching_session_id: Some(session.id),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+            Some(turn.id),
+        )
+        .await
+        .unwrap();
+    crate::turn::cancel_turn(&state, session.id).await.unwrap();
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        while state.session_is_occupied(session.id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the stopped reply lets the conversation go");
+
+    let mut sent = Vec::new();
+    while let Ok(event) = broadcast.try_recv() {
+        sent.push(event);
+    }
+    while let Ok(event) = events.try_recv() {
+        sent.push(event);
+    }
+    let notices = sent
+        .iter()
+        .filter(|event| {
+            matches!(event,
+                crate::websocket::ServerEvent::MessageAppended { message, .. }
+                    if message.workflow_run_id == Some(run.id))
+        })
+        .count();
+    assert_eq!(notices, 1);
+}
+
+/// The store refuses the notice as the run ends. The gateway tries again by
+/// itself, and not only at its next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_that_could_not_be_written_is_written_once_the_store_recovers() {
+    use swage_storage::WorkflowStore;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = crate::test_support::state(storage.clone());
+    let starting = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("Research".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run_for_turn(
+            swage_storage::NewWorkflowRun {
+                dispatching_session_id: Some(session.id),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+            Some(starting.id),
+        )
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(starting.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ticking = crate::workflow::spawn_workflow_wake_loop(state.clone(), cancel.clone());
+    // Past the scan the loop opens with, which has nothing to deliver.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_room BEFORE INSERT ON messages
+                 BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    storage
+        .update_workflow_run_state(run.id, "completed", None, None, None)
+        .await
+        .unwrap();
+    deliver_workflow_arrivals(&state, Some(run.id)).await;
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER no_room"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the ending reaches the conversation");
+    cancel.cancel();
+    ticking.await.unwrap();
+    assert_eq!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

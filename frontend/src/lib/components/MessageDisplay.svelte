@@ -9,7 +9,7 @@
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
   import {
-    addressedThread, conversationPath, conversationThreadPath, messageAnchor, parseRoute, type Route,
+    addressedThread, conversationThreadPath, messageAnchor, parseRoute, type Route,
   } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
@@ -30,7 +30,6 @@
   import xml from "highlight.js/lib/languages/xml";
   import yaml from "highlight.js/lib/languages/yaml";
 
-  const childSessionAddress = /^(?:swage:\/\/session|\/sessions)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
   // ---- Markdown configuration -----------------------------------------------
   // Module-level setup: runs once when this module is first imported.
   // highlight.js provides syntax colouring for fenced code blocks.
@@ -91,10 +90,11 @@
 
 <script lang="ts">
   import { setContext, tick } from "svelte";
-  import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
   import type { SendSource, StreamingStore } from "../stores/streaming";
+  import { keepsBetweenVisits } from "../kept-in-browser";
+  import { followPageLinks, sessionLinkPath } from "../session-links";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
@@ -204,13 +204,7 @@
       return;
     }
     attribute.attrValue = replyHref(attribute.attrValue, url);
-    // Fragments keep browser scrolling, including on child-session paths.
-    if (url.href.includes("#")) return;
-    const childAddress = url.protocol === "swage:"
-      ? attribute.attrValue.split("?")[0]
-      : url.origin === window.location.origin ? url.pathname : "";
-    const childId = childSessionAddress.exec(childAddress)?.[1];
-    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
+    attribute.attrValue = sessionLinkPath(attribute.attrValue, url) ?? attribute.attrValue;
   });
 
   // A surface is named by its title as it now stands; anything else by the
@@ -228,30 +222,7 @@
   }
 
   function messageLinks(node: HTMLElement) {
-    return {
-      destroy: on(node, "click", (event) => {
-        if (!onNavigate || event.defaultPrevented || event.button !== 0 ||
-            event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
-        if (!(link instanceof HTMLAnchorElement) || !node.contains(link) ||
-            link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-        const url = new URL(link.href);
-        // Fragments keep browser scrolling, including on child-session paths.
-        if (url.href.includes("#")) return;
-        if (url.origin !== window.location.origin) return;
-        // Unknown paths are gateway resources.
-        try {
-          if (parseRoute(url.pathname).path !== url.pathname) return;
-        } catch {
-          // Malformed encoded addresses are not app routes.
-          return;
-        }
-        const path = url.pathname + url.search;
-        if (window.location.hash && path === window.location.pathname + window.location.search) return;
-        event.preventDefault();
-        onNavigate(path);
-      }),
-    };
+    return followPageLinks(node, () => onNavigate);
   }
 
   // ---- Auto-scroll ----------------------------------------------------------
@@ -410,25 +381,23 @@
 
   // The settings link opens Providers with the provider the failure names
   // in view.
-  function providerSettingsLink(detail: string): string {
-    const { provider } = failureDiagnostic(detail);
+  function providerSettingsLink(detail: string, failure?: MessageView["provider_failure"]): string {
+    const provider = failure ? failure.provider_id : failureDiagnostic(detail).provider;
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
-  // The causes whose own words say what to do next: no connection was made,
-  // the provider refused the key, or a plugin stopped the call. The gateway
-  // writes each for a person (`ProviderError` in swage-core).
-  function plainCause(detail: string): string | undefined {
-    return detail.match(/(?:^|: )((?:the connection (?:to \S+ )?(?:could not be \w+|was not made)|provider \S+ refused the key|the call to provider \S+ was stopped)\b.*?)(?: for url \(\S+\))?$/s)?.[1];
-  }
-
-  function errorSummary(detail: string, model?: string | null, interrupted = false): string {
+  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"]): string {
     if (interrupted) return detail;
+    if (failure) {
+      const route = failure.provider_id ? ` to provider ${failure.provider_id}` : "";
+      const selection = failure.model ? ` using model ${failure.model}` : "";
+      return `Request${route}${selection} failed: ${failure.cause}`;
+    }
     if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
-    let reportedCause = plainCause(detail);
+    let reportedCause: string | undefined;
     const jsonStart = detail.indexOf("{");
-    if (!reportedCause && jsonStart >= 0) {
+    if (jsonStart >= 0) {
       try {
         const body = JSON.parse(detail.slice(jsonStart));
         if (typeof body?.error?.message === "string" && !body.error.message.includes("{")) reportedCause = body.error.message;
@@ -449,8 +418,11 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const NOT_SENT_YET =
-    "Not sent yet. It will send when connected, or stay saved for you to send again if it cannot.";
+  // A message that has not gone is kept by the browser, where the browser
+  // keeps anything: where it does not, the page alone holds it.
+  const notSentYet = $derived($keepsBetweenVisits
+    ? "Not sent yet. It will send when connected, or stay saved in this browser for you to send again if it cannot."
+    : "Not sent yet. It will send when connected, or be given back here for you to send again if it cannot. This browser is storing nothing for Swage, so the message is lost if this page is closed or reloaded before then.");
   // The messages sent here that have not gone yet: each waits for the
   // conversation's connection, and no reply is being prepared for it.
   const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
@@ -754,7 +726,7 @@
       : awaitingApproval
         ? "Waiting for your answer"
         : turnError
-          ? errorSummary(turnError.message, undefined, liveInterruption)
+          ? errorSummary(turnError.message, undefined, liveInterruption, turnError.provider_failure)
           : providerRetry
             ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
             : requestNotYetSent
@@ -859,7 +831,7 @@
               {@render attachedImages(message.attachments)}
             </div>
             {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
-              <p class="waiting-note" role="status">{NOT_SENT_YET} Click Stop to cancel sending it.</p>
+              <p class="waiting-note" role="status">{notSentYet} Click Stop to cancel sending it.</p>
             {/if}
           {/if}
         {:else}
@@ -926,7 +898,7 @@
           {/if}
         {/each}
         {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
-          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
+          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure)}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
           <button class="text-btn" onclick={() => retry(retryRequest(message)!)}>Try again</button>
@@ -1059,7 +1031,7 @@
 
     <!-- ---- A failure of the running turn, after whatever it wrote ---- -->
     {#if turnError && !recordedFailure}
-      {@render failureNotice(turnError.message, undefined, null, liveInterruption)}
+      {@render failureNotice(turnError.message, undefined, null, liveInterruption, turnError.provider_failure)}
     {/if}
 
     <!-- ---- Messages held for the next turn ---- -->
@@ -1095,7 +1067,7 @@
         <div class="body">
           {@render pendingMessage(send.content, send.attachments)}
           {#if notYetSent.has(send.client_id)}
-            <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
+            <p class="waiting-note" role="status">{notSentYet}</p>
           {/if}
           {#if send.unconfirmed}
             <p class="waiting-note" role="status">{send.unconfirmed}</p>
@@ -1167,17 +1139,17 @@
   {/each}
 {/snippet}
 
-{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false)}
+{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"])}
   <div class="turn-error" role="alert">
     <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
-      <p>{errorSummary(detail, model, interrupted)}</p>
+      <p>{errorSummary(detail, model, interrupted, failure)}</p>
       <div class="error-actions">
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
         {#if !interrupted}
-          <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+          <a class="text-btn" href={providerSettingsLink(detail, failure)}>Provider settings</a>
         {/if}
       </div>
       <details><summary>Full error</summary><pre>{detail}</pre></details>

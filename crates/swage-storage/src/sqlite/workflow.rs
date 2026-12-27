@@ -391,6 +391,23 @@ fn json_column(
         })
 }
 
+/// Whether the script has taken an answer to its question `q`, posted at the
+/// journal entry `asked`. An answer still queued, one read before the question
+/// was asked, a verdict the question did not offer and a note that is not text
+/// each leave it open. A null note is one left out.
+const ANSWERED_QUESTION: &str = "EXISTS (
+    SELECT 1 FROM workflow_run_events a
+    JOIN workflow_journal j ON j.run_id = a.run_id AND j.seq = a.delivered_wake_seq
+    WHERE a.run_id = q.run_id AND a.kind = 'decision.answer'
+      AND j.kind = 'await_event' AND j.status = 'completed' AND j.seq > asked.seq
+      AND json_type(a.payload_json,'$.nonce') = 'text'
+      AND json_type(a.payload_json,'$.verdict') = 'text'
+      AND json_extract(a.payload_json,'$.nonce') = json_extract(q.payload_json,'$.nonce')
+      AND coalesce(json_type(a.payload_json,'$.note'),'null') IN ('text','null')
+      AND (json_type(q.payload_json,'$.options') IS NULL
+           OR json_extract(a.payload_json,'$.verdict') IN
+              (SELECT value FROM json_each(q.payload_json,'$.options'))))";
+
 #[async_trait]
 impl WorkflowStore for SqliteStorage {
     async fn list_unacknowledged_workflow_runs(
@@ -588,6 +605,13 @@ impl WorkflowStore for SqliteStorage {
         // reply ends. Suppress a duplicate only for the matching terminal
         // result recorded on that turn. A stopped or interrupted reply may
         // never have conveyed it. The message itself is the durable receipt.
+        //
+        // A run that cannot be resumed has ended too, and keeps the state it
+        // was interrupted in. A launch that returned that state said nothing
+        // of its never resuming.
+        const NOT_RESUMABLE: &str = "(r.state = 'interrupted' AND
+            json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume')";
+        let ended = format!("(r.state IN ('completed','failed','cancelled') OR {NOT_RESUMABLE})");
         let filter = match (thread_id, run_id) {
             (Some(id), _) => ("t.thread_id = ?1", Some(id.to_string())),
             (_, Some(id)) => ("r.id = ?1", Some(id.to_string())),
@@ -595,13 +619,13 @@ impl WorkflowStore for SqliteStorage {
         };
         self.with_conn(move |conn| {
             let mut query = conn.prepare(&format!(
-                "SELECT t.thread_id, r.id, r.state, CASE WHEN r.state NOT IN ('completed','failed','cancelled') THEN t.id END
+                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {ended} THEN t.id END, {NOT_RESUMABLE}
                  FROM workflow_runs r JOIN turns t ON t.id = r.dispatching_turn_id
                  JOIN threads h ON h.id = t.thread_id AND h.session_id = r.dispatching_session_id
                  WHERE {} AND (
                    t.state = 'cancelled' OR
-                   (r.state IN ('completed','failed','cancelled') AND t.completed_at IS NOT NULL AND
-                    (t.state = 'interrupted' OR NOT EXISTS (
+                   ({ended} AND t.completed_at IS NOT NULL AND
+                    (t.state = 'interrupted' OR {NOT_RESUMABLE} OR NOT EXISTS (
                       SELECT 1 FROM tool_calls c
                       WHERE c.turn_id = t.id AND coalesce(c.admitted_tool, c.tool) = 'workflow_run'
                         AND CASE WHEN json_valid(c.result) THEN
@@ -609,11 +633,12 @@ impl WorkflowStore for SqliteStorage {
                         END))))
                  AND NOT EXISTS (
                    SELECT 1 FROM messages m WHERE m.workflow_run_id = r.id AND m.thread_id = t.thread_id
-                   AND (m.turn_id IS NULL) = (r.state IN ('completed','failed','cancelled')))
+                   AND (m.turn_id IS NULL) = {ended})
                  ORDER BY coalesce(r.completed_at, r.created_at)",filter.0))?;
             query.query_map(rusqlite::params_from_iter(filter.1), |row| Ok(crate::model::WorkflowNotice {
                 thread_id: uuid(row.get(0)?)?, run_id: uuid(row.get(1)?)?, state: row.get(2)?,
                 stopped_turn: row.get::<_,Option<String>>(3)?.map(uuid).transpose()?,
+                not_resumable: row.get(4)?,
             }))?.collect()
         }).await
     }
@@ -642,12 +667,24 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
+    async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(&format!(
+                "SELECT q.seq FROM workflow_run_events q
+                 JOIN workflow_journal asked ON asked.id = q.journal_entry_id
+                 WHERE q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
+                   AND {ANSWERED_QUESTION} ORDER BY q.seq"
+            ))?
+            .query_map([run_id.to_string()], |row| Ok(row.get::<_, i64>(0)? as u64))?
+            .collect()
+        })
+        .await
+    }
+
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError> {
-        // Only count answers the script has taken. A queued answer or a
-        // verdict outside the offered set leaves the decision open.
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
+                &format!("SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM workflow_run_events q
                      JOIN workflow_journal asked ON asked.id = q.journal_entry_id
@@ -656,18 +693,8 @@ impl WorkflowStore for SqliteStorage {
                        AND json_extract(q.payload_json,'$.nonce') <> ''
                        AND json_array_length(q.payload_json,'$.options') > 0
                        AND NOT EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.options') WHERE type <> 'text')
-                       AND NOT EXISTS (
-                         SELECT 1 FROM workflow_run_events a
-                         JOIN workflow_journal j ON j.run_id = a.run_id AND j.seq = a.delivered_wake_seq
-                         WHERE a.run_id = q.run_id AND a.kind = 'decision.answer'
-                           AND j.kind = 'await_event' AND j.status = 'completed' AND j.seq > asked.seq
-                           AND json_type(a.payload_json,'$.nonce') = 'text'
-                           AND json_type(a.payload_json,'$.verdict') = 'text'
-                           AND json_extract(a.payload_json,'$.nonce') = json_extract(q.payload_json,'$.nonce')
-                           AND coalesce(json_type(a.payload_json,'$.note'),'text') = 'text'
-                           AND json_extract(a.payload_json,'$.verdict') IN
-                               (SELECT value FROM json_each(q.payload_json,'$.options'))))
-                 END FROM workflow_runs WHERE id = ?1",
+                       AND NOT {ANSWERED_QUESTION})
+                 END FROM workflow_runs WHERE id = ?1"),
                 [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))
             ).optional()
         }).await

@@ -174,10 +174,10 @@
               {/if}
               {#if placed.evidence?.length}
                 <div class="evidence">
-                  <span>Reads from the provider's address (without your key) before each call:</span>
+                  <span>Reads from the provider's address (without your key):</span>
                   <ul aria-label="What {placed.wrapper} reads from each provider">
                     {#each placed.evidence as source (source.name)}
-                      <li><code>{source.path}</code> — {source.max_age_seconds === 0 ? "for every call" : `kept for ${keptFor(source.max_age_seconds)}`}</li>
+                      <li><code>{source.path}</code> — {source.max_age_seconds === 0 ? "before every call" : `read once, then reused by later calls for up to ${keptFor(source.max_age_seconds)}`}</li>
                     {/each}
                   </ul>
                 </div>

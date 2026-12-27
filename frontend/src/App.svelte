@@ -25,7 +25,7 @@
   import Icon from "./lib/components/Icon.svelte";
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
   import { accessStatus } from "./lib/protocol/client";
-  import { openShelf, type Shelf } from "./lib/kept-in-browser";
+  import { keepsBetweenVisits, openShelf, type Shelf } from "./lib/kept-in-browser";
   import { openPage, type OpenPage } from "./lib/open-pages";
   import { randomUuid } from "./lib/random-uuid";
   import {
@@ -61,7 +61,7 @@
   import { deletionOutcome, type DeletionAnswer } from "./lib/deletion-words";
   import { watchSessionList } from "./lib/gateway-signal-updates";
   import { followGatewayDisplayPreferences } from "./lib/gateway-display-preferences";
-  import { conversationPath, conversationThreadPath, createRouter, shownThreadPath } from "./lib/router";
+  import { conversationPath, conversationThreadPath, createRouter, libraryPath, shownThreadPath } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";
   import {
@@ -237,6 +237,11 @@
   // What this browser keeps for the person between visits to the page:
   // opened at startup, and null until then and where it keeps nothing.
   let shelf: Shelf | null = null;
+  // Where a message that was not sent waits to be sent again: saved, where
+  // the browser keeps anything, and otherwise held by this page alone.
+  const heldThere = $derived($keepsBetweenVisits
+    ? "It is saved there so you can send it again."
+    : "It is held there for you to send again, until this page is closed or reloaded.");
   let openPages: OpenPage | null = null;
   onDestroy(() => openPages?.close());
   const KEPT_SEND = "sent:";
@@ -412,13 +417,16 @@
   // each send that only its thread's record can say (one sent to a
   // conversation still working when the page reloaded, say, once its turn
   // ends), and whether a conversation out of view that holds a message given
-  // back, or words in its message box, still exists.
+  // back, or words in its message box, still exists. The same is asked of
+  // the session a library adds to where none is open, as on a page reloaded
+  // there: nothing else this page reads would say that it has been deleted.
   function lookForWhatIsKept(conversationId?: string): void {
     // Even a connected page can have missed a refusal before it attached.
     const adrift = streamingStore.adriftSends(conversationId).map((send) => send.conversationId);
     const heldOffScreen = [
       ...streamingStore.givenBackIn.map((place) => place.conversationId),
       ...draftConversationIds(),
+      ...(currentRoute.library && currentRoute.librarySessionId ? [currentRoute.librarySessionId] : []),
     ].filter((id) => (conversationId === undefined || id === conversationId) &&
       id !== conversationStore.activeConversation?.id);
     for (const id of new Set([...adrift, ...heldOffScreen])) {
@@ -741,6 +749,10 @@
     // words go with it. What is kept is looked for again once that is done.
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
+    // The library's address names the session it adds to, open here or not.
+    // Where it is not open, the library stays in view and the new draft
+    // does not, so the person is told where their words went.
+    const namedByLibrary = currentRoute.library && currentRoute.librarySessionId === id;
     if (rescuing.has(id) || rescueFailed.includes(id)) return;
     rescuing.add(id);
     let rescuedCount = draftConversationIds().includes(id) ? 1 : 0;
@@ -764,7 +776,7 @@
     };
     if (typeof saved === "boolean") finish(saved);
     else void saved.then(finish);
-    if (!inViewHere) return;
+    if (!inViewHere && !namedByLibrary) return;
     router.conversationDeleted(id);
     void conversationStore.refreshConversations!();
     // Its topic may have been deleted with it.
@@ -870,6 +882,12 @@
     // What was being written in a session the person deleted goes with it.
     discardDraft(id);
     tellDeletionOutcome("session", answer);
+    // A library opened from it has no session to add to now, and no way back.
+    if (currentRoute.library && currentRoute.librarySessionId === id) {
+      connectionStore.deselect?.();
+      await router.navigate(libraryPath(), { replace: true });
+      return;
+    }
     if (currentRoute.conversationId !== id) return;
 
     connectionStore.deselect?.();
@@ -1313,6 +1331,7 @@
     onRetry={handleRetry}
     {surfacesOpen}
     onSetSurfacesOpen={setSurfacesOpen}
+    onSessionGone={sessionDeleted}
     {surfacesStore}
     {desktopRuntime}
     {displayPreferences}
@@ -1350,8 +1369,8 @@
         <span>{place.mayHaveArrived
           ? "A message from another tab may have arrived. Check the conversation before sending it again."
           : sameConversation
-          ? "A message you sent on another branch was not sent. It is saved there so you can send it again."
-          : "A message you sent in another session was not sent. It is saved there so you can send it again."}</span>
+          ? `A message you sent on another branch was not sent. ${heldThere}`
+          : `A message you sent in another session was not sent. ${heldThere}`}</span>
         <button class="text-btn" onclick={() => navigate(
           conversationThreadPath(place.conversationId, place.threadId),
         )}>{sameConversation ? "Open branch" : "Open session"}</button>

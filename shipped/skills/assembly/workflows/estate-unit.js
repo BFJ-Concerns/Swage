@@ -98,7 +98,8 @@ const idleReading = async (worker) => {
 // One nonce per hold from a deterministic counter (the sealed context has
 // no clock or randomness): a stale decision from an earlier attempt names
 // a different nonce and is ignored. The decision event's payload contract,
-// validated by the script itself:
+// validated by the script itself. An optional field given as null is one
+// left out:
 //   { nonce, verdict: one of the offered options,
 //     note?: string,
 //     dispositions?: [{ finding: int, disposition: "fix" |
@@ -123,7 +124,7 @@ const runHold = async (stage, content, verdicts) => {
       log(`[hold] ${stage}: unknown verdict ${JSON.stringify(payload.verdict)} ignored (offered: ${verdicts.join(", ")}); still waiting for ${nonce}`);
       continue;
     }
-    if (payload.note !== undefined && typeof payload.note !== "string") {
+    if (payload.note != null && typeof payload.note !== "string") {
       log(`[hold] ${stage}: decision note must be a string; still waiting for ${nonce}`);
       continue;
     }
@@ -355,7 +356,7 @@ while (true) {
 
   // Validate the same disposition contract for landing and repair. A land
   // carrying fixes requests repair first; only a later decision can land it.
-  const dispositions = triage.dispositions === undefined ? [] : triage.dispositions;
+  const dispositions = triage.dispositions ?? [];
   const seen = new Set();
   let invalid = !Array.isArray(dispositions);
   if (!invalid) {
@@ -364,7 +365,7 @@ while (true) {
           || !Number.isInteger(d.finding) || d.finding < 0
           || d.finding >= verdict.findings.length || seen.has(d.finding)
           || !["fix", "contract-question", "accept-with-note"].includes(d.disposition)
-          || (d.note !== undefined && typeof d.note !== "string")
+          || (d.note != null && typeof d.note !== "string")
           || (d.disposition === "accept-with-note" && !d.note?.trim())) {
         invalid = true;
         break;

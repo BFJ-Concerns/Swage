@@ -338,7 +338,7 @@ describe("the named sets of tools", () => {
   function editor(bundles: Record<string, string[]>, waitingForYes: string[] = []) {
     const onchange = vi.fn();
     document.body.innerHTML = '<span id="bundles-label">Tool bundles</span>';
-    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, toolNames: new Set(tools.map((tool) => tool.value)), known: true, waitingForYes, onchange } });
+    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, savedBundles: bundles, savedName: name => name, tools, toolNames: new Set(tools.map((tool) => tool.value)), known: true, waitingForYes, onchange } });
     flushSync();
     return onchange;
   }

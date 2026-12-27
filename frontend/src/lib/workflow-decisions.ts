@@ -80,7 +80,7 @@ function isDisposition(value: unknown): value is WorkflowFindingDisposition {
   const item = record(value);
   return !!item && Number.isInteger(item.finding) &&
     (item.disposition === "fix" || item.disposition === "accept-with-note" || item.disposition === "contract-question") &&
-    (item.note === undefined || typeof item.note === "string");
+    (item.note == null || typeof item.note === "string");
 }
 
 /** An answer event a script took for the question with this nonce. */
@@ -97,10 +97,11 @@ function answerTo(
     const payload = record(result.payload);
     if (!payload || payload.nonce !== nonce) continue;
     // A script goes on waiting past a verdict it did not offer, or a note
-    // that is not text, so neither is the answer it took.
+    // that is not text, so neither is the answer it took. A null note is
+    // one left out.
     const verdict = payload.verdict;
     if (typeof verdict !== "string" || !verdicts.includes(verdict)) continue;
-    if (payload.note !== undefined && typeof payload.note !== "string") continue;
+    if (payload.note != null && typeof payload.note !== "string") continue;
     const note = typeof payload.note === "string" && payload.note.trim() !== "" ? payload.note : null;
     const dispositions = Array.isArray(payload.dispositions) ? payload.dispositions.filter(isDisposition) : [];
     return { entry, verdict, note, dispositions, source: result.source };

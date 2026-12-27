@@ -135,9 +135,20 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::WorkflowEntryCompleted { event } => {
             workflow::mask_entry(&mut event.entry, secrets)
         }
+        ServerEvent::TurnFailed {
+            message,
+            provider_failure,
+            ..
+        } => {
+            mask_record_text(message, secrets);
+            if let Some(failure) = provider_failure {
+                failure.mask(|text| {
+                    mask_record_text(text, secrets);
+                });
+            }
+        }
         ServerEvent::Error { message, .. }
         | ServerEvent::MessageRefused { message, .. }
-        | ServerEvent::TurnFailed { message, .. }
         | ServerEvent::TurnInterrupted { message, .. }
         | ServerEvent::Shutdown { reason: message }
         | ServerEvent::ApprovalDecisionError { message, .. } => {
@@ -251,6 +262,24 @@ mod tests {
         WorkflowJournalEntryStatus, WorkflowJournalResult,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn mask_event_content_covers_the_provider_notice_and_its_diagnostic() {
+        let mut event = ServerEvent::TurnFailed {
+            turn_id: Uuid::new_v4(),
+            code: "agent_error".into(),
+            message: "Cannot use private-value".into(),
+            provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
+                provider_id: Some("provider-private-value".into()),
+                model: "model-private-value".into(),
+                cause: "Failed private-value".into(),
+            }),
+        };
+        mask_event_content(&mut event, &["private-value".into()]);
+        let frame = serde_json::to_string(&event).unwrap();
+        assert!(!frame.contains("private-value"));
+        assert_eq!(frame.matches("[REDACTED_SECRET]").count(), 4);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tool_end_masks_the_rewritten_invocation_and_result() {

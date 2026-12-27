@@ -45,6 +45,8 @@ export {
   type SendSource, type TrackedSend, type WaitingSend,
 };
 
+type TurnError = { code: string; message: string; provider_failure?: MessageView["provider_failure"] };
+
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
 // Fields match the `approval_required` server event so the UI can render
 // without an extra fetch.
@@ -111,7 +113,7 @@ export interface ConversationStreamState {
   /** The browser is saving a message that Stop can still take back. */
   readonly savingSend?: boolean;
   readonly sendError?: string | null;
-  readonly turnError: { code: string; message: string } | null;
+  readonly turnError: TurnError | null;
   readonly turnStartedAt: string | null;
   /** The calls among `parts`. */
   readonly activeToolCalls: ToolCallView[];
@@ -146,7 +148,7 @@ export interface StreamingStore {
   readonly parts: readonly MessagePart[];
   /** The text among `parts`. */
   readonly streamedContent: string;
-  readonly turnError: { code: string; message: string } | null;
+  readonly turnError: TurnError | null;
   readonly turnStartedAt: string | null;
   // The calls among `parts`. Populated as tool_start/tool_end events arrive.
   // Cleared when the turn completes normally. Preserved (for display) when a
@@ -420,7 +422,7 @@ export function createStreamingStore(
     partsStore: Writable<MessagePart[]>;
     saving: { current: Set<string> };
     sendError: { current: string | null };
-    turnErrorStore: Writable<{ code: string; message: string } | null>;
+    turnErrorStore: Writable<TurnError | null>;
     turnStartedAtStore: Writable<string | null>;
     providerRetryStore: Writable<ProviderRetryState | null>;
     /** Every question waiting in the conversation, oldest first: a turn's,
@@ -432,7 +434,7 @@ export function createStreamingStore(
     awaitingConnectionState: { current: ReadonlySet<string> };
     isStreamingState: { current: boolean };
     partsState: { current: MessagePart[] };
-    turnErrorState: { current: { code: string; message: string } | null };
+    turnErrorState: { current: TurnError | null };
     turnStartedAtState: { current: string | null };
     providerRetryState: { current: ProviderRetryState | null };
     pendingApprovalState: { current: PendingApproval | null };
@@ -486,7 +488,7 @@ export function createStreamingStore(
     const stopRequestedStore = writable(false);
     const partsStore = writable<MessagePart[]>([]);
     const sendError = fromStore(writable<string | null>(null));
-    const turnErrorStore = writable<{ code: string; message: string } | null>(null);
+    const turnErrorStore = writable<TurnError | null>(null);
     const turnStartedAtStore = writable<string | null>(null);
     const providerRetryStore = writable<ProviderRetryState | null>(null);
     const pendingApprovalsStore = writable<PendingApproval[]>([]);
@@ -849,6 +851,7 @@ export function createStreamingStore(
     turn_state: Parameters<ConversationStore["appendAssistantMessage"]>[0]["turn_state"],
     turn_id?: string,
     failure_message?: string,
+    provider_failure?: MessageView["provider_failure"],
   ): void {
     // The reply belongs to the thread the turn was sent on, whatever the
     // person is looking at when it completes.
@@ -863,6 +866,7 @@ export function createStreamingStore(
       ...(turn_id === undefined ? {} : { turn_id }),
       ...(parts.some((part) => part.type !== "text") ? { parts } : {}),
       ...(failure_message === undefined ? {} : { failure_message }),
+      ...(provider_failure ? { provider_failure } : {}),
     }, conversationId);
   }
 
@@ -910,9 +914,10 @@ export function createStreamingStore(
     turnId: string | undefined,
     parts: MessagePart[],
     failureMessage?: string,
+    providerFailure?: MessageView["provider_failure"],
   ): void {
     if (hasReplyOutput(parts)) {
-      pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage);
+      pushAssistantMessage(conversationId, parts, turnState, turnId, failureMessage, providerFailure);
     } else if (callsOf(get(stream.partsStore)).length === 0) {
       const skills = get(stream.partsStore).filter((part) => part.type === "skills_loaded");
       options?.conversationStore?.settleUnansweredRequest?.(
@@ -924,6 +929,7 @@ export function createStreamingStore(
           ...(stream.runningTurnId ? { turn_id: stream.runningTurnId } : {}),
           ...(stream.pendingRequest && !stream.pendingRequest.queued ? { client_id: stream.pendingRequest.message.client_id } : {}),
           ...(failureMessage ? { failure_message: failureMessage } : {}),
+          ...(providerFailure ? { provider_failure: providerFailure } : {}),
         }, conversationId,
       );
     }
@@ -964,7 +970,7 @@ export function createStreamingStore(
       return streamView(currentStreamState()).streamedContent;
     },
 
-    get turnError(): { code: string; message: string } | null {
+    get turnError(): TurnError | null {
       return streamView(currentStreamState()).turnError;
     },
 
@@ -1123,7 +1129,7 @@ export function createStreamingStore(
             // settles only the request that names it.
             if (!ownsTurn(stream, event.turn_id)) {
               options?.conversationStore?.settleUnansweredRequest?.(
-                { turn_state: "failed", tool_calls: [], turn_id: event.turn_id, failure_message: event.message },
+                { turn_state: "failed", tool_calls: [], turn_id: event.turn_id, failure_message: event.message, provider_failure: event.provider_failure },
                 ownerId,
               );
               break;
@@ -1146,10 +1152,12 @@ export function createStreamingStore(
 
             const code = event.type === "shutdown" ? "gateway_shutdown" : event.code;
             const message = event.type === "shutdown" ? event.reason : event.message;
+            const provider_failure = event.type === "turn_failed" ? event.provider_failure : undefined;
+            const failure = { code, message, ...(provider_failure ? { provider_failure } : {}) };
             if (endedUnrecorded(ownerId, stream, event.type === "turn_failed" ? TURN_ENDED_FIRST.failed : UNCONFIRMED_SEND)) {
               // A shutdown is told by the connection, and once it is back the
               // record is read; any other ending says here what went wrong.
-              if (code !== "gateway_shutdown") stream.turnErrorStore.set({ code, message });
+              if (code !== "gateway_shutdown") stream.turnErrorStore.set(failure);
               break;
             }
             // An interruption the gateway names (a shutdown stopping a delegated
@@ -1174,11 +1182,11 @@ export function createStreamingStore(
               settleResponse(
                 ownerId, stream, interrupted ? "interrupted" : refused ? "refused" : "failed",
                 stream.runningTurnId ?? undefined, settleCalls ? parts : textAlone(parts),
-                failedSend || code === "agent_error" ? message : undefined,
+                failedSend || code === "agent_error" ? message : undefined, provider_failure,
               );
             }
             if (!(code === "gateway_shutdown" && get(stream.turnErrorStore)?.code === "gateway_shutdown")) {
-              stream.turnErrorStore.set({ code, message });
+              stream.turnErrorStore.set(failure);
             }
             setStreamActive(ownerId, stream, false);
             stream.turnStartedAtStore.set(null);
@@ -1877,7 +1885,7 @@ export function withConversationAutoCreate(
     get streamedContent(): string {
       return base.streamedContent;
     },
-    get turnError(): { code: string; message: string } | null {
+    get turnError(): TurnError | null {
       return base.turnError;
     },
     get turnStartedAt(): string | null {
