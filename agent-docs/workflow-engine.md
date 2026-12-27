@@ -878,8 +878,11 @@ a string note. A refused triage decision raises a fresh nonce. The card a conver
 (`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
 open holds and unanswered script decisions without loading worker bodies.
 A run started by `workflow_run` records its starting turn. The thread's
-detached result delivery reports a run left going on cancellation and an
-ending after the reply. Each notice carries `workflow_run_id` and serves
+detached result delivery reports a run left going on cancellation.
+A run that ends after the tool returned a progress update gets an ending
+notice even if the starting turn was still in progress. A matching terminal
+result recorded on that turn suppresses the duplicate unless the turn was
+cancelled or interrupted. Each notice carries `workflow_run_id` and serves
 as its own delivery receipt.
 
 ### Awaiting events

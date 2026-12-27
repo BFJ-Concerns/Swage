@@ -18,9 +18,11 @@ reads are the exception; see [Budget reads](#budget-reads).
 
 When your agent starts a run, its card in the conversation follows its
 progress. **Stop** ends the reply and leaves the run going. If you want to
-end that run too, choose **Cancel run** beside the notice. When a run ends
-after the reply, Swage adds a message with a link to the run. It does not
-start another reply. The run page names the model that answered each
+end that run too, choose **Cancel run** beside the notice. If the agent
+starts a run and gets back a progress update, Swage adds a message with
+a link to the result when the run ends, even if it finishes while the
+agent is still replying. The message does not start another reply.
+The run page names the model that answered each
 worker call where Swage recorded one.
 
 ## Run lifecycle

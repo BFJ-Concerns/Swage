@@ -584,9 +584,10 @@ impl WorkflowStore for SqliteStorage {
         thread_id: Option<Uuid>,
         run_id: Option<Uuid>,
     ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError> {
-        // A run that ended in time for its own reply needs no second
-        // report. On cancellation the tool may never have returned its id.
-        // A delivered row is itself the receipt, surviving a restart.
+        // A launch can return a running or parked snapshot long before the
+        // reply ends. Suppress a duplicate only for the matching terminal
+        // result recorded on that turn. A stopped or interrupted reply may
+        // never have conveyed it. The message itself is the durable receipt.
         let filter = match (thread_id, run_id) {
             (Some(id), _) => ("t.thread_id = ?1", Some(id.to_string())),
             (_, Some(id)) => ("r.id = ?1", Some(id.to_string())),
@@ -600,7 +601,12 @@ impl WorkflowStore for SqliteStorage {
                  WHERE {} AND (
                    t.state = 'cancelled' OR
                    (r.state IN ('completed','failed','cancelled') AND t.completed_at IS NOT NULL AND
-                    (t.state = 'interrupted' OR r.completed_at > t.completed_at)))
+                    (t.state = 'interrupted' OR NOT EXISTS (
+                      SELECT 1 FROM tool_calls c
+                      WHERE c.turn_id = t.id AND coalesce(c.admitted_tool, c.tool) = 'workflow_run'
+                        AND CASE WHEN json_valid(c.result) THEN
+                          json_extract(c.result, '$.id') = r.id AND json_extract(c.result, '$.state') = r.state
+                        END))))
                  AND NOT EXISTS (
                    SELECT 1 FROM messages m WHERE m.workflow_run_id = r.id AND m.thread_id = t.thread_id
                    AND (m.turn_id IS NULL) = (r.state IN ('completed','failed','cancelled')))

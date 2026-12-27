@@ -225,6 +225,25 @@ async fn operation_outcome_failed_workflow_is_recorded_and_streamed() {
     let result: serde_json::Value = serde_json::from_str(success.result.as_ref().unwrap()).unwrap();
     assert_eq!(result["state"], "completed");
     assert_eq!(success.status.as_deref(), Some("success"));
+    // Both launches returned their endings. Neither should produce a
+    // second report on the thread or during a later recovery scan.
+    use swage_storage::store::{MessageStore, WorkflowStore};
+    let thread = storage.get_turn(turn).await.unwrap().unwrap().thread_id;
+    assert!(
+        storage
+            .list_messages_by_thread(thread)
+            .await
+            .unwrap()
+            .iter()
+            .all(|message| message.workflow_run_id.is_none())
+    );
+    assert!(
+        storage
+            .pending_workflow_notices(None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for (id, expected) in [
         ("failed-workflow", "error"),
         ("successful-workflow", "success"),

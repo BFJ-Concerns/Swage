@@ -848,3 +848,127 @@ async fn workflow_notices_survive_a_stop_and_report_the_ending_once_to_the_start
         3
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_ending_before_the_reply_is_reported_unless_its_launch_returned_the_ending() {
+    use swage_storage::store::{ToolCallStore, WorkflowStore};
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("Compare the reports".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let state = crate::test_support::state(storage.clone());
+    let mut expected = Vec::new();
+    for (position, (snapshot, ending, owes_notice)) in [
+        (Some("running"), "failed", true),
+        (Some("parked"), "completed", true),
+        (Some("interrupted"), "cancelled", true),
+        (Some("failed"), "failed", false),
+        (Some("completed"), "completed", false),
+        (Some("cancelled"), "cancelled", false),
+        (None, "failed", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = storage
+            .create_workflow_run_for_turn(
+                swage_storage::NewWorkflowRun {
+                    dispatching_session_id: Some(session.id),
+                    ..swage_storage::fixtures::new_workflow_run(topic.id)
+                },
+                Some(turn.id),
+            )
+            .await
+            .unwrap();
+        let result = match snapshot {
+            Some(state) => serde_json::json!({"id":run.id, "state":state}).to_string(),
+            None => "tool stopped before returning a result".to_owned(),
+        };
+        storage
+            .create_tool_call(swage_storage::model::NewToolCall {
+                turn_id: turn.id,
+                agent_id: session.agent_id.clone(),
+                call_id: format!("launch-{position}"),
+                tool: "workflow_run".into(),
+                arguments: "{}".into(),
+                result: Some(result.clone()),
+                model_result: Some(result),
+                status: Some(
+                    if matches!(snapshot, Some("failed") | None) {
+                        "error"
+                    } else {
+                        "success"
+                    }
+                    .into(),
+                ),
+                execution: None,
+                duration_ms: Some(1),
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: position as i32,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .update_workflow_run_state(run.id, ending, None, None, None)
+            .await
+            .unwrap();
+        deliver_workflow_arrivals(&state, Some(run.id)).await;
+        if owes_notice {
+            expected.push(run.id);
+        }
+    }
+    assert!(
+        storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    deliver_detached_results(
+        &state,
+        session.id,
+        &session.agent_id,
+        thread.id,
+        DeliveryPoint::Turn(turn.id),
+    )
+    .await
+    .unwrap();
+    // A later boot scan must not repeat any of the notices.
+    deliver_workflow_arrivals(&state, None).await;
+    let mut reported = storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|message| message.workflow_run_id.unwrap())
+        .collect::<Vec<_>>();
+    reported.sort();
+    expected.sort();
+    assert_eq!(reported, expected);
+}
