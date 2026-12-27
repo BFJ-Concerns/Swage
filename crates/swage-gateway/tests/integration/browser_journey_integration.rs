@@ -349,6 +349,22 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/opens-question",
+                get(move || async move {
+                    Html(format!(
+                        r#"<button onclick="open('http://localhost:{port}/question', 'other', 'width=400,height=300')">Open question</button>
+                            <a target="_blank" rel="noopener" href="http://localhost:{port}/question">Open apart</a>"#
+                    ))
+                }),
+            )
+            .route("/question", get({
+                let requests = Arc::clone(&landed);
+                move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async { Html(r#"<title>Question</title><script>setTimeout(() => alert('We use cookies.'), 600)</script>"#) }
+                }
+            }))
+            .route(
                 "/to-embed",
                 get(|| async {
                     Html(r#"<title>Contents</title><main><a href="/embed">Open the article</a></main>"#)
@@ -1698,6 +1714,96 @@ fn box_field(shown: &str) -> String {
         .and_then(|line| line.split("ref=").nth(1))
         .unwrap_or_else(|| panic!("no field in {shown}"))
         .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_windows_question_needs_its_own_site_allowed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("window-site");
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let _hold = host.hold_sites("window-site", asker, true, unrestricted());
+    for name in ["Open question", "Open apart"] {
+        let page = turn
+            .navigate(&fixture.url("/opens-question"))
+            .await
+            .unwrap();
+        let button = extract_ref_for_name(&page.output, name).unwrap();
+        let result = turn.click(&button).await;
+        if let Ok((view, _)) = &result {
+            assert!(!view.output.contains("We use cookies."), "{}", view.output);
+        }
+        let error = result.expect_err("the window's site was refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        assert_eq!(fixture.landed(), 0, "{name} reached the refused site");
+        assert_eq!(
+            asked.lock().unwrap().pop(),
+            Some((
+                "localhost".into(),
+                format!("http://localhost:{}/question", fixture.port)
+            ))
+        );
+    }
+    host.shutdown().await;
+}
+
+/// A site's permission can change between the click and the answer.
+/// The agent and the action record see the address of the question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_is_named_and_checked_again_when_answered() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("question");
+    let page = turn
+        .navigate(&fixture.url("/opens-question"))
+        .await
+        .unwrap();
+    let button = extract_ref_for_name(&page.output, "Open question").unwrap();
+    let (mut question, audit) = turn.click(&button).await.unwrap();
+    assert_eq!(audit.url_after, question.url);
+    for _ in 0..20 {
+        if question.output.contains("We use cookies.") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        question = turn.snapshot().await.unwrap();
+    }
+    let url = format!("http://localhost:{}/question", fixture.port);
+    assert_eq!(question.url, url);
+    assert!(question.output.contains(&url), "{}", question.output);
+    let ok = extract_ref_for_name(&question.output, "OK").unwrap();
+
+    let mut settings = host.settings.clone();
+    settings.allow_hosts.pop();
+    let restricted = BrowserTurn::new(host.host.clone(), "question".into(), &settings);
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let _hold = host.hold_sites("question", asker, true, unrestricted());
+    let error = restricted
+        .click(&ok)
+        .await
+        .expect_err("the answer is refused");
+    assert!(error.to_string().contains("refused here"), "{error}");
+    let error = restricted
+        .snapshot()
+        .await
+        .expect_err("the question is refused");
+    assert!(error.to_string().contains("refused here"), "{error}");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let (_, audit) = turn.click(&ok).await.expect("still there to answer");
+    assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
+    host.shutdown().await;
 }
 
 /// An agent is told of each kind of message box a website opens and answers
@@ -3441,6 +3547,49 @@ async fn a_person_answers_the_message_box_an_agent_left_open() {
     pages.host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_person_gets_the_answer_started_in_the_question() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for secret in [false, true] {
+        let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap().to_owned();
+        let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+        let page = agent.navigate(&pages.site.url("/boxes")).await.unwrap();
+        let asked = click_on(&agent, &page.output, "Name").await;
+        let field = box_field(&asked);
+        if secret {
+            agent
+                .type_secret(&field, "private-word", &pages.site.url(""), true, false)
+                .await
+                .unwrap();
+        } else {
+            agent
+                .type_text(&field, " Lovelace", false, false)
+                .await
+                .unwrap();
+        }
+        let (_, taken) = send_json(
+            &pages.router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        let page = taken["id"].as_str().unwrap();
+        let shown = view_until(&pages.router, page, |view| view["dialog"].is_object()).await;
+        assert_eq!(
+            shown["dialog"]["suggestion"],
+            if secret { "" } else { "Ada Lovelace" }
+        );
+        assert!(!shown.to_string().contains("private-word"));
+        close_page(&pages.router, page, false).await;
+    }
+    pages.host.shutdown().await;
+}
+
 /// The agent reads the names and addresses a person typed as it reads any
 /// page, in the fields and where the page says them again. A password, a
 /// code, and text typed where no field says what it is for are kept from it,
@@ -4164,6 +4313,9 @@ async fn a_window_that_asks_as_it_loads_is_answered() {
         act(&pages.router, &page, press(button)(&shown)).await;
         let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
         assert_eq!(asked["dialog"]["message"], says, "{button}");
+        if button == "Open a window" {
+            assert_eq!(asked["address"], pages.site.url("/asks-as-it-loads"));
+        }
         act(&pages.router, &page, answer_box(&asked)).await;
         view_until(&pages.router, &page, |view| {
             view["popup"] == true && view["dialog"].is_null() && view["picture"].is_object()

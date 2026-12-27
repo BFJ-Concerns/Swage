@@ -131,8 +131,15 @@ impl BrowserHost {
                 return Err(PersonPageError::NothingOpen);
             }
         };
-        let page =
-            PersonPage::begin(session_id, slot, session, process, self.own_port.clone()).await;
+        let page = PersonPage::begin(
+            session_id,
+            slot,
+            session,
+            process,
+            self.own_port.clone(),
+            self.registered_secrets.current(),
+        )
+        .await;
         if let Some(address) = opens {
             page.open(address).await;
         }
@@ -287,7 +294,11 @@ impl BrowserTurn {
                 let page = slot
                     .as_ref()
                     .ok_or_else(|| refused(hand_over_definition::NO_PAGE))?;
-                let mut site = destination_of(&current_url(&page.page).await?)
+                let address = match page.boxes.now() {
+                    Some(open) => open.url.clone(),
+                    None => current_url(&page.page).await?,
+                };
+                let mut site = destination_of(&address)
                     .ok_or_else(|| refused(hand_over_definition::NO_PAGE))?
                     .site;
                 if mask_record_text(&mut site, &self.page_secrets(page)) {

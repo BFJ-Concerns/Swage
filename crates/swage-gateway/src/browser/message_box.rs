@@ -261,14 +261,27 @@ impl ListenedPages {
     /// Listen for the boxes of `page` and of the windows it opens.
     pub(super) async fn listen(&self, page: &Page) -> Result<Arc<MessageBoxes>, CdpError> {
         let boxes = MessageBoxes::listen(page).await?;
-        self.keep(page, &boxes);
+        self.keep(page.target_id(), &boxes);
         Ok(boxes)
     }
 
-    fn keep(&self, page: &Page, boxes: &Arc<MessageBoxes>) {
+    fn keep(&self, page: &TargetId, boxes: &Arc<MessageBoxes>) {
         let mut pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
         pages.retain(|_, boxes| boxes.strong_count() > 0);
-        pages.insert(page.target_id().clone(), Arc::downgrade(boxes));
+        pages.insert(page.clone(), Arc::downgrade(boxes));
+    }
+
+    pub(super) fn opened(&self, opener: &TargetId, window: &TargetId) {
+        if let Some(boxes) = self.of(opener) {
+            self.keep(window, &boxes);
+        }
+    }
+
+    /// Chromium gives a window's main frame the window's target id. A
+    /// session's own page already has a watch on its document requests.
+    pub(super) fn page_of_window(&self, frame: &str) -> Option<TargetId> {
+        let boxes = self.of(&TargetId::new(frame))?;
+        (boxes.page.as_ref() != frame).then(|| boxes.page.clone())
     }
 
     fn of(&self, page: &TargetId) -> Option<Arc<MessageBoxes>> {
@@ -320,7 +333,6 @@ impl ListenedPages {
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
         };
-        self.keep(&page, &boxes);
         boxes.listen_to(&page).await?;
         // The client takes a page's requests in order, so it is listening
         // once it has answered one.

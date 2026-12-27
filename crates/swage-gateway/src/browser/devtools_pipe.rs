@@ -24,6 +24,7 @@
 //! until the window is let go, so it is not held, and a box it puts up in its
 //! first moments goes unheard.
 
+use super::message_box::ListenedPages;
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
@@ -68,6 +69,7 @@ pub(super) struct DevToolsPipe {
 struct Windows {
     /// The session windows are heard of on, and one for each window.
     sessions: HashSet<String>,
+    pages: ListenedPages,
     opened: Option<mpsc::UnboundedSender<OpenedWindow>>,
     release: mpsc::UnboundedSender<String>,
 }
@@ -149,6 +151,9 @@ impl Windows {
                     release: self.release.clone(),
                 });
                 if let Some((opener, opened)) = target_info.opener_id.zip(self.opened.as_ref()) {
+                    // Remember whose site decision applies before letting
+                    // even a window that runs apart make its first request.
+                    self.pages.opened(&opener, &target_info.target_id);
                     drop(opened.send(OpenedWindow {
                         window: target_info.target_id,
                         opener,
@@ -195,6 +200,7 @@ impl DevToolsPipe {
         Ok(Self {
             windows: Windows {
                 sessions: HashSet::new(),
+                pages: ListenedPages::default(),
                 opened: None,
                 release,
             },
@@ -215,6 +221,10 @@ impl DevToolsPipe {
             Some(_) => Ok(()),
             None => Err(std::io::ErrorKind::UnexpectedEof.into()),
         }
+    }
+
+    pub(super) fn listened_pages(&self) -> ListenedPages {
+        self.windows.pages.clone()
     }
 
     /// Tell of each window that a page opens from here on, held where it can

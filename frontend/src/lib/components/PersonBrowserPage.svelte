@@ -271,7 +271,7 @@
     {#if view?.dialog}
       <!-- A page may ask something else as soon as it is answered. That is a
            new message, with none of the last answer in it. -->
-      {#key view.dialog.id}<BrowserPageMessage dialog={view.dialog} onInput={act} />{/key}
+      {#key view.dialog.id}<BrowserPageMessage address={view.address} dialog={view.dialog} onInput={act} />{/key}
     {/if}
 
     <BrowserPageScreen picture={view?.picture ?? null} title={view?.title ?? ""} onInput={act} />

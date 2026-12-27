@@ -187,6 +187,7 @@ describe("a page as controls", () => {
   it("puts the page's own question to the person and holds the rest back", async () => {
     await open(showing({ picture: null, dialog: { id: 4, kind: "confirm", message: "Share your name?", suggestion: null } }));
     const asked = document.querySelector<HTMLElement>("[role=alertdialog]")!;
+    expect(asked.textContent).toContain("https://example.org says");
     expect(asked.textContent).toContain("Share your name?");
     expect(document.activeElement).toBe(asked);
     expect(document.querySelector("#browser-page-parts")).toBeNull();

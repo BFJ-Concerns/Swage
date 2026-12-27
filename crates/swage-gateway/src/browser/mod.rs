@@ -1895,6 +1895,9 @@ impl BrowserTurn {
             .zip(reference)
             .and_then(|(told, reference)| told.part(reference))
             .ok_or_else(|| answer_first(tool_name))?;
+        self.check_box_site(page, open, tool_name)
+            .await
+            .map_err(ToolError::before_execution)?;
         let accept = match (part, input) {
             (BoxPart::Accept, BoxInput::Click) => Some(true),
             (BoxPart::Dismiss, BoxInput::Click) => Some(false),
@@ -1925,11 +1928,7 @@ impl BrowserTurn {
         let Some(accept) = accept else {
             // The text stands in the box until a button is clicked.
             let url_before = current_url(&page.page).await.ok();
-            receipt.start(
-                url_before.as_deref(),
-                Some(&target),
-                &self.page_secrets(page),
-            );
+            receipt.start(Some(&open.url), Some(&target), &self.page_secrets(page));
             receipt.acknowledged = true;
             return self.observe_action(page, url_before, receipt, false).await;
         };
@@ -1945,7 +1944,7 @@ impl BrowserTurn {
             Some(target),
             receipt,
             part == BoxPart::Reply,
-            Some(number),
+            Some(open),
             async |_| {
                 let answered = boxes
                     .answer(number, accept, text)
@@ -1967,7 +1966,7 @@ impl BrowserTurn {
         .await
     }
 
-    /// `answering` is the number of the message box `command` answers, where
+    /// `answering` is the message box `command` answers, where
     /// it answers one.
     async fn dispatch_action(
         &self,
@@ -1975,13 +1974,15 @@ impl BrowserTurn {
         target: Option<RefEntry>,
         receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
-        answering: Option<u32>,
+        answering: Option<&MessageBox>,
         command: impl AsyncFnOnce(&Page) -> Result<(), ToolError>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let events = page.page.event_listener().await.ok();
         let url_before = current_url(&page.page).await.ok();
         receipt.start(
-            url_before.as_deref(),
+            answering
+                .map(|open| open.url.as_str())
+                .or(url_before.as_deref()),
             target.as_ref(),
             &self.page_secrets(page),
         );
@@ -1996,7 +1997,7 @@ impl BrowserTurn {
             biased;
             done = command(&page.page) => done?,
             // The page took it, and answered with a message box.
-            _ = boxes.opens(answering) => {}
+            _ = boxes.opens(answering.map(|open| open.number)) => {}
         }
         navigation.receipt.acknowledged = true;
         if mask_target_after_action && let Some(target) = &target {
@@ -2086,6 +2087,20 @@ impl BrowserTurn {
         Ok((observation, actual_url))
     }
 
+    // A box may have opened between calls, in a frame, or while the
+    // person had the page. Decide its own address at the point of use.
+    async fn check_box_site(
+        &self,
+        page: &PageSession,
+        open: &MessageBox,
+        tool: &str,
+    ) -> Result<(), ToolError> {
+        if let Some(stopped) = self.site_hop(page).decide(&open.url).await {
+            return Err(stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page)));
+        }
+        Ok(())
+    }
+
     /// The message box `open` in place of the page, which can be neither read
     /// nor used until it is answered.
     async fn observe_box(
@@ -2093,10 +2108,11 @@ impl BrowserTurn {
         page: &mut PageSession,
         open: &MessageBox,
     ) -> Result<(BrowserObservation, String), ToolError> {
+        self.check_box_site(page, open, "browser_snapshot").await?;
         let actual_url = current_url(&page.page).await?;
         let registered_values = self.registered_values();
         let secrets = combined_secrets(&page.sites, &registered_values);
-        let mut url = actual_url.clone();
+        let mut url = open.url.clone();
         mask_record_text(&mut url, &secrets);
         let mut shown = open.shown.clone();
         mask_record_text(&mut shown.message, &secrets);
@@ -2344,12 +2360,18 @@ impl WatchedPage {
     /// refusal where it has one. The page's own is always decided; a
     /// frame's only while an action runs, and otherwise goes on undecided
     /// unless it is to the gateway itself.
-    async fn refuses(&self, event: &EventRequestPaused, running: RunningCall) -> Option<Refusal> {
+    async fn refuses(
+        &self,
+        event: &EventRequestPaused,
+        running: RunningCall,
+        window: bool,
+    ) -> Option<Refusal> {
         let call = running.call;
-        let top_level = self
-            .main_frame
-            .as_ref()
-            .is_none_or(|frame| *frame == event.frame_id);
+        let top_level = window
+            || self
+                .main_frame
+                .as_ref()
+                .is_none_or(|frame| *frame == event.frame_id);
         let mut refusal = Refusal::KeepingDocument;
         let stopped = if top_level {
             self.hop
@@ -2508,7 +2530,8 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let answered = if let Some(refusal) = watched.refuses(&event, running).await {
+                let answered = if let Some(refusal) = watched.refuses(&event, running, false).await
+                {
                     let refuse = refuse_request(&event, refusal);
                     watched.page.execute(refuse).await.map(drop)
                 } else {
@@ -2523,6 +2546,7 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
     })))
 }
 
+/// Hold a window's document requests for the same decision as its opener's.
 /// Hold the requests of frames Chromium has moved to a process of their own,
 /// which only the browser itself hears, as `watch_sites` holds those of the
 /// other frames in their page. A frame nested inside a moved one is known to
@@ -2536,6 +2560,7 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
 async fn watch_browser(
     browser: Arc<RwLock<Browser>>,
     pages: WatchedPages,
+    windows: ListenedPages,
     own_port: OwnPort,
 ) -> Result<SiteWatch, ToolError> {
     let failed = || browser_error("browser", "failed to watch the browser's frames");
@@ -2557,6 +2582,7 @@ async fn watch_browser(
     };
     Ok(SiteWatch(tokio::spawn(async move {
         while let Some(event) = paused.next().await {
+            let owner = windows.page_of_window(event.frame_id.as_ref());
             let held = pages
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2564,14 +2590,15 @@ async fn watch_browser(
                 .filter_map(Weak::upgrade)
                 .find(|page| {
                     event.resource_type == ResourceType::Document
-                        && page.moved_frames().contains_key(&event.frame_id)
+                        && (owner.as_ref() == Some(page.page.target_id())
+                            || page.moved_frames().contains_key(&event.frame_id))
                 })
                 .map(|page| (page.running(), page));
             let browser = Arc::clone(&browser);
             let own_port = own_port.clone();
             tokio::spawn(async move {
                 let refused = match held {
-                    Some((running, page)) => page.refuses(&event, running).await,
+                    Some((running, page)) => page.refuses(&event, running, owner.is_some()).await,
                     None => refuses_own_address(&own_port, &event.request.url)
                         .await
                         .then_some(Refusal::EndingLoad),
@@ -3364,6 +3391,7 @@ async fn spawn_browser(
         })?;
     let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
     let closed = CancellationToken::new();
+    let listened_pages = devtools.listened_pages();
     let connected = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
         Ok(()) => async {
             let windows = devtools.hold_windows().await?;
@@ -3414,6 +3442,7 @@ async fn spawn_browser(
     let frame_watch = match watch_browser(
         Arc::clone(&browser),
         Arc::clone(&watched_pages),
+        listened_pages.clone(),
         own_port.clone(),
     )
     .await
@@ -3430,7 +3459,6 @@ async fn spawn_browser(
             return Err(error);
         }
     };
-    let listened_pages = ListenedPages::default();
     let windows = tokio::spawn(
         listened_pages
             .clone()

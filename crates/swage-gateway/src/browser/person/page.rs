@@ -115,6 +115,8 @@ pub(crate) struct PersonPage {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     /// What the agent's calls use of the page, until it is handed back.
     session: Mutex<Option<PageSession>>,
+    /// An answer the agent started in a box before handing the page over.
+    reply: Option<(u32, String)>,
     /// Held while inputs are carried out, so that two requests' never mix.
     acting: Mutex<()>,
     /// Held while the browser draws a page, sets its size or takes a pointer
@@ -211,6 +213,7 @@ impl PersonPage {
         session: PageSession,
         process: Arc<BrowserProcess>,
         own_port: OwnPort,
+        process_secrets: Arc<Vec<String>>,
     ) -> Arc<Self> {
         session.release_unfinished_navigation().await;
         let now = Instant::now();
@@ -225,6 +228,16 @@ impl PersonPage {
             page: session.page.clone(),
             boxes: Arc::clone(&session.boxes),
             gate: Arc::clone(&session.sites),
+            reply: session.told_box.as_ref().map(|told| {
+                let mut reply = told.reply.clone();
+                let secrets = super::super::combined_secrets(&session.sites, &process_secrets);
+                // Never offer a stored secret, or substitute the site's
+                // original suggestion for the answer the agent entered.
+                if swage_core::secret_masking::mask_record_text(&mut reply, &secrets) {
+                    reply.clear();
+                }
+                (told.number, reply)
+            }),
             session: Mutex::new(Some(session)),
             acting: Mutex::new(()),
             drawing: Arc::default(),
@@ -248,7 +261,9 @@ impl PersonPage {
         person.slot.free_with_browser(person.closed.clone());
         // A page that takes no commands is told as such by the first view.
         person.take_up(&person.page).await;
-        if let Ok(Some(address)) = person.page.url().await {
+        if let Some(open) = person.boxes.now() {
+            person.now().site = site_of(&open.url);
+        } else if let Ok(Some(address)) = person.page.url().await {
             person.now().site = site_of(&address);
         }
         person
@@ -421,7 +436,18 @@ impl PersonPage {
                 self.answer(reading::read(&page))
             ),
         };
-        let dialog = self.boxes.now().map(|open| open.shown.clone());
+        let open = self.boxes.now();
+        let address = open.as_ref().map(|open| open.url.clone()).or(address);
+        let dialog = open.map(|open| {
+            let mut shown = open.shown.clone();
+            if let Some((number, reply)) = &self.reply
+                && *number == shown.id
+                && shown.kind == swage_protocol::client::browser_page::BrowserPageDialogKind::Prompt
+            {
+                shown.suggestion = Some(reply.clone());
+            }
+            shown
+        });
         let (title, problem) = {
             let mut now = self.now();
             if let Some(address) = &address {
@@ -430,7 +456,11 @@ impl PersonPage {
             if let Some(read) = &read {
                 now.title.clone_from(&read.title);
             }
-            (now.title.clone(), now.problem.clone())
+            if dialog.is_some() {
+                (String::new(), None)
+            } else {
+                (now.title.clone(), now.problem.clone())
+            }
         };
         let Reading {
             parts,

@@ -3287,7 +3287,10 @@ dialog. Until then `browser_navigate` and any other action are refused before
 they run; `browser_snapshot` returns the dialog again, and `browser_hand_over`
 gives it to the person with the page. An address opened from a page that asks
 whether to be left opens once its `Leave` is clicked. The call's audit event
-holds the dialog under `message_box`. `browser/message_box.rs` listens for the
+holds the dialog under `message_box`. The address shown with a dialog is
+the document's own. A window's document requests go through the opener's
+site decision in `watch_browser`, and the dialog's site is checked again
+before showing or answering it. `browser/message_box.rs` listens for the
 dialogs of every page and of the windows it opens, for the agent and the
 person alike (`MessageBoxes`): a window's dialog holds up its opener too. A
 dialog is told of once, as it opens, so each window is held before anything in

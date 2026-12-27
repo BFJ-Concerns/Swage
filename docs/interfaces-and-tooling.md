@@ -2949,7 +2949,9 @@ result's image (see [Images in tool results](#images-in-tool-results)), so a
 model that reads images sees the page it is driving. When a website opens a
 message box, such as one asking whether to delete something, the agent is
 shown the box in place of the page and answers it by clicking its buttons,
-under the same permission as any other click. Explicit tool grants
+under the same permission as any other click. A window the page opens
+meets the same site checks as a link. Its message boxes show the address
+they came from, including when you take over the page. Explicit tool grants
 and approval settings use `browser_act` for all four actions. The
 `browser_actions` bundle grants that tool. A remembered approval applies
 to the action shown on the approval card and within the scope you choose.
