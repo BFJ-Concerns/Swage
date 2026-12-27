@@ -615,7 +615,8 @@ pub(crate) async fn offered_completion_provider(
             &config.models.default,
         ))
     } else {
-        crate::startup::conversation_completion_provider(state, config).await
+        crate::settings::model_check::prepare_selected_model(state, config, session.id).await;
+        crate::startup::selected_model_provider(state, config).await
     }
 }
 
@@ -1279,8 +1280,7 @@ async fn coordinate_turn(
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
     let hook_provider =
-        heap_future::build(|| crate::startup::conversation_completion_provider(state, &config))
-            .await;
+        heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await;
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),

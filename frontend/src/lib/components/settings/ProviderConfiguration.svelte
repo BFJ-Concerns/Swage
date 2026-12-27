@@ -34,7 +34,7 @@
     adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded";
     id: string; provider: ProviderSettings; displayName: string; kindLabel: string;
     context: SettingsResponse["context"];
-    models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
+    models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; checkEndpoint: string | null; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
@@ -53,7 +53,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -394,7 +394,7 @@
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
-      <ProviderModelManagement protocol={provider.protocol} {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement protocol={provider.protocol} {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}

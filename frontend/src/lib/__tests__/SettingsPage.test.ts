@@ -889,6 +889,28 @@ describe("SettingsPage", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("The model could not be checked: the provider did not accept the API key. 1 request sent. What was known before still stands."));
   });
 
+  it("keeps a check with the saved address while a new address is being edited", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].answers = answersOf({});
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings("proxy:MixedCase-Model");
+    await flushUi();
+    const again = () => document.querySelector<HTMLButtonElement>('button[aria-label="Check proxy:MixedCase-Model again"]')!;
+    let finish!: (checked: ModelCheckResponse) => void;
+    vi.mocked(settingsApi.checkProviderModel).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    again().click();
+    type(document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!, "https://");
+    await flushUi();
+    finish({ requests: 3 });
+    await flushUi();
+    expect(again().disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("Checked. 3 requests sent.");
+    expect(document.body.textContent).toContain("Save the provider changes before checking this model.");
+  });
+
   it("offers no check of a model an installed program or a plugin sends requests for", async () => {
     const settings = configuredProvider("stored");
     settings.providers.proxy.protocol = "plugin";

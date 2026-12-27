@@ -35,7 +35,7 @@ use uuid::Uuid;
 use super::asking::{
     ApiAnswered, Examination, Greeted, Miss, Questions, Subject, Wording, which_api,
 };
-use super::{CheckFindings, keep_check_findings};
+use super::{CheckFindings, Kept, store_findings};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -135,11 +135,11 @@ struct Target {
 impl Target {
     /// The model `key` of `config`, where it is one that can be asked.
     fn of(config: &ResolvedConfig, key: &str) -> Option<Self> {
-        let model = config.models.entries.get(key)?;
-        let endpoint = config.providers.entries.get(&model.provider_id)?;
-        can_be_asked(&endpoint.protocol).then(|| Self {
-            endpoint: endpoint.clone(),
-            model: model.clone(),
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))?;
+        can_be_asked(&route.endpoint.protocol).then(|| Self {
+            endpoint: route.endpoint.clone(),
+            model: route.model.clone(),
         })
     }
 
@@ -149,7 +149,7 @@ impl Target {
     fn as_saved(&self, config: &ResolvedConfig) -> Option<Self> {
         let (provider_id, model_id) = (&self.model.provider_id, &self.model.model_id);
         let endpoint = config.providers.entries.get(provider_id)?;
-        if !super::super::same_endpoint(endpoint, &self.endpoint) {
+        if !super::same_target(endpoint, &self.endpoint) {
             return None;
         }
         Some(Self::named(config, provider_id, model_id, endpoint))
@@ -399,8 +399,8 @@ async fn keep_for(
     target: &Target,
     upstream: Option<&str>,
     found: CheckedCapabilities,
-) -> Result<bool, ApiError> {
-    keep_check_findings(
+) -> Result<Kept, ApiError> {
+    store_findings(
         state,
         CheckFindings {
             provider_id: &target.model.provider_id,
@@ -591,8 +591,14 @@ async fn check(
             upstream,
             found,
         }) => {
-            keep_for(state, &target, upstream.as_deref(), found).await?;
-            (None, upstream)
+            if keep_for(state, &target, upstream.as_deref(), found).await? == Kept::Superseded {
+                (
+                    Some("the provider changed during the check. Check the model again".into()),
+                    None,
+                )
+            } else {
+                (None, upstream)
+            }
         }
         Err(miss) => {
             let questions = target.questions(all);

@@ -38,9 +38,9 @@ const API_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most a model may write where its reply is read: room for a reasoning
 /// model to think and then answer.
 const REPLY_TOKENS: u32 = 4096;
-/// The most it may write where only the prompt's count is read, the least
-/// the Responses API takes.
-const COUNT_TOKENS: u32 = 16;
+/// Only the greeting asks for the least the Responses API takes. A control
+/// request must have the same reply budget as the feature it tests.
+const GREETING_TOKENS: u32 = 16;
 /// The prompt grew by no more than this: what was added did not reach the
 /// model.
 const LEFT_OUT_AT_MOST: u32 = 3;
@@ -260,9 +260,9 @@ impl Ask {
         }
     }
 
-    fn only_counted(self) -> Self {
+    fn greeting(self) -> Self {
         Self {
-            most: COUNT_TOKENS,
+            most: GREETING_TOKENS,
             ..self
         }
     }
@@ -274,7 +274,6 @@ pub(super) struct Subject<'a> {
     state: &'a AppState,
     config: ResolvedConfig,
     key: String,
-    endpoint: ProviderEndpointConfig,
     wording: Wording,
     sent: &'a AtomicU32,
 }
@@ -309,7 +308,6 @@ impl<'a> Subject<'a> {
         model.capabilities.accepts_supplied_reasoning = Some(true);
         model.capabilities.reads_images = Some(true);
         model.capabilities.short_replies = Some(false);
-        model.capabilities.reasoning_replay = Some(ReasoningReplay::EveryRequest);
         let key = format!("{}:{}", model.provider_id, model.model_id);
         config
             .providers
@@ -320,34 +318,42 @@ impl<'a> Subject<'a> {
             state,
             config,
             key,
-            endpoint: endpoint.clone(),
             wording,
             sent,
         }
     }
 
-    fn model(&self) -> &ModelEndpointConfig {
-        &self.config.models.entries[&self.key]
+    fn route(&self) -> swage_config::ProviderRoute<'_> {
+        swage_config::resolve_provider_route(
+            &self.config.models,
+            &self.config.providers,
+            Some(&self.key),
+        )
+        .expect("the check installed the model and its provider together")
     }
 
     async fn provider(
         &self,
         upstream: Option<&str>,
         several_tool_calls: bool,
+        replay: ReasoningReplay,
     ) -> Result<Box<dyn LlmProvider>, Miss> {
-        let model = self.model();
+        let route = self.route();
+        let mut model = route.model.clone();
+        model.capabilities.reasoning_replay = Some(replay);
+        // A server naming its upstream does not imply it supports
+        // OpenRouter's routing extension.
+        let order = upstream.filter(|_| route.endpoint.protocol == Protocol::OpenRouter);
         crate::startup::unretried_provider(
             self.state,
             &self.config,
             swage_config::ProviderRoute {
-                model_key: &self.key,
-                provider_id: &model.provider_id,
-                endpoint: &self.endpoint,
-                model,
+                model: &model,
+                ..route
             },
             |provider| {
                 provider
-                    .with_upstream(upstream.map(str::to_owned))
+                    .with_upstream(order.map(str::to_owned))
                     .with_several_tool_calls(several_tool_calls)
             },
         )
@@ -356,13 +362,13 @@ impl<'a> Subject<'a> {
     }
 
     fn request(&self, ask: Ask, effort: Option<swage_core::ResolvedEffort>) -> CompletionRequest {
-        let limit = self
-            .model()
+        let model = self.route().model;
+        let limit = model
             .output_limit_in_force()
             .map_or(u32::MAX, |limit| limit.value);
         CompletionRequest {
             messages: ask.messages,
-            model: Some(self.model().model_id.clone()),
+            model: Some(model.model_id.clone()),
             effort,
             max_tokens: Some(ask.most.min(limit)),
             temperature: None,
@@ -390,9 +396,9 @@ impl<'a> Subject<'a> {
     /// Ask for the shortest reply there is. The cap goes where an endpoint
     /// will not take one so small, and nothing else is asked for.
     pub(super) async fn greet(&self) -> Result<Greeted, Miss> {
-        let provider = self.provider(None, false).await?;
+        let provider = self.provider(None, false, ReasoningReplay::Off).await?;
         let greeting =
-            || Ask::new(vec![ChatMessage::new(Role::User, self.wording.greeting)]).only_counted();
+            || Ask::new(vec![ChatMessage::new(Role::User, self.wording.greeting)]).greeting();
         let capped = self
             .timed(
                 API_TIMEOUT,
@@ -481,6 +487,7 @@ pub(super) async fn which_api(
 /// The questions of one check, put to a model a greeting has reached.
 pub(super) struct Examination<'a> {
     subject: Subject<'a>,
+    reasoning: Box<dyn LlmProvider>,
     chat: Box<dyn LlmProvider>,
     several: Box<dyn LlmProvider>,
     effort: Option<swage_core::ResolvedEffort>,
@@ -490,8 +497,15 @@ pub(super) struct Examination<'a> {
 impl<'a> Examination<'a> {
     pub(super) async fn new(subject: Subject<'a>, greeted: Greeted) -> Result<Self, Miss> {
         let upstream = greeted.upstream;
-        let chat = subject.provider(upstream.as_deref(), false).await?;
-        let several = subject.provider(upstream.as_deref(), true).await?;
+        let reasoning = subject
+            .provider(upstream.as_deref(), false, ReasoningReplay::EveryRequest)
+            .await?;
+        let chat = subject
+            .provider(upstream.as_deref(), false, ReasoningReplay::Off)
+            .await?;
+        let several = subject
+            .provider(upstream.as_deref(), true, ReasoningReplay::Off)
+            .await?;
         // The least effort the model still reasons at.
         let effort = Some(crate::turn::resolve_turn_effort(
             &subject.config,
@@ -501,6 +515,7 @@ impl<'a> Examination<'a> {
         ));
         Ok(Self {
             subject,
+            reasoning,
             chat,
             several,
             effort,
@@ -537,11 +552,16 @@ impl<'a> Examination<'a> {
         }
     }
 
-    async fn ask(&self, ask: Ask) -> Result<Reply, Miss> {
-        let request = self.subject.request(ask, self.effort.clone());
+    async fn ask(
+        &self,
+        provider: &dyn LlmProvider,
+        ask: Ask,
+        effort: Option<swage_core::ResolvedEffort>,
+    ) -> Result<Reply, Miss> {
+        let request = self.subject.request(ask, effort);
         let answer = self
             .subject
-            .timed(REQUEST_TIMEOUT, self.chat.complete(request))
+            .timed(REQUEST_TIMEOUT, provider.complete(request))
             .await?;
         Ok(Reply {
             text: answer.content,
@@ -581,7 +601,7 @@ impl<'a> Examination<'a> {
     /// Only a streamed reply gives the reasoning.
     async fn reasoning_for(&self, ask: Ask) -> Result<(Vec<NativeReasoning>, Option<u32>), Miss> {
         let request = self.subject.request(ask, self.effort.clone());
-        let mut chunks = self.chat.stream(request);
+        let mut chunks = self.reasoning.stream(request);
         self.subject
             .timed(REQUEST_TIMEOUT, async {
                 let mut kept = Vec::new();
@@ -706,14 +726,20 @@ impl<'a> Examination<'a> {
     /// Whether what `with` carries and `without` does not reached the
     /// model.
     async fn reaches_the_model(&self, word: &CodeWord, with: Ask, without: Ask) -> Reached {
-        let with = match self.ask(with).await {
+        let with = match self
+            .ask(self.reasoning.as_ref(), with, self.effort.clone())
+            .await
+        {
             Ok(reply) if !self.is_from_this_upstream(&reply) => return Reached::CannotTell,
             Ok(reply) if word.is_in(&reply.text) => return Reached::Yes,
             Ok(reply) => Some(reply),
             Err(Miss::Refused { .. }) => None,
             Err(_) => return Reached::Failed,
         };
-        let without = match self.ask(without.only_counted()).await {
+        let without = match self
+            .ask(self.reasoning.as_ref(), without, self.effort.clone())
+            .await
+        {
             Ok(reply) if !self.is_from_this_upstream(&reply) => return Reached::CannotTell,
             Ok(reply) => reply,
             // The endpoint takes no such conversation, whatever it holds.
@@ -749,7 +775,7 @@ impl<'a> Examination<'a> {
                 },
             ],
         )]);
-        let shown = match self.ask(shown).await {
+        let shown = match self.ask(self.chat.as_ref(), shown, None).await {
             Ok(reply) if !self.is_from_this_upstream(&reply) => return Finding::CannotTell,
             Ok(reply) => {
                 let said = reply.text.to_lowercase();
@@ -761,8 +787,13 @@ impl<'a> Examination<'a> {
             Err(Miss::Refused { .. }) => None,
             Err(_) => return Finding::Failed,
         };
-        let unshown = Ask::new(vec![ChatMessage::new(Role::User, question)]).only_counted();
-        let unshown = match self.ask(unshown).await {
+        let unshown = Ask::new(vec![ChatMessage::new_parts(
+            Role::User,
+            vec![ContentPart::Text {
+                text: question.to_owned(),
+            }],
+        )]);
+        let unshown = match self.ask(self.chat.as_ref(), unshown, None).await {
             Ok(reply) if !self.is_from_this_upstream(&reply) => return Finding::CannotTell,
             Ok(reply) => reply,
             Err(Miss::Refused { .. }) => return Finding::CannotTell,
@@ -814,13 +845,11 @@ impl<'a> Examination<'a> {
         }
         // The Responses API is told whether several calls are allowed, and
         // that may be all it refuses. Chat Completions is told nothing.
-        let protocol = self
-            .subject
-            .model()
-            .served_over(&self.subject.endpoint.protocol);
+        let route = self.subject.route();
+        let protocol = route.model.served_over(&route.endpoint.protocol);
         if protocol == Protocol::OpenAiResponses {
             match self.ask_for_calls(self.chat.as_ref(), asked()).await {
-                Ok(reply) if reply.tool_calls > 0 => {
+                Ok(reply) if self.is_from_this_upstream(&reply) && reply.tool_calls > 0 => {
                     return (Finding::Found(true), Finding::Found(false));
                 }
                 Ok(_) => return both(Finding::CannotTell),
@@ -828,7 +857,7 @@ impl<'a> Examination<'a> {
                 Err(_) => return both(Finding::Failed),
             }
         }
-        match self.ask(plain().only_counted()).await {
+        match self.ask_for_calls(self.chat.as_ref(), plain()).await {
             Ok(reply) if self.is_from_this_upstream(&reply) => both(Finding::Found(false)),
             Ok(_) | Err(Miss::Refused { .. }) => both(Finding::CannotTell),
             Err(_) => both(Finding::Failed),

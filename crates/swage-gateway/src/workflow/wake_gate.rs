@@ -132,7 +132,6 @@ async fn evaluate_run_gate(
         .map(|model| model.model_id.clone())
         .unwrap_or_default();
     let prompt = build_run_gate_prompt(&request.criteria, &events);
-    let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
     // The check runs in no session. It is the work of whichever session
     // dispatched the run, and is recorded as that session's.
     let dispatched_by = crate::workflow::dispatching_session(state, &run)
@@ -144,19 +143,21 @@ async fn evaluate_run_gate(
         dispatched_by,
     )
     .await;
-    let completion = swage_provider::attribution::made_for(
-        made_for,
-        provider.complete(CompletionRequest {
-            effort: None,
-            messages: vec![ChatMessage::new(Role::User, prompt)],
-            model: Some(model_id),
-            max_tokens: Some(RUN_GATE_MAX_TOKENS),
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: Vec::new(),
-        }),
-    );
+    let completion = swage_provider::attribution::made_for(made_for, async {
+        let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+        provider
+            .complete(CompletionRequest {
+                effort: None,
+                messages: vec![ChatMessage::new(Role::User, prompt)],
+                model: Some(model_id),
+                max_tokens: Some(RUN_GATE_MAX_TOKENS),
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: Vec::new(),
+            })
+            .await
+    });
     tokio::pin!(completion);
     let response = tokio::select! {
         response = &mut completion => response

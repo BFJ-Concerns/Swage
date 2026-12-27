@@ -302,14 +302,16 @@ impl ModelListings {
         let Some(model) = model else {
             return (CheckedCapabilities::default(), api);
         };
-        if model.upstreams.is_empty() {
-            return (model.found.clone().holding_over(spoken), api);
-        }
-        let upstreams: BTreeMap<_, _> = model
+        let upstreams = model
             .upstreams
             .iter()
-            .filter(|(_, found)| found.asked_over == spoken)
-            .collect();
+            .filter(|(_, found)| found.asked_over == spoken);
+        // A relay may name upstreams on one API and answer directly on
+        // another. Only the current API's upstreams can displace its answer.
+        let mut upstreams = upstreams.peekable();
+        if upstreams.peek().is_none() {
+            return (model.found.clone().holding_over(spoken), api);
+        }
         let found = CheckedCapabilities {
             api: answered,
             ..CheckedCapabilities::agreed(upstreams)

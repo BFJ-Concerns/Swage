@@ -27,6 +27,9 @@ struct Endpoint {
     /// Whether its model names the code word it sees in reasoning.
     names_the_word: bool,
     refuses_reasoning: bool,
+    small_replies_only: bool,
+    refuses_encrypted: bool,
+    wait: Option<Arc<tokio::sync::Notify>>,
     /// Whether its model's own reasoning comes to a word or two.
     reasons_briefly: bool,
     reads_images: Images,
@@ -59,6 +62,9 @@ const CARRIES: Endpoint = Endpoint {
     counts: true,
     names_the_word: true,
     refuses_reasoning: false,
+    small_replies_only: false,
+    refuses_encrypted: false,
+    wait: None,
     reasons_briefly: false,
     reads_images: Images::Reads,
     tools: Tools::Several,
@@ -100,7 +106,14 @@ async fn running(endpoint: Endpoint) -> Running {
                 asked.push((uri.path().to_owned(), body.clone()));
                 asked.len() - 1
             };
-            async move { endpoint.answer(uri.path(), &body, before) }
+            async move {
+                if before == 0
+                    && let Some(wait) = &endpoint.wait
+                {
+                    wait.notified().await;
+                }
+                endpoint.answer(uri.path(), &body, before)
+            }
         }
     });
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -130,6 +143,20 @@ impl Endpoint {
         };
         if self.only.is_some_and(|only| only != api) {
             return StatusCode::NOT_FOUND.into_response();
+        }
+        if self.small_replies_only
+            && ["max_completion_tokens", "max_tokens", "max_output_tokens"]
+                .iter()
+                .any(|field| body[field].as_u64().is_some_and(|n| n > 128))
+        {
+            return refused("too many output tokens");
+        }
+        if self.refuses_encrypted
+            && body["include"]
+                .to_string()
+                .contains("reasoning.encrypted_content")
+        {
+            return refused("this model does not reason");
         }
         let said = body.to_string();
         let reasoning = reasoning_in(api, body);
@@ -888,4 +915,176 @@ async fn a_save_asks_about_a_few_models_and_never_a_whole_listing() {
     gateway.save(with(one_more)).await;
     gateway.state.model_checks.drained().await;
     assert_eq!(asked_about().into_iter().collect::<Vec<_>>(), ["new"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_limit_is_not_evidence_against_images_tools_or_reasoning() {
+    let endpoint = running(Endpoint {
+        small_replies_only: true,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    assert!(gateway.check_again().await.failed.is_none());
+    let checked = gateway.row().await.checked;
+    for answer in [
+        checked.reads_images,
+        checked.supports_tools,
+        checked.several_tool_calls,
+        checked.accepts_supplied_reasoning,
+    ] {
+        assert_ne!(found(answer), Some(false), "{checked:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_responses_greeting_needs_no_encrypted_reasoning() {
+    let endpoint = running(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        refuses_encrypted: true,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
+    let result = gateway.check_again().await;
+    assert!(
+        result.failed.is_none(),
+        "{:?}: {:?}",
+        result.failed,
+        endpoint.asked.lock().unwrap()[0]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_name_does_not_make_an_endpoint_openrouter() {
+    let endpoint = running(Endpoint {
+        upstreams: vec!["Other"],
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.check_again().await;
+    assert!(
+        endpoint
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, body)| body.get("provider").is_none())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_changed_during_a_check_is_not_reported_checked() {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        wait: Some(wait.clone()),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let replacement = running(CARRIES).await;
+    let change = async {
+        crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+            .await
+            .expect("greeting");
+        let mut document = serde_json::to_value(crate::settings::saved_document(
+            &crate::settings::load_settings(&gateway.state)
+                .await
+                .unwrap(),
+        ))
+        .unwrap();
+        document["providers"]["local"]["base_url"] = json!(replacement.base_url);
+        gateway.save(document).await;
+        wait.notify_one();
+    };
+    let (response, ()) = tokio::join!(gateway.check_again(), change);
+    assert!(response.failed.unwrap().contains("provider changed"));
+    assert!(gateway.row().await.checked.is_empty());
+    assert_eq!(replacement.asked(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_turn_ends_its_wait_for_an_api_greeting() {
+    use swage_storage::store::{SessionStore, ThreadStore, TurnStore};
+    let endpoint = running(Endpoint {
+        wait: Some(Arc::default()),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let session = gateway
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*gateway.storage,
+        swage_storage::NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    gateway.state.model_checks.start();
+    let turn = tokio::spawn({
+        let state = gateway.state.clone();
+        async move {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::turn::process_turn(
+                &state,
+                session.id,
+                None,
+                "hello".to_owned(),
+                tx,
+                Arc::new(tokio::sync::Mutex::new(
+                    crate::subscription::SubscriptionState::new(true),
+                )),
+                None,
+            )
+            .await
+        }
+    });
+    crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+        .await
+        .expect("greeting");
+    crate::turn::cancel_turn(&gateway.state, session.id)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(crate::test_support::HANG_BOUND, turn).await;
+    gateway.state.model_checks.stop();
+    gateway.state.model_checks.drained().await;
+    let _result = ended.expect("Stop ends the wait").unwrap();
+    let turns = gateway
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap();
+    assert_eq!(turns[0].state, swage_storage::TurnState::Cancelled);
+    assert_eq!(endpoint.asked(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_on_chat_does_not_hide_the_endpoints_responses_findings() {
+    let endpoint = running(Endpoint {
+        upstreams: vec!["Relay"],
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    assert!(gateway.check_again().await.failed.is_none());
+    assert_eq!(gateway.row().await.checked.through, ["Relay"]);
+    endpoint.now(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        ..CARRIES
+    });
+    assert!(gateway.check_again().await.failed.is_none());
+    assert_eq!(found(gateway.row().await.checked.reads_images), Some(true));
+    let asked = endpoint.asked();
+    gateway.state.model_checks.start();
+    gateway.use_model().await;
+    gateway.state.model_checks.drained().await;
+    assert_eq!(endpoint.asked(), asked);
 }

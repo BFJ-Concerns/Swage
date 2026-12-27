@@ -839,3 +839,59 @@ async fn a_gate_naming_no_model_is_refused_once_the_conversations_model_is_withd
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_check_stops_while_the_model_is_being_greeted() {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let notify = asked.clone();
+    let router = axum::Router::new().fallback(move || {
+        notify.notify_one();
+        std::future::pending::<String>()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (storage, state, _, _, _) = configured_event_gate_fixture().await;
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Waiting".into(),
+            slug: "waiting".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let dir = topic.location().data_dir(&state.config_root);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "[providers.entries.default-provider]\nprotocol = \"openai\"\nbase_url = {url:?}\n"
+        ),
+    )
+    .unwrap();
+    let run = run_with_a_pending_event(&state, topic.id, Default::default()).await;
+    state.model_checks.start();
+    let stop = CancellationToken::new();
+    let request = GateRequest {
+        criteria: "wake on completion".into(),
+        model: None,
+    };
+    let gate = Box::pin(evaluate_run_gate(&state, run.id, &request, stop.clone()));
+    let cancel = async {
+        asked.notified().await;
+        stop.cancel();
+    };
+    let ended = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        tokio::join!(gate, cancel).0
+    })
+    .await;
+    state.model_checks.stop();
+    state.model_checks.drained().await;
+    assert!(
+        ended
+            .expect("Stop ends the wait")
+            .unwrap_err()
+            .contains("WorkflowCancelledError")
+    );
+}
