@@ -121,7 +121,7 @@
     // A browser can hold back the change event of a field whose text a
     // script set while it was in focus. Leaving such a field still gives
     // what was typed in it.
-    if (restored && event.type === "focusout") field.dispatchEvent(new Event("change", { bubbles: true }));
+    if ((restored || field.validity.badInput) && event.type === "focusout") field.dispatchEvent(new Event("change", { bubbles: true }));
   }
   // Taking the gateway's values into the working copy redraws each field
   // whose value they change, and a field the person is still typing in
@@ -131,8 +131,9 @@
   function keepTypedText(adopt: () => void): void {
     const field = untakenField;
     const typed = field?.value ?? "";
+    const unreadable = field?.validity.badInput;
     adopt();
-    if (!field) return;
+    if (!field || unreadable) return;
     void tick().then(() => {
       if (field !== untakenField || !field.isConnected || field.value === typed) return;
       field.value = typed;

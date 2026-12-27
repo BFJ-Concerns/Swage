@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { showNumber } from "../../runtime-settings";
   import type { RequireApprovalEntry } from "../../protocol/RequireApprovalEntry";
   interface Props {
     tools: string[];
@@ -25,8 +26,8 @@
       <code>{name(entry)}</code>
       <label>Timeout (seconds)
         <input class="input" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" aria-label={`Timeout for ${name(entry)}`}
-          value={typeof entry === "string" ? "" : entry.timeout ?? ""} placeholder="Use default"
-          onchange={(event) => timeout(entry, event.currentTarget.value)} />
+          use:showNumber={typeof entry === "string" ? undefined : entry.timeout} placeholder="Use default"
+          onchange={(event) => { if (!event.currentTarget.validity.badInput) timeout(entry, event.currentTarget.value); }} />
       </label>
       <button type="button" class="btn small" aria-label={`Remove ${name(entry)} approval`} onclick={() => onChange(entries.filter((item) => item !== entry))}>Remove</button>
     </div>

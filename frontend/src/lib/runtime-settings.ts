@@ -185,3 +185,14 @@ export function rangeHint(schema: Field): string {
   if (!isIntegerField(schema) || schema.maximum == null || !schema["x-unit"]) return "";
   return `From ${schema.minimum} to ${schema.maximum} ${schema["x-unit"]}. `;
 }
+
+// A number input exposes incomplete text (such as 2e) as an empty value.
+// Assigning even that empty string loses both the text and badInput. Let
+// the native control keep the draft until the person corrects or clears it.
+export function showNumber(input: HTMLInputElement, value: number | null | undefined) {
+  function update(next: number | null | undefined): void {
+    if (!input.validity.badInput) input.value = next == null ? "" : String(next);
+  }
+  update(value);
+  return { update };
+}

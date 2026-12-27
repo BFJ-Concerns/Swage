@@ -3726,6 +3726,34 @@ describe("SettingsPage", () => {
     expect(metadata.value).toBe("2e");
   });
 
+  it.each([0, 1])("keeps unreadable preset field %i through a concurrent change", async (index) => {
+    const revision = writable(0);
+    const live = fromStore(revision);
+    const settings = configuredProvider();
+    settings.generation_presets = { warm: { max_tokens: 256, temperature: 1, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "generation", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    const input = document.querySelectorAll<HTMLInputElement>('input[type="number"]')[index];
+    input.value = "";
+    Object.defineProperty(input, "validity", { configurable: true, value: { badInput: true } });
+    const writes = vi.spyOn(input, "value", "set");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const changed = configuredProvider();
+    changed.generation_presets = { warm: { max_tokens: 512, temperature: 0.5, stop_sequences: [] } };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(changed);
+    revision.set(1);
+    await flushUi();
+    expect(writes).not.toHaveBeenCalled();
+    input.dispatchEvent(new Event("focusout", { bubbles: true }));
+    await flushUi();
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(saveState()).toBe("Changes not saved yet");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
   it("leaves a preset's token limit alone when what was typed is not a number", async () => {
     const settings = configuredProvider();
     settings.generation_presets = { warm: { max_tokens: 100, stop_sequences: [] } };
