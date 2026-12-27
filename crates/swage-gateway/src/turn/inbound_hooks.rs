@@ -21,10 +21,21 @@ pub(crate) struct BeforeInboundDispatchResult {
     pub plugin_rewrites: Vec<InboundRewrite>,
 }
 
+/// How a message a hook refused is recorded, before the hook's own reason.
+const HOOK_BLOCKED: &str = "BeforeInbound hook blocked inbound content: ";
+const PLUGIN_VETOED: &str = "a plugin hook vetoed the inbound message: ";
+
 fn map_hook_block(reason: String) -> GatewayError {
-    GatewayError::ConfigError(format!(
-        "BeforeInbound hook blocked inbound content: {reason}"
-    ))
+    GatewayError::ConfigError(format!("{HOOK_BLOCKED}{reason}"))
+}
+
+/// The hook's own reason, where a turn's recorded failure is that a hook
+/// refused its message.
+pub(crate) fn inbound_refusal_reason(failure: &str) -> Option<&str> {
+    [HOOK_BLOCKED, PLUGIN_VETOED]
+        .into_iter()
+        .find_map(|refused| failure.split_once(refused))
+        .map(|(_, reason)| reason)
 }
 
 pub(crate) async fn dispatch_before_inbound(
@@ -106,7 +117,7 @@ pub(crate) async fn pass_inbound_hooks(
         .await
         .map_err(|reason| {
             InboundRefusal::Vetoed(GatewayError::ConfigError(format!(
-                "a plugin hook vetoed the inbound message: {reason}"
+                "{PLUGIN_VETOED}{reason}"
             )))
         })?;
         result.canonical_content = outcome.content;

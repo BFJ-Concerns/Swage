@@ -205,6 +205,11 @@ fn typescript_bindings_are_regenerated() {
     client::conversation::CreateConversationRequest::export_all(&cfg)
         .expect("export create conversation request");
     client::conversation::ConversationDetail::export_all(&cfg).expect("export conversation detail");
+    client::conversation::ConversationSearchQuery::export_all(&cfg)
+        .expect("export conversation search query");
+    client::conversation::ConversationSearchResponse::export_all(&cfg)
+        .expect("export conversation matches");
+    client::conversation::ThreadQuery::export_all(&cfg).expect("export thread query");
     client::conversation::ConversationThreadDetail::export_all(&cfg)
         .expect("export conversation thread");
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");
@@ -288,6 +293,7 @@ fn typescript_bindings_are_regenerated() {
     client::provider_signin::ProviderSignInState::export_all(&cfg).expect("export sign-in state");
     client::schedule::CreateScheduleRequest::export_all(&cfg).expect("export create");
     client::schedule::UpdateScheduleRequest::export_all(&cfg).expect("export update");
+    client::schedule::SendRunAgainRequest::export_all(&cfg).expect("export send again");
     client::schedule::Schedule::export_all(&cfg).expect("export schedule");
     client::schedule::ScheduleListResponse::export_all(&cfg).expect("export list");
     client::schedule::ScheduleRunListResponse::export_all(&cfg).expect("export runs");
