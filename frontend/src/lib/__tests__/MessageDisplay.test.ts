@@ -432,6 +432,21 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=backup");
   });
 
+  it.each([
+    ["the connection to https://models.example/v1/chat/completions could not be made: its certificate is not one this machine trusts: the authority that signed it is not among those the machine knows", ""],
+    ["the connection to 127.0.0.1:55709 could not be opened: nothing is listening there (Connection refused (os error 111))", "stream error: ", " for url (http://127.0.0.1:55709/v1/chat/completions)"],
+    ["the connection to models.example was not made within 30 seconds", ""],
+    ["provider hosted refused the key it was sent, or wants one and was sent none", ""],
+    ["the call to provider hosted was stopped before sending the request: the wrapper 'check' of plugin 'peer-check' placed around provider calls said: no evidence at /report {404}", ""],
+  ])("says in the notice itself what failed: %s", (cause, kind, address = "") => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: `Model m: provider 'hosted' at https://models.example/v1: ${kind}${cause}${address}` }) });
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z" }]), streamingStore: streaming } });
+    flushSync();
+    expect(document.querySelector(".turn-error p")?.textContent).toBe(`Request to provider hosted using model m failed: ${cause}`);
+    expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=hosted");
+  });
+
   it("shows an unassociated failure without offering to resend an earlier message", () => {
     const streaming = makeStreamingStore();
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "opaque diagnostic" }) });

@@ -129,8 +129,8 @@ webhooks, `swage run` and a device's link to its gateway) first offers:
 
 | Server's best | Result |
 |---|---|
-| TLS 1.2 with RSA or finite-field DHE key exchange, a CBC suite (AES or 3DES), a SHA-1 signature, or RSA and DH keys from 1024 bits | Connects with nothing set |
-| TLS 1.0 or 1.1; RC4 and other suites no current system enables; RSA or DH keys under 1024 bits; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
+| TLS 1.0 or 1.1; RSA or finite-field DHE key exchange; an AES-CCM or CBC suite (AES or 3DES); a SHA-1 signature; an RSASSA-PSS key; RSA keys from 1024 bits; DH keys from 1008 bits | Connects with nothing set |
+| RC4 and other suites no current system enables; RSA keys under 1024 bits; DH keys under 1008 bits where the server has no other key exchange; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
 | SSL 3.0 or older; single DES, export, unencrypted or anonymous suites | Refused always |
 
 - `connections.old_servers` (**Settings → Tools → Old servers**, or
@@ -138,13 +138,15 @@ webhooks, `swage run` and a device's link to its gateway) first offers:
   `host:port`, port 443 where none is given, global only. A save applies to the
   next connection; removing an entry closes the connections that needed it.
   `swage run` and `swage device connect` read the list from the `config.toml`
-  of the machine they run on.
+  of the machine they run on; `swage device connect` follows changes to it
+  while it runs.
 - An old server's certificate is checked against the same roots, for its host
   and its dates. Someone on the network between can read or change what is sent
   to a server that connects only by `old_servers`.
-- A server never settles for less than it has because its first handshake was
-  interfered with, except one that has TLS 1.2 at most and itself prefers an
-  old suite to a stronger one it also has.
+- Every handshake offers TLS 1.3 and 1.2 beside anything older, so interfering
+  with one never brings a server to an older version than its newest, nor to a
+  weaker suite, unless the server itself prefers an old suite to a stronger
+  one it also has.
 - A peer's certificate is checked against the machine's certificate store.
   Where that store cannot be read, HTTPS and `wss` connections cannot be
   made, nor can a delivery to a webhook target at any address; other plain
@@ -3935,7 +3937,7 @@ The `request` handler receives:
 |---|---|
 | `{ action: "continue" }` | Passed on as built |
 | `{ action: "rewrite", body?, headers? }` | `body` replaces the body; each of `headers` is set. Omit `body` to change headers only |
-| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason` |
+| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason`, after who gave it |
 
 The `reply` handler receives `{ call_id, part }`:
 
@@ -3950,7 +3952,7 @@ The `reply` handler receives `{ call_id, part }`:
 |---|---|
 | `{ action: "continue" }` | The original part is passed on |
 | `{ action: "rewrite", bytes }` | `bytes` stand in the part's place; empty bytes hold back what has arrived until a later part |
-| `{ action: "veto", reason }` | No more is read and the call fails with `reason` |
+| `{ action: "veto", reason }` | No more is read and the call fails with `reason`, after who gave it |
 
 - A request passes the wrappers in placement order and its reply in reverse.
 - Parts of several calls may interleave. Keep state under `call_id` and drop it
@@ -3993,7 +3995,7 @@ attempt with no wrapper asked. `connection` holds:
 |---|---|
 | `address` | IP address and port reached, as `203.0.113.7:443` or `[2001:db8::7]:443` |
 | `tls` | `null` over plain `http`; otherwise the fields below |
-| `tls.version` | `"1.3"` or `"1.2"`; `"1.1"` or `"1.0"` for a server `connections.old_servers` names |
+| `tls.version` | `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"` |
 | `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`; `group` is `null` for an RSA key exchange or a finite field of the server's own |
 | `tls.certificates` | The peer's chain, its own first, each standard padded base64 of the DER |
 | `tls.public_key_sha384` | SHA-384 of the peer certificate's DER SubjectPublicKeyInfo, lower-case hex |

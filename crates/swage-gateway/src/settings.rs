@@ -3190,7 +3190,7 @@ pub(super) fn listing_url(
 
 /// An endpoint named by its origin alone, as a discovery error tells it:
 /// a key some providers take in the path or query stays out of the message.
-pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
+pub(crate) fn endpoint_origin(url: &reqwest::Url) -> String {
     url.origin().ascii_serialization()
 }
 

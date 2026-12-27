@@ -20,8 +20,9 @@ use crate::{Connection, Connector, PeerTrust, PeerVerificationUnavailable, TooOl
 pub enum WebSocketError {
     #[error(transparent)]
     Unavailable(#[from] PeerVerificationUnavailable),
-    #[error("TLS error: {0}")]
-    Securing(String),
+    /// No connection was made, for the reason given in words for a person.
+    #[error("{0}")]
+    NotConnected(String),
     #[error(transparent)]
     TooOld(TooOld),
     #[error(transparent)]
@@ -54,12 +55,15 @@ pub async fn open_websocket(
             .await
             .map(Socket::Secured)
             .map_err(|error| match error {
-                ConnectError::Dial(error) => tungstenite::Error::Io(error).into(),
                 ConnectError::TooOld(refused) => WebSocketError::TooOld(refused),
-                other => WebSocketError::Securing(other.to_string()),
+                other => WebSocketError::NotConnected(other.in_words()),
             })?
     } else {
-        Socket::Plain(dial().await.map_err(tungstenite::Error::Io)?)
+        Socket::Plain(
+            dial()
+                .await
+                .map_err(|error| WebSocketError::NotConnected(crate::failure::in_words(&error)))?,
+        )
     };
     Ok(tokio_tungstenite::client_async(request, socket).await?)
 }

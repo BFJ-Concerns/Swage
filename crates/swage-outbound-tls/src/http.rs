@@ -1,11 +1,10 @@
 //! `reqwest` clients.
 
 use http::Uri;
-use reqwest::secure_connect::{
-    Dialler, Explained, SecureConnect, SecureConnecting, SecuredConnection,
-};
+use reqwest::secure_connect::{Dialler, SecureConnect, SecureConnecting, SecuredConnection};
 
 use crate::connector::ConnectError;
+use crate::failure::ExplainFailures;
 use crate::{Connector, PeerTrust, PeerVerificationUnavailable, client_config};
 
 const HTTP2: &[u8] = b"h2";
@@ -30,7 +29,8 @@ pub fn http_client_builder(
         .secure_connect(HttpConnector {
             http1: connector.clone().speaking(&[HTTP1]),
             http2: connector.speaking(&[HTTP2, HTTP1]),
-        }))
+        })
+        .connector_layer(ExplainFailures))
 }
 
 struct HttpConnector {
@@ -51,7 +51,8 @@ impl SecureConnect for HttpConnector {
                     // As it was before it reached here, so that what reqwest
                     // and its callers look for beneath an error is there.
                     ConnectError::Dial(error) => error,
-                    ConnectError::TooOld(error) => Explained::new(error).into(),
+                    ConnectError::TooOld(error) => error.into(),
+                    ConnectError::Certificate(error) => error.into(),
                     ConnectError::Handshake(error) => error.into(),
                     other => other.to_string().into(),
                 })?;

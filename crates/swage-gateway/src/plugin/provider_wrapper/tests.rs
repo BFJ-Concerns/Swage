@@ -405,7 +405,7 @@ async fn a_wrapper_can_select_listings_by_purpose_and_describe_every_native_shap
     for (error, purpose) in [(round, "round"), (speech, "speech")] {
         assert!(
             matches!(&error, ProviderError::CallStopped { reason, .. }
-                if reason == &format!("Purpose {purpose}")),
+                if reason.ends_with(&format!(" said: Purpose {purpose}"))),
             "{error:?}"
         );
     }
@@ -548,7 +548,9 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
         .expect_err("stopped");
     assert!(
         matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
-            if provider == "hosted" && reason == "The endpoint's evidence is stale."),
+            if provider == "hosted"
+                && reason == "the wrapper 'attested' of plugin 'attested-calls' placed around \
+                    provider calls said: The endpoint's evidence is stale."),
         "{error:?}"
     );
     assert!(seen.lock().unwrap().requests.is_empty());
@@ -742,10 +744,10 @@ async fn a_turn_whose_call_is_stopped_fails_with_the_wrappers_reason() {
     assert_eq!(turn.state, TurnState::Failed);
     let shown = turn.failure_message.clone().unwrap_or_default();
     assert!(
-        shown.contains("The endpoint's evidence is stale."),
+        shown.contains("plugin 'attested-calls'")
+            && shown.contains("The endpoint's evidence is stale."),
         "{turn:?}"
     );
-    assert!(!shown.contains("attested-calls"), "{shown}");
 
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1);
@@ -3045,7 +3047,7 @@ async fn a_wrapper_refuses_a_call_whose_endpoint_publishes_no_evidence() {
         .expect_err("refused");
     assert!(
         matches!(&error, ProviderError::CallStopped { reason, sent: false, .. }
-            if reason == "No evidence: 404."),
+            if reason.ends_with(" said: No evidence: 404.")),
         "{error:?}"
     );
     let paths: Vec<_> = std::mem::take(&mut seen.lock().unwrap().requests)

@@ -73,6 +73,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use swage_core::ProviderError;
+use swage_outbound_tls::ConnectFailure;
 use swage_protocol::plugin::provider_call::ProviderCallPurpose;
 
 use attempt::Watched;
@@ -234,7 +235,19 @@ impl From<SendError> for ProviderError {
                 sent,
             },
             SendError::Redirect { provider, status } => Self::Redirect { provider, status },
-            SendError::Transport(error) => Self::StreamError(error.to_string()),
+            SendError::Transport(error) => match ConnectFailure::beneath(&error) {
+                Some(why) => {
+                    let to = error.url().map(|url| format!(" to {url}"));
+                    Self::NotConnected(format!(
+                        "the connection{} could not be made: {why}",
+                        to.unwrap_or_default()
+                    ))
+                }
+                None => Self::StreamError(error.to_string()),
+            },
+            SendError::Connection(error) if error.stage == ConnectionStage::Opening => {
+                Self::NotConnected(error.to_string())
+            }
             SendError::Connection(error) => Self::StreamError(error.to_string()),
         }
     }
