@@ -674,19 +674,39 @@
     return page;
   }
 
+  // Stop an ordinary removal before it changes related rows or defaults.
+  function discardHeld(group: Group, id: string): boolean {
+    const row = conflicts.find(row => row.group === group && row.id === id);
+    if (!row) return false;
+    settleDraft(row, false);
+    return true;
+  }
+
   function settleDraft(row: Conflict, keep: boolean): void {
     if (!settings || !saved) return;
     const { group, id } = row;
     if (!keep) {
+      const draft = settings;
+      const discardingModel = (key: string) => group === "models" ? key === id
+        : group === "providers" && draft.models[key]?.provider_id === id;
+      if (discardingModel(settings.default_model) || (group === "providers" && settings.default_provider === id)) {
+        settings.default_provider = saved.default_provider;
+        settings.default_model = saved.default_model;
+        settings.default_model_automatic = saved.default_model_automatic;
+      }
+      if (settings.light_model && discardingModel(settings.light_model)) settings.light_model = saved.light_model;
       takeSavedRow(settings, saved, row);
       if (group === "generation_presets") delete metadataDrafts[id];
       if (group === "providers") {
         delete baseUrlDrafts[id];
         delete keysAwaitingReview[id];
-        if (!saved.providers[id]) {
-          for (const [key, model] of Object.entries(settings.models)) {
-            if (model.provider_id === id) delete settings.models[key];
-          }
+        // Model changes made under this draft must not follow its name
+        // onto a different provider when the draft is discarded.
+        const children = new Set([...Object.keys(settings.models), ...Object.keys(saved.models)]);
+        for (const key of children) {
+          if (!discardingModel(key) && saved.models[key]?.provider_id !== id) continue;
+          takeSavedRow(settings, saved, { group: "models", id: key });
+          conflicts = conflicts.filter(other => other.group !== "models" || other.id !== key);
         }
       }
       if (group === "bundles") bundleNames.delete(id);
@@ -694,8 +714,8 @@
     conflicts = conflicts.filter(other => other.group !== group || other.id !== id);
   }
 
-  // Delete in the ordinary editor removes the local draft. It must
-  // never turn into a request to delete the row that took its name.
+  // A bundle can also leave its old name by being renamed. A provider
+  // removal can take its models with it.
   $effect.pre(() => {
     if (!settings || !saved) return;
     for (const row of conflicts) {
@@ -1052,13 +1072,13 @@
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
-        {heldProviders} {keysAwaitingReview} onreviewkey={reviewKey}
+        {heldProviders} {discardHeld} {keysAwaitingReview} onreviewkey={reviewKey}
         {restarting}
         onrestart={() => void restart()}
       />
       {/key}
     {:else if tab === "generation" && settings}
-      <GenerationSettingsPanel bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
+      <GenerationSettingsPanel {discardHeld} bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}
       {@render choicesNotice()}
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />

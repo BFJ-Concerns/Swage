@@ -28,6 +28,7 @@
     isPersisting: boolean;
     error: string | null;
     heldProviders: ReadonlySet<string>;
+    discardHeld: (group: "providers" | "models", id: string) => boolean;
     keysAwaitingReview: Record<string, "address" | "key">;
     onreviewkey: (id: string, use: boolean) => void;
     // Unfinished or invalid Base URL text, held by the page.
@@ -50,7 +51,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
-    heldProviders, keysAwaitingReview, onreviewkey,
+    heldProviders, discardHeld, keysAwaitingReview, onreviewkey,
     baseUrlDrafts = $bindable({}),
     gatewayRun,
     readings = 0,
@@ -521,6 +522,7 @@
   }
 
   function removeProvider(id: string): void {
+    if (discardHeld("providers", id)) return;
     const { [id]: _dropped, ...drafts } = baseUrlDrafts;
     baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
@@ -582,7 +584,7 @@
   }
 
   function removeModel(id: string): void {
-
+    if (discardHeld("models", id)) return;
     delete settings.models[id];
     // Removing the default leaves the choice to Swage, which settles it
     // from what is still offered.

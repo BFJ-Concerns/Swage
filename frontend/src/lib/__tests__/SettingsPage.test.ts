@@ -2496,6 +2496,101 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
   });
 
+  async function editingAcrossReadings(tab: "generation" | "providers" | "tools", initial: SettingsResponse) {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab, get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    return async (live: SettingsResponse) => {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.update(n => n + 1);
+      await flushUi();
+    };
+  }
+
+  it.each(["provider", "model"])("removing a held %s leaves the replacement's models and both defaults intact", async group => {
+    const key = "proxy:MixedCase-Model";
+    const refresh = await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    if (group === "provider") {
+      type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "pending");
+      await refresh(emptySettings());
+    } else {
+      openModelSettings(key);
+      type(nameField(key), "my name");
+      const gone = configuredProvider();
+      gone.models = {};
+      gone.default_model = "";
+      await refresh(gone);
+    }
+    const replacement = configuredProvider();
+    replacement.providers.proxy.base_url = "https://theirs.example";
+    if (group === "provider") {
+      replacement.models = { "proxy:theirs": { ...replacement.models[key], model_id: "theirs" } };
+      replacement.default_model = "proxy:theirs";
+    }
+    replacement.default_model_automatic = false;
+    replacement.light_model = replacement.default_model;
+    await refresh(replacement);
+    expect(buttonNamed("Replace saved " + group)).toBeTruthy();
+    vi.useFakeTimers();
+    if (group === "provider") {
+      flushSync(() => buttonNamed("Remove this provider…").click());
+      document.querySelector<HTMLButtonElement>('[aria-label^="Remove provider "]')!.click();
+    } else {
+      document.querySelector<HTMLButtonElement>(".model-settings .danger")!.click();
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(saveState()).toBe("All changes saved");
+    expect(offerSwitch(replacement.default_model)).toBeTruthy();
+  });
+
+  it.each(["new", "replaced"])("deleting a %s held preset keeps the other person's binding", async origin => {
+    const key = "proxy:MixedCase-Model";
+    const initial = configuredProvider();
+    const id = origin === "new" ? "preset-1" : "fast";
+    const preset = { max_tokens: 73, temperature: null, stop_sequences: [] };
+    if (origin === "replaced") initial.generation_presets[id] = preset;
+    const refresh = await editingAcrossReadings("generation", initial);
+    if (origin === "new") flushSync(() => buttonNamed("+ New").click());
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "512");
+    if (origin === "replaced") await refresh(configuredProvider());
+    const live = configuredProvider();
+    live.generation_presets[id] = preset;
+    live.models[key].generation_preset = id;
+    await refresh(live);
+    expect(buttonNamed("Replace saved preset")).toBeTruthy();
+    vi.useFakeTimers();
+    buttonNamed("Delete").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector(".model-row .active")?.textContent).toBe(id);
+    expect(saveState()).toBe("All changes saved");
+  });
+
+  it("removing a held bundle leaves the replacement and its rules alone", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    pick("Add to Tools in reading", "file_read");
+    await refresh(emptySettings());
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["web_search"] };
+    live.tools.allow = ["reading"];
+    await refresh(live);
+    expect(buttonNamed("Replace saved bundle")).toBeTruthy();
+    vi.useFakeTimers();
+    buttonLabelled("Remove the bundle reading").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("web_search");
+    expect(saveState()).toBe("All changes saved");
+  });
+
   it("deletes only my draft when another preset has taken its name", async () => {
     const live = emptySettings();
     live.generation_presets["preset-1"] = { max_tokens: 73, temperature: null, stop_sequences: [] };

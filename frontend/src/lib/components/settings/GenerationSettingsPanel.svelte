@@ -5,8 +5,8 @@
 
   // refusal says which presets the page will not send as they stand.
   // metadataDrafts holds each preset's metadata text that does not yet parse.
-  interface Props { unreadable?: Partial<Record<NumberSetting, true>>; settings: SettingsResponse; refusal?: string; metadataDrafts?: Record<string, string>; }
-  let { unreadable = $bindable({}), settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
+  interface Props { discardHeld: (group: "generation_presets", id: string) => boolean; unreadable?: Partial<Record<NumberSetting, true>>; settings: SettingsResponse; refusal?: string; metadataDrafts?: Record<string, string>; }
+  let { discardHeld, unreadable = $bindable({}), settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
   const id = $props.id();
   let selectedPreset = $state(Object.keys(settings.generation_presets)[0] ?? "");
   const presetIds = $derived(Object.keys(settings.generation_presets));
@@ -80,6 +80,10 @@
     changed();
   }
   function deletePreset(): void {
+    if (discardHeld("generation_presets", selectedPreset)) {
+      if (!currentPreset) selectedPreset = presetIds[0] ?? "";
+      return;
+    }
     const { [selectedPreset]: _dropped, ...rest } = metadataDrafts;
     metadataDrafts = rest;
     for (const model of Object.values(settings.models)) if (model.generation_preset === selectedPreset) model.generation_preset = null;
