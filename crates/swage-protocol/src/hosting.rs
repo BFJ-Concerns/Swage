@@ -149,8 +149,22 @@ pub struct OperatorSessionSummary {
     pub parent_session_id: Option<Uuid>,
     /// The schedule or workflow run that opened this session, when applicable.
     pub source: Option<String>,
-    pub workflow_run_id: Option<Uuid>,
+    /// The workflow run this session is a worker of, when it is one.
+    pub workflow_worker: Option<OperatorWorkflowWorker>,
     pub activity: String,
+}
+
+/// The workflow run a session works for, and what the run has it do.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorWorkflowWorker {
+    pub run_id: Uuid,
+    pub run_name: String,
+    /// What the run was started with, as its own summary gives it.
+    pub run_given: Option<String>,
+    /// What the workflow calls the piece of work the session is doing, or
+    /// did last. Absent where the workflow gave it no name.
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -177,6 +191,10 @@ pub struct OperatorWorkflowRunSummary {
     pub parent_session_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
     pub activity: String,
+    pub started_at: DateTime<Utc>,
+    /// What the run was started with, in a line. Absent where it was started
+    /// with nothing.
+    pub given: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -359,6 +377,10 @@ pub struct TurnRunDetail {
     pub output_tokens: Option<i64>,
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
     /// Output defined by the agent's own response schema.
     #[ts(optional, type = "unknown | null")]
     pub structured_output: Option<Value>,
@@ -396,13 +418,27 @@ pub struct OperatorUsageQuery {
 pub struct UsageAggregate {
     pub scope: String,
     pub id: String,
+    /// Every run that had a turn, one whose turn has since been deleted
+    /// included: nothing is known of what that one used.
     pub run_count: usize,
-    #[ts(type = "number")]
-    pub input_tokens: i64,
-    #[ts(type = "number")]
-    pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Absent where a count is missing for any of it, which `known_` then
+    /// gives the rest of.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    /// Absent where any part of it has no known cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
+    /// The input that was reported; absent where none was.
+    #[ts(optional, type = "number | null")]
+    pub known_input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub known_output_tokens: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -411,12 +447,18 @@ pub struct RunUsage {
     pub kind: RunKind,
     pub id: String,
     pub session_id: Option<Uuid>,
-    #[ts(type = "number")]
-    pub input_tokens: i64,
-    #[ts(type = "number")]
-    pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Absent where the provider did not report it.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    /// Absent where any call of the run has no known cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
+    /// What is known of the cost, which came to at least this; absent where
+    /// nothing is.
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -566,6 +608,8 @@ pub enum ModelCallPurpose {
     /// A workflow run's check of whether its pending events are worth
     /// waking its lead for.
     WorkflowWakeCheck,
+    /// A small request to find out what a model on its provider does.
+    ModelCheck,
     /// A call a plugin made for itself.
     Plugin,
 }
@@ -582,6 +626,7 @@ impl ModelCallPurpose {
             Self::Judge => "judge",
             Self::ScheduleCheck => "schedule_check",
             Self::WorkflowWakeCheck => "workflow_wake_check",
+            Self::ModelCheck => "model_check",
             Self::Plugin => "plugin",
         }
     }
@@ -598,6 +643,7 @@ impl ModelCallPurpose {
             Self::Judge,
             Self::ScheduleCheck,
             Self::WorkflowWakeCheck,
+            Self::ModelCheck,
             Self::Plugin,
         ]
         .into_iter()
@@ -615,6 +661,7 @@ impl ModelCallPurpose {
             Self::Judge => "the judge answering for a request",
             Self::ScheduleCheck => "a schedule's check before its run",
             Self::WorkflowWakeCheck => "a workflow run's wake check",
+            Self::ModelCheck => "finding out what the model does",
             Self::Plugin => "a plugin's own call",
         }
     }
@@ -657,6 +704,9 @@ pub struct ModelCallView {
     /// for tools`, `cut off at its length limit`, `refused`, `filtered`,
     /// `interrupted`, `failed` or `ended`.
     pub outcome: String,
+    /// Whether the call's request may have reached the provider. A call that
+    /// was never sent has no cost.
+    pub sent: bool,
     /// Everything the model read, cached or not; absent where the provider
     /// reported no usage.
     #[ts(optional, type = "number | null")]
@@ -681,7 +731,7 @@ pub struct ModelCallView {
     pub duration_ms: Option<u64>,
 }
 
-/// A session some of the listed calls were made in.
+/// A session some of the listed calls are recorded under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCallSession {
@@ -698,15 +748,22 @@ pub struct ModelCallSession {
 pub struct ModelCallTotals {
     #[ts(type = "number")]
     pub calls: u64,
-    /// The input of the calls whose provider reported their usage.
-    #[ts(type = "number")]
-    pub input_tokens: u64,
-    #[ts(type = "number")]
-    pub output_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_read_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_write_tokens: u64,
+    /// The input of the calls whose provider reported their usage; absent
+    /// where none did.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<u64>,
+    /// The output of the calls whose provider reported their usage; absent
+    /// where none did.
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<u64>,
+    /// Of the input, what the prompt cache served; absent where no call
+    /// reported cache reads.
+    #[ts(optional, type = "number | null")]
+    pub cache_read_tokens: Option<u64>,
+    /// Of the input, what was written to the prompt cache; absent where no
+    /// call reported cache writes.
+    #[ts(optional, type = "number | null")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Turns among the sessions a list of model calls covers that ran in a
@@ -763,9 +820,11 @@ pub struct ModelCallCursor {
 #[ts(optional_fields = nullable)]
 pub struct ModelCallListResponse {
     pub calls: Vec<ModelCallView>,
-    /// The sessions the calls were made in, the asked-about session first
-    /// and then each session its work set going, whether or not this page
-    /// holds a call of it. Empty for the calls of no session.
+    /// The sessions the calls are recorded under: the asked-about session
+    /// first, then each session its work set going, whether or not this page
+    /// holds a call of it, and then any other that a call on this page is
+    /// recorded under, the asked-about session having shared in causing it.
+    /// Empty for the calls of no session.
     pub sessions: Vec<ModelCallSession>,
     /// Every call the request covers, on this page or not.
     pub totals: ModelCallTotals,
@@ -999,6 +1058,20 @@ pub struct AgentDefinitionMutationResponse {
     pub agent_id: String,
     pub topic_id: Option<Uuid>,
     pub summary: String,
+    /// The schedules that ran as an agent this deleted, whose runs no longer
+    /// start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub schedules_without_agent: Vec<ScheduleWithoutAgent>,
+}
+
+/// A schedule whose agent was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ScheduleWithoutAgent {
+    pub id: Uuid,
+    /// What each run of the schedule asks the agent to do.
+    pub message: String,
 }
 
 /// Result of regenerating a topic's knowledge-base browse mirror — a
@@ -1023,6 +1096,13 @@ pub struct HostingSurface {
     create_secret_request: CreateSecretRequest,
     rotate_secret_request: RotateSecretRequest,
     generate_secret_request: GenerateSecretRequest,
+    change_secret_request: ChangeSecretRequest,
+    secret_removal: SecretRemovalResponse,
+    login_requests: LoginRequestListResponse,
+    store_requested_login: StoreRequestedLoginRequest,
+    allow_stored_login: AllowStoredLoginRequest,
+    pub login_fetch_request: LoginFetchRequest,
+    pub login_fetch_response: LoginFetchResponse,
     secret_validation: SecretValidationResponse,
     presence: PresenceSnapshotResponse,
     approvals: ApprovalListResponse,
@@ -1073,6 +1153,38 @@ pub struct GitCredentialResponse {
     pub password: Option<String>,
 }
 
+/// What a program asks of a stored login, by the name the login is listed as,
+/// on the private IPC socket of the run it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct LoginFetchRequest {
+    pub name: String,
+    pub part: LoginPart,
+    /// The call the program belongs to, as that call's environment names it
+    /// where the person allowed the call a login once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub call: Option<Uuid>,
+}
+
+/// The part of a login a program asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginPart {
+    /// What signs in: the password, token or key, and for one-time codes the
+    /// code that holds now.
+    Value,
+    /// The user name or address kept with it.
+    Username,
+}
+
+/// The part asked for, or why the program is not given it.
+#[derive(Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginFetchResponse {
+    Given(String),
+    Refused(String),
+}
+
 /// One request to sign a git payload on the host, from the sandboxed git's
 /// signing program over the turn's private IPC socket, in the operator's
 /// signing format. The payload is base64-encoded.
@@ -1101,6 +1213,187 @@ pub struct GitSignResponse {
     pub refusal: Option<String>,
 }
 
+/// How long a login is kept. One with none of these is kept until somebody
+/// removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeptUntil {
+    /// Until this moment.
+    Date { at: chrono::DateTime<Utc> },
+    /// Until this conversation is archived or deleted.
+    Conversation { session_id: Uuid },
+    /// Until this schedule has made its last run or is deleted.
+    Schedule { schedule_id: Uuid },
+}
+
+/// What is kept with a login beside its value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginDetails {
+    /// What the login is for, in the words of whoever stored it.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    /// The user name or address it signs in with.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// The ids of the agents that may use it. Left out, any agent may, as far
+    /// as its own permissions let it; an empty list lets none.
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    /// Whether an agent waits for the person's yes before it uses the login.
+    /// The unrestricted preset asks nothing, so it does not wait.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub waits_for_yes: bool,
+    /// When the login is removed. Left out, it is kept until somebody removes
+    /// it.
+    #[serde(default)]
+    pub kept_until: Option<KeptUntil>,
+}
+
+/// Change what a secret is listed as and what is kept with it. Its value
+/// stays as it is.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ChangeSecretRequest {
+    /// What the secret is listed as from now on, which is also the name a
+    /// program asks for it by.
+    pub name: String,
+    /// All that is kept with it from now on: a detail left out is cleared.
+    pub details: LoginDetails,
+}
+
+/// The secret that was removed.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct SecretRemovalResponse {
+    pub id: Uuid,
+    pub name: String,
+    /// Where its value still is, in words for the person: the password store,
+    /// file or environment variable it was read from, which Swage did not
+    /// clear. Absent where the value was removed too.
+    pub value_left_in: Option<String>,
+}
+
+/// What became of an agent's request for a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginRequestState {
+    /// The person has not answered it.
+    Waiting,
+    /// The person stored the login.
+    Stored,
+    /// The person said no.
+    Declined,
+}
+
+impl LoginRequestState {
+    /// The stored and wire spelling: the serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Stored => "stored",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+impl std::str::FromStr for LoginRequestState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [Self::Waiting, Self::Stored, Self::Declined]
+            .into_iter()
+            .find(|state| state.as_str() == s)
+            .ok_or_else(|| format!("unknown login request state '{s}'"))
+    }
+}
+
+/// A login an agent asked the person to store. It holds what the agent said
+/// of the login and never the login's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginRequest {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
+    /// The agent that asked, which is among those that may use the login once
+    /// it is stored.
+    pub agent_id: String,
+    /// What the agent would have the login listed as.
+    pub name: String,
+    /// What the agent said it is for.
+    pub purpose: String,
+    /// The kind of login it asked for, as `material_kind` names one.
+    pub material_kind: String,
+    pub username: Option<String>,
+    /// The one website it is for, where the agent named one.
+    pub site: Option<String>,
+    pub state: LoginRequestState,
+    /// The stored login, while it is kept.
+    pub secret_id: Option<Uuid>,
+    pub created_at: chrono::DateTime<Utc>,
+    pub settled_at: Option<chrono::DateTime<Utc>>,
+}
+
+impl LoginRequest {
+    /// Whether it asks for a login called `name`. A login's name goes without
+    /// regard to case.
+    pub fn asks_for(&self, name: &str) -> bool {
+        self.name.trim().to_lowercase() == name.trim().to_lowercase()
+    }
+}
+
+/// Whose waiting requests a listing gives.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginRequestQuery {
+    /// One conversation's; every conversation's where none is named.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+}
+
+/// The logins agents are waiting for the person to store, oldest first.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct LoginRequestListResponse {
+    pub requests: Vec<WaitingLoginRequest>,
+}
+
+/// A login an agent is waiting for, as the person is asked about it.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WaitingLoginRequest {
+    #[serde(flatten)]
+    pub request: LoginRequest,
+    /// The login of the same name the person already has, which the agent that
+    /// asked may not use. The agent is not told of it. `allow_stored_login`
+    /// lets the agent use it.
+    pub already_stored: Option<SecretResponse>,
+}
+
+/// Let the agent that asked for a login use one the person already has.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct AllowStoredLoginRequest {
+    /// The login the person was shown with the request, as `already_stored`.
+    pub secret_id: Uuid,
+}
+
+/// The login the person entered for an agent's request.
+#[derive(Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct StoreRequestedLoginRequest {
+    pub name: String,
+    pub value: String,
+    pub material_kind: String,
+    /// The one website the login may be entered on. Left out, it is kept for
+    /// any program or website an allowed agent signs in to.
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub details: LoginDetails,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct CreateSecretRequest {
@@ -1115,9 +1408,10 @@ pub struct CreateSecretRequest {
     /// grant only such a secret to a plugin; `operator` is the person's own.
     pub owner_kind: String,
     /// Where the value lives: `managed`, kept by the gateway, which needs
-    /// `value`; or `env` or `file`, read from the gateway's environment or a
-    /// file on its host, which needs `external_reference`. An agent stores
-    /// only a `managed` secret.
+    /// `value`; or `env`, `file` or `command`, read from the gateway's
+    /// environment, from a file on its host or from what a command prints
+    /// there, which needs `external_reference`. An agent stores only a
+    /// `managed` secret.
     pub backend_kind: String,
     /// What the secret is for: `global` for anything in the installation,
     /// `plugin` for the one plugin `scope_id` names, `site` for the one
@@ -1135,9 +1429,13 @@ pub struct CreateSecretRequest {
     pub metadata: Option<Value>,
     /// The value to keep, for a `managed` secret.
     pub value: Option<String>,
-    /// The environment variable's name for `env`, or the file's path for
-    /// `file`.
+    /// The environment variable's name for `env`, the file's path for
+    /// `file`, or the command line for `command`.
     pub external_reference: Option<String>,
+    /// What is kept with a login beside its value.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub details: LoginDetails,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1145,8 +1443,8 @@ pub struct CreateSecretRequest {
 pub struct RotateSecretRequest {
     /// The new value, for a `managed` secret.
     pub value: Option<String>,
-    /// Where an `env` or `file` secret is read from now on. An agent cannot
-    /// change it.
+    /// Where an `env`, `file` or `command` secret is read from now on. An
+    /// agent cannot change it.
     pub external_reference: Option<String>,
     /// Replaces the notes kept with the secret; left out, they stay.
     #[ts(optional, type = "unknown | null")]
@@ -1185,6 +1483,10 @@ pub struct GenerateSecretRequest {
     /// Notes kept with the secret and shown with it.
     #[ts(optional, type = "unknown | null")]
     pub metadata: Option<Value>,
+    /// What is kept with a login beside its value.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub details: LoginDetails,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1205,16 +1507,29 @@ pub struct SecretResponse {
     pub scope_kind: String,
     pub scope_id: Option<String>,
     pub reference: String,
-    /// Where an `env` or `file` secret's value is read from: the
-    /// environment variable's name or the file's path on the gateway host.
-    /// Absent for a managed secret, whose value the gateway holds.
+    /// Where an `env`, `file` or `command` secret's value is read from: the
+    /// environment variable's name, the file's path on the gateway host or
+    /// the command line run there. Absent for a managed secret, whose value
+    /// the gateway holds.
     pub external_reference: Option<String>,
+    /// Whether its value is in the person's own password store, where the
+    /// commands they have set now replace and remove it.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub in_own_store: bool,
     #[ts(type = "unknown")]
     pub metadata: Value,
     pub status: String,
     pub created_at: chrono::DateTime<Utc>,
     pub updated_at: chrono::DateTime<Utc>,
     pub revoked_at: Option<chrono::DateTime<Utc>>,
+    pub details: LoginDetails,
+    /// When its value was last read to be used, by whatever used it.
+    pub last_used_at: Option<chrono::DateTime<Utc>>,
+    /// The part of Swage that takes a secret of this kind and presents it
+    /// itself. Such a secret is given to no agent and no program one runs;
+    /// one without this is a login they may be allowed to use.
+    pub presented_by_swage: Option<String>,
     pub revealed_value: Option<String>,
 }
 
@@ -1244,6 +1559,10 @@ pub enum SecretProblemKind {
     Unreadable,
     /// Its value is so short that it is left as it is wherever it appears.
     TooShortToHide,
+    /// It was kept only until a time that has come, and nothing can use it,
+    /// but its value is still in the person's own password store: the
+    /// commands that work the store have changed since it was saved there.
+    LeftInOwnStore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

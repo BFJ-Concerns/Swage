@@ -2,12 +2,18 @@
 import type { Effort } from "./Effort";
 import type { EffortCapability } from "./EffortCapability";
 import type { EffortParameters } from "./EffortParameters";
+import type { OpenAiApi } from "./OpenAiApi";
 
 /**
  * One model row: the model the provider serves, and the effort control the
  * row declares, if it declares one.
  */
-export type ModelCapabilitiesDraft = { model_id: string, effort?: EffortCapability | null,
+export type ModelCapabilitiesDraft = { model_id: string,
+/**
+ * The API the row is spoken to in, on an `openai` provider; Chat
+ * Completions where none is named.
+ */
+api?: OpenAiApi | null, effort?: EffortCapability | null,
 /**
  * The request fields the row names for its effort, if it names any.
  */

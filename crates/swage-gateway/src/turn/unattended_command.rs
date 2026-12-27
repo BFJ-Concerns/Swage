@@ -25,8 +25,7 @@ use super::{
     TrustedWorkspacePolicy, Uuid, build_agent_config_for_topic_workspace,
     build_gateway_dispatcher_for_unattended_execution, load_active_skills_for_agent,
     load_agent_config, mpsc, reauthorise_worker_placement_for_turn, resolve_swage_root,
-    resolve_turn_config_within, session_tool_output_directory, shutdown_sandbox_guard,
-    worker_placement_metadata_present,
+    resolve_turn_config_within, shutdown_sandbox_guard, worker_placement_metadata_present,
 };
 use crate::tool_executor::GatewayToolContext;
 
@@ -129,31 +128,36 @@ pub(crate) async fn run_unattended_command(
 
     // Nothing listens: the command's record is its caller's to keep.
     let (ws_tx, _) = mpsc::unbounded_channel();
-    let build = build_gateway_dispatcher_for_unattended_execution(
-        state,
-        GatewayDispatcherRequest {
-            admission: admission.clone(),
-            tool_surface: None,
-            browser: None,
-            config: &config,
-            agent_config: &agent_config,
-            session_metadata: session
-                .as_ref()
-                .and_then(|session| session.metadata.as_ref()),
-            topic_id: Some(topic.id),
-            active_workspace_attachment_id: session
-                .as_ref()
-                .and_then(|session| session.active_workspace_attachment_id),
-            ws_tx: ws_tx.clone(),
-            session_id,
-            turn_id: None,
-            call_hook: None,
-            conversation_position: None,
-            handed_on,
-        },
-        command.called,
-        command.audited_to(session_id),
-    )
+    let build = Box::pin(crate::model_calls::checking_for(
+        session_id
+            .into_iter()
+            .chain(command.work.behind.requested().iter().copied()),
+        build_gateway_dispatcher_for_unattended_execution(
+            state,
+            GatewayDispatcherRequest {
+                admission: admission.clone(),
+                tool_surface: None,
+                browser: None,
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: session
+                    .as_ref()
+                    .and_then(|session| session.metadata.as_ref()),
+                topic_id: Some(topic.id),
+                active_workspace_attachment_id: session
+                    .as_ref()
+                    .and_then(|session| session.active_workspace_attachment_id),
+                ws_tx: ws_tx.clone(),
+                session_id,
+                turn_id: None,
+                call_hook: None,
+                conversation_position: None,
+                handed_on,
+            },
+            command.called,
+            command.audited_to(session_id),
+        ),
+    ))
     .await?;
 
     let ending: Result<CommandEnding, GatewayError> = async {
@@ -334,7 +338,9 @@ async fn resolve(
         state,
         agent_id,
         &config,
-        None,
+        session
+            .as_ref()
+            .and_then(|session| session.metadata.as_ref()),
         &topic,
         folder,
         session
@@ -343,25 +349,20 @@ async fn resolve(
         handed_on.as_ref(),
     )
     .await;
-    if let Some(session) = &mut session {
-        if worker_placement_metadata_present(session.metadata.as_ref()) {
-            // Its directory, or its own folder where the work may not have
-            // that, and never a folder of the topic's.
-            let (root, _) = resolve_turn_tool_root(
-                &state.config_root,
-                &TrustedWorkspacePolicy::default(),
-                &topic.location(),
-                folder,
-                worker_placement_within(session.metadata.as_mut(), handed_on.as_ref()),
-            );
-            agent_config = in_placement(agent_config, root);
-        }
-        agent_config.tool_output_directory = Some(session_tool_output_directory(
+    if let Some(session) = &mut session
+        && worker_placement_metadata_present(session.metadata.as_ref())
+    {
+        // Its directory, or its own folder where the work may not have
+        // that, and never a folder of the topic's.
+        let placement = worker_placement_within(session.metadata.as_mut(), handed_on.as_ref());
+        let (root, _) = resolve_turn_tool_root(
             &state.config_root,
+            &TrustedWorkspacePolicy::default(),
             &topic.location(),
-            session.id,
-            session.metadata.as_ref(),
-        ));
+            session,
+            placement,
+        );
+        agent_config = in_placement(agent_config, root);
     }
     Ok(Resolved {
         topic,

@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
+import type { SettingsChoicesResponse } from "../settings-choices";
 import PluginsPanel from "../components/PluginsPanel.svelte";
 import type { GraphPlacement } from "../protocol/GraphPlacement";
 import type { PluginSummary } from "../protocol/PluginSummary";
+import * as client from "../protocol/client";
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -38,6 +41,10 @@ function installForm() {
   return document.querySelector<HTMLFormElement>('form[aria-label="Install a plugin"]')!;
 }
 
+async function waitForPreview() {
+  await vi.waitFor(() => expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false));
+}
+
 function packageDirectory() {
   const control = Array.from(installForm().querySelectorAll("label"))
     .find((label) => label.textContent?.trim() === "Package directory")?.control;
@@ -48,11 +55,108 @@ function packageDirectory() {
 describe("PluginsPanel", () => {
   let component: MountedComponent | undefined;
 
+  beforeEach(() => {
+    vi.spyOn(client, "previewPluginControls").mockResolvedValue({ name: "package", web_actions: [] });
+  });
+
   afterEach(() => {
     if (component) unmount(component);
     component = undefined;
     document.body.replaceChildren();
     vi.restoreAllMocks();
+  });
+
+  it("shows the controls before installing or enabling and discards a late package preview", async () => {
+    const actions = [
+      { name: "copy_message", label: "Copy message", installation_choice: "plugin writer" },
+      { name: "download_transcript", label: "Download transcript", installation_choice: "Swage’s built-in control" },
+    ];
+    const installed = plugin("writer", { provides: { tools: [], web_actions: actions } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [installed] }));
+    let finish!: () => void;
+    vi.mocked(client.previewPluginControls)
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ name: "earlier", web_actions: [] });
+      }))
+      .mockResolvedValueOnce({ name: "writer", web_actions: actions });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("Copy message"));
+    const input = packageDirectory();
+    input.value = "/earlier";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(client.previewPluginControls).toHaveBeenCalledWith({ source_path: "/earlier", enable: { scope: "install" } }));
+    expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    finish();
+    await tick();
+    for (const area of [document.querySelector("article"), installForm()]) {
+      expect(area?.textContent).toContain("Copy message — installation setting: plugin writer");
+      expect(area?.textContent).toContain("Download transcript — installation setting: Swage’s built-in control");
+    }
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("shows both switch settings and previews the chosen install scope again when it changes", async () => {
+    const actions = [
+      { name: "copy_message", label: "Copy message", installation_choice: "Swage’s built-in control", topic_choice: "plugin writer" },
+      { name: "download_transcript", label: "Download transcript", installation_choice: "plugin writer", topic_choice: "Swage’s built-in control" },
+    ];
+    const installed = plugin("writer", { provides: { tools: [], web_actions: actions } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [installed] }));
+    vi.mocked(client.previewPluginControls).mockResolvedValue({ name: "writer", web_actions: actions });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: "garden" } });
+    await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("This topic: plugin writer"));
+    expect(fetchSpy).toHaveBeenCalledWith("/api/plugins?topic_id=garden", { method: "GET" });
+    const input = packageDirectory();
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    expect(installForm().textContent).not.toContain("This topic: plugin writer");
+    const scope = installForm().querySelector<HTMLSelectElement>("select")!;
+    scope.value = "topic";
+    scope.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    await waitForPreview();
+    expect(client.previewPluginControls).toHaveBeenLastCalledWith({ source_path: "/writer", enable: { scope: "topic", topic_id: "garden" } });
+    for (const area of [document.querySelector("article")!, installForm()]) {
+      const items = Array.from(area.querySelectorAll("li"), item => item.textContent);
+      expect(items.find(text => text?.includes("Copy message"))).toContain("This topic: plugin writer");
+      expect(items.find(text => text?.includes("Download transcript"))).toContain("This topic: Swage’s built-in control");
+    }
+  });
+
+  it("drops the previous topic’s choices when the new topic cannot be read", async () => {
+    const topic = writable("garden");
+    const showing = fromStore(topic);
+    const writer = plugin("writer", { provides: { tools: [], web_actions: [
+      { name: "copy_message", label: "Copy message", installation_choice: "Swage’s built-in control", topic_choice: "plugin writer" },
+    ] } });
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ plugins: [writer] }))
+      .mockRejectedValueOnce(new Error("Could not load this topic"));
+    component = mount(PluginsPanel, { target: document.body, props: { get topicId() { return showing.current; } } });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("This topic: plugin writer"));
+    topic.set("orchard");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not load this topic"));
+    expect(document.body.textContent).not.toContain("This topic: plugin writer");
+  });
+
+  it("lets the person retry a failed preview without choosing the directory again", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [] }));
+    vi.mocked(client.previewPluginControls).mockRejectedValueOnce(new Error("Missing plugin.toml"));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const input = packageDirectory();
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(installForm().textContent).toContain("Missing plugin.toml"));
+    expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    installForm().querySelector<HTMLButtonElement>('[role="status"] button')!.click();
+    await waitForPreview();
+    expect(input.value).toBe("/writer");
+    expect(installForm().textContent).not.toContain("Missing plugin.toml");
   });
 
   it("shows loading and listing errors", async () => {
@@ -108,7 +212,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/src/updated-plugin";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
     await vi.waitFor(() => expect(detail()?.textContent).toContain("v2.0.0 · revision 2"));
     expect(activeRevisions()).toEqual([expect.stringContaining("revision 2 · v2.0.0")]);
@@ -151,7 +255,7 @@ describe("PluginsPanel", () => {
     expect(detail?.textContent).toContain("api_key");
     expect(detail?.textContent).toContain("tools.echo_tool");
     expect(detail?.textContent).toContain("Terminated: heap_limit");
-    expect(detail?.textContent).toContain("A script in its own isolate");
+    expect(detail?.textContent).toContain("Isolated script");
     expect(detail?.textContent).toContain("revision 1");
     const installToggle = detail?.querySelector<HTMLInputElement>('input[type="checkbox"]');
     expect(installToggle?.checked).toBe(true);
@@ -161,16 +265,16 @@ describe("PluginsPanel", () => {
     expect(quietButton?.textContent).toContain("Failed to load: SyntaxError: bad");
     flushSync(() => quietButton?.click());
     expect(document.querySelector('[aria-label="quiet details"]')?.textContent).toContain("Grants");
-    expect(document.querySelector('[aria-label="quiet details"]')?.textContent).toContain("serving 2 sessions");
+    expect(document.querySelector('[aria-label="quiet details"]')?.textContent).toContain("2 active sessions");
 
     // A shipped part sits in the same list with the same controls; only its
     // provenance tells it apart.
     const shippedButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("succession-summariser"))!;
-    expect(shippedButton.textContent).toContain("Shipped with the gateway");
+    expect(shippedButton.textContent).toContain("Shipped with Swage");
     flushSync(() => shippedButton.click());
     const shippedDetail = document.querySelector('[aria-label="succession-summariser details"]')!;
-    expect(shippedDetail.textContent).toContain("Shipped with the gateway");
-    expect(shippedDetail.textContent).toContain("shipped with the gateway");
+    expect(shippedDetail.textContent).toContain("Shipped with Swage");
+    expect(shippedDetail.textContent).toContain("shipped with Swage");
     expect(shippedDetail.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
     // The turn steps and hooks a plugin provides are listed beside its tools.
     const shippedText = shippedDetail.textContent!.replace(/\s+/g, " ");
@@ -206,7 +310,7 @@ describe("PluginsPanel", () => {
       "Choose a secret", "Held key", "Global key",
     ]);
     const grantStatus = () => select().closest("li")?.querySelector('[role="status"]')?.textContent;
-    expect(grantStatus()).toBe("Not given a secret");
+    expect(grantStatus()).toBe("Not granted");
 
     flushSync(() => {
       select().value = "held";
@@ -219,7 +323,7 @@ describe("PluginsPanel", () => {
     }));
 
     document.querySelector<HTMLButtonElement>('[aria-label="Revoke catalogue"]')!.click();
-    await vi.waitFor(() => expect(grantStatus()).toBe("Not given a secret"));
+    await vi.waitFor(() => expect(grantStatus()).toBe("Not granted"));
     expect(fetchSpy).toHaveBeenCalledWith("/api/plugins/echo/secret-bindings", expect.objectContaining({
       method: "PUT", body: JSON.stringify({ action: "revoke", name: "catalogue", revision: 1 }),
     }));
@@ -313,10 +417,10 @@ describe("PluginsPanel", () => {
 
     const enablement = () => document.querySelector('[aria-label="echo details"] [aria-label="Where the plugin is enabled"]');
     await vi.waitFor(() => expect(enablement()?.querySelector("p")?.textContent).toBe(
-      "A topic can switch this plugin on or off for itself. Choose the topic under “Showing” above and its switch appears here.",
+      "To override this per topic, select a topic under “Showing” above.",
     ));
     const labels = Array.from(enablement()!.querySelectorAll("label"), (label) => label.textContent?.trim());
-    expect(labels).toEqual(["Enable for the install"]);
+    expect(labels).toEqual(["Enable for this installation"]);
   });
 
   it("puts the box back when the gateway refuses the change", async () => {
@@ -348,13 +452,14 @@ describe("PluginsPanel", () => {
       }
       return jsonResponse({ plugins: listed });
     });
-    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
-    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins are installed."));
+    const readChoices = vi.fn();
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null, readChoices } });
+    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins installed."));
 
     const input = packageDirectory();
     input.value = "/home/ben/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
     expect(submit.disabled).toBe(false);
     flushSync(() => submit.click());
@@ -362,6 +467,7 @@ describe("PluginsPanel", () => {
 
     const post = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
     expect(post?.[0]).toBe("/api/plugins");
+    expect(readChoices).toHaveBeenCalledOnce();
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" } });
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
   });
@@ -373,13 +479,13 @@ describe("PluginsPanel", () => {
       return jsonResponse({ plugins: [] });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "topic-1" } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins installed"));
 
     const input = packageDirectory();
     const scope = installForm().querySelector<HTMLSelectElement>("select")!;
     expect(scope.value).toBe("install");
     expect(Array.from(scope.options, (option) => option.textContent)).toEqual([
-      "The whole install", "This topic", "Leave it as it is",
+      "This installation", "This topic", "Do not change",
     ]);
     const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
     const installWith = async (choice: string) => {
@@ -387,7 +493,7 @@ describe("PluginsPanel", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
       scope.value = choice;
       scope.dispatchEvent(new Event("change", { bubbles: true }));
-      await tick();
+      await waitForPreview();
       const before = fetchSpy.mock.calls.length;
       flushSync(() => submit.click());
       await vi.waitFor(() => expect(fetchSpy.mock.calls.length).toBeGreaterThan(before));
@@ -431,7 +537,7 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.querySelector('[aria-label="sealing details"]')).not.toBeNull());
     expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("sealed");
-    expect(document.querySelector('[aria-label="sealing details"]')?.textContent).toContain("provider-calls.toml");
+    expect(document.querySelector('[aria-label="sealing details"]')?.textContent).toContain("Provider call wrappers on the Providers page");
     expect(document.querySelector('[aria-label="sealing details"] [aria-label="Where the plugin is enabled"]')).toBeNull();
 
     const plainButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("plain"))!;
@@ -504,7 +610,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/plugins/rival";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("revision 2"));
     flushSync(() => Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("holder"))!.click());
@@ -525,12 +631,12 @@ describe("PluginsPanel", () => {
       return jsonResponse({ plugins: listed });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins installed"));
 
     const input = packageDirectory();
     input.value = "/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("enabling it failed");
@@ -554,7 +660,7 @@ describe("PluginsPanel", () => {
     const toggle = document.querySelector<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]')!;
     toggle.checked = true;
     toggle.dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("out-of-date outcomes"));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("stale status"));
     // Only the change's own answer carries revision 2.
     expect(document.querySelector('[aria-label="echo details"]')?.textContent).toContain("revision 2");
   });
@@ -575,7 +681,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
@@ -653,15 +759,58 @@ describe("PluginsPanel", () => {
     const saved = requests.find((request) => request.init?.method === "PUT");
     expect(JSON.parse(String(saved?.init?.body))).toEqual({
       revision: 2,
+      baseline: { revision: 2, values: { destination: "kept.md", heading: false, limit: 10 } },
       values: { destination: "journal.md", heading: true, limit: 25 },
     });
 
+    heading.click();
+    heading.click();
+    destination.value = "temporary";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
+    destination.value = "journal.md";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
     limit.value = "0";
     limit.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
     form.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     await vi.waitFor(() => expect(form.querySelector('[role="alert"]')?.textContent).toContain("now at revision 3"));
     expect(destination.value).toBe("journal.md");
+    expect(JSON.parse(String(requests.at(-1)?.init?.body)).values).toEqual({ limit: 0 });
+  });
+
+  it("keeps a return to the old plugin value made after submitting a change", async () => {
+    const notes = plugin("notes", { provides: { tools: [], settings_sections: [{
+      name: "notes", label: "Notes", fields: { file: { label: "File", default: "a" } },
+    }] } });
+    let finish!: () => void;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [notes] });
+      if (init?.method !== "PUT") return jsonResponse({ revision: 1, values: { file: "a" } });
+      const { values } = JSON.parse(String(init.body));
+      writes.push(values);
+      if (writes.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+      return jsonResponse({ revision: 1, values });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Notes"]')!;
+    await vi.waitFor(() => expect(form()?.querySelector("input")?.value).toBe("a"));
+    const field = form().querySelector("input")!;
+    const change = (value: string) => {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    const save = form().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    change("b");
+    save.click();
+    await vi.waitFor(() => expect(writes).toEqual([{ file: "b" }]));
+    change("a");
+    finish();
+    await vi.waitFor(() => expect(save.disabled).toBe(false));
+    expect(field.value).toBe("a");
+    save.click();
+    await vi.waitFor(() => expect(writes).toEqual([{ file: "b" }, { file: "a" }]));
   });
 
   it("keeps settings edits in progress when the plugin's enablement changes", async () => {
@@ -703,7 +852,7 @@ describe("PluginsPanel", () => {
     expect(document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input')?.value).toBe("journal.md");
     expect(settingsReads).toBe(1);
   });
-  it("chooses a completion model by catalogue key and can return to the conversation model", async () => {
+  it("chooses a completion model from the ones offered and can return to the conversation model", async () => {
     const writer = plugin("writer", {
       grants: ["model"],
       provides: { tools: [], settings_sections: [{
@@ -722,48 +871,103 @@ describe("PluginsPanel", () => {
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
         saves.push(body);
-        values = body.values;
+        values = { ...values, ...body.values };
       }
       return jsonResponse({ revision: 1, values });
     });
-    const model = { provider_id: "local", model_id: "upstream", aliases: ["alias"] };
-    component = mount(PluginsPanel, {
-      target: document.body,
-      props: {
-        topicId: null,
-        providers: {
-          local: { protocol: "openai", has_credential: false },
-          app: { protocol: "codex", has_credential: false },
-        },
-        models: {
-          "local/off": { ...model, offered: false },
-          "local/writer": model,
-          "local/other": { ...model, offered: true },
-          "app/turns": { ...model, provider_id: "app" },
-        },
-      },
+    const offer = (keys: string[]): SettingsChoicesResponse => ({
+      catalogues: [{ catalogue: "completion_model", choices: keys.map(value => ({ value })) }],
     });
+    const offeredModels = writable(offer(["local/other", "local/writer"]));
+    const choices = fromStore(offeredModels);
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null, get choices() { return choices.current; } } });
     const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
-    await vi.waitFor(() => expect(form()?.querySelector("select")).toBeInstanceOf(HTMLSelectElement));
-    const select = form().querySelector("select")!;
-    expect(select.value).toBe("local/off");
-    expect(select.selectedOptions[0].disabled).toBe(true);
-    expect(select.selectedOptions[0].textContent).toContain("unavailable");
-    expect([...select.options].filter((o) => !o.disabled).map((o) => o.value))
-      .toEqual(["", "local/other", "local/writer"]);
-    expect(form().querySelector('input[type="text"]')).toBeInstanceOf(HTMLInputElement);
-    for (const key of ["local/writer", ""]) {
-      select.value = key;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-      await tick();
+    const field = () => form()?.querySelector<HTMLInputElement>('[role="combobox"]');
+    const save = async (key: string) => {
+      const baseline = { revision: 1, values };
       form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-      await vi.waitFor(() => expect(saves.at(-1)).toEqual({
-        revision: 1, values: { writer: key, note: "keep" },
-      }));
+      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, baseline, values: { writer: key } }));
       await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision"));
-      expect(select.value).toBe(key);
-    }
-    expect(select.selectedOptions[0].textContent).toBe("Conversation model");
+    };
+    await vi.waitFor(() => expect(field()).toBeInstanceOf(HTMLInputElement));
+    expect(field()).toBe(form().querySelector("label")!.control);
+    expect(field()!.getAttribute("aria-label")).toBe("Writer model");
+
+    // The one saved is no longer offered: the field says so, and says what to do.
+    expect(field()!.value).toBe("local/off");
+    await vi.waitFor(() => expect(form().textContent).toContain("“local/off” is no longer offered here. Choose another, or clear it."));
+
+    // The list holds what the installation offers and nothing else.
+    field()!.focus();
+    field()!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await tick();
+    const offered = () => [...form().querySelectorAll('[role="option"]')];
+    expect(offered().map((option) => option.querySelector("strong")?.textContent)).toEqual(["local/other", "local/writer"]);
+
+    field()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    offeredModels.set(offer(["local/writer", "local/new"]));
+    await tick();
+    expect(offered().map(option => option.querySelector("strong")?.textContent)).toEqual(["local/writer", "local/new"]);
+    expect(field()!.getAttribute("aria-activedescendant")).toBe(offered()[0].id);
+
+    // A name the installation does not offer is not taken.
+    field()!.value = "local/unheard-of";
+    field()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    expect(offered()).toEqual([]);
+    expect(form().textContent).toContain("Nothing offered here matches.");
+    field()!.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(field()!.value).toBe("local/off");
+
+    field()!.value = "writer";
+    field()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    (offered()[0] as HTMLElement).click();
+    await tick();
+    expect(field()!.value).toBe("local/writer");
+    expect(form().textContent).not.toContain("no longer offered");
+    await save("local/writer");
+    expect(field()!.value).toBe("local/writer");
+
+    form().querySelector<HTMLButtonElement>('button[aria-label="Clear Writer model"]')!.click();
+    await tick();
+    await save("");
+    expect(field()!.value).toBe("");
+    expect(field()!.placeholder).toBe("Conversation model");
+    expect(form().querySelector('button[aria-label="Clear Writer model"]')).toBeNull();
+  });
+
+  it("says when what the installation offers could not be read, and reads it again when asked", async () => {
+    const writer = plugin("writer", {
+      provides: { tools: [], settings_sections: [{
+        name: "writing", label: "Writing",
+        fields: { helper: { label: "Helper tool", default: "", selector: "tool" } },
+      }] },
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
+      return jsonResponse({ revision: 1, values: { helper: "web_search" } });
+    });
+    const result = writable<SettingsChoicesResponse | null>(null);
+    const choices = fromStore(result);
+    component = mount(PluginsPanel, { target: document.body, props: {
+      topicId: null,
+      get choices() { return choices.current; },
+      get choicesProblem() { return choices.current ? null : "The gateway is restarting."; },
+      readChoices: () => result.set({ catalogues: [{ catalogue: "tool", choices: [{ value: "web_search", description: "Searches the web." }] }] }),
+    } });
+    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("Could not load available options"));
+    await vi.waitFor(() => expect(notice()).toBeDefined());
+    expect(notice()!.textContent).toContain("The gateway is restarting.");
+    // Until the offer is read, nothing is said against the choice already saved.
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
+    await vi.waitFor(() => expect(form()?.querySelector<HTMLInputElement>('[role="combobox"]')?.value).toBe("web_search"));
+    expect(form().textContent).not.toContain("no longer offered");
+
+    notice()!.querySelector("button")!.click();
+    await vi.waitFor(() => expect(notice()).toBeUndefined());
+    await vi.waitFor(() => expect(form().textContent).toContain("Searches the web."));
   });
 
   it("shows catalogue overrides, updates inherited values and can return a model to the default", async () => {
@@ -807,12 +1011,12 @@ describe("PluginsPanel", () => {
     const inheritance = (label: string) => Array.from(form(label).querySelectorAll("p"), (p) => p.textContent);
     const followDefault = (label: string) => {
       const button = Array.from(form(label).querySelectorAll("button"))
-        .find((button) => button.textContent?.trim() === "Follow the default");
+        .find((button) => button.textContent?.trim() === "Use default");
       expect(button).toBeInstanceOf(HTMLButtonElement);
       button!.click();
     };
-    expect(inheritance("quick-route")).toContain("Follows the default");
-    expect(inheritance("slow+route")).toContain("Set for this one");
+    expect(inheritance("quick-route")).toContain("Uses default");
+    expect(inheritance("slow+route")).toContain("Overridden for this model");
     expect(mode("slow+route").value).toBe("thorough");
 
     const reads = (key: string) => fetch.mock.calls.filter(([input, init]) =>
@@ -825,20 +1029,20 @@ describe("PluginsPanel", () => {
     expect(mode("slow+route").value).toBe("thorough");
 
     save("quick-route", "concise");
-    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Set for this one"));
+    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Overridden for this model"));
     expect(mode("Default").value).toBe("balanced");
 
     followDefault("slow+route");
-    await vi.waitFor(() => expect(inheritance("slow+route")).toContain("Follows the default"));
+    await vi.waitFor(() => expect(inheritance("slow+route")).toContain("Uses default"));
     expect(mode("slow+route").value).toBe("balanced");
     expect(mode("quick-route").value).toBe("concise");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
-      expect.objectContaining({ method: "PUT", body: '{"revision":1,"values":null}' }));
+      expect.objectContaining({ method: "PUT", body: '{"revision":1,"baseline":{"revision":1,"values":{"mode":"thorough"},"overridden":true},"values":null}' }));
 
     // The default changed elsewhere; returning to it shows what the gateway resolves.
     defaultMode = "changed-elsewhere";
     followDefault("quick-route");
-    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Follows the default"));
+    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Uses default"));
     expect(mode("quick-route").value).toBe("changed-elsewhere");
   });
   it("shows a refreshed default under a model's edits and saves it with them", async () => {
@@ -855,7 +1059,7 @@ describe("PluginsPanel", () => {
       if (init?.method === "PUT") {
         const { values } = JSON.parse(String(init.body));
         if (key === null) Object.assign(defaults, values);
-        else override = values;
+        else override = { ...override, ...values };
       }
       return key === null
         ? jsonResponse({ revision: 1, values: defaults })
@@ -879,13 +1083,16 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(input("slow+route", "Width")?.value).toBe("narrow"));
     expect(input("slow+route", "Mode")!.value).toBe("thorough");
     type("slow+route", "Mode", "careful");
+    type("slow+route", "Width", "temporary");
+    type("slow+route", "Width", "narrow");
     type("Default", "Width", "wide");
     submit("Default");
     await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wide"));
     expect(input("slow+route", "Mode")!.value).toBe("careful");
 
     submit("slow+route");
-    await vi.waitFor(() => expect(override).toEqual({ mode: "careful", width: "wide" }));
+    await vi.waitFor(() => expect(override).toEqual({ mode: "careful" }));
+    expect(input("slow+route", "Width")!.value).toBe("wide");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
       expect.objectContaining({ method: "PUT" }));
   });
@@ -912,7 +1119,7 @@ describe("PluginsPanel", () => {
         const { values } = JSON.parse(String(init.body));
         if (key === null) Object.assign(defaults, values);
         else if (saveRefusal) return refused(saveRefusal, 422);
-        else override = values;
+        else override = { ...override, ...values };
         return key === null ? jsonResponse({ revision: 1, values: defaults }) : resolved();
       }
       if (key === null) return jsonResponse({ revision: 1, values: defaults });
@@ -986,7 +1193,8 @@ describe("PluginsPanel", () => {
     submit("slow+route");
     await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
     expect(alerts()).toEqual([]);
-    expect(override).toEqual({ mode: "brief", width: "wider" });
+    expect(override).toEqual({ mode: "brief" });
+    expect(input("slow+route", "Width")!.value).toBe("widest");
   });
 
 });

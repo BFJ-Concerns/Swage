@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aho-corasick = { workspace = true }
 swage-protocol = { path = "../swage-protocol" }
 async-trait = { workspace = true }
 chrono = { workspace = true }

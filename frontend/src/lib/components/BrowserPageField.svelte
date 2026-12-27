@@ -9,8 +9,8 @@
 
   interface Props {
     field: Extract<BrowserPagePart, { kind: "field" }>;
-    /** Resolves to whether the page took the inputs, once that is known. */
-    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
+    /** Resolves to what the page did not take, once that is known. */
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
   let { field, onInput }: Props = $props();
@@ -26,22 +26,22 @@
 
   const type = $derived(field.secret ? "password" : KNOWN_TYPES.has(field.input_type) ? field.input_type : "text");
   const shown = $derived(draft ?? field.value ?? "");
-  const name = $derived(field.label || "Field with no name");
+  const name = $derived(field.label || "Unnamed field");
   // A code sent to a phone is offered by the phone's own keyboard. A password
   // is for another website, so Swage's browser has none to offer or to keep.
   const autocomplete = $derived((field.secret ? "off" : field.autocomplete ?? "off") as "off");
   const notes = $derived([
     field.hint,
     field.secret && field.filled && draft === null ? "Something is typed here. Typing again replaces it." : null,
-    field.invalid ? "The page says this is not right." : null,
+    field.invalid ? "The page marked this field as invalid." : null,
   ].filter((note) => note));
 
   async function send(...then: BrowserPageInput[]): Promise<void> {
     const sent = draft;
     if (sent === null) return;
-    const taken = await onInput({ kind: "fill", reference: field.reference, text: sent }, ...then);
+    const left = await onInput({ kind: "fill", reference: field.reference, text: sent }, ...then);
     // Not taken, or typed further meanwhile, it is still to send.
-    if (taken && draft === sent) draft = null;
+    if (draft === sent && !left.some((input) => input.kind === "fill")) draft = null;
   }
 
   function keyDown(event: KeyboardEvent): void {

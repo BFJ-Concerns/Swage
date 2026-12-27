@@ -29,6 +29,7 @@
 //! [`NEEDS`] is how a call names what it lacks: the same parameter on every
 //! tool that takes one, read by [`take_needs`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -41,12 +42,19 @@ use swage_protocol::client::{
     settings::SandboxNetwork,
 };
 
+use uuid::Uuid;
+
 use crate::filesystem_authority::{FilesystemAuthority, LocationDecision, WorkspacePathAccess};
 use crate::tool::Tool;
 
 /// What one run may use, at the moment it was asked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAccess {
+    /// The agents whose work this is: the run's own, or in an account kept
+    /// with work handed on, each it came through. The person can shut an
+    /// agent out of a login after the work was handed on.
+    #[serde(default)]
+    pub agents: Vec<String>,
     pub preset: PermissionPreset,
     /// Whether writing outside the run's own folders waits for the person's
     /// yes to this run, whatever it was given before.
@@ -96,6 +104,15 @@ pub struct RunAccess {
     /// be started.
     #[serde(default)]
     pub runs_degraded: bool,
+    /// Whether the person's list of logins could not be read. What they
+    /// decided about each is then unknown, so the run has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logins_unread: bool,
+    /// In an account kept with work handed on, how often the person had marked
+    /// each login as one to be asked about first, by its id. A mark made since
+    /// ends whatever the account held of the login.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub login_marks: BTreeMap<Uuid, u32>,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -338,8 +355,10 @@ impl RunAccess {
             ResourceItem::Tool { name } => self.refused.iter().any(|refused| {
                 refused.machine == asked.machine
                     && matches!(&refused.item, ResourceItem::Tool { name: pattern }
-                        if crate::permission::denies_name(std::slice::from_ref(pattern), name))
+                        if crate::permission::denies_name(std::slice::from_ref(pattern), name, |_| false))
             }),
+            // A name that has not been looked up is no login.
+            ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,
             _ => self.refused.iter().any(|refused| refused.covers(asked)),
         }
     }
@@ -460,15 +479,23 @@ impl RunAccess {
                 answers.push(answer.clone());
             }
         }
-        let both = |mine: Vec<Resource>, theirs: &[Resource]| {
+        // Of two counts the lower is of the older yes, which any mark since ends.
+        let mut login_marks = self.login_marks;
+        for (login, marks) in &other.login_marks {
+            login_marks
+                .entry(*login)
+                .and_modify(|counted| *counted = (*counted).min(*marks))
+                .or_insert(*marks);
+        }
+        fn both<T: Clone + PartialEq>(mine: Vec<T>, theirs: &[T]) -> Vec<T> {
             let mut all = mine;
-            for resource in theirs {
-                if !all.contains(resource) {
-                    all.push(resource.clone());
+            for listed in theirs {
+                if !all.contains(listed) {
+                    all.push(listed.clone());
                 }
             }
             all
-        };
+        }
         Self {
             preset,
             asks_before_changes: self.asks_before_changes || other.asks_before_changes,
@@ -482,6 +509,9 @@ impl RunAccess {
             home: self.home.or_else(|| other.home.clone()),
             network: self.network.narrower(other.network),
             runs_degraded: self.runs_degraded && other.runs_degraded,
+            logins_unread: self.logins_unread || other.logins_unread,
+            agents: both(self.agents, &other.agents),
+            login_marks,
             handed_on: None,
         }
     }
@@ -639,8 +669,9 @@ pub fn about_refused(refusal: &ResourceRefusal, ran: bool) -> String {
 }
 
 /// How a call names what it needs, written once for every tool that takes
-/// [`NEEDS`]. It says nothing of a login, a setting or administrator rights,
-/// which have names that open nothing yet.
+/// [`NEEDS`]. It names the kinds of thing the gateway's `TurnAccess::settle`
+/// opens, so a kind added there is added here. It says nothing of a setting or
+/// administrator rights, which have names that open nothing yet.
 const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, each thing by its \
     name. Name it before you are refused it, where you can tell.\n\
     - `folder:<path>`: write in a folder and everything inside it. `folder.read:<path>`: only read \
@@ -648,14 +679,16 @@ const NEEDS_DESCRIPTION: &str = "What this call needs that you do not have yet, 
     - `site:<host>`: a website, by its host name alone.\n\
     - `service:<path>`: a local service, by the path of its socket or of a folder of sockets.\n\
     - `tool:<name>`: one of Swage's tools that you were not given, to call afterwards.\n\
+    - `login:<name>`: a stored login that a program in this call fetches.\n\
     - `unconfined`: run this command or program outside Swage's sandbox, where it cannot work \
     inside it.\n\
     You have the thing at once, or, where it waits for the person's yes, as `unconfined` and \
     private folders such as those holding keys usually do, Swage asks them and the call waits for \
     the answer. You keep it for the rest of this turn, except `unconfined`, which is for this call \
-    alone. If any of them cannot be had, none of the call runs and the error says why. So name only \
-    what the work needs: the folder it is in, and not a wider one.";
-
+    alone, and a login that waits for the person's yes, which may be: name that login in every call \
+    that uses it, and the person is asked again only where you no longer have it. If any of them cannot be had, none of the call runs and the error says why. So name only \
+    what the work needs: the folder it is in, and not a wider one. Nothing can be named \
+    for a call that runs on another device.";
 /// The schema of [`NEEDS`], for a tool to put among its parameters.
 pub fn needs_schema() -> Value {
     json!({
@@ -703,8 +736,14 @@ mod tests {
     use Standing::{CanTake, CannotHave, Has, MustAsk};
     use swage_protocol::client::resource::LackedResource;
 
+    /// The thing `name` names. A login stands for the stored one of its name.
     fn named(name: &str) -> Resource {
-        name.parse().unwrap()
+        let mut resource: Resource = name.parse().unwrap();
+        if let ResourceItem::Login { name, id } = &mut resource.item {
+            let letters = name.bytes().fold(0, |sum, byte| sum + u128::from(byte));
+            *id = Some(uuid::Uuid::from_u128(letters));
+        }
+        resource
     }
 
     fn all(names: &[&str]) -> Vec<Resource> {
@@ -806,6 +845,29 @@ mod tests {
             }
             assert_eq!(run.standing(&named("folder.read:/work/reference/a")), Has);
         }
+    }
+
+    #[test]
+    fn no_login_is_given_while_they_cannot_be_read_and_none_goes_by_its_name_alone() {
+        let mut free = run(PermissionPreset::Unrestricted);
+        let nameless = Resource::here(ResourceItem::Login {
+            name: "Mail".into(),
+            id: None,
+        });
+        free.own.push(nameless.clone());
+        assert_eq!(free.standing(&nameless), CannotHave);
+        assert_eq!(free.standing(&named("login:Mail")), Has);
+        free.logins_unread = true;
+        assert_eq!(free.standing(&named("login:Mail")), CannotHave);
+        assert_eq!(free.standing(&named("folder:/srv/notes")), Has);
+
+        // Nor to work handed on by a run they could not be read for.
+        let child = RunAccess {
+            preset: PermissionPreset::Unrestricted,
+            handed_on: Some(Box::new(free.hand_on())),
+            ..RunAccess::default()
+        };
+        assert_eq!(child.standing(&named("login:Mail")), CannotHave);
     }
 
     #[test]

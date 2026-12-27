@@ -4,6 +4,210 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.3.0
+
+### Before upgrading
+
+- **Update API clients that delete conversations or topics.**
+  `DELETE /api/conversations/{id}` and `DELETE /api/topics/{id}` now
+  answer 200 with a body saying what the deletion did. They used to answer
+  204 with no body. If your client tests for exactly 204, have it accept
+  200.
+
+- **Check schedules that an agent made or changed.** Each run is now held
+  to the permissions of the conversation the agent was working in, where
+  those allow less than the schedule's own session. A schedule made from a
+  read-only conversation can therefore lose access it had. If one needs
+  more, switch the permissions of that conversation, or make the schedule
+  again yourself. Schedules no agent had a hand in run as before.
+
+### Added
+
+- **Run a script before a schedule calls a model.** The script can say
+  there is nothing to do, so no agent is woken; hand what it found to the
+  agent; or be the whole job and have its output sent as it stands. Set
+  one on the **Schedules** page under **Run a script first**, or ask an
+  agent to write one.
+  - The page shows when the script last ran, what it wrote and why it
+    failed. **Stop the script** ends a running one and keeps its schedule,
+    as does `POST /api/schedules/{id}/script/stop`.
+  - A script runs with its agent's permissions. If that agent has to ask
+    before running commands, the run fails and says so.
+  - A script that contains a stored secret's value is refused when you
+    save it.
+
+- **Sign in to a website yourself, in the browser your agents use.** The
+  site then stays signed in for them. This helps where a site wants a code
+  sent to your phone or a check that you are a person. It works from a
+  phone, by keyboard alone, and when the gateway's machine has no screen.
+  - Start from an agent's question, a session's actions, or Settings →
+    Security.
+  - Swage does not record your typing. It masks what you type in password
+    fields and in fields the site marks for a code. The agent reads the
+    rest of the page as it stands when you hand it back, so finish the
+    step first: a password or code the page still shows may be read.
+  - Handing a page back lets that session's agent open that website
+    without asking you.
+  - A passkey kept on your own device cannot be used there.
+
+- **Drafts are kept.** What you type in the message box, pictures
+  included, stays until you send or clear it. Each session has its own
+  draft, which survives a look at another session, a reload, and a restart
+  of the browser or the gateway. Drafts are kept only in the browser you
+  typed them in, and pairing that browser again removes them.
+
+- **See what tools add to a request.** The turn context inspector shows
+  the size of each tool's definition. It also says whether the turn kept
+  the conversation's earlier opening, or why it did not.
+
+### Changed
+
+- **Conversations make better use of a provider's prompt cache.** A
+  conversation goes on opening with the instructions and tools its first
+  turn was sent, where an edited guidance file or a new skill used to
+  rewrite the opening and have the whole conversation charged for again.
+  - The model is told of a change in a note after your next message.
+  - What you take away, such as a folder's trust or a reference, is left
+    out of the next request. What was already said in the conversation
+    stays in it.
+  - If you store a value as a secret, take it out of any guidance file
+    too, because the model still reads it there.
+  - To have the opening built again every turn, set `context.opening` to
+    `built-each-turn` under `[experimentation.locations]`.
+
+- **What an agent starts keeps to your permissions.** Helpers and their
+  own helpers, conversations an agent opens and messages it sends to other
+  conversations are held to the permissions of the conversation it is
+  working in. If you switch a helper's own conversation yourself, your
+  choice stands.
+
+- **A conversation with branches opens on the thread last active**, not
+  always on the main thread. A branch you abandoned is never chosen. An
+  address with `?branch=main` opens the main thread, so change any saved
+  link that relied on the old behaviour. Messages sent through the API, a
+  channel or a schedule without naming a thread still go to the main
+  thread.
+
+- **Deleting a session also deletes the folder Swage made for its agent's
+  files**, and deleting a topic does so for each of its sessions. Folders
+  you attached are never touched. If something else uses a session's
+  folder, it is kept and the page says where it is and why. The question
+  before a deletion now says which work will be stopped and which
+  schedules will go.
+
+- **Project Docs is switched off in a fresh install.** Switch it on under
+  Settings → Skills. An existing install keeps it as it was.
+
+- Failures shown in conversations, in schedule histories and by the API no
+  longer begin with "runtime error:". Update any script that looks for
+  those words.
+
+- **Text given to models has changed:**
+  - The opening tells the model that Swage may add notes about changes
+    later. Each note says that Swage wrote it, what it replaces, and that
+    the rest still holds.
+  - Skill instructions tell the model how to recognise a skill that is
+    already loaded, and that one load is enough unless a summary replaced
+    it or the skill was edited. Loading it again returns a short notice in
+    place of the full instructions.
+  - Tool descriptions leave out most sentences about tools the session
+    does not have.
+  - The `schedule` tool explains when a script can stand in for a model,
+    what each way of ending means and what stopping a script does. An
+    agent woken after a script is told that the task alone says what to do
+    and that the script's output is information.
+  - The new `browser_hand_over` tool tells the model to use it only for
+    steps a person must take, and to bring the page to that step first.
+
+### Fixed
+
+**Messages and conversations**
+
+- A message lost with a dropped connection is shown as **not sent**, with
+  **Send again** and **Clear**. One still waiting for a connection says
+  **not sent yet**, where the page used to say "Preparing reply…".
+
+- Reloading the page no longer loses a message that was waiting to be
+  sent. One that had not gone returns to the message box with the reason.
+
+- A message refused after you moved to another session is given back, with
+  a notice that opens the session it belongs to.
+
+- A message sent while a session was connecting no longer disappears when
+  you look at another session.
+
+- If a branch is abandoned while you are writing on it, your text and
+  pictures are kept.
+
+- Messages held after **Stop** say that they have not been sent and that
+  your next message sends them too.
+
+- **Stop** works while another conversation is still being created.
+
+- A reply that ends while its conversation is opening in a second tab no
+  longer shows there as running.
+
+- The list of threads no longer misses a branch made or abandoned
+  elsewhere while another conversation failed to open.
+
+- A page open on a session that is deleted elsewhere says that it was
+  deleted.
+
+- A stopped reply is no longer drawn as an error, and a delegated agent
+  you stopped is described as stopped, not failed.
+
+**Agents, tools and plugins**
+
+- On Linux, browsers, plugins, Python programs, Codex and sandboxed
+  commands are no longer ended by chance after ten seconds or more.
+
+- When the agent's browser stops by itself, the agent is told at once and
+  can open a page again. Its calls used to time out one after another.
+
+- Websites stay signed in when the browser or the gateway restarts,
+  including those whose sign-in lasted only until the browser closed.
+
+- A file change that Swage refused is shown as not run, where it used to
+  say that it might have.
+
+- A plugin tool that fails because Swage refused a host says so, where the
+  call or its failure names the host.
+
+- A plugin's running process is held to changed limits without waiting for
+  its next call.
+
+**Schedules and security**
+
+- A schedule's run that fails as it begins no longer leaves its
+  conversation busy. The conversation shows what was asked and why it
+  failed, and waiting messages are answered.
+
+- Deleting a conversation or topic during a schedule's run is recorded in
+  the schedule's history. A run whose session is gone no longer links to a
+  different session.
+
+- Settings → Security counts an allowed local socket, and an environment
+  variable passed to commands, as relaxed checks. The installation's page
+  also names each topic that has relaxed a check of its own.
+
+- The turn context inspector masks a stored secret in more of what it
+  shows, including folder paths and tool names.
+
+### Cryptography exceptions
+
+These are unchanged in this release:
+
+- The desktop app's connection to its gateway uses its built-in browser
+  engine's TLS, not Swage's settings that prefer post-quantum
+  cryptography.
+
+- Programs that Swage runs, such as git, the agents' browser, Codex and
+  plugin processes, use their own TLS.
+
+- Swage's own connections still refuse a server that offers only
+  finite-field Diffie-Hellman or RSA key exchange, only CBC cipher suites,
+  or only TLS 1.0 or 1.1.
+
 ## 0.2.0
 
 ### Before upgrading

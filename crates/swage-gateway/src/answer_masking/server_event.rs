@@ -7,8 +7,8 @@ use swage_protocol::client::{
 use swage_storage::store::SecretStore;
 
 use super::{
-    confirmed_keys, mask_message, mask_optional_payload, mask_optional_text, mask_payload,
-    mask_queued_message, workflow,
+    confirmed_keys, mask_admitted_call, mask_message, mask_optional_payload, mask_optional_text,
+    mask_payload, mask_queued_message, workflow,
 };
 
 pub(crate) async fn server_event_text(
@@ -19,11 +19,8 @@ pub(crate) async fn server_event_text(
 }
 
 /// `event` as a conversation's views are sent it, registered secret values
-/// masked. The model's words as it writes them, its reply (`token`) and its
-/// `reasoning`, are the exception: they go to the person watching the turn as
-/// they are, and are masked where the record keeps them. A sender whose reader
-/// is not that person masks them itself, as
-/// [`turn_follow`](crate::websocket::turn_follow) does.
+/// masked. LiveTurn masks replies and reasoning across pieces before
+/// sending them to the conversation and its replay buffer.
 pub(crate) async fn mask_server_event(
     store: &dyn SecretStore,
     mut event: ServerEvent,
@@ -98,7 +95,13 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             mask_payload(arguments, secrets);
             mask_optional_text(summary, secrets);
         }
-        ServerEvent::ToolEnd { tool, result, .. } => {
+        ServerEvent::ToolEnd {
+            tool,
+            result,
+            admitted_as,
+            ..
+        } => {
+            mask_admitted_call(admitted_as, secrets);
             mask_record_text(tool, secrets);
             mask_payload(result, secrets);
         }
@@ -133,9 +136,20 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
         | ServerEvent::WorkflowEntryCompleted { event } => {
             workflow::mask_entry(&mut event.entry, secrets)
         }
+        ServerEvent::TurnFailed {
+            message,
+            provider_failure,
+            ..
+        } => {
+            mask_record_text(message, secrets);
+            if let Some(failure) = provider_failure {
+                failure.mask(|text| {
+                    mask_record_text(text, secrets);
+                });
+            }
+        }
         ServerEvent::Error { message, .. }
         | ServerEvent::MessageRefused { message, .. }
-        | ServerEvent::TurnFailed { message, .. }
         | ServerEvent::TurnInterrupted { message, .. }
         | ServerEvent::Shutdown { reason: message }
         | ServerEvent::ApprovalDecisionError { message, .. } => {
@@ -188,7 +202,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                     ResourceItem::Folder { path: text, .. }
                     | ResourceItem::LocalService { path: text }
                     | ResourceItem::Tool { name: text }
-                    | ResourceItem::Login { name: text }
+                    | ResourceItem::Login { name: text, .. }
                     | ResourceItem::Setting { name: text }
                     | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
                     ResourceItem::Administrator | ResourceItem::Unconfined => false,
@@ -258,6 +272,57 @@ mod tests {
         WorkflowJournalEntryStatus, WorkflowJournalResult,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn mask_event_content_covers_the_provider_notice_and_its_diagnostic() {
+        let mut event = ServerEvent::TurnFailed {
+            turn_id: Uuid::new_v4(),
+            code: "agent_error".into(),
+            message: "Cannot use private-value".into(),
+            provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
+                provider_id: Some("provider-private-value".into()),
+                model: "model-private-value".into(),
+                cause: "Failed private-value".into(),
+            }),
+        };
+        mask_event_content(&mut event, &["private-value".into()]);
+        let frame = serde_json::to_string(&event).unwrap();
+        assert!(!frame.contains("private-value"));
+        assert_eq!(frame.matches("[REDACTED_SECRET]").count(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_end_masks_the_rewritten_invocation_and_result() {
+        let store = swage_storage::SqliteStorage::in_memory().unwrap();
+        let event = ServerEvent::ToolEnd {
+            call_id: "call-1".into(),
+            parent_call_id: None,
+            tool: "original".into(),
+            admitted_as: Some(swage_protocol::client::conversation::ToolInvocation {
+                tool: "run-private-value".into(),
+                arguments: json!({"items": [{"id": "private-value"}, "safe"]}),
+            }),
+            execution: None,
+            result: json!({"output": "private-value"}),
+            status: "success".into(),
+            duration_ms: 1,
+            truncated: false,
+            total_bytes: None,
+        };
+        store
+            .registered_secret_values()
+            .replace(vec!["private-value".into()]);
+        let frame = server_event_text(&store, event).await.unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(
+            frame["admitted_as"],
+            json!({
+                "tool": "run-[REDACTED_SECRET]",
+                "arguments": {"items": [{"id": "[REDACTED_SECRET]"}, "safe"]},
+            })
+        );
+        assert_eq!(frame["result"]["output"], "[REDACTED_SECRET]");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_supplied_reference_without_a_record_is_masked() {

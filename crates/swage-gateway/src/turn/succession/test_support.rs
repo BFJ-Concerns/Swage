@@ -122,13 +122,12 @@ impl LlmProvider for SummarisingCapturingProvider {
         self.hold_request().await;
         Ok(CompletionResponse {
             content: SUCCESSOR_SUMMARY.into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 

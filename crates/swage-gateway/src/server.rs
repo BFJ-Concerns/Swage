@@ -256,6 +256,10 @@ fn api_routes() -> Router<AppState> {
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
+            swage_protocol::client::routes::WORKFLOW_RUN_STANDING_PATH,
+            get(workflow::get_run_standing),
+        )
+        .route(
             swage_protocol::client::routes::WORKFLOW_RUN_PATH,
             get(workflow::get_run),
         )
@@ -371,6 +375,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::plugins::list_plugins).post(handlers::plugins::install_plugin),
         )
         .route(
+            "/api/plugins/package/controls",
+            post(handlers::plugins::preview_plugin_controls),
+        )
+        .route(
             "/api/plugins/{name}",
             delete(handlers::plugins::remove_plugin),
         )
@@ -386,6 +394,10 @@ fn api_routes() -> Router<AppState> {
             "/api/plugins/{name}/settings/{section}",
             get(handlers::plugins::get_plugin_settings_section)
                 .put(handlers::plugins::save_plugin_settings_section),
+        )
+        .route(
+            "/api/conversations/{id}/web-actions",
+            post(handlers::plugins::select_web_actions),
         )
         .route(
             "/api/conversations/{id}/reply-controls",
@@ -500,7 +512,9 @@ fn api_routes() -> Router<AppState> {
         .route("/api/surface-library", get(surface::list_library_handler))
         .route(
             "/api/surface-library/{entry_id}",
-            get(surface::get_library_entry_handler).delete(surface::delete_library_entry_handler),
+            get(surface::get_library_entry_handler)
+                .put(surface::update_library_entry_handler)
+                .delete(surface::delete_library_entry_handler),
         )
         .route(
             "/api/surfaces/{surface_id}/save",
@@ -574,7 +588,30 @@ fn api_routes() -> Router<AppState> {
             "/api/secrets/generate",
             post(handlers::secrets::generate_secret),
         )
-        .route("/api/secrets/{id}", get(handlers::secrets::get_secret))
+        .route(
+            "/api/secrets/{id}",
+            get(handlers::secrets::get_secret).delete(handlers::secrets::remove_secret),
+        )
+        .route(
+            "/api/secrets/{id}/details",
+            put(handlers::secrets::change_secret),
+        )
+        .route(
+            "/api/login-requests",
+            get(handlers::secrets::list_login_requests),
+        )
+        .route(
+            "/api/login-requests/{id}/store",
+            post(handlers::secrets::store_requested_login),
+        )
+        .route(
+            "/api/login-requests/{id}/allow",
+            post(handlers::secrets::allow_stored_login),
+        )
+        .route(
+            "/api/login-requests/{id}/decline",
+            post(handlers::secrets::decline_login_request),
+        )
         .route(
             "/api/secrets/{id}/rotate",
             post(handlers::secrets::rotate_secret),
@@ -692,6 +729,10 @@ fn api_routes() -> Router<AppState> {
             "/api/schedules/{id}/runs",
             get(handlers::schedules::list_schedule_runs),
         )
+        .route(
+            "/api/schedules/{id}/runs/{run_id}/send",
+            post(handlers::schedules::send_schedule_run_again),
+        )
         // Runtime presence and liveness.
         .route("/api/presence", get(handlers::devices::presence_snapshot))
         .route(
@@ -716,6 +757,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/settings/changes",
             post(handlers::settings::change_settings),
+        )
+        .route(
+            "/api/settings/choices",
+            get(handlers::settings::get_settings_choices),
         )
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
@@ -769,6 +814,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/settings/providers/{id}/models/refresh",
             post(handlers::providers::discover_provider_models),
+        )
+        .route(
+            "/api/settings/providers/{id}/models/check",
+            post(handlers::providers::check_provider_model),
         )
         .route(
             "/api/settings/provider-capabilities",

@@ -3,6 +3,7 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
 import type { AnswerSetupRequest } from "./AnswerSetupRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
 import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
@@ -11,13 +12,16 @@ import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
 import type { BrowserPageInputRequest } from "./BrowserPageInputRequest";
+import type { BrowserPageInputResponse } from "./BrowserPageInputResponse";
 import type { BrowserPageListResponse } from "./BrowserPageListResponse";
 import type { BrowserPageSummary } from "./BrowserPageSummary";
 import type { BrowserPageView } from "./BrowserPageView";
+import type { ChangeSecretRequest } from "./ChangeSecretRequest";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
+import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
@@ -50,12 +54,15 @@ import type { InvokeOfferedReplyControlRequest } from "./InvokeOfferedReplyContr
 import type { InvokeReplyControlRequest } from "./InvokeReplyControlRequest";
 import type { LibraryEntryResponse } from "./LibraryEntryResponse";
 import type { LibraryListResponse } from "./LibraryListResponse";
+import type { LoginRequest } from "./LoginRequest";
+import type { LoginRequestListResponse } from "./LoginRequestListResponse";
 import type { MaterialListResponse } from "./MaterialListResponse";
 import type { MaterialResponse } from "./MaterialResponse";
 import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
+import type { ModelCheckResponse } from "./ModelCheckResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
 import type { OpenBrowserPageRequest } from "./OpenBrowserPageRequest";
@@ -64,6 +71,7 @@ import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
 import type { PairingCodeResponse } from "./PairingCodeResponse";
 import type { PermissionPresetResponse } from "./PermissionPresetResponse";
+import type { PluginControlPreview } from "./PluginControlPreview";
 import type { PluginEnablementRequest } from "./PluginEnablementRequest";
 import type { PluginListResponse } from "./PluginListResponse";
 import type { PluginSettingsSectionValues } from "./PluginSettingsSectionValues";
@@ -92,6 +100,7 @@ import type { SaveSecuritySettingsRequest } from "./SaveSecuritySettingsRequest"
 import type { SaveSettingsRequest } from "./SaveSettingsRequest";
 import type { SaveSurfaceToLibraryRequest } from "./SaveSurfaceToLibraryRequest";
 import type { SecretListResponse } from "./SecretListResponse";
+import type { SecretRemovalResponse } from "./SecretRemovalResponse";
 import type { SecretResponse } from "./SecretResponse";
 import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
@@ -100,6 +109,7 @@ import type { SetConversationModelRequest } from "./SetConversationModelRequest"
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
+import type { SettingsChoicesResponse } from "./SettingsChoicesResponse";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { SetupResponse } from "./SetupResponse";
 import type { SkillListResponse } from "./SkillListResponse";
@@ -107,6 +117,7 @@ import type { SkillSwitchRequest } from "./SkillSwitchRequest";
 import type { SkillSwitchResponse } from "./SkillSwitchResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
 import type { StartProviderSignInResponse } from "./StartProviderSignInResponse";
+import type { StoreRequestedLoginRequest } from "./StoreRequestedLoginRequest";
 import type { SubmitTurnRequest } from "./SubmitTurnRequest";
 import type { SubmitTurnResponse } from "./SubmitTurnResponse";
 import type { SurfaceAnnotationView } from "./SurfaceAnnotationView";
@@ -123,13 +134,16 @@ import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
 import type { TurnPollResponse } from "./TurnPollResponse";
+import type { UpdateLibraryEntryRequest } from "./UpdateLibraryEntryRequest";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
+import type { WebActionModules } from "./WebActionModules";
 import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
 import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
+import type { WorkflowRunStanding } from "./WorkflowRunStanding";
 import type { WorkflowScriptDetail } from "./WorkflowScriptDetail";
 import type { WorkflowScriptListResponse } from "./WorkflowScriptListResponse";
 import type { WorkspaceAttachmentListResponse } from "./WorkspaceAttachmentListResponse";
@@ -401,6 +415,11 @@ export async function getWorkflowRun(id: string): Promise<WorkflowRunDetailRespo
   return request<WorkflowRunDetailResponse>("GET", `/api/workflow-runs/${encodeURIComponent(id)}`);
 }
 
+/** Read the state and number of open decisions on a workflow run. */
+export async function getWorkflowRunStanding(id: string): Promise<WorkflowRunStanding> {
+  return request<WorkflowRunStanding>("GET", `/api/workflow-runs/${encodeURIComponent(id)}/standing`);
+}
+
 /** Post an event to a workflow run. */
 export async function postWorkflowRunEvent(id: string, body: PostWorkflowRunEventRequest): Promise<PostWorkflowRunEventResponse> {
   return request<PostWorkflowRunEventResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/events`, body);
@@ -479,8 +498,16 @@ export async function applyMemoryInstruction(body: MemoryInstructionRequest): Pr
 }
 
 /** List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled. */
-export async function listPlugins(): Promise<PluginListResponse> {
-  return request<PluginListResponse>("GET", `/api/plugins`);
+export async function listPlugins(topicId?: string | null): Promise<PluginListResponse> {
+  const query = new URLSearchParams();
+  if (topicId != null) query.set("topic_id", topicId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<PluginListResponse>("GET", `/api/plugins${suffix}`);
+}
+
+/** Read the browser controls a plugin package offers without installing it. */
+export async function previewPluginControls(body: InstallPluginRequest): Promise<PluginControlPreview> {
+  return request<PluginControlPreview>("POST", `/api/plugins/package/controls`, body);
 }
 
 /** Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision. */
@@ -544,6 +571,11 @@ export async function savePluginSettingsSection(name: string, section: string, b
   return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}${suffix}`, body);
 }
 
+/** Select and record web action replacements for this conversation. */
+export async function selectWebActions(id: string): Promise<WebActionModules> {
+  return request<WebActionModules>("POST", `/api/conversations/${encodeURIComponent(id)}/web-actions`);
+}
+
 /** List the reply controls offered to this conversation. */
 export async function listReplyControls(id: string): Promise<ReplyControlOffers> {
   return request<ReplyControlOffers>("GET", `/api/conversations/${encodeURIComponent(id)}/reply-controls`);
@@ -569,7 +601,7 @@ export async function createSurface(sessionId: string, body: CreateSurfaceReques
   return request<SurfaceResponse>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/surfaces`, body);
 }
 
-/** The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it. */
+/** List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`. */
 export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
   const query = new URLSearchParams();
   if (tag !== undefined) query.set("tag", tag);
@@ -580,6 +612,11 @@ export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
 /** Read a library entry with its module rows. */
 export async function getLibraryEntry(entryId: string): Promise<LibraryEntryResponse> {
   return request<LibraryEntryResponse>("GET", `/api/surface-library/${encodeURIComponent(entryId)}`);
+}
+
+/** Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched. */
+export async function updateLibraryEntry(entryId: string, body: UpdateLibraryEntryRequest): Promise<LibraryEntryResponse> {
+  return request<LibraryEntryResponse>("PUT", `/api/surface-library/${encodeURIComponent(entryId)}`, body);
 }
 
 /** Remove an entry from the library. Surfaces seeded from it are untouched. */
@@ -672,6 +709,16 @@ export async function getSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
+/** Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. */
+export async function changeSecret(id: string, body: ChangeSecretRequest): Promise<SecretResponse> {
+  return request<SecretResponse>("PUT", `/api/secrets/${encodeURIComponent(id)}/details`, body);
+}
+
+/** Remove a stored secret and its value for good. */
+export async function removeSecret(id: string): Promise<SecretRemovalResponse> {
+  return request<SecretRemovalResponse>("DELETE", `/api/secrets/${encodeURIComponent(id)}`);
+}
+
 /** Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on. */
 export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
@@ -690,6 +737,29 @@ export async function restoreSecret(id: string): Promise<SecretResponse> {
 /** Report whether a secret can be read and its value suits its kind. */
 export async function validateSecret(id: string): Promise<SecretValidationResponse> {
   return request<SecretValidationResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/validate`);
+}
+
+/** List the logins agents are waiting for the person to store, in one conversation or in all. */
+export async function listLoginRequests(sessionId?: string | null): Promise<LoginRequestListResponse> {
+  const query = new URLSearchParams();
+  if (sessionId != null) query.set("session_id", sessionId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<LoginRequestListResponse>("GET", `/api/login-requests${suffix}`);
+}
+
+/** Store the login the person entered for an agent's request, among the logins that agent may use. */
+export async function storeRequestedLogin(id: string, body: StoreRequestedLoginRequest): Promise<LoginRequest> {
+  return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/store`, body);
+}
+
+/** Let the agent that asked for a login use the one of that name the person already has. */
+export async function allowStoredLogin(id: string, body: AllowStoredLoginRequest): Promise<LoginRequest> {
+  return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/allow`, body);
+}
+
+/** Decline to give an agent the login it asked for. */
+export async function declineLoginRequest(id: string): Promise<LoginRequest> {
+  return request<LoginRequest>("POST", `/api/login-requests/${encodeURIComponent(id)}/decline`);
 }
 
 /** List the recovery exports this gateway process holds, newest first, each as a summary that counts what it holds. */
@@ -730,6 +800,11 @@ export async function switchSkill(name: string, body: SkillSwitchRequest): Promi
 /** Change the settings named in the body, as a merge patch over the saved settings, and keep the rest as they stand. */
 export async function changeSettings(body: SettingsChangeRequest): Promise<SettingsResponse> {
   return request<SettingsResponse>("POST", `/api/settings/changes`, body);
+}
+
+/** Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does. */
+export async function getSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return request<SettingsChoicesResponse>("GET", `/api/settings/choices`);
 }
 
 /** Whether the gateway gates this connection and whether it is admitted. */
@@ -821,8 +896,8 @@ export async function viewBrowserPage(id: string, seen?: string | null): Promise
 }
 
 /** Click, type and move about on a page the person has open. */
-export async function useBrowserPage(id: string, body: BrowserPageInputRequest): Promise<void> {
-  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/input`, body);
+export async function useBrowserPage(id: string, body: BrowserPageInputRequest): Promise<BrowserPageInputResponse> {
+  return request<BrowserPageInputResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/input`, body);
 }
 
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */
@@ -872,6 +947,11 @@ export async function discoverDraftProviderModels(id: string, body: SaveProvider
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
+}
+
+/** Ask a configured provider's model what it does, with a few small requests, and keep what is found. */
+export async function checkProviderModel(id: string, body: CheckModelRequest): Promise<ModelCheckResponse> {
+  return request<ModelCheckResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/check`, body);
 }
 
 /** Answer what a turn does with a provider's model rows, saved or draft. */

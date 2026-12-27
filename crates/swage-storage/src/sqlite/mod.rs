@@ -192,6 +192,10 @@ impl SqliteStorage {
             .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
 
         ensure_schema(&conn)?;
+        // The reverse links live only on this connection. Triggers keep
+        // them in step with writes without changing the stored schema.
+        conn.execute_batch(include_str!("session_call_links.sql"))
+            .map_err(map_rusqlite_error)?;
         let secret_values = swage_core::RegisteredSecretValues::default();
         let skip_context_snapshot_trigger = Arc::new(AtomicBool::new(false));
         record_masking::install(&conn, &secret_values, &skip_context_snapshot_trigger)

@@ -93,7 +93,9 @@ impl Tool for PythonExecuteTool {
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files only in the session's own folders and those named in `needs`, and it \
-         reaches the network only as far as the operator lets sandboxed commands reach it. The \
+         reaches the network only as far as the operator lets sandboxed commands reach it. A command \
+         it starts can fetch a stored login with `swage-login NAME`, as `shell` describes, and \
+         `refused` in the result says which login was not given and why. The \
          `swage` module, already in scope, calls the session's other tools from inside the \
          program. Each of its functions makes one call to the tool it is named for and returns \
          that tool's result object, the same fields a direct call gives: \
@@ -103,8 +105,9 @@ impl Tool for PythonExecuteTool {
          `swage.fetch_url(url)` and `swage.web_search(query)`. Each also takes its tool's \
          optional arguments as keyword arguments of the same names, `justification` among \
          them where the tool has one. They take no `needs`: name what the program's tool calls \
-         need in this call's own `needs`, which gives it to them too, except that `unconfined` \
-         is for the program and not for a command it runs with `swage.shell`. A tool call that \
+         need in this call's own `needs`, which gives it to them too, except that `unconfined`, \
+         and a login that waits for the person's yes, are for the program and the commands it \
+         starts itself and not for a command it runs with `swage.shell`. A tool call that \
          fails raises `swage.ToolError`. Its \
          `result` holds what the tool returned with the failure, which for a `shell` command \
          that failed or was cut off is the command's result with the output it had written, \
@@ -239,6 +242,14 @@ impl Tool for PythonExecuteTool {
                 name: self.name().to_owned(),
                 message: error.to_string(),
             })?;
+
+        // The sandbox's policy has the first of these already.
+        let mut environment = match &policy {
+            None => ctx.program_environment().to_vec(),
+            Some(_) => Vec::new(),
+        };
+        environment.extend_from_slice(ctx.call_environment());
+        lease.worker_mut().set_program_environment(&environment);
 
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let mut printout = Printout {

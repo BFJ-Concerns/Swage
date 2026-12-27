@@ -22,6 +22,9 @@ pub struct AgentDefinitionChange {
     pub agent_id: String,
     pub topic_id: Option<Uuid>,
     pub summary: String,
+    /// The schedules whose runs no longer start, because the agent they ran
+    /// as was deleted and no other has its id where they run.
+    pub schedules_without_agent: Vec<swage_storage::Schedule>,
 }
 
 /// A definition in a topic's effective registry.
@@ -278,12 +281,14 @@ pub(crate) fn stored_definition(
 /// Create or replace a durable agent definition, recorded.
 pub async fn upsert_agent_definition(
     state: &AppState,
-    definition: NewAgentDefinition,
+    mut definition: NewAgentDefinition,
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<AgentDefinitionChange, GatewayError> {
     validate_definition(&definition)?;
-    require_configured_model(state, definition.model_id.as_deref())?;
+    if let Some(model_id) = &mut definition.model_id {
+        *model_id = configured_model_key(state, model_id)?;
+    }
 
     let prior = snapshot_definition(state, &definition.id, definition.topic_id).await?;
     let action_word = if prior.is_some() {
@@ -328,6 +333,7 @@ pub async fn upsert_agent_definition(
         agent_id,
         topic_id,
         summary,
+        schedules_without_agent: Vec::new(),
     })
 }
 
@@ -376,11 +382,14 @@ pub async fn delete_agent_definition(
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::AgentDefinitionsChanged);
     recorded?;
+    let schedules_without_agent =
+        crate::schedule::schedules_without_agent(state, agent_id, topic_id).await?;
 
     Ok(AgentDefinitionChange {
         agent_id: agent_id.to_owned(),
         topic_id,
         summary,
+        schedules_without_agent,
     })
 }
 
@@ -453,18 +462,16 @@ pub fn validate_definition(definition: &NewAgentDefinition) -> Result<(), Gatewa
     Ok(())
 }
 
-/// A model preference names an entry of the live catalogue. A definition
-/// preferring a model nobody configured would be applied as the default
-/// with only a log line to say so, which is how an agent asked for on one
-/// model quietly runs on another; refusing here, with the ids that would
-/// be accepted, keeps the preference honest at every authoring surface.
-fn require_configured_model(state: &AppState, model_id: Option<&str>) -> Result<(), GatewayError> {
-    let Some(model_id) = model_id else {
-        return Ok(());
-    };
+/// Accept the name at authoring time but store the catalogue key that
+/// turns use, so renaming a model cannot redirect a saved agent.
+fn configured_model_key(state: &AppState, model_id: &str) -> Result<String, GatewayError> {
     let catalogue = state.active_config().models;
-    if catalogue.entries.contains_key(model_id) {
-        return Ok(());
+    if let Some((key, _)) = catalogue.lookup(model_id).map_err(|_| {
+        GatewayError::ValidationError(format!(
+            "Several models are named '{model_id}'. Use the model key instead."
+        ))
+    })? {
+        return Ok(key.to_owned());
     }
     let mut configured: Vec<&str> = catalogue.entries.keys().map(String::as_str).collect();
     configured.sort_unstable();
@@ -544,9 +551,11 @@ mod validation_tests {
                 default_effort: None,
                 capabilities: swage_config::model::ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         *state.runtime_config.write().unwrap() = config;
@@ -575,6 +584,61 @@ mod validation_tests {
         upsert_agent_definition(&state, configured, "test", None)
             .await
             .expect("a configured model is accepted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_saved_by_model_name_selects_the_same_key_after_a_rename() {
+        let storage = std::sync::Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = crate::test_support::state(storage.clone());
+        let mut config = state.active_config();
+        config.models.entries.insert(
+            "local-small".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "small".into(),
+                aliases: vec!["Quick".into()],
+                ..Default::default()
+            },
+        );
+        *state.runtime_config.write().unwrap() = config.clone();
+        let mut named = definition("named");
+        named.model_id = Some("Quick".into());
+        upsert_agent_definition(&state, named, "test", None)
+            .await
+            .expect("a unique alias is accepted");
+        let saved = stored_definition(
+            storage
+                .list_agent_definitions(None)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap(),
+        )
+        .definition;
+        assert_eq!(saved.model_id.as_deref(), Some("local-small"));
+        config
+            .models
+            .entries
+            .get_mut("local-small")
+            .unwrap()
+            .aliases
+            .clear();
+        let applied = crate::turn::apply_agent_definition(
+            config.clone(),
+            &saved,
+            &config,
+            &state.tool_names(),
+        );
+        let mut session = swage_storage::fixtures::session(Uuid::new_v4());
+        session.agent_id = saved.id;
+        let selected = crate::turn::conversation_model_config(
+            applied,
+            &session,
+            crate::turn::ModelUse::Message,
+        )
+        .unwrap();
+        assert_eq!(selected.models.default, "local-small");
+        assert_eq!(selected.models.default_model().unwrap().model_id, "small");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

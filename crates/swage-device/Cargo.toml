@@ -14,9 +14,8 @@ swage-tool = { path = "../swage-tool" }
 swage-outbound-tls = { path = "../swage-outbound-tls" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 tokio-util = "0.7"
-# The feature compiles the connector a socket is opened with; the connector
-# itself comes from swage-outbound-tls, as the HTTP client's TLS does.
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# swage-outbound-tls opens the socket and secures it.
+tokio-tungstenite = "0.30"
 futures = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }

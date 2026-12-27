@@ -22,6 +22,8 @@ use tokio::net::TcpListener;
 
 use crate::PeerTrust;
 
+pub mod old;
+
 /// The rustls the peer is built on, for the groups and suites a test names.
 pub use rustls;
 

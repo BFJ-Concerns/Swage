@@ -154,7 +154,12 @@ fn placed() -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_install_with_no_scope_is_enabled_for_the_whole_install_and_placed() {
     let fixture = fixture().await;
+    let mut updates = fixture.state.broadcast.subscribe();
     let (status, summary) = fixture.install(None).await;
+    assert!(matches!(
+        updates.try_recv(),
+        Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+    ));
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["enabled_for_install"], true);
     assert_eq!(summary["placements"], placed());
@@ -938,4 +943,94 @@ async fn a_shipped_install_rolls_back_if_its_default_enablement_cannot_be_audite
         events["plugin_installed"].1["enablement_changes"],
         events["plugin_enabled"].1["enablement_changes"],
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_reports_controls_without_installing_or_sending_code() {
+    let fixture = fixture().await;
+    let dir = fixture.package();
+    let manifest = format!(
+        r#"variant_of = ["web_actions.copy_message"]
+{MANIFEST}
+[provides.web_actions]
+copy_message = "AGFzbQEAAAA="
+"#
+    );
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    let body = json!({"source_path": dir});
+    let (status, preview) = fixture
+        .request("POST", "/api/plugins/package/controls", body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview,
+        json!({
+            "name": "greeter",
+            "web_actions": [{
+                "name": "copy_message",
+                "label": "Copy message",
+                "installation_choice": "Swage’s built-in control",
+                "topic_choice": null
+            }]
+        })
+    );
+    assert!(fixture.plugin_events().await.is_empty());
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+
+    let topic = fixture
+        .state
+        .topic_store
+        .get(fixture.topic)
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = topic.location().data_dir(fixture.root.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        r#"
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "greeter"
+"#,
+    )
+    .unwrap();
+    let mut body = body;
+    body["enable"] = json!({"scope":"topic","topic_id":fixture.topic});
+    let (status, scoped) = fixture
+        .request("POST", "/api/plugins/package/controls", body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(scoped["web_actions"][0]["topic_choice"], "plugin greeter");
+    let (status, installed) = fixture.request("POST", "/api/plugins", body).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["provides"]["web_actions"], scoped["web_actions"]);
+    let (status, enabled) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id":fixture.topic,"enabled":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(enabled["provides"]["web_actions"], scoped["web_actions"]);
+    let url = format!("/api/plugins?topic_id={}", fixture.topic);
+    let (_, listed) = fixture.request("GET", &url, Value::Null).await;
+    assert_eq!(
+        listed["plugins"][0]["provides"]["web_actions"],
+        scoped["web_actions"]
+    );
+    std::fs::write(dir.join("config.toml"), "invalid = [").unwrap();
+    let (_, listed) = fixture.request("GET", &url, Value::Null).await;
+    let action = &listed["plugins"][0]["provides"]["web_actions"][0];
+    assert_eq!(action["installation_choice"], "Swage’s built-in control");
+    assert!(action["topic_choice"].is_null());
 }

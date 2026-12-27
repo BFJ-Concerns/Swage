@@ -2,6 +2,7 @@
 import type { AnswerScope } from "./AnswerScope";
 import type { AssemblyReport } from "./AssemblyReport";
 import type { MessageView } from "./MessageView";
+import type { ProviderFailure } from "./ProviderFailure";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { QueuedMessageView } from "./QueuedMessageView";
 import type { ReplyActionRef } from "./ReplyActionRef";
@@ -41,7 +42,21 @@ running_turn_id?: string | null, } | { "type": "turn_replay_started", turn_id: s
 /**
  * Recognised channels from this request, in the order requested.
  */
-channels: Array<string>, } | { "type": "token", content: string, } | { "type": "reasoning", content: string, } | { "type": "context_compaction", active: boolean, } | { "type": "tool_preparing", index: number, tool: string, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+channels: Array<string>, } | { "type": "token", content: string, } | { "type": "reasoning", content: string, } | { "type": "context_compaction", active: boolean,
+/**
+ * How long ago the preparation began, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "tool_preparing", index: number, tool: string,
+/**
+ * How long ago the model began the call, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *
@@ -53,7 +68,14 @@ parent_call_id?: string | null,
  * One-line headline for the call, from the tool's declared display
  * hints. Omitted when the tool declares none.
  */
-summary?: string | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
+summary?: string | null,
+/**
+ * How long ago the call began, in milliseconds, on a frame sent again
+ * in a replay of the running turn, so that a view opened part-way
+ * through a call counts its time from when it began. Absent on the
+ * frame sent as the call begins, which a view reads as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
 /**
  * "success" or "error".
  */
@@ -71,7 +93,21 @@ module_id?: string | null, } | { "type": "library_updated", entry_id: string, } 
 /**
  * Correlates a WebSocket submission with its local request.
  */
-client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "queue_restored", session_id: string, inputs: Array<QueuedMessageView>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
+client_id?: string | null,
+/**
+ * How long ago the turn began, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>,
+/**
+ * How long ago the turn began, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "queue_restored", session_id: string, inputs: Array<QueuedMessageView>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
 /**
  * Output-limit cause when the reply is incomplete.
  */
@@ -109,7 +145,7 @@ incomplete_reason?: string | null, parent_turn_id: string, child_turn_id?: strin
 /**
  * The client id the message was sent with, when it carried one.
  */
-client_id?: string | null, code: string, message: string, } | { "type": "turn_failed", turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
+client_id?: string | null, code: string, message: string, } | { "type": "turn_failed", provider_failure?: ProviderFailure | null, turn_id: string, code: string, message: string, } | { "type": "turn_interrupted", turn_id: string, code: string, message: string, } | { "type": "cancelled", turn_id: string, } | { "type": "shutdown", reason: string, } | { "type": "skill_activated", name: string, display_name: string, description: string,
 /**
  * Token budget consumed by this skill's instructions in the context window.
  */

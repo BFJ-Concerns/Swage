@@ -222,8 +222,47 @@ post-quantum offer, even to a server that agreed a classical key exchange
 last time, so a server that has since added post-quantum key exchange is
 met with it.
 
-A server that offers only finite-field Diffie-Hellman or RSA key
-exchange, only CBC cipher suites, or only TLS 1.0 or 1.1 is refused.
+### Older servers
+
+Swage connects with nothing to set to any server that a current Windows,
+Debian or Ubuntu would connect to for the programs it runs. That includes one
+with nothing newer than TLS 1.0 or 1.1, and one with only older algorithms:
+RSA or finite-field Diffie-Hellman key exchange, AES-CCM or CBC cipher suites,
+or SHA-1 signatures. Swage asks for its usual algorithms first and for the
+older ones only when a server has none of those, so a server that is brought
+up to date is met on its new algorithms from the next connection. Someone on
+the network between can stop a connection from being made, but can't bring a
+server down to an older TLS version than the newest it has.
+
+A server too old even for those systems is refused, and the error says what it
+offers. That is one whose only cipher suites use RC4, for instance, or whose
+key is an RSA one shorter than 1024 bits. You can have Swage connect to it all
+the same:
+
+1. Open **Settings → Tools** and find **Old servers**.
+2. Add the server on a line of its own, as `printer.example`, or as
+   `printer.example:8443` where its port is not 443.
+
+The change takes effect on the next connection, for that server and no other.
+It gives up some protection: someone on the network between Swage and the
+server could read or change what is sent, passwords and keys included. The
+server's certificate is still checked. To take it back, remove the line; Swage
+closes any connection that needed it.
+
+For `swage run` or a device whose gateway is behind such a server, add it to
+`config.toml` on the machine the command runs on:
+
+```toml
+[connections]
+old_servers = ["gateway.example:8443"]
+```
+
+A device that is already running takes up a change to that file within a few
+seconds.
+
+A server is refused whatever you add if it has only SSL 3.0 or older, or only
+cipher suites that use single DES, are export-grade, encrypt nothing or check
+no certificate.
 
 Two kinds of connection keep their own TLS and are not covered:
 
@@ -314,11 +353,22 @@ Swage looks for quiet conversations as it starts, and again a minute after
 it finishes each time, and begins at most three passes each time, one after
 another. A gateway started over many conversations with something unread works
 through them a few at a time, the ones you spoke in last first. Each pass runs
-on the model the curator is configured to use at that moment. That is your
-default model unless the topic or the curator's own agent configuration names
-another, so changing the default changes it wherever neither does. A pass that
+on the model the conversation it reads would use for its next reply, so
+choosing another model for a conversation changes it for the passes after
+that. To give memory a model of its own, set `default` under `[models]` in the
+curator's own `config.toml`, which is in
+`general/agents/memory-curator/` for conversations in General and
+`topics/<slug>/agents/memory-curator/` for a topic's. A topic's default model
+and your own are not models for memory. If the conversation's model is switched
+off or no longer offered, the pass fails as a message sent there would, and
+nothing is sent to another model. An instruction you give in the **Memory**
+tab belongs to no conversation. It runs on the model in the curator's own
+`config.toml`, or else on the topic's default or yours. A pass that
 fails is not tried again for at least five minutes, and that wait doubles with
-each further failure, up to six hours. An archived conversation gets no pass.
+each further failure, up to six hours. If you stop a pass, Swage waits until
+you or the agent say more in that thread. The next pass reads the messages
+you stopped it reading together with the new ones.
+An archived conversation gets no pass.
 When a new turn brings it back, the next pass reads whatever was left unread.
 
 ## The record
@@ -328,7 +378,7 @@ filters for session, entity and event kind. Recorded tool calls
 (`tool_call`) show their arguments and result. Recorded model completions
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
-ran in. An entry with returned content shows it under **What it returned**.
+ran in. An entry with returned content shows it under **Output**.
 **Model calls**, **Setting changes**, **Variants chosen** and **Turn
 context** are the record's other views.
 
@@ -339,13 +389,17 @@ opens the list for that session. Each call shows whose work it was, what it
 was for (an agent's turn, a summary of earlier conversation, the judge
 answering for a request, a schedule's or a workflow run's check, and so on),
 its model, its tokens, what the provider's prompt cache served and wrote,
-its cost and how it ended; **Everything sent** opens the call's whole
+its cost and how it ended; **View record** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
-recorded**.
+recorded**. A request the provider refused and Swage corrected and sent
+again is two calls, since the provider may charge for each, and a call
+stopped before anything was sent says **Not sent**. A call that the work of
+several sessions asked for is listed for each of them, and names the one it
+is recorded under.
 
 A turn that runs in a program installed on Swage's computer (Codex,
-Antigravity, or Claude Code on a Claude subscription) is the one kind whose
+Antigravity or Claude Code) is the one kind whose
 model calls the list cannot hold: the program sends its own requests to its
 model, and Swage never sees them. Where such a turn is among what a list
 covers, the page says so above the calls: how many turns ran in which
@@ -369,6 +423,12 @@ from the tokens and cache use the program reported for each call it made in the
 turn. Codex and
 Antigravity do not say how long a write to the cache is kept, so the price
 for the longer lifetime applies to none of theirs.
+
+A turn's cost, in its context, takes in every call made for the turn, the
+calls plugins make as it ends included, whether the turn finished, failed or
+was stopped. It says the cost is not final while such a call may still come.
+Where a call reported no usage or its model has no price, it says what the
+turn cost at least, or that the cost is unknown.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -476,7 +536,7 @@ Around them, these sections appear when there is something to show:
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long
   it took, stop or failure reason, and its request and reply.
-- **Declared omissions** — elements the assembly left out, each with its
+- **Omitted from context** — elements the assembly left out, each with its
   reason.
 - **Fallbacks** — errors during assembly, and which fallback assembly was
   used.
@@ -531,7 +591,16 @@ was given a place in it to work, you allowed other sessions to use a place in
 it, a link has been put in its place, or something is mounted inside it. The page then says that it was kept, where it is and why, and so does the
 answer an agent gets. A link inside a directory that is removed is removed as
 a link, and what it leads to stays. The folders a session's helpers worked in
-are those helpers' own, and stay with them.
+are those helpers' own, and stay with them. A helper with no attached
+folder or assigned working directory uses its own `delegation-<id>` folder
+across calls. Deleting the helper's session removes it on the same terms.
+
+Deleting a topic keeps `topics/<slug>` with its settings, agents and memory.
+Swage lists it and any remaining work folders under
+`scratch/topics/<slug>/sessions`, including those of schedule scripts,
+in `folders_kept`. Creating a topic skips names already in use on disk.
+A program polling a turn stopped by either deletion receives `cancelled`
+and the reason in `failure_message`, even after the conversation is gone.
 
 The answer to `DELETE /api/conversations/{id}` says whether work was stopped
 (`stopped_work`), which scratch directories were removed and kept
@@ -619,25 +688,64 @@ kept before showing anything. A private window keeps a draft for as long
 as it stays open. The boxes that take a secret, such as a provider's API
 key, are never kept.
 
-A message you have sent is kept the same way until Swage has answered for
-it:
+A message you have sent is kept the same way, pictures included, until the
+agent has it:
 
 - **not sent yet** beside a message means it is waiting for the page's
-  connection to the gateway. It goes as soon as it can. **Stop** takes a
-  first message back, and a message that cannot go within twenty seconds
-  comes back by itself.
+  connection to the gateway. It goes as soon as it can. **Stop** takes
+  back messages still being saved in the browser or waiting for that
+  connection. If a reply is running, **Stop** also stops the reply. A message
+  that cannot go within twenty seconds comes back by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
   the box with **Add to draft**.
 - **not sent** beside a message means it was written to a connection that
-  was lost, and Swage has no record of it. **Send again** sends it, and
-  **Clear** removes it.
-- Where this happens in a session you have since left, a notice says that
-  a message there did not go, and **Open the session** takes you to it.
+  was lost (including during a gateway shutdown), or that its turn was
+  stopped or failed before Swage had stored it, and Swage has no record of
+  it. The text and pictures are all there: **Send again** sends them, and
+  **Clear** removes them.
+- **delivery uncertain** means another tab did not answer. The browser may
+  have paused that tab. Check the conversation before sending the message
+  again, as it may already have arrived.
+- **held for the next turn** beside a message sent while a reply was running
+  means Swage has it and will hand it over when that turn ends. A plugin may
+  refuse it at that point. The message then comes back to the message box
+  with its pictures, and the conversation says why it was refused. If you
+  missed the refusal while away, look for **Send again** when the turn
+  finishes, even if another message in the queue got a reply.
+- Where this happens in a session or branch you have since left, a notice
+  says that a message there did not go, and **Open session** or **Open
+  branch** takes you to it. Each given-back message has its own notice,
+  so dismissing one does not hide another.
+- Where the session itself has been deleted, in another window or by an
+  agent, a message that did not go there and anything you had written in its
+  message box move to the message box of a new session, and a notice says so.
 
-After a reload, a message that had not gone is back in the message box
-with the reason, and is not sent for you. One that may have gone is looked
-for in the session's record, which says whether it arrived.
+After a reload or a lost connection, **checking delivery** means Swage is
+looking for your message in the session. This includes a message that was
+waiting for a connection when you closed the page. If Swage is unreachable
+or still taking the message in, the page keeps it and checks again. Once
+Swage confirms that the waiting message never arrived, it comes back to
+the message box with its pictures. Nothing is sent again for you.
+
+With Swage open in several tabs, the sending tab follows the message while
+it is on its way. Close that tab and another takes over. Once Swage has
+queued or refused the message, each tab checks what happened to it, even
+while the sending tab stays open. You can send a returned message again
+from any tab. It disappears from the others once you do.
+
+Where the browser has no room left to keep anything more, what it kept
+before is still shown, and what you write stays on the page until you close
+or reload it. If there is too little room to save a message when you
+press **Send** or **Queue**, the message stays in the box. Free some
+space and try again. Swage does not send it automatically. If **Clear** or
+a move to a new draft fails, the original stays where it was. Free some
+space, then use **Clear** or **Retry move**.
+
+A saved picture goes with the message when you send it. You can start a
+new draft with other pictures while you wait for a reply. If the browser
+never had room to save a picture and you reload the page, you may need to
+attach it again.
 
 ## Commands and skills
 
@@ -772,9 +880,8 @@ matches your endpoint:
 
 | Settings kind | Configuration protocol | Use it for |
 |---|---|---|
-| OpenAI Responses | `openai-responses` | GPT-family models through the Responses API |
-| OpenAI | `openai` | OpenAI Chat Completions |
-| OpenAI compatible | `openai` | Proxies and other Chat-Completions-shaped endpoints |
+| OpenAI | `openai` | OpenAI's own models |
+| OpenAI compatible | `openai` | A proxy, a local server or another service that offers an OpenAI-style API |
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
@@ -786,14 +893,40 @@ matches your endpoint:
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
 creation form, then choose **Connect** to open the provider fields.
 
-For GPT-family models over Responses, choose **OpenAI Responses**. The
-**OpenAI compatible** kind selects Chat Completions, even when the endpoint
-also serves Responses. For an OpenAI-family proxy, set **Base URL** to its API root,
-including any prefix such as `/v1`; Swage appends `/responses` or
-`/chat/completions` according to the protocol. The native OpenAI kinds use
-`https://api.openai.com/v1` unless overridden. Anthropic and Google base URLs
+For an OpenAI-family proxy, set **Base URL** to its API root, including any
+prefix such as `/v1`; Swage appends `/responses` or `/chat/completions`. The
+**OpenAI** kind uses `https://api.openai.com/v1` unless overridden. You are not
+asked which of OpenAI's two APIs to use: Swage [finds out by asking each
+model](#what-swage-finds-out-by-asking-a-model). Anthropic and Google base URLs
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
+
+A provider opens as you add it, with its **Base URL** first, since that says
+where the key is sent, and its **API key** below. For a provider with an
+address of its own, such as OpenAI or Anthropic, leave **Base URL** empty
+unless you go through a proxy. On a later visit every provider is a closed
+heading that says what it is, how many models it offers and whether it has a
+key; choose a heading to open it. A link that names a provider, such as the
+one beside a turn that failed on it, opens the page on that provider.
+
+**API key** is one control. It says which key the provider uses now and where
+that key is kept: stored on this machine for this provider, another saved
+key, an environment variable or a file. Paste a key there to store one for
+the provider, or to replace the one stored for it; a key kept in the
+environment or a file, or one another provider also uses, is left where it
+is and the pasted key is stored for this provider in its place, so a key
+pasted for one provider never changes the key another sends. The control
+names the other providers that use the same key. **Use
+another saved key** switches to a key Swage already holds, and **Use no
+key** leaves the provider without one. A stored key is never shown again.
+When the provider refuses the key, the field says so in place of its stored
+mark, and a new key goes in the same field. Swage learns of a refusal as it
+reads the provider's models: most providers answer a key they do not know
+with HTTP 401 or 403, Google answers HTTP 400 and says the key is not valid,
+and OpenRouter, which lists its models for any key, is asked about the key
+itself. An address that wants a key
+where the provider has none says so beside the models, as a step not yet
+taken.
 
 Codex, Antigravity and Claude subscription run each turn in the installed
 program and take no address and no key. You sign in to Codex on its row in
@@ -806,7 +939,7 @@ For any other kind, give the provider its key. Then choose a model.
 1. Paste your key into **API key** and wait for the saved notice and the stored
    credential indicator. For an installed program, sign in instead.
 2. Let the provider's model listing load. Swage offers every chat model the
-   listing names, so you need not add them one by one. **Read listing** reads
+   listing names, so you need not add them one by one. **Refresh models** reads
    it again now. For a model the listing does not name, enter its upstream ID
    beside **Add model**.
 3. Choose **Make default** on the row of the model you want, or **Keep as
@@ -823,7 +956,12 @@ provider offers](#models-a-provider-offers) says which models are offered, and
 learns about each.
 
 Settings saves as you go. A save that changes nothing leaves `config.toml` as
-it is on disk, comments included. A save that changes a provider's protocol, or
+it is on disk, comments included. A save writes only the settings you changed,
+leaving hand edits to other settings in place until restart, including edits to
+providers, models and generation presets. If the combined changes would prevent
+Swage from loading the file, the save is refused and tells you what to check.
+
+A save that changes a provider's protocol, or
 removes a provider or a model, is refused if it would break a topic's or an
 agent's own `config.toml` that loads today; the refusal names each such file
 and setting, so you can correct them first.
@@ -838,14 +976,15 @@ Swage does not silently answer from another configured provider. Setting
 
 Register a governed secret through the [secret API](#registering-a-file-backed-secret)
 first. Copy the returned `reference` into the provider entry and bind a model
-to it. For example, the placeholders below describe a GPT-family Responses
-route; replace the secret reference and upstream model ID with your own:
+to it. For example, the placeholders below describe a GPT-family model; replace
+the secret reference and upstream model ID with your own:
 
 ```toml
 [providers.entries.gpt]
-protocol = "openai-responses"
+protocol = "openai"
 api_key_secret_ref = "secret://file/<returned-id>"
-# base_url = "https://api.example.com/v1" # only for a Responses-serving proxy
+# base_url = "https://api.example.com/v1" # only for a proxy
+# api = "responses" # or "chat_completions"; unset, each model is asked
 
 [models]
 default = "gpt"
@@ -892,7 +1031,7 @@ moves to another model sends that model none of the earlier model's
 reasoning. Reasoning sent back takes up room in every request that carries
 it, and counts towards the context budget and the compaction threshold.
 
-On `openai-responses`, a provider returns reasoning in a form that can be
+Over OpenAI's Responses API, a provider returns reasoning in a form that can be
 sent back only when the request asks for it. Under the provider default,
 Swage asks for it only from a model it recognises as one that reasons or
 one with an effort set. **Sent back** or **Within a turn only** asks for it
@@ -961,13 +1100,15 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
 | `openrouter` | No | `reasoning_content` on the assistant message | Yes |
 | `codex`, `antigravity`, `claude-subscription`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
 
-These are defaults for the protocol. A model whose endpoint behaves
-otherwise, such as an Anthropic-compatible server that takes unsigned
-thinking, sets either answer on its row in **Settings → Providers**:
-**Supplied reasoning** (Accepted or Not accepted) and **Reasoning before
-the last message** (Dropped or Kept). Each control's first choice,
-**Protocol default**, names the answer the protocol gives, and its tooltip
-says what that rests on; choosing it again clears the model's own answer.
+A model on an `openai` provider that Swage speaks to over the Responses API
+takes the `openai-responses` line. These are defaults for the protocol, and
+Swage goes by them until it has [asked the
+model](#what-swage-finds-out-by-asking-a-model). You can set either answer
+yourself on the model's row in **Settings → Providers**: **Supplied
+reasoning** (Accepted or Not accepted) and **Reasoning before the last
+message** (Dropped or Kept). Each control's first choice names the answer
+in force without a setting of your own and where it came from; choosing it
+again clears your answer.
 In `config.toml` the two are `accepts_supplied_reasoning` and
 `drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`. An
 agent granted `model_provider` can also read and change both.
@@ -1004,19 +1145,68 @@ whether the protocol's adapter can carry an image at all:
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see
-[What a model listing declares](#what-a-model-listing-declares)). A
+[What a model listing declares](#what-a-model-listing-declares)), and where the
+listing does not say, Swage [asks the
+model](#what-swage-finds-out-by-asking-a-model). A
 text-only model behind an endpoint that carries images, the common case
 behind a Chat Completions server, can also say so on its row in **Settings →
 Providers**: **Reads images** (Reads images or Text only). Its first choice
 names the answer the row takes without a setting of its own: **From
-listing** where the listing declares one, else **Protocol default**, with
-what that rests on. The
+listing** where the listing declares one, **Found by a check** where asking the
+model told, else **Protocol default**, with what that rests on. The
 control appears only for a provider whose adapter carries images: the
 adapter is the ceiling, so a model on a `codex`, `antigravity`,
 `claude-subscription` or `plugin` provider reads none whatever its setting says, and configuration validation refuses
 `reads_images = true` for one. In `config.toml` the setting is
 `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
+
+### What Swage finds out by asking a model
+
+Some things about a model are in no listing and differ from one provider to
+the next. Swage finds them by sending the model a few small requests:
+
+- **Which of OpenAI's two APIs it answers**, Chat Completions or Responses, on
+  an `openai` provider. This is asked model by model, before a model is first
+  used. OpenAI's own endpoint is asked over Responses first and any other over
+  Chat Completions first, and the first to answer is used.
+- **Whether it sees reasoning a plugin supplies**, and **whether its provider
+  drops reasoning from before your latest message**.
+- **Whether it reads images, takes tools, and makes several tool calls in one
+  reply**, where its listing does not say. Swage still asks for one tool call
+  at a time, whatever the last one says.
+
+The rest is asked soon after the first use, or after you switch a model on, add
+it or make it a default, and waits until no turn is running. Taking on more than
+three models in one change asks about none of them until each is used, so a
+whole listing is never asked. A question your own setting or the listing
+answers is not asked.
+
+A model's row in **Settings → Providers** says what was found and where each
+answer came from. **Check again** asks everything afresh, for example after a
+server was upgraded. Your own answer always wins over what a check found.
+
+A check never guesses. Where the requests failed, or the replies could not
+settle a question, the answer reads **Not known**, beside the one Swage goes by
+meanwhile. A server that reports no token counts, for one, can leave the
+reasoning questions open. Questions whose requests failed are asked again when
+the model is used half an hour or more later; the rest wait for **Check again**.
+
+Every request is in the record as any model call is, with its tokens and, where
+the model has prices, its cost, under **Finding out what a model does**. Through a relay such as OpenRouter, what was found is kept
+for each upstream provider that answered, and where several have, the row states
+only what they agree on.
+
+To choose the API yourself, open the provider's **More connection options** and
+set **OpenAI API**. In `config.toml` this is `api = "responses"` or
+`api = "chat_completions"` on an `openai` provider. A provider an earlier release
+stored with `protocol = "openai-responses"` goes on using Responses for every
+model, as if set by hand.
+
+Nothing is asked of a model that Codex, Antigravity, Claude subscription or a
+plugin's adapter serves: Swage sends it no earlier reasoning, and the program or
+the plugin settles the rest. Nor is a provider that only a topic's own
+`config.toml` describes asked anything but which API it answers.
 
 ### What a model listing declares
 
@@ -1096,7 +1286,9 @@ row takes without a setting of its own, and names its source: **From
 listing** or **Protocol default**. Choosing it again clears the row's own
 setting, and the model takes the listing's answer once more. A context
 window from the listing shows as `(listed)`. The `model_provider` tool lists
-each value beside its source (`model`, `listing` or `protocol_default`;
+each value beside its source (`model`, `listing` or `protocol_default`,
+and for an answer Swage can find by asking the model, `check` where it
+found one and `not_known` where it could not tell;
 an output limit the model's endpoint stated, lower than the protocol's
 figure, is listed as `provider` until the gateway restarts or rebuilds its
 provider connections. Saving Settings, updating a stored provider
@@ -1125,6 +1317,20 @@ The models Swage offers are two things combined:
   it: aliases, overrides of what the listing declares, a generation preset,
   a default effort, and whether it is offered. A row takes what its model's
   listing declares, matched by provider and model ID, whatever its key.
+
+A model can have a name of your own. Open a model's row in Settings and fill
+in **Name**: the composer, the **Default model** and **Light work model**
+choices, an agent's definition and a topic's settings then show that name
+in place of the model's key, and the key stays in view on the row and when
+you point at the name. The name is the first of the model's `aliases`, so the model also
+answers to it wherever a model is named: an agent's definition, a workflow's
+`model`, `swage run --model`. A model with no name of yours is shown by the
+name its provider's listing gives it, and with neither by its key. The row
+shows any other aliases the configuration holds, to be changed or removed;
+they stay where they are while you retype the name, and a model whose name
+you leave empty is shown by the first of them.
+A name another model has, as its key or as one of its aliases, is refused
+as you type it, with the model that has it, and is not saved.
 
 Each model's row in Settings opens with a switch, labelled for screen
 readers **Offer** and the model's key. A model switched off
@@ -1245,7 +1451,8 @@ removing the chosen one from the provider's models leaves none chosen.
 Swage follows each listing as it changes. It reads a provider's listing
 again:
 
-- when Settings opens a saved provider's models, and on **Read listing**;
+- when a saved provider's section is opened in Settings, and on **Read
+  listing**; a section left closed is not asked;
 - when an agent asks for a provider's models with the `settings` tool;
 - when a script calls `POST /api/settings/providers/{id}/models/refresh`, which
   answers with the models, or with 502 and the reason where the provider
@@ -1354,8 +1561,9 @@ goes in `reasoning_effort`.
 [Codex](#codex), and [Antigravity and Claude
 subscription](#antigravity-and-claude-subscription), take no address and no key.
 Each turn runs in a program installed on Swage's computer, on the account signed
-in to that program. This section says how to sign in, what each program may do
-and what it cannot serve.
+in to that program. This section says how to sign in, what each program may do,
+[what their turns have in common](#turns-in-an-installed-program) and what they
+cannot do.
 
 ### Codex
 
@@ -1420,8 +1628,8 @@ conversation and the session's tools. The session's permissions cover both:
   each file change. Its commands can write nowhere until they name a folder.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
-  outside that sandbox is declined unless the session's preset is
-  unrestricted, its questions are skipped, or its sandbox is turned off.
+  outside that sandbox is declined unless the session runs with
+  **No limits**, its questions are skipped, or its sandbox is turned off.
 - Codex's own web search, and the apps and plugins of its account, are
   switched off. It searches with the session's `web_search` where that is
   granted.
@@ -1429,29 +1637,36 @@ conversation and the session's tools. The session's permissions cover both:
   no files itself, because it could only do so on the computer Swage runs on.
   The session's tools work on the device as usual.
 
-When a turn ends or you stop it, the commands and agents Codex still has
-running for it are stopped too. If you take away access that Codex's commands
-could use while it is working, its turn is stopped, and the next one works
-within the access that is left. Access you add is Codex's as soon as it names
-the folder, and without naming it from its next turn. If Swage says the
-installed Codex did not take the session's permissions, update Codex.
+When a turn ends or you stop it, Swage has Codex stop the commands and agents
+it still has running for the turn, all at once, and withdraws a question one of
+those agents had put to you. A command that Codex does not say it stopped, as
+when Swage itself is shut down, is shown with **Call completion unconfirmed**,
+since it may still be running. If you take
+away access that Codex's commands could use while it is working, its turn is
+stopped, and the next one works within the access that is left. Access you add
+is Codex's as soon as it names the folder, and without naming it from its next
+turn. A file change it asks to make is checked against the grants as they stand
+at that moment, so one in a folder you have just added goes ahead. If Swage
+says the installed Codex did not take the session's permissions, update Codex.
+
+The provider's row says what Codex's turns are billed to: your ChatGPT plan,
+or an API key or cloud account where Codex is signed in with one of those.
+Codex works on its own sign-in, unless Swage is started with an access token in
+the environment variable `CODEX_ACCESS_TOKEN`, which Codex uses in its place.
+An OpenAI key in that environment is not used for its turns, whether or not
+Codex is signed in.
 
 Swage runs one Codex, on one sign-in. A second Codex provider that names
-another program or sign-in folder in the configuration file is refused.
+another program or sign-in folder in the configuration file is refused. When
+you change the program or the folder, the next turn starts the one you named,
+and a turn already running finishes on the one it began with.
 
 A Codex model serves conversations only. Work that asks a model for one
 completion, and an agent a conversation delegates to, is refused on it, so
 give those a model on another provider.
 
-Codex keeps a conversation of its own while Swage runs. After Swage restarts,
-or when the session's tools or settings change, the conversation goes on in a
-new one, which is given the conversation's messages but not the output of
-commands Codex ran earlier.
-
-Codex models can also be reached with an API key through another provider:
-use `openai-responses` for a GPT/Codex-family model served over Responses, or
-`openai` for an endpoint that serves it over Chat Completions. Add the
-upstream model ID to that provider and choose **Make default** on its row. A
+Codex models can also be reached with an API key through an **OpenAI** or
+**OpenAI compatible** provider. Add the upstream model ID to that provider and choose **Make default** on its row. A
 Codex sign-in supplies no credential for these routes.
 
 ### Antigravity and Claude subscription
@@ -1469,7 +1684,7 @@ terminal on that computer, as the user Swage runs as, then add the provider in
 Settings → Providers. Its row says whether the program is signed in, and
 **Check now** asks again; once it is, the program's own list of models appears
 beside the row. Swage asks the program where the sign-in stands and which
-models it offers, and never reads, keeps or passes on the sign-in itself. To
+models it offers, and never reads, keeps or passes on the sign-in it keeps. To
 sign out, use the program. A program that is not on Swage's path can be named
 by its full path in the provider's command.
 
@@ -1478,31 +1693,27 @@ bill you there. Swage therefore asks the program what it is signed in with
 before each turn, and runs the turn only on a Claude subscription, or for
 Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
 program would have used, and the provider's row says **Not on a
-subscription**. Variables you list in `sandbox.environment_passthrough` are
+subscription**. A check that fails gives no turn to the program either. For
+Claude Code you can choose otherwise: see
+[Claude Code on a gateway or a key](#claude-code-on-a-gateway-or-a-key).
+Variables you list in `sandbox.environment_passthrough` are
 not given to either program, nor to the commands Antigravity runs itself, so a
-key listed there for your agents' commands is never used for a turn. Swage
-does not check what a Google sign-in is billed to: if you chose to pay by use
-through a Google Cloud project when you signed in to Antigravity, its turns
-are billed to that project.
+key listed there for your agents' commands is never used for a turn.
+Antigravity does not say what a Google sign-in is billed to, so its row cannot
+either: if you chose to pay by use through a Google Cloud project when you
+signed in, its turns are billed to that project, and not to a plan.
 
-Swage starts the program for each turn, hands it the conversation and serves
-it the session's tools while the turn runs. The program's own agent does the
-work from there and its reply becomes the turn's reply. The next turn goes on
-in the conversation the program keeps, as long as the program finished the
-turn before it, the provider, its command and the session's folders are the
-same, and the conversation has not [opened
-afresh](agents-and-permissions.md#what-a-conversation-opens-with). A change of
-model or an added tool opens it afresh too, but there the program still goes
-on where its instructions are the same and it was told of no change to them.
-Otherwise the program is handed the whole conversation afresh, as it is at
-every turn of a session on a paired remote device. Text only: an image attached
-to a message is refused.
+Swage starts the program for each turn and serves it the session's tools
+while the turn runs.
 
 - Claude Code has no tools but the session's. Its commands, edits and reads
   are the session's own tool calls, with the same permissions, approval cards
   and sandbox as on any other model. Swage gives it the session's
   instructions, and it reads none of your own Claude Code settings, memory or
   `CLAUDE.md` files.
+  Where you turned on **Use what the program is set up with**, it is also
+  given [the part of your settings that connects
+  it](#claude-code-on-a-gateway-or-a-key).
 - Antigravity keeps tools of its own for commands and files beside the
   session's, and asks before using one. A command is checked as `shell`, a
   read as `file_read`, a new or rewritten file as `file_write` and a change to
@@ -1533,6 +1744,120 @@ to a message is refused.
 Like a Codex model, a model on either provider serves conversations only. To
 use a Google or Claude model with an API key, add it to a `google` or
 `anthropic` provider, where Swage runs the turn itself.
+
+### Claude Code on a gateway or a key
+
+If your Claude Code goes through a gateway, or works on an API key or a cloud
+account, open its provider in Settings → Providers and turn on **Use what the
+program is set up with**. Its turns then run on whatever Claude Code is set up
+with, and are billed there. The provider's row names it as Claude Code does,
+and so does each turn's record. Claude Code does not say which address a
+gateway's token is sent to, so neither can Swage. While the setting is off,
+turns run on your Claude subscription or not at all. Only you can change it;
+an agent cannot.
+
+Swage starts Claude Code itself, without your shell. It therefore finds an
+address or key kept in Claude Code's own user settings
+(`~/.claude/settings.json`), and does not find one that a shell alias, function
+or profile sets. For those, write a script that sets them and starts Claude
+Code, make it executable, and enter its full path under **Command** in the same
+place:
+
+```sh
+#!/bin/sh
+export ANTHROPIC_BASE_URL="https://gateway.example"
+export ANTHROPIC_AUTH_TOKEN="$(cat "$HOME/.config/gateway-token")"
+exec claude "$@"
+```
+
+The `"$@"` passes on what Swage asks of Claude Code, so the script does not
+work without it.
+
+If you keep Claude Code's files in a folder of your own choosing, start Swage
+with `CLAUDE_CONFIG_DIR` set to that folder. Claude Code then finds its sign-in
+there, and Swage your settings.
+
+Swage reads that `settings.json` each time it starts Claude Code and hands over
+part of it, in a file only you can read. The file is deleted when Claude Code
+ends, or when Swage next starts if Swage was cut off before that. What is handed
+over is:
+
+- the variables under `env`, whatever they are for, except those of Claude
+  Code's own that would change how it works in a session. The ones that connect
+  it or say what its model takes are among those handed over;
+- `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport` and
+  `gcpAuthRefresh`, the commands that sign it in. Claude Code runs them on the
+  computer Swage runs on, as you;
+- `availableModels`, `modelOverrides` and `modelPicker`.
+
+Your output style, language, plugins, agents, hooks, status line and
+everything else in the file stay out of Swage's turns, which have the
+session's instructions and tools and no others. Claude Code takes
+`customHeadersHelper` from your own file and from nowhere else, so a gateway
+that needs it cannot be used in Swage.
+
+If your gateway repeats a key in an error, Swage masks it in the conversation,
+in the turn's record and in Settings wherever it can tell the key from your
+settings: a variable, header, cookie or part of an address whose name says that
+it is a key, token or password, a password in an address, and anything that
+looks like a key, whatever its name. It cannot know:
+
+- a key that `apiKeyHelper` or another such command prints;
+- a key that your script sets, as the one above does;
+- a short key under a name that does not say it is one;
+- a key of fewer than eight characters that is a plain word or a number, and
+  any key of fewer than four.
+
+To go back to your subscription, turn the setting off. If you had entered a
+script under **Command** that sets an address or key, empty that field as well,
+since Swage starts what it names whether the setting is on or off.
+
+### Turns in an installed program
+
+Turns in Codex, Antigravity and Claude Code are one kind of turn. Swage hands
+the program the conversation and the session's instructions, the program's own
+agent works from there, and its reply becomes the turn's reply.
+
+- You can change the model in the middle of a conversation. The next turn is
+  answered by the model you chose.
+- Later turns go on in the conversation the program keeps, as long as the
+  program finished the turn before, the provider, its command and the
+  session's folders are the same, and the conversation has not [opened
+  afresh](agents-and-permissions.md#what-a-conversation-opens-with). A change
+  of model or of the tools, as when a new version of Swage brings some, opens
+  it afresh too, but there the program still goes on. If it was told of an
+  earlier change to its instructions and they have changed again since, your
+  message tells it so. Codex
+  also starts a new one when the session's tools or permissions
+  change and after Swage restarts. A program
+  with no conversation to go on with is handed the whole of yours, with the
+  tools that were called and what they returned, as Antigravity and Claude
+  Code are at every turn of a session on a paired remote device.
+- What Codex and Antigravity do themselves, such as running a command or
+  changing a file, shows in the conversation beside the session's own tool
+  calls, with its result. So does what the agents Codex starts do. A command
+  still running when the turn ends is stopped with it and shows as cancelled,
+  or as unconfirmed where Codex does not say that it stopped.
+- The turn inspector shows the request the program was handed, what became of
+  it and the model that answered.
+- A turn's tokens are those of every model call the program made, whether the
+  turn finished, failed or was stopped. Where the program left out what one of
+  them took, no total is shown, since it would be short.
+
+What an installed program cannot do:
+
+- Images are not passed on. A message with one attached is refused.
+- A step you have placed before the model call runs once in a turn, over the
+  conversation the program is handed, because the program makes its later
+  model calls itself. If the step changes earlier messages, the program starts
+  a new conversation of its own for that turn and the next.
+- A step placed after the model call sees the finished reply. The program's own
+  conversation keeps the model's words as they were.
+- The limit on a call that keeps failing the same way counts calls of the
+  session's tools, and not what the program does itself.
+- The tokens taken by agents Codex starts are not counted. Neither are those
+  of a Codex model call you stop partway, since Codex reports a call only when
+  it ends.
 
 ## Provider credentials
 
@@ -1595,16 +1920,18 @@ The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
 Each active secret's value is hidden this way from the moment it is stored,
-in what Swage records and in what its pages and API answer. The exception is
-a value shorter than four characters. Such a value turns up by chance all
-through ordinary text, so Swage leaves it as it is.
+in what Swage records and in what its pages and API answer. One that a program
+or a tool has been given goes on being hidden after you revoke, replace or
+remove it, until the gateway restarts, since what had it can still print it.
+The exception is a value shorter than four characters. Such a value turns up
+by chance all through ordinary text, so Swage leaves it as it is.
 
 A secret Swage cannot read does not affect the others. **Settings →
-Security** names each such secret under **Stored secrets that need
+Logins** names each such secret under **Stored secrets that need
 attention**, says why, and takes a new value for one Swage keeps itself. It
 names a secret too short to be hidden there too.
 
-Three backends determine where a secret's value lives:
+Four backends determine where a secret's value lives:
 
 - **Managed** — encrypted at rest in the gateway's own SQLite store. Used by
   the generate-secret path; the create-secret path takes `backend_kind` from
@@ -1616,6 +1943,10 @@ Three backends determine where a secret's value lives:
   value (see above for when that happens). A JSON pointer
   (RFC 6901) can optionally select a single field from a JSON file rather
   than using the whole file's content.
+- **Command** — the secret names a command line, which the gateway runs on
+  its host each time the secret is used and which prints the value. The
+  command finds the entry's id in `SWAGE_LOGIN_ID` and its name in
+  `SWAGE_LOGIN_NAME`.
 
 For managed secrets, startup normally keeps the encryption key in
 `secrets/managed-secret.key` under your data root; `SWAGE_MANAGED_SECRET_KEY`
@@ -1657,7 +1988,8 @@ api_key_secret_ref = "secret://file/<returned-id>"
 ### Registering a managed secret
 
 For a key that is not already in a file, **Settings → Providers** stores it
-as a managed secret. An API client can also send `POST /api/secrets` with
+as a managed secret, named after its provider (“Anthropic API key”) with a
+line saying what it is. An API client can also send `POST /api/secrets` with
 the key inline in the JSON body:
 
 ```json
@@ -1681,10 +2013,175 @@ the submitted value in `revealed_value`; keep the response out of logs and
 reports. `owner_kind` is a label of your own, except `agent`, which marks a
 secret an agent stored and is refused here.
 
-`POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
-secret could have been created with. For a secret read from an environment
-variable or a file, give a new `external_reference` or `metadata` instead:
-a `value` is refused.
+`POST /api/secrets/{id}/rotate` requires a non-empty `value` of the right
+kind for a managed secret or a login with `in_own_store: true`. For the latter,
+leave out `external_reference`. A login saved with different password store
+commands can be replaced once all three original commands are back. For a
+secret registered directly with an environment variable, file or command,
+change `external_reference` or `metadata` instead. These refuse a `value`.
+
+`PUT /api/secrets/{id}/details` replaces the name and details. With the
+login's `updated_at` in the `X-Swage-Secret-Version` header, the change is
+refused if the login has changed since that reading. On `POST /api/secrets`,
+the `X-Swage-Separate-Login: 1` header refuses an addition that would
+answer a waiting request.
+`DELETE /api/secrets/{id}` removes the secret from Swage. `value_left_in`
+names the environment variable, file or command that still supplies it, or
+where to check if your password store did not confirm removal.
+
+### Logins
+
+A login is a stored secret you sign in to something else with: a password, a
+token or API key, an SSH key, or the setup key of an app's one-time codes.
+**Settings → Logins** lists every one, with what it is for, which agents may
+use it, how long it is kept and when it was last used. Below them it lists
+what Swage signs in with itself, such as a provider's key. No value is shown
+once it is stored.
+
+Add a login there, or from **Session actions → Add a login** in a
+conversation. For each you can say:
+
+- **What it is for**, and the user name it goes with.
+- **One website**, where it is to be typed on that site and nowhere else.
+  With none, any site or program an agent signs in to can have it.
+- **Who may use it**: any agent as far as its own permissions let it, or only
+  the agents you choose. You can also have an agent ask you before it uses
+  the login. That ends whatever you had allowed about it before, for good or
+  in a turn already under way, and what you allow from then on counts. A
+  conversation with **No limits** asks nothing, this included.
+- **How long it is kept**: until you remove it, to the end of a day, until
+  the conversation is archived or deleted, or until a schedule has made its
+  last run. A login that has reached its end cannot be used from that moment,
+  and Swage checks for entries to remove every minute. It does not come
+  back if you open the conversation again or run the schedule again by hand.
+
+Two logins cannot have the same name. Removing one stops Swage using it
+and deletes a value kept in Swage. For a value stored elsewhere, Swage
+says where to check if it cannot confirm removal.
+Revoking one keeps the value and stops everything from using it until it is
+restored. You can restore it, and so can an agent you have let use the
+`secret` tool.
+
+#### When an agent asks for a login
+
+An agent that needs a login it lacks can ask you to store one. A box opens
+over the foot of the conversation, saying what the login is for. The password,
+key or code you type there goes to your logins and is not part of the
+conversation: no model sees it, and it is not sent to a linked chat app. The
+agent is then told that the login is there, by its name, and goes on. It can
+also see the user name, the website and what the login is for. Its next reply
+goes back to the chat that asked if it is still linked. The work keeps
+the permissions it had when it asked. If you stopped that work, including
+a helper or workflow, your answer does not start it again. If you stop it
+after answering, whatever went on from your answer stops too. **Don't store it**
+tells the agent no. **Later** puts the box away, and the request waits under
+Settings → Logins too.
+
+Asking takes the `login` tool. An agent you allow only some tools has it where
+its list holds that name or the `logins` bundle.
+
+You may already have a login of the name the agent asked for that it may not
+use. The box then shows you that login. **Let … use it** opens it to the agent
+that asked. **Enter a different login** stores another under a name of its
+own.
+
+If you talk to the agent by voice or from a linked chat app such as Telegram,
+open Swage to enter the login. A password you say or send as a message reaches
+the model and is kept in the conversation.
+
+**Add a login** leaves the waiting question and anything you typed in it
+alone. Choose a different name if adding the login would answer the question.
+A login you add in a conversation is given to that conversation's agent alone.
+Open **Who may use it, and for how long** to choose otherwise.
+
+#### Logins in programs
+
+A program an agent runs can ask Swage for a login by name while it runs, so
+that a mail program, a backup script or a command-line tool needs no copy of
+its own:
+
+```sh
+swage-login "work mail"             # the password, token or key, or the code that holds now
+swage-login --username "work mail"  # the user name kept with it
+```
+
+Most programs take a command to fetch a password with. In an `msmtp`
+configuration, for instance, that is `passwordeval swage-login "work mail"`.
+A name is matched whatever its capitals, and `login:work mail`, the form an
+agent sees, finds the same login. The first `login:` always introduces
+the name. For a login called `login:mail`, use `swage-login login:login:mail`.
+For one called `:mail`, use `swage-login login::mail`.
+For a name beginning with a hyphen, use `swage-login -- "-old mail"`.
+
+`swage-login` works only for a program that belongs to an agent's run on the
+machine Swage runs on, in the sandbox or out of it, whether you are in the
+conversation or a schedule started the run. It gives a login only where the
+agent may use it. Where a login waits for your yes, the agent names it with
+the command, and you are asked before the command starts. **Allow once**
+covers that command alone: a program an earlier command left running is not
+given the login, and the next command that uses it asks again. A login kept
+for one website is typed there and given to no program. Each fetch is in the
+audit trail and counts as the login's last use. What a program prints has the
+login blanked before the model reads it, unless it has fewer than four
+characters. A one-time code is blanked while the agent's turn goes on, and for
+ten minutes after the next code has taken its place. A program that asks for a
+login its agent may not use is told so, and so is the agent.
+
+A command that a Codex, Claude Code or Antigravity model runs in that
+provider's own sandbox cannot fetch a login, nor can a command on another
+device.
+
+#### Your own password store
+
+Swage encrypts the logins it keeps. To keep them in a password manager
+instead, give the three commands that work it at the foot of Settings →
+Logins, or in `config.toml`. With `pass`:
+
+```toml
+[logins]
+save_command = 'pass insert --multiline --force "swage/$SWAGE_LOGIN_ID"'
+read_command = 'pass show "swage/$SWAGE_LOGIN_ID"'
+remove_command = 'pass rm --force "swage/$SWAGE_LOGIN_ID"'
+```
+
+The gateway runs them with a shell on its host, outside the sandbox. The first
+is given the login on its standard input, and each finds the entry's id in
+`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. Use the entry id as the key
+in all three commands. You can rename a login, and each replacement gets a
+fresh entry id while the login keeps its name and reference. All three are
+needed, and an agent cannot change them. Each has a minute to finish, so a
+store that asks to be unlocked has time to be answered. One that takes
+longer is stopped, with everything it started.
+
+Before it saves a login, Swage runs the read command for the new entry, which
+should fail or print nothing. If it prints something, Swage saves nothing,
+because the save would write over what is there. Commands that file a login
+under its name meet this whenever you replace one. Swage goes on reading and
+removing such a login, but cannot replace it: change it in your password
+manager itself, and Swage reads the new value. You can also have the
+commands go by `SWAGE_LOGIN_ID`. Swage keeps the read command each login was
+saved with, so those you have already stored stay readable.
+
+Swage reads a login when something uses it. It also reads them
+once as it starts, so that it can blank them in what it records. If your store
+is locked then, it asks you once, and a login Swage could not read is blanked
+from its first use. Logins stored before you set the commands stay in Swage.
+
+Swage switches to a replacement only once the new entry is saved and the
+change is recorded. Until then it uses the previous entry. If you lose the
+connection, check **Settings → Logins** for the current login. If a save was
+interrupted or removal could not be confirmed, **Stored secrets that need
+attention** shows the unused entry's id and how to find it. This can happen
+even when the entry was already gone. Swage does not keep asking you to
+unlock the store. Check the entry in your password manager, delete it there
+if present, then clear the notice in Swage. Clearing the notice leaves the
+current login alone.
+
+If you change any of the commands, Swage still reads earlier logins with
+their original command. Restore all three commands to replace a value or
+have Swage remove it from that store. Otherwise removing a login leaves its
+value there. An expired login that the current commands cannot remove stays
+listed for attention and cannot be used.
 
 ### Using a website yourself
 
@@ -1699,7 +2196,7 @@ are three ways to it:
   permissions: one that needs your leave for nothing still cannot sign in for
   you. **Open the page** on the question takes you to the page as the agent
   left it, and **Not now** tells the agent that you will not.
-- **Use its browser yourself**, among a session's actions, takes the page its
+- **Open its browser**, among a session's actions, takes the page its
   agent has open, whether or not the agent asked.
 - **Settings → Security → Signing in yourself** opens a website with no agent
   involved.
@@ -1709,7 +2206,18 @@ below it as a list of the page's own text, fields and buttons, which work
 from a keyboard, with a screen reader or by voice. To type straight onto the
 picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
-checks do, is in the picture only.
+checks do, is in the picture only. A phone's keyboard types in the box under
+the picture. If the box names a field, **Send** puts the cursor back there.
+When a website asks for a code in a row of matching boxes and moves the
+cursor along as you type, you can send the whole code from the first box.
+Before each keystroke, Swage checks that the cursor is still in the
+field or has moved to the next box of a code it recognises. If the
+cursor has moved anywhere else, typing stops.
+
+If the page stops taking what you type, because it showed a message or closed
+the window for instance, Swage says so. The box under the picture gets back
+the part that did not get there. What you typed straight onto the picture is
+not given back, so look at the page to see how much of it arrived.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
@@ -1724,8 +2232,14 @@ these fields:
 
 It is masked in the field. Where the page's own words repeat the whole of it
 just as you typed it, that is masked too, if it is four characters or longer.
-So is what you typed in a part of the page that belongs to another website, or
-in a message the website shows, where the page's words repeat it.
+Swage looks for a code as a whole when it recognises a row of matching
+boxes for single characters. The same four-character rule applies to what
+you type in a message the website shows or in a part of the page that
+belongs to another website. Swage can't see what such a part holds, so if
+you go back there and put a character right, the corrected text can show.
+A site that submits a correction immediately can also repeat it before
+Swage has seen the final value, particularly in a number field that does
+not say where the cursor is.
 
 **Finish the step before you hand the page back.** Swage cannot recognise
 every password or code that the page itself goes on showing, and the agent may
@@ -1734,12 +2248,14 @@ instance, or a password the page shows in part, spaced out or in capitals.
 Once the website has moved on from the step, there is usually nothing left to
 read.
 
-The agent gets no picture of the page while something masked is on it. After
-you type a password or a code of fewer than four characters, one that goes in
-a box for each character, or one in a page set inside the page, it gets no
-picture for as long as the page stays open in its browser. The same goes for
-anything you type in a part that belongs to another website, or in a message
-the website shows.
+The agent gets no picture of the page while something masked is on it. If you
+typed a password or a code, it also gets none of the page you hand back while
+a part of that page belongs to another website; once the website moves on, it
+does again. After you type a password or a code of fewer than four characters,
+one in a row of boxes Swage recognises as a single code, or one in a page
+set inside the page, it gets no picture for as long as the page stays open
+in its browser. The same goes for anything you type in a part that belongs
+to another website, or in a message the website shows.
 
 Swage does not record or log your typing. The audit trail records that you
 took a page and handed it back, with the website's address and nothing else
@@ -1747,6 +2263,12 @@ of the page. Once you hand a page back, though, what its agent reads there is
 kept with the session, as with any page it reads: a name or an email address
 still showing is part of that, and what is masked from the agent is masked in
 it too.
+
+The agent gets the page itself, not a window the website has opened over it.
+Finish with such a window or close it, and answer any message the website is
+showing, before you hand the page back; Swage asks you to if you have not. If
+the page has stopped answering, **Close without finishing** always closes it.
+You can't take back a page once Swage has begun to hand it over.
 
 Handing a page back also lets that session's agent open the website it is on
 without asking you, whatever the session's permissions, and no other website.
@@ -1757,9 +2279,11 @@ only where that agent was allowed it, or where you handed the page back during
 that work.
 
 A page you leave open closes after thirty minutes without your looking at it.
-Its agent is not given it, and is told that the step was not taken. If you
-have set a time limit on questions, it does not run while you have the page
-open.
+Its agent is not given it, and is told that nobody said the step was done.
+That counts as no answer. **Hand back to agent** tells the agent you have
+finished. If the page stops responding during handover, it closes and the
+agent hears that you finished but the page could not be read. If you have
+set a time limit on questions, it does not run while you have the page open.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you
@@ -1782,9 +2306,8 @@ field, and otherwise refuses the call, says why and asks nobody:
 
 A site is a scheme, a host and a port: `https://example.org` covers neither
 `http://example.org` nor `https://accounts.example.org`. Keep a password an
-agent signs in with at the `site` scope: store it under **Settings →
-Security → Website passwords**, which takes the website's address and shows
-the reference to give the agent, or through the API:
+agent signs in with at the `site` scope: add it under **Settings → Logins**
+with the website's address under **One website**, or through the API:
 
 ```json
 {
@@ -1802,6 +2325,8 @@ Where typing needs your review, the question names the secret and the
 address of the page, and allowing it covers that secret on that site alone.
 If the page moves to another site before you answer, the secret is not
 entered. Each use and each refusal is in the audit trail with the site.
+For one-time codes (`material_kind` `totp_secret`) the code that holds at that
+moment is typed, and not the setup key.
 
 ### Codex auth store
 
@@ -1811,9 +2336,10 @@ file. Swage runs Codex with `~/.swage/codex/auth.json`, or
 `$SWAGE_HOME/codex/auth.json` when that data root is set. A sign-in made with
 the Codex CLI outside Swage is in `~/.codex/auth.json` and is not used. To
 keep the sign-in in another folder, name the folder as the Codex provider's
-`state_dir` in the configuration file. At startup, the gateway registers
-file-backed access-token and refresh-token records pointing into that
-document, whether or not a Codex provider is configured. Signing in is a
+`state_dir` in the configuration file. At startup, and when you change the
+folder, the gateway registers file-backed access-token and refresh-token
+records pointing into that document, whether or not a Codex provider is
+configured. Signing in is a
 separate step, in Settings → Providers. These OAuth-token records cannot be
 used as `provider_key` secrets for API providers.
 
@@ -1837,7 +2363,22 @@ new delivery; an edit by hand keeps the one the module has.
 Open the surface in the surfaces pane. On a document module, click
 **Edit**, change the text and click **Save**. If the module changed while
 you were editing, the pane shows the current version. Review it, then
-choose **Keep the current version** or **Replace it with my edit**.
+choose **Keep current version** or **Replace with my edit**.
+
+What you are writing in the pane stays with what you wrote it for until you
+save it or cancel it: a module you are editing, a note, a surface's new name
+and the form that saves it to the library belong to their surface, and the
+title of a new surface to its session. Open another surface or another
+session, close the pane or go to the library, and it is there when you come
+back. A save that fails says so beside what you typed and leaves it in its
+box. You can go on typing while a save is out: what you add stays in its
+box, and is saved the next time against the module as your own save left
+it. If you cancel while a save is out and begin again, the answer to the
+earlier save changes nothing in what you have begun: it neither closes it
+nor puts its failure beside it. If the module or the note you were writing for is removed meanwhile,
+your text is shown at the head of the surface: an edit can be added as a
+new module, and any of it discarded. All of this is kept in the open page,
+so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes
 the module and its notes from the surface. Their content remains in the
@@ -1848,7 +2389,9 @@ surface's provenance trail.
 Either party can preserve a useful surface in the shared library, giving it a
 name, a description of what it does and when to use it, and tags. In the web
 UI, open the surface in the surfaces pane, click **Save to library**, fill in
-the name, description and optional tags, and click **Save**. An agent saves
+the name, description and optional tags, and click **Save**. Tags are added
+one at a time, with **Add tag** or the Enter key, so a tag can hold a
+comma, and each is kept in lower case. An agent saves
 through `surface_write` when asked to — "save this surface to the library as
 Standup" is enough, though it needs a description too. Saving
 copies the surface's modules as they stand and opens nothing anywhere; the
@@ -1871,6 +2414,12 @@ in each of the topic's new person-opened sessions (sessions with origin
 surfaces. General has its own defaults. Any other entry is
 added on demand.
 
+A topic's tags, set on its settings page, order the catalogue for agents in
+the topic's sessions: an agent is shown the whole library, with the entries
+carrying one of the topic's tags first. When it asks for the entries
+carrying one tag, it is told how many others the library holds. A tag gives
+access to nothing.
+
 When a topic is deleted, the entries saved from it remain in the catalogue —
 marked with `origin_topic_deleted` — and other topics' default designations
 of those entries stay intact. A surface seeded from an entry whose origin
@@ -1880,10 +2429,35 @@ which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
 The web UI shows the catalogue on the **Library** page, reachable from the
-surfaces pane of any session and at `/library`.
+surfaces pane of any session and at `/library`. Opened from a session, its
+address names that session (`/library?session={id}`), so **Back to
+session** returns there after a reload as well, and so does **Sessions** in
+the rail. If that session has been deleted, the page says so and offers no
+session to add to.
 From a session the page adds an entry as one of that session's surfaces and
-opens it. The front-door library can also remove entries. Open a session
-to add an entry as a surface. A save or removal — from any session, by the
+opens it. Each entry is busy on its own while its surface is made. If you
+leave the page before one is made you are not taken back to it: the
+surface is in the session's list, and the Library says beside the entry
+that it was added, or why it could not be, when you next open it for that
+session. The front-door library can also remove entries. Open a session
+to add an entry as a surface. **Edit** on an entry changes its name, its
+description and its tags: each tag it has is shown with a control that
+takes it off, and a field adds one more at a time. A tag is kept in lower
+case and can hold a comma. A tag somebody else added that the page has
+shown you stays on the entry when you save; one added in the moment
+between the page's last reading of the Library and your save can still be
+lost. Several entries
+can be open for change at once, and what you have typed for each stays
+until you save it or cancel it, through a look at the session and back as
+well; a reload starts without it. A change that is refused says so in its
+own form, and one whose entry somebody removed meanwhile is shown at the
+head of the page to read and discard. The entry stays the one it was, with
+the content it saved and the day it was saved, which is the date the
+Library page and a topic's page show, and surfaces already started from it
+are not changed; an agent makes the same change through the `surface` tool
+when asked to. The audit
+trail records a `surface_library_entry_updated` event holding what the
+entry had before. A save, change or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
 
 ### Annotations
@@ -1949,8 +2523,49 @@ anything to do.
 
 **Run now** starts a run straight away. The page answers as soon as the run has
 begun, and the run goes on if you close the page. A run asked for while the one
-before is still going is recorded as skipped. **Show its runs** gives each run's
+before is still going is recorded as skipped. **Show runs** gives each run's
 outcome, with a link to its session.
+
+A schedule needs the agent it runs as. If that agent is deleted, its runs do not
+start. The schedule's card and the **Activity** page say so, and one message goes
+where the schedule sends its output. Restore the agent where it was deleted, or
+delete the schedule and make one that runs as another agent. An agent that
+deletes another is told which schedules used it. A global agent with the same
+id cannot take over after you delete a topic’s agent.
+
+### Where a schedule's output goes
+
+Every run's output is kept with the run on the **Schedules** page. Under
+**Where its output goes**, choose at least one destination. The gateway’s own
+log is selected by default. You can also send output to a Telegram chat
+[linked to Swage](#telegram), a web address, or both. An agent that makes a
+schedule for you can see which chats are linked. The card names the destinations, and **Show runs** says of
+each run where it was sent and whether it arrived.
+
+When something could not be sent, the card, the run and the **Activity** page say
+so, and the first two say why. Removing a destination clears its warning on
+the card and in **Activity**. Choose **Review destinations** on the card to
+see where that run tried to send the output, and which destinations are still
+waiting for it, refused it or may have it. **Send again** sends to the
+destinations of that run that have not had the output, even ones you have
+since removed. Of a long Telegram message that stopped part-way, only the rest
+is sent. The agent and the script do not run again.
+
+Sometimes nobody can tell whether a message arrived: the destination never
+answered, or Swage stopped while sending. The run then says that it may have
+arrived, and Swage never repeats it unasked. Look at the destination first.
+**Send again** goes to the other destinations before it repeats one of these,
+so choosing it once more, when nothing else is left, sends the message again.
+
+Where a run lacks more than one destination, a line above **Send again** names
+those it will go to. **Send here only**, under a destination, sends to that one
+and no other. Use it when one address keeps refusing and you want another
+tried all the same. The schedule stays as it is.
+
+Swage begins no further message once the run's session is deleted, Swage is
+shutting down, or an agent that was sending again is stopped. The message
+already on its way is finished, and of a long Telegram message the parts that
+arrived are kept as received. The rest waits for **Send again**.
 
 ### Scripts in schedules
 
@@ -1964,11 +2579,13 @@ Choose what follows a script that ends without an error:
 
 - **Wake the agent** gives the agent the schedule's instruction and what the
   script wrote. When the last line the script writes is
-  `{"wakeAgent": false}`, the agent is not woken and the run is recorded as
-  skipped. Any other ending wakes it, one that wrote nothing included.
+  `{"wakeAgent": false}`, with nothing else on it, the agent is not woken and
+  the run is recorded as skipped. Otherwise the run continues, even if the
+  script wrote nothing. A check can still skip the run before the agent starts.
 - **Send what it wrote** makes the script the whole job. Its output goes
   where the schedule delivers, with no model called. A script that writes
-  nothing sends nothing.
+  nothing sends nothing, and neither does one whose last line is
+  `{"wakeAgent": false}`.
 
 This script wakes the agent only when the inbox folder holds a file. Its first
 line ends it with an error where the folder cannot be read, so that a folder
@@ -1991,8 +2608,9 @@ the schedule delivers. Where the sandbox kept the script from writing in a
 folder, the failure names the folder and says how to allow it. While the
 script goes on failing no further message is sent until it has worked again.
 
-**Stop the script** ends a script that is running. It stands beside the
-script on the schedule's card and beside the run in **Show its runs**. The run
+**Stop script** ends a script that is running. It stands beside the
+script on the schedule's card, beside the run in **Show runs** and on the
+**Activity** page, which lists a running script. The run
 is recorded as stopped, no agent is woken, nothing is sent, and the schedule
 keeps its timing. A script that was running when Swage stopped or lost power is
 ended too. When Swage starts again its run is recorded as stopped and is not
@@ -2038,8 +2656,23 @@ Channels**, choose **Issue link code**, and send the bot the `/link` command the
 page shows, in a private chat. A code works once and lasts a day. The page says
 which topic new codes link chats to, and the chat talks to **Assistant** there.
 
+Swage checks the stored token for each poll and message. Replacing,
+revoking or restoring it takes effect without a restart. A token that
+expires stops working too. Chats linked to one bot stay with that bot.
+
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
+
+Each message is answered in the chat it came from. If no answer comes, the chat
+is told so, and why where Swage knows: the agent was stopped, the model refused
+the request or could not be reached, a plugin did not let the message through,
+or Swage was shut down first. An answer the model's length limit cut short is
+sent with a line saying that it is unfinished.
+
+While Swage cannot read the bot's messages, the page gives Telegram's status as
+`degraded` and says why under **Problem**: that Telegram refused the bot's
+token, say, or could not be reached, and at which address. Swage keeps trying,
+and the problem goes once it succeeds.
 
 ## Delivery targets
 
@@ -2070,6 +2703,8 @@ outcomes produce this record:
   run is marked `skipped` with skip reason `script`.
 - **Nothing written** — a script that is the whole job wrote nothing. The
   run is marked `completed_empty`.
+- **Script stopped** — the script was stopped before it finished. The run is
+  marked `stopped`, with a message saying who or what stopped it.
 - **Overlap skip** — a previous run was still executing when this run came
   due. The run is marked `skipped` with skip reason `overlap`.
 - **Failure before delivery** — the run failed before delivery was
@@ -2496,6 +3131,8 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
+| `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | The gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | The provider runtime could not be reached |
@@ -2702,10 +3339,17 @@ document instead, as a flat list of elements, and one too long is cut at
 its end, `... (snapshot truncated - full snapshot saved)`, with nothing
 collapsed or kept in front. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
-model that reads images sees the page it is driving. Explicit tool grants
-and approval settings use `browser_act` for all four actions. The
-`browser_actions` bundle grants that tool. A remembered approval applies
-to the action shown on the approval card and within the scope you choose.
+model that reads images sees the page it is driving. When a website opens a
+message box, such as one asking whether to delete something, the agent is
+shown the box in place of the page and answers it by clicking its buttons,
+under the same permission as any other click. A window the page opens
+meets the same site checks as a link. Its message boxes show the address
+they came from, including when you take over the page. If Swage cannot
+identify the site behind a message, the agent cannot see or answer it.
+Explicit tool grants and approval settings use `browser_act` for all four
+actions. The `browser_actions` bundle grants that tool. A remembered
+approval applies to the action shown on the approval card and within the
+scope you choose.
 For example, allowing clicks for the session leaves typing subject to its
 own review. Typing a stored secret is a question of its own, which names
 the secret and the page (see
@@ -2716,11 +3360,12 @@ the secret and the page (see
 
 **Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
 workflows the session can start by name), `workflow_hold` (list and answer
-the decision holds runs wait on), `workflow_save` (save a script), `workflow_run_status` (list the
-topic's runs that have not ended with the events each is waiting on, or read
-one run in any state), and `workflow_run_account` (read a run's terminal
-account — see
-[Workflow engine — Terminal account](workflow-engine.md#terminal-account)).
+decisions runs wait on), and `workflow_save` (save a script).
+`workflow_run_status` lists open runs and what they are waiting for, or
+reads one run in any state. Each worker has a short activity record. Giving
+its `id` as `worker_id` alongside `run_id` retrieves that worker's
+instructions and result. `workflow_run_account` reads the
+[terminal account](workflow-engine.md#terminal-account).
 `workflow_run_status` and `workflow_run_account` are scoped to the caller's
 session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
@@ -2750,6 +3395,9 @@ place in another conversation or a workflow run that is waiting. `secret`,
 `remembered_answer` and `recovery_export` manage the stored secrets, the
 remembered answers and the recovery exports; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
+
+**Logins** — `login` lists the logins the agent may use, without their
+values, and asks you to store one it lacks; see [Logins](#logins).
 
 **Plugins** — `plugin_package` lists the installed plugins with where each
 is enabled and where it places itself in the turn, installs a package from
@@ -3138,7 +3786,19 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-Settings → Plugins labels its switches **Enabled for the install** and
+When you choose a package directory, Settings → Plugins shows which browser
+controls the package offers to replace. It reads the package with
+`POST /api/plugins/package/controls` and a body of `{"source_path": "…"}`.
+The response gives the plugin's `name` and its `web_actions`. Installed
+plugins show the same information in `provides.web_actions`. Each entry
+gives the action's name, its label and the installation's choice. To see
+the topic's choice too, pass `topic_id` to `GET /api/plugins` or include
+the topic in the preview's `enable` field as you would for installation.
+If Swage cannot read the topic settings, `topic_choice` is null.
+Enabling a plugin makes it eligible. An agent can have its own settings,
+and a conversation keeps a choice it has already made.
+
+Settings → Plugins labels its switches **Enable for this installation** and
 **Enabled in this topic**. Choose **The topic General** under **Showing**
 to override the installation’s choice for General sessions. The audit
 record labels that decision **Enabled in the general scope**.
@@ -3180,7 +3840,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
-| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, managed, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
+| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, kept by Swage or saved through it in your own password store, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
 | `revoke_secret` | `plugin`, `revision`, `secret_name` | Takes that grant away |
 
 `revision` is the plugin's revision as `list` gives it, and a call naming any
@@ -3208,8 +3868,9 @@ a session that skips questions, asks nothing. The question for an install or
 enablement names what the call would bring in, read from the package or the
 installed plugin at that moment: the plugin's name, version and description,
 whether it is new or replaces a serving revision, how it runs, its grants,
-tools and hooks, the steps and hooks it places in the turn, the secrets it
-asks for, and the scope it would be enabled for. A disable question names the
+tools and hooks, the steps and hooks it places in the turn, the browser
+controls it can replace and the setting for each in that scope, the secrets
+it asks for, and the scope it would be enabled for. A disable question names the
 scope, and says so where topics that enable the plugin themselves keep it. A
 question about a grant names the plugin and the secret. A person who rejects
 the call leaves nothing changed. The tool is outside the `configuration`
@@ -3234,10 +3895,10 @@ under its `run_turn` grant and answers the pass that turn recorded.
 
 A package lists its shared functions in the top-level `variant_of` array.
 A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>`, `hooks.<point>.<function>` or, for a provider
+`reply_controls.<name>`, `web_actions.<name>`, `hooks.<point>.<function>` or, for a provider
 call wrapper, `provider_wrappers.<name>`. Where several
 installed packages declare the same location, a session sees one tool,
-provider adapter, reply control or hook there, from the package it has
+provider adapter, reply control, web action or hook there, from the package it has
 chosen. This manifest fragment makes the package a candidate for both slots. A
 session can select it for either slot independently.
 
@@ -3499,11 +4160,11 @@ plain `http`, where nothing vouches for the peer:
 
 | Field | Holds |
 |---|---|
-| `version` | `"1.2"` or `"1.3"` |
-| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384` |
+| `version` | `"1.3"` or `"1.2"`, or with an [older server](#older-servers) `"1.1"` or `"1.0"` |
+| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384`. `group` is `null` where an older server exchanged keys with RSA or in a finite field of its own |
 | `certificates` | The chain the peer presented, its own certificate first, each the base64 of its DER encoding |
 | `public_key_sha384` | The SHA-384 digest of the peer certificate's SubjectPublicKeyInfo, in lower-case hexadecimal |
-| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` on TLS 1.2 |
+| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` before TLS 1.3 |
 
 The peer has already been verified against the machine's certificate store
 for the endpoint's host, and no TLS session is resumed, so the peer proved
@@ -3698,9 +4359,10 @@ as one of several variants at a location is named by that location alone,
 so that a conversation is not told which variant serves it; the record
 names the plugin. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
-fails with the reason shown in the conversation — a `veto` reason as the
-wrapper wrote it — and `swage.complete` hands the plugin that asked a
-`ProviderError` carrying it.
+fails with the reason shown in the conversation — a `veto` reason in the
+wrapper's own words, after which wrapper and plugin gave it, or after the
+location where variants can stand at it — and `swage.complete` hands the
+plugin that asked a `ProviderError` carrying it.
 
 Every event of a wrapped call is recorded against the plugin with the
 call's id, the wrapper and revision, the provider, the address and the
@@ -3761,6 +4423,51 @@ caller or a shutdown does not cut them short. A registered secret is
 masked from recorded headers and bytes as they decode, in base64 or cut
 across two parts of a reply.
 
+#### Replacing Copy message or Download transcript
+
+A script plugin can supply either action or both. Each runs in a fresh
+browser worker. The page alone writes the clipboard or starts the download.
+Even text waiting for a connection stays in the browser when copied.
+
+List each action in `variant_of` and give its WebAssembly module as standard
+base64 in `[provides.web_actions]`. A plugin providing only these actions
+can have an empty `plugin.js`. For example, this manifest fragment offers a
+different way to copy a message. Replace the placeholder with the single
+line from `base64 -w0 copy.wasm`.
+
+```toml
+variant_of = ["web_actions.copy_message"]
+
+[provides.web_actions]
+copy_message = "<base64>"
+```
+
+Install and enable the plugin. For a plugin named `quote-text`, pin it in
+`config.toml` before opening a new session:
+
+```toml
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "quote-text"
+```
+
+The same settings apply independently to `web_actions.download_transcript`.
+An action without a configured location keeps its built-in behaviour.
+With a location but no pin, the session can draw the built-in or an enabled
+candidate. Reopen the conversation to load its choices again.
+
+The module has no imports. It exports `memory`, `alloc(length: i32) -> i32`
+and `run(address: i32, length: i32) -> i64`. The page writes UTF-8 input at
+the address returned by `alloc`. The high 32 bits of the result of `run`
+give the output address and the low 32 bits give its length in bytes.
+
+- `copy_message` receives only the source text of the message or partial
+  reply and returns UTF-8 clipboard text.
+- `download_transcript` receives JSON with `format` (`md`, `txt` or `pdf`),
+  `title` and `entries`, and returns the file bytes in that format. Each entry
+  has an `author` and an ordered list of `passages`. Each passage has `text`,
+  optionally a `label` and `json: true` for a call. Only what the person
+  selected is included. The page supplies the filename and media type.
+
 #### Reply controls and settings sections
 
 A reply control names an isolate handler and gives the button its label.
@@ -3772,21 +4479,36 @@ Each settings field gets its type and initial value from its manifest
 `default`. Settings draws a text box, checkbox or whole-number box for text,
 booleans and signed 32-bit integers respectively.
 
-To let someone choose the model for a plugin completion, give the field
-`selector = "completion_model"` and `default = ""`. The picker lists offered
-catalogue keys that can serve completions. **Conversation model** saves an
-empty string. In the script, omit `model` from `swage.complete` for that
-choice and pass the selected key otherwise. If you switch off a saved model,
-the picker marks it as unavailable. Saving other settings in the
-section keeps that choice. You can switch the model back on, choose
-another one or select **Conversation model**.
+To have someone choose a field's value from what the installation holds, in
+place of typing its exact name, give the field a `selector` and
+`default = ""`. Settings then draws a field that finds a choice by its name
+or by what it does, and takes nothing the installation does not offer:
+
+| `selector` | The field holds |
+|---|---|
+| `completion_model` | The key of a switched-on model that can serve a plugin completion |
+| `offered_model` | The key of any switched-on model |
+| `tool` | The name of a tool: one of Swage's own, or of a serving plugin |
+| `context_assembly` | The name of a context assembly |
+| `voice_provider` | The id of a provider that serves voice |
+| `voice_model` | A model id from the voice provider's listing |
+| `image_reference_scheme` | A URI scheme, without its colon |
+
+An empty string means nothing is chosen, and what that means is the plugin's
+to say. For `completion_model` Settings calls it **Conversation model**: in
+the script, omit `model` from `swage.complete` for that choice and pass the
+selected key otherwise.
+
+If a saved choice stops being offered, for example because you switch its
+model off, the field says so. Saving other settings in the section keeps that
+choice. You can bring it back, choose another one or clear the field.
 
 A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model
 in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
-values and whether it overrides the default. **Save for this one** saves
-that model's whole section as its override. **Follow the default**, shown
+values and whether it overrides the default. **Save override** saves
+that model's whole section as its override. **Use default**, shown
 where the model has an override, clears it. A model
 switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is
@@ -4198,7 +4920,9 @@ it, drawn through `slot.curator` as for any slot, runs the pass with
 `swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
 host runs the pass's one turn in the curator session, as the curator
 definition, with `message` as what the curator is sent. The definition fixes
-the turn's tools and model; `instructions`, when given, replace the
+the turn's tools. The pass chooses its model before the first step. The turn,
+the steps and any call to `swage.complete` that leaves the model unnamed
+use that choice throughout the pass. When given, `instructions` replace the
 definition's instructions for that turn alone. With none given, the turn
 runs under the definition's own, the variant drawn at
 `prompts.memory_curator` and recorded; with its own, no draw is recorded.
@@ -4273,7 +4997,10 @@ accepts_supplied_reasoning, drops_earlier_reasoning, reads_images,
 supports_tools }`, the model by its catalogue name and each answer as
 `{ answer, source, why }`: `source` is `model`, `listing` or
 `protocol_default` (see
-[What a model listing declares](#what-a-model-listing-declares)), and `why`
+[What a model listing declares](#what-a-model-listing-declares)), `check`
+where Swage found the answer by asking the model, or `not_known` where it
+asked and could not tell, in which case `answer` is the protocol's default
+and not a finding; and `why` is
 a sentence the plugin may show a person. The conversation's requests name
 its selected model and go only to the provider configured for that model,
 so where that provider fails, no other model answers in its place. Each

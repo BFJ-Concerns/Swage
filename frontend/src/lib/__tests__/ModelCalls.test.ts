@@ -28,7 +28,7 @@ const DELEGATED = "0b0f6c0e-1111-4222-8333-777788889999";
 function call(overrides: Partial<ModelCallView> = {}): ModelCallView {
   return {
     id: "call-1", ended_at: "2026-12-24T10:00:00Z", session_id: SESSION, turn_id: "turn-1", purpose: "reply",
-    model: "serving-model", outcome: "finished", input_tokens: 2000, output_tokens: 40,
+    model: "serving-model", outcome: "finished", sent: true, input_tokens: 2000, output_tokens: 40,
     cache_read_tokens: 1800, cache_write_tokens: 150, cache_verdict: "served", cost_microcents: 1_230_000,
     duration_ms: 900, ...overrides,
   };
@@ -90,7 +90,7 @@ describe("ModelCalls", () => {
     expect(own[5]).toContain("Served from cache");
     expect(own[5]).toContain("1,800 read from cache, 150 written to cache");
     expect(own.slice(6, 8)).toEqual(["$0.0123", "finished"]);
-    const totals = document.querySelector('[aria-label="What the calls came to"]')?.textContent?.replace(/\s+/g, " ");
+    const totals = document.querySelector('[aria-label="Call totals"]')?.textContent?.replace(/\s+/g, " ");
     expect(totals).toContain("3 calls");
     expect(totals).toContain("4,000 tokens in");
     expect(totals).toContain("1,800 read from cache, 150 written to cache");
@@ -106,7 +106,7 @@ describe("ModelCalls", () => {
 
     expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: undefined, limit: 100 });
     expect(cells(rows()[0]).slice(1, 3)).toEqual(["No session", "Schedule's check before a run"]);
-    expect(document.body.textContent).toContain("Calls that belong to no session");
+    expect(document.body.textContent).toContain("Calls outside any session");
   });
 
   it("says which turns' calls it cannot list, and what their program reported of them", async () => {
@@ -141,8 +141,8 @@ describe("ModelCalls", () => {
     const said = document.body.textContent?.replace(/\s+/g, " ") ?? "";
     expect(said).toContain("1 turn here ran in Claude Code");
     expect(said).toContain("Claude Code reported none of the calls it made.");
-    expect(said).toContain("Swage made no model call of its own for this session.");
-    expect(said).not.toContain("This session has caused no model call.");
+    expect(said).toContain("Swage made no direct model calls for this session.");
+    expect(said).not.toContain("No model calls for this session.");
     expect(document.querySelector("table")).toBeNull();
   });
 
@@ -159,6 +159,33 @@ describe("ModelCalls", () => {
 
     expect(fetchModelCalls).toHaveBeenLastCalledWith({ sessionId: SESSION, before: cursor, limit: 100 });
     expect(buttonNamed("Show older calls")).toBeUndefined();
+  });
+
+  it("names the session an older call is recorded under, which no newer call was", async () => {
+    const cursor = { ended_at: "2026-12-24T10:00:00Z", id: "call-1" };
+    const [asked] = page().sessions;
+    vi.mocked(fetchModelCalls)
+      .mockResolvedValueOnce(page({ next_cursor: cursor }))
+      .mockResolvedValueOnce(page({
+        calls: [call({ id: "call-0", session_id: DELEGATED })],
+        sessions: [asked, { id: DELEGATED, agent_id: "researcher", origin: { kind: "direct" } }],
+      }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+
+    buttonNamed("Show older calls")!.click();
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(cells(rows()[1])[1]).toContain("researcher");
+  });
+
+  it("says a call was not sent rather than that it was free", async () => {
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({
+      calls: [call({ sent: false, outcome: "failed", input_tokens: null, output_tokens: null, cost_microcents: 0 })],
+    }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(cells(rows()[0])[4]).toBe("None used");
+    expect(cells(rows()[0])[6]).toBe("Not sent");
   });
 
   it("reads a page of older calls once, however often it is asked for meanwhile", async () => {
@@ -194,7 +221,7 @@ describe("ModelCalls", () => {
     component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
 
-    buttonNamed("Everything sent")!.click();
+    buttonNamed("View record")!.click();
     await vi.waitFor(() => expect(document.querySelector("tr.recorded pre")?.textContent).toContain("What was sent"));
     expect(fetchAuditEvents).toHaveBeenCalledExactlyOnceWith({
       entityKind: "completion", entityId: "call-1", eventKind: "completion", limit: 1,
@@ -214,20 +241,60 @@ describe("ModelCalls", () => {
 
   it("shows another session's calls when asked, and puts it in the address", async () => {
     vi.mocked(fetchModelCalls).mockResolvedValue(page({ calls: [], totals: {
-      calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+      calls: 0, input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null,
     } }));
     const navigate = vi.fn();
     component = mount(ModelCalls, { target: document.body, props: { onNavigate: navigate } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No model call belongs to no session."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls outside a session."));
 
-    const input = document.querySelector<HTMLInputElement>('form[aria-label="Whose model calls"] input')!;
+    const input = document.querySelector<HTMLInputElement>('form[aria-label="Filter model calls by session"] input')!;
     input.value = ` ${SESSION} `;
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector<HTMLFormElement>('form[aria-label="Whose model calls"]')!
+    document.querySelector<HTMLFormElement>('form[aria-label="Filter model calls by session"]')!
       .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 
-    await vi.waitFor(() => expect(document.body.textContent).toContain("This session has caused no model call."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls for this session."));
     expect(fetchModelCalls).toHaveBeenLastCalledWith({ sessionId: SESSION, limit: 100 });
     expect(navigate).toHaveBeenCalledExactlyOnceWith(`/activity?calls=${SESSION}`);
+  });
+
+  it("says not reported rather than 0 when providers reported no tokens or cache use", async () => {
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({
+      calls: [
+        call({
+          id: "call-unreported",
+          input_tokens: null,
+          output_tokens: null,
+          cache_read_tokens: null,
+          cache_write_tokens: null,
+          cache_verdict: null,
+        }),
+        call({
+          id: "call-input-only",
+          input_tokens: 120,
+          output_tokens: null,
+          cache_read_tokens: null,
+          cache_write_tokens: null,
+          cache_verdict: null,
+        }),
+      ],
+      totals: {
+        calls: 2,
+        input_tokens: null,
+        output_tokens: null,
+        cache_read_tokens: null,
+        cache_write_tokens: null,
+      },
+    }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    const totals = document.querySelector('[aria-label="Call totals"]')?.textContent?.replace(/\s+/g, " ");
+    expect(totals).toContain("2 calls");
+    expect(totals).toContain("Tokens not reported");
+    expect(totals).toContain("Cache not reported");
+    expect(totals).not.toContain("0 tokens in");
+    expect(totals).not.toContain("0 read from cache");
+    expect(cells(rows()[1])[4]).toBe("120 in, out not reported");
   });
 });

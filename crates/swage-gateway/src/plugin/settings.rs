@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use swage_config::{ModelCatalogConfig, ResolvedConfig};
 use swage_core::StorageError;
 use swage_protocol::client::plugin::{
-    PluginSettingSelector, PluginSettingValue, PluginSettingsDimension, PluginSettingsEdit,
-    PluginSettingsSection, PluginSettingsSectionValues, SavePluginSettingsSection,
+    PluginSettingValue, PluginSettingsDimension, PluginSettingsEdit, PluginSettingsSection,
+    PluginSettingsSectionValues, SavePluginSettingsSection,
 };
+use swage_protocol::client::settings_choices::{SettingsCatalogue, SettingsChoicesResponse};
 use swage_storage::{PluginSettingsRecord, model::plugin_settings_audit_state};
 
 use super::{ActivePlugin, InstalledPlugin, PluginService, PluginServiceError};
@@ -41,9 +42,25 @@ pub async fn save(
     caller: ConfigChangeCaller<'_>,
 ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
     let _config = state.config_updates.lock().await;
+    let offered = crate::settings::choices::read(state)
+        .await
+        .map_err(|error| match error {
+            swage_core::GatewayError::Storage(error) => PluginServiceError::Storage(error),
+            other => PluginServiceError::Refused(format!(
+                "What these settings may be chosen from could not be read, so nothing was saved: {other}"
+            )),
+        })?;
     state
         .plugins
-        .save_settings_section(name, section, key, &state.active_config(), request, caller)
+        .save_settings_section(
+            name,
+            section,
+            key,
+            &state.active_config(),
+            &offered,
+            request,
+            caller,
+        )
         .await
 }
 
@@ -113,29 +130,41 @@ fn target<'a>(
     Ok(Some((dimension, key)))
 }
 
-/// A save includes every field. Check the catalogue only for changed choices
-/// so an unavailable model does not prevent edits to other settings.
+/// Validate every field after applying edits. A field chosen from a catalogue is checked
+/// against it only where the save changes the choice, so a choice that is
+/// no longer offered does not prevent edits to other settings.
 fn validate_settings(
     section: &PluginSettingsSection,
     values: &BTreeMap<String, PluginSettingValue>,
     current: &PluginSettingsSectionValues,
-    config: &ResolvedConfig,
+    offered: &SettingsChoicesResponse,
 ) -> Result<(), String> {
     section.validate_values(values)?;
     for (name, field) in &section.fields {
-        if let (Some(PluginSettingSelector::CompletionModel), PluginSettingValue::Text(key)) =
-            (field.selector, &values[name])
-            && !key.is_empty()
+        if let (Some(catalogue), PluginSettingValue::Text(value)) = (field.selector, &values[name])
+            && !value.is_empty()
             && values[name] != current.values[name]
-            && !is_completion_model(config, key)
+            && !offered.offers(catalogue, value)
         {
-            return Err(format!(
-                "Model '{key}' is unavailable for {}. Choose an offered completion model or the conversation model.",
-                field.label
-            ));
+            return Err(not_offered(catalogue, value, &field.label));
         }
     }
     Ok(())
+}
+
+/// Why a choice the installation does not offer was refused, and what to
+/// choose in its place.
+fn not_offered(catalogue: SettingsCatalogue, value: &str, label: &str) -> String {
+    let noun = catalogue.noun();
+    let mut noun_capitalised = noun.to_owned();
+    noun_capitalised[..1].make_ascii_uppercase();
+    let instead = match catalogue {
+        SettingsCatalogue::CompletionModel => {
+            "Choose an offered completion model or the conversation model.".to_owned()
+        }
+        _ => format!("Choose a {noun} the installation offers, or none."),
+    };
+    format!("{noun_capitalised} '{value}' is unavailable for {label}. {instead}")
 }
 
 pub(crate) fn is_completion_model(config: &ResolvedConfig, key: &str) -> bool {
@@ -227,15 +256,16 @@ impl PluginService {
         section_name: &str,
         key: Option<&str>,
         config: &ResolvedConfig,
+        offered: &SettingsChoicesResponse,
         request: SavePluginSettingsSection,
         caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         let _saving = self.install_lock.lock().await;
-        let values = match request.values {
+        let mut values = match request.values {
             PluginSettingsEdit::Set(values) => Some(values),
             PluginSettingsEdit::Inherit(()) => None,
         };
-        let (target, label, before, after, result) = {
+        let (target, label, before, after, result, unchanged) = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
@@ -250,6 +280,28 @@ impl PluginService {
             let declared = section(active, section_name)?;
             let target = target(declared, key.map(|key| (key, &config.models)))?;
             let current = read_values(plugin, active, declared, target);
+            if let Some(baseline) = &request.baseline {
+                if baseline.revision != current.revision
+                    || (baseline.overridden == Some(true) && current.overridden != Some(true))
+                    || (values.is_none() && baseline != &current)
+                {
+                    return Err(PluginServiceError::Stale(
+                        "These plugin settings changed elsewhere. Reload them before saving."
+                            .into(),
+                    ));
+                }
+                if let Some(values) = &mut values {
+                    // The form supplies its edits. Older callers can
+                    // also include fields unchanged from the reading.
+                    for (name, latest) in &current.values {
+                        if !values.contains_key(name)
+                            || values.get(name) == baseline.values.get(name)
+                        {
+                            values.insert(name.clone(), latest.clone());
+                        }
+                    }
+                }
+            }
             let prior_origin = match current.overridden {
                 Some(true) => "override",
                 Some(false) => "defaults",
@@ -257,7 +309,7 @@ impl PluginService {
                 None => "defaults",
             };
             let (effective, origin) = if let Some(values) = &values {
-                validate_settings(declared, values, &current, config)
+                validate_settings(declared, values, &current, offered)
                     .map_err(PluginServiceError::Refused)?;
                 (
                     values.clone(),
@@ -271,7 +323,7 @@ impl PluginService {
                 (plugin.saved_settings.resolve(declared, None), "defaults")
             } else {
                 return Err(PluginServiceError::Refused(
-                    "Supply all fields to save the section defaults. Only a catalogue override can be cleared.".into(),
+                    "Supply values to save the section defaults. Only a catalogue override can be cleared.".into(),
                 ));
             };
             let result = PluginSettingsSectionValues {
@@ -279,11 +331,24 @@ impl PluginService {
                 values: effective,
                 overridden: target.map(|_| values.is_some()),
             };
+            // Pinning inherited values is a change even when the values
+            // match. Repeating an existing save or reset is not.
+            let unchanged = origin == prior_origin && result == current;
             let before = settings_state(declared, &current, target, prior_origin);
             let after = settings_state(declared, &result, target, origin);
-            (target, declared.label.clone(), before, after, result)
+            (
+                target,
+                declared.label.clone(),
+                before,
+                after,
+                result,
+                unchanged,
+            )
         };
         let secrets = self.check_setting_secrets(&result.values).await?;
+        if unchanged {
+            return Ok(result);
+        }
         let stored = values.as_ref().map(|values| serde_json::json!(values));
         let (source, session_id) = caller.audit_fields();
         let mut entity = format!("{name}/{section_name}");
@@ -386,5 +451,131 @@ impl PluginService {
         self.storage
             .prune_plugin_settings(dimension.as_str(), kept.into_iter().collect())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swage_protocol::client::plugin::PluginSettingField;
+    use swage_protocol::client::settings_choices::{OfferedCatalogue, SettingsChoice};
+
+    fn section() -> PluginSettingsSection {
+        let field = |label: &str, selector| PluginSettingField {
+            label: label.to_owned(),
+            default: PluginSettingValue::Text(String::new()),
+            selector,
+        };
+        PluginSettingsSection {
+            name: "research".into(),
+            label: "Research".into(),
+            varies_by: None,
+            fields: BTreeMap::from([
+                (
+                    "helper".to_owned(),
+                    field("Helper tool", Some(SettingsCatalogue::Tool)),
+                ),
+                (
+                    "voice".to_owned(),
+                    field("Reading voice", Some(SettingsCatalogue::VoiceModel)),
+                ),
+                ("note".to_owned(), field("Note", None)),
+            ]),
+        }
+    }
+
+    fn values(helper: &str, voice: &str, note: &str) -> BTreeMap<String, PluginSettingValue> {
+        [("helper", helper), ("voice", voice), ("note", note)]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), PluginSettingValue::Text(value.to_owned())))
+            .collect()
+    }
+
+    fn saved(helper: &str, voice: &str) -> PluginSettingsSectionValues {
+        PluginSettingsSectionValues {
+            revision: 1,
+            values: values(helper, voice, ""),
+            overridden: None,
+        }
+    }
+
+    /// The installation has one tool and lists no voice model.
+    fn offered() -> SettingsChoicesResponse {
+        SettingsChoicesResponse {
+            unavailable_tool_names: None,
+            catalogues: vec![OfferedCatalogue {
+                catalogue: SettingsCatalogue::Tool,
+                choices: vec![SettingsChoice::named("web_search")],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_field_takes_what_its_own_catalogue_offers_or_nothing() {
+        let check = |helper, voice| {
+            validate_settings(
+                &section(),
+                &values(helper, voice, "kept"),
+                &saved("", ""),
+                &offered(),
+            )
+        };
+        assert_eq!(check("web_search", ""), Ok(()));
+        assert_eq!(check("", ""), Ok(()));
+        assert_eq!(
+            check("file_shred", ""),
+            Err(
+                "Tool 'file_shred' is unavailable for Helper tool. Choose a tool the \
+                 installation offers, or none."
+                    .to_owned()
+            )
+        );
+        // What another catalogue offers is no choice for this field.
+        assert_eq!(
+            check("", "web_search"),
+            Err(
+                "Model 'web_search' is unavailable for Reading voice. Choose a model the \
+                 installation offers, or none."
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_choice_no_longer_offered_holds_up_no_other_edit_and_cannot_be_put_back() {
+        let section = section();
+        // The saved tool has gone; the note beside it can still be edited.
+        assert_eq!(
+            validate_settings(
+                &section,
+                &values("gone_tool", "", "edited"),
+                &saved("gone_tool", ""),
+                &offered(),
+            ),
+            Ok(())
+        );
+        // Once cleared, a stale form cannot name it again.
+        assert!(
+            validate_settings(
+                &section,
+                &values("gone_tool", "", "edited"),
+                &saved("", ""),
+                &offered(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_completion_model_refusal_names_the_conversation_model_as_the_way_out() {
+        assert_eq!(
+            not_offered(
+                SettingsCatalogue::CompletionModel,
+                "local/off",
+                "Writer model"
+            ),
+            "Model 'local/off' is unavailable for Writer model. Choose an offered completion \
+             model or the conversation model."
+        );
     }
 }

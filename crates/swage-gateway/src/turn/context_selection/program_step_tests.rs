@@ -817,6 +817,7 @@ async fn a_step_after_the_model_call_is_handed_the_reply_masked() {
             metadata: None,
             value: None,
             external_reference: Some("SWAGE_MODEL_CALL_STEP_SECRET_TEST".into()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -950,6 +951,7 @@ async fn a_step_before_the_model_call_is_handed_the_rounds_messages_masked() {
             metadata: None,
             value: None,
             external_reference: Some("SWAGE_MODEL_CALL_BEFORE_SECRET_TEST".into()),
+            details: Default::default(),
         })
         .await
         .unwrap();

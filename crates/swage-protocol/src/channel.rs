@@ -25,7 +25,11 @@ pub struct ChannelInboundResponse {
     pub queued: Option<crate::client::conversation::QueuedMessageView>,
     pub session_id: Uuid,
     pub delivered_to: Vec<DeliveryTarget>,
+    /// What was sent: the agent's answer, or word that none came and why.
+    /// Empty where nothing was sent yet, as for a queued message.
     pub response: String,
+    /// Whether `response` is the agent's answer.
+    pub answered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -67,10 +71,16 @@ pub struct DeliveryLogResponse {
 #[ts(optional_fields = nullable)]
 pub struct ChannelStatusResponse {
     pub integration: String,
+    /// `polling` where messages are being read from the service, `degraded`
+    /// where they cannot be, and otherwise `active` once the integration has
+    /// carried a message and `idle` before.
     pub status: String,
     pub route_count: usize,
     pub delivery_count: usize,
     pub last_delivery_at: Option<DateTime<Utc>>,
+    /// Why messages are not being read from the service, while they are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

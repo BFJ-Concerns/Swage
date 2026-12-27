@@ -13,9 +13,11 @@ export type TlsSession = {
 version: TlsVersion,
 /**
  * The key exchange group, by its name in IANA's TLS Supported Groups
- * registry, such as `X25519MLKEM768` or `secp384r1`.
+ * registry, such as `X25519MLKEM768` or `secp384r1`. Absent where an
+ * older server exchanged keys with RSA or in a finite field of its own,
+ * neither of which the registry names.
  */
-group: string,
+group?: string | null,
 /**
  * The cipher suite, by its name in IANA's TLS Cipher Suites registry,
  * such as `TLS_AES_256_GCM_SHA384`.
@@ -37,7 +39,7 @@ public_key_sha384: string,
  * this connection and to no other: the 32 bytes RFC 9266 defines as
  * the `tls-exporter` channel binding (label
  * `EXPORTER-Channel-Binding`, empty context), in lower-case
- * hexadecimal. Absent on TLS 1.2, where the binding is not sound
+ * hexadecimal. Absent before TLS 1.3, where the binding is not sound
  * without an extension the gateway cannot confirm was negotiated.
  */
 exporter?: string | null, };

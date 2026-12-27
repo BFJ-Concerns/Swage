@@ -91,6 +91,20 @@ pub async fn stop_schedule_script(
     ))
 }
 
+/// `POST /api/schedules/:id/runs/:run_id/send` — send again what a run could
+/// not send, to each destination it did not reach or to the one named.
+pub async fn send_schedule_run_again(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path((id, run_id)): Path<(Uuid, Uuid)>,
+    payload: Option<Json<schedule_wire::SendRunAgainRequest>>,
+) -> Result<Json<schedule_wire::ScheduleRun>, ApiError> {
+    let destination = payload.and_then(|Json(request)| request.destination);
+    Ok(Json(
+        crate::schedule::send_run_again(&state, id, run_id, destination, caller).await?,
+    ))
+}
+
 /// `GET /api/schedules/:id/runs` — list recorded runs for a schedule.
 pub async fn list_schedule_runs(
     State(state): State<AppState>,

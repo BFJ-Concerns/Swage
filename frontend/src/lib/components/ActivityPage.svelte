@@ -10,17 +10,20 @@
   import { cancelWorkflowRun } from "../api/workflow-runs";
   import { stopConversationTurn } from "../api/conversations";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction } from "../api/operator";
+  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction, stopScheduleScript } from "../api/operator";
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
   import { allowLabel, refuseLabel } from "../question-words";
   import { conversationPath, type ModelCallsAddress } from "../router";
-  import { momentWords, scriptTrouble } from "../schedule-words";
+  import { momentWords, scheduleName, scriptRunning, scriptTrouble } from "../schedule-words";
+  import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
+  import type { Schedule } from "../protocol/Schedule";
+  import type { OperatorWorkflowRunSummary } from "../protocol/OperatorWorkflowRunSummary";
   import type { OperatorOverview } from "../types";
   import ActivityRecord from "./ActivityRecord.svelte";
   import Icon from "./Icon.svelte";
@@ -58,9 +61,14 @@
 
   const running = $derived((overview?.sessions ?? []).filter((session) => session.has_running_turn));
   const settled = $derived((overview?.sessions ?? []).filter((session) => !session.has_running_turn));
-  const activeRuns = $derived(overview?.workflow_runs.filter((run) => run.state === "running") ?? []);
-  const parkedRuns = $derived(overview?.workflow_runs.filter((run) => run.state === "parked") ?? []);
-  const runningCount = $derived(running.length + activeRuns.length);
+  // Each run before those started after it.
+  const runs = $derived([...(overview?.workflow_runs ?? [])]
+    .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at)));
+  const activeRuns = $derived(runs.filter((run) => run.state === "running"));
+  const work = $derived(runningWork(running, activeRuns));
+  const parkedRuns = $derived(runs.filter((run) => run.state === "parked"));
+  const scripts = $derived((overview?.schedules.schedules ?? []).filter(scriptRunning));
+  const runningCount = $derived(running.length + activeRuns.length + scripts.length);
   const sessionsById = $derived(new Map(overview?.sessions.map((session) => [session.id, session])));
 
   // A slow read must not overwrite a later one.
@@ -77,7 +85,7 @@
       loadError = null;
     } catch (error) {
       if (generation === loadGeneration) {
-        loadError = error instanceof Error ? error.message : "The activity could not be read.";
+        loadError = error instanceof Error ? error.message : "Could not load activity.";
       }
     } finally {
       if (generation === loadGeneration) isLoading = false;
@@ -88,7 +96,7 @@
   // settles and when a run starts, parks or ends; signals come in bursts, so
   // one read answers each.
   const SIGNAL_COALESCE_MS = 100;
-  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "schedules_changed", "settings_changed", "lagged"]);
+  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "schedules_changed", "agent_definitions_changed", "settings_changed", "lagged"]);
   let signalTimer: ReturnType<typeof setTimeout> | null = null;
 
   function reloadOnSignal(): void {
@@ -107,7 +115,7 @@
       await task();
       await loadOverview();
     } catch (error) {
-      actionError = error instanceof Error ? error.message : "That did not go through.";
+      actionError = error instanceof Error ? error.message : "Action failed.";
     } finally {
       activeActionKey = null;
     }
@@ -162,7 +170,7 @@
   const HEALTH: Record<string, { register: Register; words: string }> = {
     healthy: { register: "calm", words: "Running normally" },
     busy: { register: "in-motion", words: "Working" },
-    degraded: { register: "wants-a-human", words: "Needs a look" },
+    degraded: { register: "wants-a-human", words: "Needs attention" },
   };
 
   const ENDINGS: Record<NonNullable<OperatorSessionSummary["ending"]>, { register: Register; words: string }> = {
@@ -171,13 +179,23 @@
     interrupted: { register: "wants-a-human", words: "Cut off" },
   };
 
+  // A worker is called what its workflow calls it: workers given the same
+  // instructions have the same latest message.
   function sessionTitle(session: OperatorSessionSummary): string {
+    if (session.workflow_worker?.label) return session.workflow_worker.label;
     return session.message_preview ? messagePreview(session.message_preview) : "No messages yet";
   }
 
-  // What started a session that a person did not start.
+  /** When a run started, to the second, so that of two the first is plain. */
+  function startWords(iso: string): string {
+    const at = new Date(iso);
+    return at.toDateString() === new Date().toDateString()
+      ? at.toLocaleTimeString(undefined, { timeStyle: "medium" })
+      : at.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" });
+  }
+
+  // What started a session that neither a person nor a workflow started.
   function startedBy(session: OperatorSessionSummary): string | null {
-    if (session.workflow_run_id) return "Started by a workflow run";
     if (session.source?.startsWith("Schedule")) return "Started by a schedule";
     return session.source ?? null;
   }
@@ -206,18 +224,47 @@
         link: "Channels",
       });
     }
-    const stuck = overview.schedules.schedules.filter((schedule) => schedule.status !== "completed" && scriptTrouble(schedule) !== null);
-    if (stuck.length > 0) {
-      const name = messagePreview(stuck[0].message);
+    const tellOfSchedules = (stuck: Schedule[], one: (name: string) => string, many: string): void => {
+      if (stuck.length === 0) return;
       found.push({
-        words: stuck.length === 1
-          ? `The script for the schedule “${name.length > 80 ? `${name.slice(0, 79).trimEnd()}…` : name}” is failing.`
-          : `The scripts for ${stuck.length} schedules are failing.`,
+        words: stuck.length === 1 ? one(scheduleName(stuck[0], 80)) : `${stuck.length} ${many}`,
         href: "/schedules",
         link: "Schedules",
       });
-    }
+    };
+    const { schedules } = overview.schedules;
+    tellOfSchedules(
+      schedules.filter((schedule) => schedule.agent_missing),
+      (name) => `The schedule “${name}” does not run, because its agent has been deleted.`,
+      "schedules do not run, because their agents have been deleted.",
+    );
+    tellOfSchedules(
+      schedules.filter((schedule) => scriptTrouble(schedule) !== null),
+      (name) => `The script for the schedule “${name}” is failing.`,
+      "schedules have a script that is failing.",
+    );
+    const uncertain = ({ undelivered }: Schedule) =>
+      undelivered?.deliveries.every(({ status }) => status === "uncertain") ?? false;
+    tellOfSchedules(
+      schedules.filter((schedule) => schedule.undelivered && !uncertain(schedule)),
+      (name) => `What the schedule “${name}” last sent did not arrive.`,
+      "schedules last sent something that did not arrive.",
+    );
+    tellOfSchedules(
+      schedules.filter(uncertain),
+      (name) => `What the schedule “${name}” last sent may not have arrived.`,
+      "schedules last sent something that may not have arrived.",
+    );
     return found;
+  });
+
+  // What the gateway is working on now, in one line.
+  const workingLine = $derived.by(() => {
+    const turns = overview?.gateway.active_turn_count ?? 0;
+    return [
+      turns > 0 ? count(turns, "turn") : null,
+      scripts.length > 0 ? count(scripts.length, "script") : null,
+    ].filter(Boolean).join(" and ") || "Nothing";
   });
 
   const scheduleLine = $derived.by(() => {
@@ -245,7 +292,7 @@
 
   const deviceLine = $derived.by(() => {
     const devices = overview?.devices ?? [];
-    if (devices.length === 0) return "No other device is attached.";
+    if (devices.length === 0) return "No devices connected.";
     const connected = devices.filter((device) => device.state === "connected").length;
     return [`${connected} connected`, devices.length > connected ? `${devices.length - connected} away` : null]
       .filter(Boolean)
@@ -266,44 +313,122 @@
   });
 </script>
 
+{#snippet parentSession(sessionId: string, words: string)}
+  {@const parent = sessionsById.get(sessionId)}
+  <a href={conversationPath(sessionId)} onclick={follow}>
+    {words}
+    {parent && (parent.message_preview || parent.workflow_worker?.label) ? sessionTitle(parent) : `Session ${sessionId}`}
+  </a>
+{/snippet}
+
 {#snippet provenance(session: OperatorSessionSummary)}
-  {@const origin = startedBy(session)}
-  {#if origin}<span>{origin}</span>{/if}
-  {#if session.parent_session_id}
-    {@const parent = sessionsById.get(session.parent_session_id)}
-    <a href={conversationPath(session.parent_session_id)} onclick={follow}>
-      {session.source === "Memory curation" ? "For" : origin ? "From" : "Started by"}
-      {parent?.message_preview ? sessionTitle(parent) : `Session ${session.parent_session_id}`}
+  {@const worker = session.workflow_worker}
+  {@const origin = worker ? null : startedBy(session)}
+  {#if worker}
+    <a href={runPath(worker.run_id)} onclick={follow}>
+      Part of {worker.run_name}{worker.run_given ? `: ${worker.run_given}` : ""}
     </a>
+  {/if}
+  {#if origin}<span>{origin}</span>{/if}
+  {#if session.parent_session_id && session.parent_session_id !== session.id}
+    {@render parentSession(
+      session.parent_session_id,
+      session.source === "Memory curation" ? "For" : worker || origin ? "From" : "Started by",
+    )}
   {/if}
 {/snippet}
 
-{#snippet workflowRow(run: OperatorOverview["workflow_runs"][number])}
-  <li class="row">
-    <div class="row-text">
-      <a class="row-title" href={runPath(run.id)} onclick={follow}>{run.name}</a>
-      <p class="row-meta">
-        <span>Workflow run</span>
-        {#if run.agent_id}<span>{run.agent_id}</span>{/if}
-        {#if run.parent_session_id}
-          <a href={conversationPath(run.parent_session_id)} onclick={follow}>The session that started it</a>
-        {/if}
-        {#if run.parent_run_id}<a href={runPath(run.parent_run_id)} onclick={follow}>The run that started it</a>{/if}
-      </p>
+{#snippet cancelButton(runId: string)}
+  <button
+    type="button"
+    class="btn small"
+    aria-describedby="activity-run-{runId}"
+    disabled={actionBusy(`cancel-${runId}`)}
+    onclick={() => runAction(`cancel-${runId}`, () => cancelRun(runId))}
+  >
+    <Icon name="stop" /><span>Cancel run</span>
+  </button>
+{/snippet}
+
+{#snippet workflowRow(run: OperatorWorkflowRunSummary, within: RunningWork[], held: boolean)}
+  <li>
+    <div class="row">
+      <div class="row-text" id="activity-run-{run.id}">
+        <a class="row-title" href={runPath(run.id)} onclick={follow}>{run.name}</a>
+        {#if run.given}<p class="row-given" title={run.given}>{run.given}</p>{/if}
+        <p class="row-meta">
+          <span>Workflow run</span>
+          <span>Started <time datetime={run.started_at}>{startWords(run.started_at)}</time></span>
+          {#if run.agent_id}<span>{run.agent_id}</span>{/if}
+          {#if run.parent_session_id}{@render parentSession(run.parent_session_id, "From")}{/if}
+          {#if run.parent_run_id && !held}
+            <a href={runPath(run.parent_run_id)} onclick={follow}>Parent run</a>
+          {/if}
+        </p>
+      </div>
+      <StatusBadge
+        register={run.state === "running" ? "in-motion" : "not-yet"}
+        label={run.state === "parked" ? "Waiting" : "Running"}
+      />
+      {@render cancelButton(run.id)}
     </div>
-    <StatusBadge
-      register={run.state === "running" ? "in-motion" : "not-yet"}
-      label={run.state === "parked" ? "Waiting" : "Running"}
-    />
-    <button
-      type="button"
-      class="btn small"
-      disabled={actionBusy(`cancel-${run.id}`)}
-      onclick={() => runAction(`cancel-${run.id}`, () => cancelRun(run.id))}
-    >
-      <Icon name="stop" /><span>Cancel the run</span>
-    </button>
+    {@render workWithin(within, `Running for ${run.name}`)}
   </li>
+{/snippet}
+
+{#snippet sessionRow(session: OperatorSessionSummary, within: RunningWork[], held: boolean)}
+  {@const worker = session.workflow_worker}
+  <li>
+    <div class="row">
+      <div class="row-text">
+        <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
+        <p class="row-meta">
+          <span>{session.topic_name}</span>
+          <span>{session.agent_id}</span>
+          {#if !held}{@render provenance(session)}{/if}
+        </p>
+        {#if stopErrors[session.id]}
+          <p class="row-error" role="alert">Stop did not reach this session: {stopErrors[session.id]}</p>
+        {/if}
+      </div>
+      {#if session.awaiting_approval}
+        <StatusBadge register="wants-a-human" label="Waiting on you" />
+      {:else}
+        <StatusBadge register="in-motion" label="Running" />
+      {/if}
+      {#if !worker}
+        <button
+          type="button"
+          class="btn small"
+          disabled={actionBusy(`stop-${session.id}`)}
+          onclick={() => runAction(`stop-${session.id}`, () => stopSession(session.id))}
+        >
+          <Icon name="stop" /><span>Stop</span>
+        </button>
+      {:else if !held}
+        {@render cancelButton(worker.run_id)}
+      {/if}
+    </div>
+    {@render workWithin(within, `Running for ${sessionTitle(session)}`)}
+  </li>
+{/snippet}
+
+{#snippet workRow(item: RunningWork, held: boolean)}
+  {#if item.kind === "run"}
+    {@render workflowRow(item.run, item.within, held)}
+  {:else}
+    {@render sessionRow(item.session, item.within, held)}
+  {/if}
+{/snippet}
+
+{#snippet workWithin(within: RunningWork[], label: string)}
+  {#if within.length > 0}
+    <ul class="ruled-list within" aria-label={label}>
+      {#each within as item (item.kind === "run" ? item.run.id : item.session.id)}
+        {@render workRow(item, true)}
+      {/each}
+    </ul>
+  {/if}
 {/snippet}
 
 <div class="page-column activity">
@@ -327,25 +452,25 @@
     {#if loadError}
       <p class="notice error" role="alert">
         <span>{loadError}</span>
-        <button type="button" class="text-btn" onclick={loadOverview} disabled={isLoading}>Read it again</button>
+        <button type="button" class="text-btn" onclick={loadOverview} disabled={isLoading}>Reload</button>
       </p>
     {/if}
 
     {#if !overview}
-      {#if isLoading}<p class="quiet" aria-live="polite">Reading what is happening…</p>{/if}
+      {#if isLoading}<p class="quiet" aria-live="polite">Loading activity…</p>{/if}
     {:else}
       {@const health = HEALTH[overview.gateway.health] ?? { register: "not-yet" as Register, words: overview.gateway.health }}
       <p class="gateway">
         <StatusBadge register={health.register} label={health.words} />
         <span>
-          {overview.gateway.active_turn_count === 0 ? "Nothing" : count(overview.gateway.active_turn_count, "turn")} running ·
+          {workingLine} running ·
           {count(overview.gateway.active_connection_count, "window")} open
         </span>
       </p>
       {#if overview.gateway.shutdown_requested}
         <p class="notice warning" role="status"><span>The gateway is shutting down.</span></p>
       {/if}
-      {#each troubles as trouble (trouble.href)}
+      {#each troubles as trouble (trouble.words)}
         <p class="notice warning">
           <span>{trouble.words}</span>
           <a href={trouble.href} onclick={follow}>{trouble.link}</a>
@@ -364,7 +489,7 @@
                 <p class="question-head">
                   <span class="mono">{approval.tool_name ?? approval.subject.kind}</span>
                   <span class="by">asked by {approval.agent_id}</span>
-                  {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open the session</a>{/if}
+                  {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open session</a>{/if}
                 </p>
                 <p class="question-prompt">{approval.prompt}</p>
                 <QuestionArguments args={approval.tool_arguments} />
@@ -398,54 +523,31 @@
       <section class="group" aria-labelledby="activity-running">
         <h2 id="activity-running">Running{#if runningCount > 0}<span class="tag">{runningCount}</span>{/if}</h2>
         {#each cancelledRunIds as runId (runId)}
-          <p class="quiet">A run was cancelled. <a href={runPath(runId)} onclick={follow}>Read what it did</a></p>
+          <p class="quiet">Cancellation requested. <a href={runPath(runId)} onclick={follow}>View run</a></p>
         {/each}
         {#if runningCount === 0}
           <p class="quiet">Nothing is running.</p>
         {:else}
           <ul class="ruled-list">
-            {#each activeRuns as run (run.id)}
-              {@render workflowRow(run)}
-            {/each}
-            {#each running as session (session.id)}
+            {#each scripts as schedule (schedule.id)}
               <li class="row">
                 <div class="row-text">
-                  <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
-                  <p class="row-meta">
-                    <span>{session.topic_name}</span>
-                    <span>{session.agent_id}</span>
-                    {@render provenance(session)}
-                  </p>
-                  {#if stopErrors[session.id]}
-                    <p class="row-error" role="alert">Stop did not reach this session: {stopErrors[session.id]}</p>
-                  {/if}
+                  <a class="row-title" href="/schedules" onclick={follow}>{scheduleName(schedule)}</a>
+                  <p class="row-meta"><span>Script of a schedule</span></p>
                 </div>
-                {#if session.awaiting_approval}
-                  <StatusBadge register="wants-a-human" label="Waiting on you" />
-                {:else}
-                  <StatusBadge register="in-motion" label="Running" />
-                {/if}
-                {#if session.workflow_run_id}
-                  {@const runId = session.workflow_run_id}
-                  <button
-                    type="button"
-                    class="btn small"
-                    disabled={actionBusy(`cancel-${runId}`)}
-                    onclick={() => runAction(`cancel-${runId}`, () => cancelRun(runId))}
-                  >
-                    <Icon name="stop" /><span>Cancel the run</span>
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    class="btn small"
-                    disabled={actionBusy(`stop-${session.id}`)}
-                    onclick={() => runAction(`stop-${session.id}`, () => stopSession(session.id))}
-                  >
-                    <Icon name="stop" /><span>Stop</span>
-                  </button>
-                {/if}
+                <StatusBadge register="in-motion" label="Running" />
+                <button
+                  type="button"
+                  class="btn small"
+                  disabled={actionBusy(`script-${schedule.id}`)}
+                  onclick={() => runAction(`script-${schedule.id}`, () => stopScheduleScript(schedule.id))}
+                >
+                  <Icon name="stop" /><span>Stop script</span>
+                </button>
               </li>
+            {/each}
+            {#each work as item (item.kind === "run" ? item.run.id : item.session.id)}
+              {@render workRow(item, false)}
             {/each}
           </ul>
         {/if}
@@ -456,7 +558,7 @@
           <h2 id="activity-parked">Waiting workflows<span class="tag">{parkedRuns.length}</span></h2>
           <ul class="ruled-list">
             {#each parkedRuns as run (run.id)}
-              {@render workflowRow(run)}
+              {@render workflowRow(run, [], false)}
             {/each}
           </ul>
         </section>
@@ -625,6 +727,21 @@
     font-size: var(--font-label-md);
   }
 
+  .row-given {
+    display: -webkit-box;
+    overflow: hidden;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
+
+  .within {
+    margin-left: var(--space-5);
+    border-top: 1px solid var(--rule-soft);
+  }
+
   .row-error {
     padding-top: var(--space-1);
     color: var(--error);
@@ -632,10 +749,13 @@
   }
 
   time {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .row > time {
     flex: none;
     color: var(--ink-mute);
     font-size: var(--font-label-md);
-    font-variant-numeric: tabular-nums;
   }
 
   .place-row {

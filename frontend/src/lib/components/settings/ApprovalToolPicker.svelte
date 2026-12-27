@@ -1,14 +1,17 @@
 <script lang="ts">
+  import { showNumber } from "../../runtime-settings";
   import type { RequireApprovalEntry } from "../../protocol/RequireApprovalEntry";
   interface Props {
     tools: string[];
+    bundles?: string[];
     entries: RequireApprovalEntry[];
+    onTyping?: (typing: boolean) => void;
     onChange: (entries: RequireApprovalEntry[]) => void;
   }
-  let { tools, entries, onChange }: Props = $props();
+  let { tools, bundles = [], entries, onChange, onTyping }: Props = $props();
   let selectedTool = $state("");
   const name = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry : entry.tool;
-  const available = $derived(tools.filter((tool) => !entries.some((entry) => name(entry) === tool)));
+  const available = $derived([...new Set([...tools, ...bundles])].filter((tool) => !entries.some((entry) => name(entry) === tool)));
   function timeout(entry: RequireApprovalEntry, value: string): void {
     const seconds = value === "" ? null : Number(value);
     if (seconds !== null && (!Number.isSafeInteger(seconds) || seconds < 1)) return;
@@ -24,16 +27,18 @@
       <code>{name(entry)}</code>
       <label>Timeout (seconds)
         <input class="input" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" aria-label={`Timeout for ${name(entry)}`}
-          value={typeof entry === "string" ? "" : entry.timeout ?? ""} placeholder="Use default"
-          onchange={(event) => timeout(entry, event.currentTarget.value)} />
+          use:showNumber={typeof entry === "string" ? undefined : entry.timeout} placeholder="Use default"
+          oninput={() => onTyping?.(true)}
+          onblur={() => onTyping?.(false)}
+          onchange={(event) => { if (!event.currentTarget.validity.badInput) timeout(entry, event.currentTarget.value); }} />
       </label>
       <button type="button" class="btn small" aria-label={`Remove ${name(entry)} approval`} onclick={() => onChange(entries.filter((item) => item !== entry))}>Remove</button>
     </div>
   {/each}
   <div class="tool-row">
     <select class="input" aria-label="Tool to require approval" bind:value={selectedTool}>
-      <option value="">Choose a tool</option>
-      {#each available as tool}<option value={tool}>{tool}</option>{/each}
+      <option value="">Choose a tool or bundle</option>
+      {#each available as tool}<option value={tool}>{tool}{bundles.includes(tool) ? tools.includes(tool) ? " (tool and bundle)" : " (bundle)" : ""}</option>{/each}
     </select>
     <button type="button" class="btn small" disabled={!available.includes(selectedTool)} onclick={() => {
       onChange([...entries, selectedTool]); selectedTool = "";

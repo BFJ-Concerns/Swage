@@ -42,13 +42,12 @@ impl LlmProvider for StubProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
             content: String::new(),
-            input_tokens: 0,
-            output_tokens: 0,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(0, 0)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -412,7 +411,9 @@ async fn model_discovery_works_without_a_certificate_store(root: &std::path::Pat
                 api_key: None,
                 command: None,
                 state_dir: None,
+                program_setup: None,
                 plaintext_credentials: None,
+                api: None,
             })
             .send()
     };

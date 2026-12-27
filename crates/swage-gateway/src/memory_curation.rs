@@ -11,9 +11,11 @@
 //! operator is in once it has been quiet for the configured minutes, a few
 //! in each sweep ([`PASSES_PER_SWEEP`]), and a conversation whose pass failed
 //! waits longer after each failure ([`retry_wait`]). The Settings route runs
-//! one for an instruction. A pass runs on the model the curator's
-//! configuration names as it starts, never on one its session holds. Each
-//! pass runs in a curator
+//! one for an instruction. A pass over a conversation runs on the model that
+//! conversation's own next turn would run on, unless the curator's agent file
+//! names one, and an instruction's runs on the model the curator's
+//! configuration names; each is read as the pass starts ([`pass_model`]), and
+//! none is the one the curator's session holds. Each pass runs in a curator
 //! session whose origin names the conversation it curated (or none, for an
 //! instruction), so the recent list files it beneath that conversation and
 //! the unified record holds the turn, its tool calls, the visit to the
@@ -37,14 +39,17 @@ use swage_storage::{
 };
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::heap_future;
 use crate::memory::{MEMORY_CURATOR_AGENT_ID, MemoryReference, MemoryScope};
 use crate::plugin::curation::PluginCuration;
+use crate::plugin::invocation::TurnStop;
 use crate::plugin::slot::PluginSlot;
 use crate::service::{PlatformMessage, append_platform_message};
 use crate::state::AppState;
 use crate::thread_selection::resolve_thread_for_session;
+use crate::turn::ModelFrom;
+use crate::turn::ownership::OwnedTurn;
 
 /// How often the idle loop looks for conversations due a pass. The first
 /// look runs as the gateway starts.
@@ -111,6 +116,10 @@ fn curator_plugin_switched_off(state: &AppState, plugin: &str, topic_id: Uuid) -
 /// first line and each branch — the last message position the curator has
 /// read there, keyed by thread id. A thread absent has nothing read yet.
 pub const CURATION_POSITIONS_METADATA_KEY: &str = "memory_curation_positions";
+
+/// The latest message of each stretch a person stopped. These positions
+/// suppress repeats without advancing what the curator has read.
+const CURATION_STOPPED_METADATA_KEY: &str = "memory_curation_stopped";
 
 /// Session metadata: the curator session that follows an attended
 /// conversation, so successive passes share one context.
@@ -487,13 +496,50 @@ async fn create_curator_session(
     Ok(session.id)
 }
 
-/// The configuration a curator session's turns run under: the running
-/// configuration with its topic's and the curator's layers over it.
+/// Where the model of a pass in `curator_session` comes from: the curator's
+/// own agent file where it names one, and otherwise the conversation the
+/// session follows. A default its topic or the installation names is no model
+/// for memory. An instruction's session follows no conversation, so its pass
+/// runs on what the curator's configuration comes to.
+async fn pass_model(
+    state: &AppState,
+    curator_session: &Session,
+) -> Result<ModelFrom, GatewayError> {
+    let SessionOrigin::MemoryCuration {
+        attended_session_id: Some(attended),
+    } = &curator_session.origin
+    else {
+        return Ok(ModelFrom::AgentConfiguration);
+    };
+    let topic_id = curator_session.topic_id;
+    let topic = state
+        .topic_store
+        .get(topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+    let own = crate::turn::agent_model_choice(
+        state,
+        &topic.location(),
+        MEMORY_CURATOR_AGENT_ID,
+        topic_id,
+    )
+    .await?;
+    Ok(if own.names_model {
+        ModelFrom::AgentConfiguration
+    } else {
+        ModelFrom::Conversation(*attended)
+    })
+}
+
+/// The curator session as a pass reads it, and the configuration the pass
+/// runs under: the running configuration with its topic's and the curator's
+/// layers over it, on the model from `model_from`.
 async fn curator_session_config(
     state: &AppState,
     curator_session_id: Uuid,
-) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    let session = state.storage.get_session(curator_session_id).await?.ok_or(
+    model_from: ModelFrom,
+) -> Result<(Session, swage_config::ResolvedConfig), GatewayError> {
+    let mut session = state.storage.get_session(curator_session_id).await?.ok_or(
         GatewayError::ConversationNotFound {
             id: curator_session_id,
         },
@@ -506,7 +552,17 @@ async fn curator_session_config(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    crate::turn::load_session_config(state, &topic.location(), MEMORY_CURATOR_AGENT_ID)
+    let mut config = crate::turn::load_agent_config(
+        state,
+        &topic.location(),
+        MEMORY_CURATOR_AGENT_ID,
+        topic.id,
+        None,
+    )
+    .await?;
+    model_from.leave_out_own_model(&mut session);
+    heap_future::build(|| model_from.put_in_place(state, &mut config, &mut session)).await?;
+    Ok((session, config))
 }
 
 /// Run one curation pass over a brief in a curator session: the steps
@@ -531,60 +587,91 @@ async fn run_curator_turn<T>(
     plan: Option<crate::turn_graph::steps::StepFailurePlan>,
     record: impl AsyncFnOnce(CurationPass) -> Result<T, GatewayError>,
 ) -> Result<T, GatewayError> {
+    run_and_settle_pass(state, curator_session_id, brief, plan, async |_, pass| {
+        record(pass?).await
+    })
+    .await
+}
+
+/// An idle pass also records a Stop against the stretch that was handed
+/// to this particular turn. Settle that before telling the end hooks.
+async fn run_and_settle_pass<T>(
+    state: &AppState,
+    curator_session_id: Uuid,
+    brief: String,
+    plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    record: impl AsyncFnOnce(Uuid, Result<CurationPass, GatewayError>) -> Result<T, GatewayError>,
+) -> Result<T, GatewayError> {
+    let session = state.storage.get_session(curator_session_id).await?.ok_or(
+        GatewayError::ConversationNotFound {
+            id: curator_session_id,
+        },
+    )?;
+    let mut model_from = pass_model(state, &session).await?;
     let graph = match &plan {
         Some(plan) => Arc::clone(&plan.graph),
-        None => {
-            let session = state.storage.get_session(curator_session_id).await?.ok_or(
-                GatewayError::ConversationNotFound {
-                    id: curator_session_id,
-                },
-            )?;
-            state.turn_graph.served(Some(session.topic_id)).await
-        }
+        None => state.turn_graph.served(Some(session.topic_id)).await,
     };
-    let turn_id = crate::automated_turn::create_placeholder_turn(
+    let owner = crate::automated_turn::claim_placeholder_turn(
         state,
         curator_session_id,
         MEMORY_CURATOR_AGENT_ID,
         &brief,
     )
     .await?;
-    let turn_end = crate::turn::HeldTurnEnd::default();
-    let pass = run_curator_pass(
-        state,
-        PassIds {
-            session_id: curator_session_id,
-            turn_id,
-        },
-        brief,
-        plan,
-        Arc::clone(&graph),
-        turn_end.clone(),
-    )
+    let turn_id = owner.id();
+    let turn_end = crate::turn::HeldTurnEnd::charging(state, turn_id);
+    let pass = heap_future::build(|| {
+        run_curator_pass(
+            state,
+            owner,
+            &mut model_from,
+            brief,
+            plan,
+            Arc::clone(&graph),
+            turn_end.clone(),
+        )
+    })
     .await;
-    let recorded = match pass {
-        Ok(pass) => record(pass).await,
-        Err(error) => Err(error),
-    };
+    let recorded = record(turn_id, pass).await;
     turn_end
-        .tell(state, curator_session_id, turn_id, graph)
+        .tell(state, curator_session_id, turn_id, graph, model_from)
         .await;
     recorded
 }
 
-/// The pass [`run_curator_turn`] runs in its turn `ids.turn_id`.
+/// A pass that ended before the coordinator took its turn still owes the
+/// session its ending and hand-off. A Stop wins over a concurrent failure.
+async fn end_before_turn(
+    state: &AppState,
+    owner: OwnedTurn,
+    error: &GatewayError,
+    input: Option<&crate::turn::TurnInput>,
+) {
+    use crate::turn::turn_release;
+    let (session_id, turn_id) = (owner.session_id(), owner.id());
+    turn_release::settle_failed_turn(state, session_id, turn_id, error, input).await;
+    turn_release::publish_recorded_ending(state, session_id, turn_id, false).await;
+    if let Some(permission) = turn_release::hand_off(state, owner, Some(error)).await {
+        crate::turn_queue::spawn_drain_after(state.clone(), permission);
+    }
+}
+
+/// The pass [`run_curator_turn`] runs in the turn held by `owner`.
 async fn run_curator_pass(
     state: &AppState,
-    ids: PassIds,
+    owner: OwnedTurn,
+    model_from: &mut ModelFrom,
     brief: String,
     plan: Option<crate::turn_graph::steps::StepFailurePlan>,
     graph: Arc<crate::turn_graph::ActiveGraph>,
     turn_end: crate::turn::HeldTurnEnd,
 ) -> Result<CurationPass, GatewayError> {
-    let PassIds {
-        session_id: curator_session_id,
-        turn_id,
-    } = ids;
+    let (curator_session_id, turn_id) = (owner.session_id(), owner.id());
+    let stop = TurnStop {
+        execution: owner.cancellation().clone(),
+        withdrawal: owner.provider_withdrawal().clone(),
+    };
     let failures = plan
         .clone()
         .map(crate::turn_graph::steps::StepFailurePlan::into_policy);
@@ -595,70 +682,73 @@ async fn run_curator_pass(
         .as_ref()
         .map(|_| crate::turn::TurnInput::text(brief.clone()).with_origin(MessageOrigin::Platform));
     let prepared = async {
+        let (session, mut config) = heap_future::build(|| {
+            curator_session_config(state, curator_session_id, model_from.clone())
+        })
+        .await?;
+        let provider = tokio::select! {
+            biased;
+            () = stop.withdrawal.cancelled() => None,
+            provider = heap_future::build(|| {
+                crate::turn::offered_completion_provider(state, &mut config, &session, turn_id, true)
+            }) => Some(provider),
+        };
+        // Capture the route before the first step. The turn still loads its
+        // own tools, instructions and permissions at admission.
+        *model_from = ModelFrom::for_pass(&config, &session);
+        let provider = provider.ok_or_else(pass_stopped)?;
         let steps = CuratorSteps::for_pass(
             state,
-            curator_session_id,
+            &session,
             turn_id,
+            &config,
+            &provider,
             &graph,
+            &stop,
             failures.as_ref(),
-        )
-        .await?;
+        );
         let brief = match &steps {
             Some(steps) => steps.before(brief).await?,
             None => brief,
         };
-        let config = curator_session_config(state, curator_session_id).await?;
-        Ok::<_, GatewayError>((steps, brief, config))
+        Ok::<_, GatewayError>((steps, brief, config, provider))
     }
     .await;
-    let (steps, brief, config) = match prepared {
+    let (steps, brief, config, provider) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            crate::turn::turn_release::settle_failed_turn(
-                state,
-                curator_session_id,
-                turn_id,
-                &error,
-                unserved_brief.as_ref(),
-            )
-            .await;
-            if unserved_brief.is_some() {
-                crate::turn::turn_release::publish_recorded_ending(
-                    state,
-                    curator_session_id,
-                    turn_id,
-                    false,
-                )
-                .await;
-            }
+            end_before_turn(state, owner, &error, unserved_brief.as_ref()).await;
             return Err(error);
         }
     };
     // The curator's plugin can be switched off after the pass was admitted;
     // the built-in does not run in its place then either.
-    let (body, mut served) =
-        match curator_body(state, &config, curator_session_id, turn_id, &graph).await {
-            Ok(body) => body,
-            Err(reason) => {
-                let error = GatewayError::ValidationError(reason);
-                crate::turn::turn_release::settle_failed_turn(
-                    state,
-                    curator_session_id,
-                    turn_id,
-                    &error,
-                    None,
-                )
-                .await;
-                return Err(error);
-            }
-        };
+    let (body, mut served) = match curator_body(
+        state,
+        &config,
+        &provider,
+        curator_session_id,
+        turn_id,
+        &graph,
+        &stop,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(reason) => {
+            let error = GatewayError::ValidationError(reason);
+            end_before_turn(state, owner, &error, None).await;
+            return Err(error);
+        }
+    };
     let turn = Arc::new(CuratorPassTurn {
         state: state.clone(),
         session_id: curator_session_id,
         turn_id,
+        model_from: model_from.clone(),
         experimentation: config.experimentation.clone(),
         plugin: body.as_ref().map(|slot| slot.plugin.clone()),
-        consumed: AtomicBool::new(false),
+        owner: std::sync::Mutex::new(Some(owner)),
         step_failure_plan: plan,
         turn_end,
     });
@@ -891,9 +981,11 @@ async fn pass_from_record(
 async fn curator_body(
     state: &AppState,
     config: &swage_config::ResolvedConfig,
+    provider: &Arc<dyn swage_provider::LlmProvider>,
     curator_session_id: Uuid,
     turn_id: Uuid,
     graph: &crate::turn_graph::ActiveGraph,
+    stop: &TurnStop,
 ) -> Result<(Option<PluginSlot>, CuratorServing), String> {
     use swage_protocol::client::turn_graph::{StepFiller, TurnSlot};
     let filler = graph.graph.filler_for(TurnSlot::Curator);
@@ -936,16 +1028,13 @@ async fn curator_body(
     );
     match crate::plugin::slot::slot_for_plugin(state, &draw.name, &context, Some(topic_id)) {
         Ok(mut slot) => {
-            // The curator body can name a catalogue model before it starts
-            // the turn that selects the conversation's model.
-            let mut config = config.clone();
-            config.models.default.clear();
+            slot.use_provider(state, provider);
             slot.serve_turn(&crate::plugin::slot::ServingTurn {
                 turn_id,
                 topic_id,
                 graph_revision: graph.revision,
-                config: Arc::new(config),
-                stop: None,
+                config: Arc::new(config.clone()),
+                stop: Some(stop.clone()),
             });
             served.served = format!("plugin {}", slot.plugin);
             served.fallback = draw.refusal;
@@ -961,6 +1050,10 @@ async fn curator_body(
     }
 }
 
+fn pass_stopped() -> GatewayError {
+    GatewayError::RuntimeError("The memory pass was stopped.".into())
+}
+
 /// The one turn a curation pass is: its recorded turn, run in the curator
 /// session as the curator's definition, over the message it is given and
 /// under the definition's instructions unless others are named. The
@@ -970,11 +1063,13 @@ struct CuratorPassTurn {
     state: AppState,
     session_id: Uuid,
     turn_id: Uuid,
+    model_from: ModelFrom,
     experimentation: swage_config::model::ExperimentationConfig,
     /// The plugin filling the curator slot, whose requests for the turn
     /// come through [`crate::plugin::curation::PassTurn`].
     plugin: Option<String>,
-    consumed: AtomicBool,
+    /// The first caller takes the session already held during preparation.
+    owner: std::sync::Mutex<Option<OwnedTurn>>,
     step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
     /// Where the turn keeps its hooks at `turn_end` for the pass to tell.
     turn_end: crate::turn::HeldTurnEnd,
@@ -1011,10 +1106,15 @@ impl CuratorPassTurn {
                 )));
             }
         }
-        if self.consumed.swap(true, Ordering::SeqCst) {
+        let Some(owner) = self.owner.lock().expect("curator owner poisoned").take() else {
             return Err(GatewayError::ValidationError(
                 "a curation pass is one turn, and it has already run".into(),
             ));
+        };
+        if owner.provider_withdrawal().is_cancelled() {
+            let error = pass_stopped();
+            end_before_turn(state, owner, &error, None).await;
+            return Err(error);
         }
         // The asking plugin's invocation waits on this turn, so a round its
         // own provider adapter would serve is refused rather than queued
@@ -1025,7 +1125,7 @@ impl CuratorPassTurn {
         let mut input = crate::turn::TurnInput::text(message)
             .with_origin(MessageOrigin::Platform)
             .with_instructions(instructions)
-            .on_configured_model()
+            .with_model_from(self.model_from.clone())
             .with_turn_end_held(self.turn_end.clone());
         input.step_failure_plan = self.step_failure_plan.clone();
         if input.instructions.is_none() {
@@ -1044,19 +1144,11 @@ impl CuratorPassTurn {
             .await
             .map_err(|error| GatewayError::ConfigError(error.to_string()));
             if let Err(error) = drawn {
-                crate::turn::turn_release::settle_failed_turn(
-                    state,
-                    self.session_id,
-                    self.turn_id,
-                    &error,
-                    Some(&input),
-                )
-                .await;
+                end_before_turn(state, owner, &error, Some(&input)).await;
                 return Err(error);
             }
         }
-        crate::automated_turn::run_placeholder_turn(state, self.session_id, input, self.turn_id)
-            .await
+        crate::automated_turn::run_claimed_turn(state, owner, input).await
     }
 }
 
@@ -1103,7 +1195,7 @@ impl crate::plugin::curation::PassTurn for CuratorPassTurn {
     }
 
     fn started(&self) -> bool {
-        self.consumed.load(Ordering::SeqCst)
+        self.owner.lock().expect("curator owner poisoned").is_none()
     }
 }
 
@@ -1121,29 +1213,26 @@ struct CuratorSteps {
 }
 
 impl CuratorSteps {
-    async fn for_pass(
+    fn for_pass(
         state: &AppState,
-        curator_session_id: Uuid,
+        session: &Session,
         turn_id: Uuid,
+        config: &swage_config::ResolvedConfig,
+        provider: &Arc<dyn swage_provider::LlmProvider>,
         graph: &Arc<crate::turn_graph::ActiveGraph>,
+        stop: &TurnStop,
         failures: Option<&Arc<crate::turn_graph::steps::StepFailurePolicy>>,
-    ) -> Result<Option<Self>, GatewayError> {
+    ) -> Option<Self> {
         use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
-        let session = state.storage.get_session(curator_session_id).await?.ok_or(
-            GatewayError::ConversationNotFound {
-                id: curator_session_id,
-            },
-        )?;
         if !graph
             .graph
             .steps
             .iter()
             .any(|step| step.slot == TurnSlot::Curator && step.position != StepPosition::Body)
         {
-            return Ok(None);
+            return None;
         }
-        let config = curator_session_config(state, curator_session_id).await?;
-        let provider = crate::startup::conversation_completion_provider(state, &config).await;
+        let curator_session_id = session.id;
         let context = crate::plugin::slot::slot_context(
             Some(curator_session_id),
             MEMORY_CURATOR_AGENT_ID,
@@ -1153,21 +1242,21 @@ impl CuratorSteps {
             state,
             TurnSlot::Curator.as_str(),
             &crate::turn_graph::steps::StepTurn {
-                config: &config,
+                config,
                 context: &context,
                 topic_id: session.topic_id,
                 session_id: curator_session_id,
                 turn_id,
                 graph_revision: graph.revision,
-                provider: &provider,
-                stop: None,
+                provider,
+                stop: Some(stop),
                 failures,
             },
         );
-        Ok(Some(Self {
+        Some(Self {
             graph: Arc::clone(graph),
             runner,
-        }))
+        })
     }
 
     fn steps(
@@ -1405,6 +1494,21 @@ async fn curate_thread(
     let (Some(first), Some(last)) = (unread.first(), unread.last()) else {
         return Ok(None);
     };
+    let mut stopped = attended
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(CURATION_STOPPED_METADATA_KEY))
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let thread = thread_id.to_string();
+    if stopped
+        .get(&thread)
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|position| i64::from(last.position) <= position)
+    {
+        return Ok(None);
+    }
     let stretch = ReadStretch {
         thread_id,
         from: first.position,
@@ -1412,65 +1516,117 @@ async fn curate_thread(
     };
     let brief = transcript_brief(attended, parted_at.map(|_| thread_id), &unread);
     let curator_session_id = curator_session_for(state, attended).await?;
-    let ran = run_curator_turn(state, curator_session_id, brief, None, async |pass| {
-        // The position advances only once the pass has run: a pass that fails
-        // leaves the stretch unread for the next one. The positions are one key
-        // the curator alone writes, so it is read fresh and written whole.
-        let mut positions = state
-            .storage
-            .get_session(attended.id)
-            .await?
-            .map(|session| metadata_positions(&session))
-            .unwrap_or_default();
-        positions.insert(thread_id.to_string(), json!(stretch.to));
-        *attended = state
-            .storage
-            .set_session_metadata_key(
-                attended.id,
-                CURATION_POSITIONS_METADATA_KEY,
-                serde_json::Value::Object(positions),
-            )
-            .await?;
-        // This pass completed, so the wait after earlier failures is over
-        // whatever becomes of the threads after this one.
-        if metadata_retry(attended).is_some() {
-            *attended = state
-                .storage
-                .clear_session_metadata_key(attended.id, CURATION_RETRY_METADATA_KEY)
-                .await?;
-        }
-        record_pass(
-            state,
-            Some(attended.id),
-            &pass,
-            CurationTrigger::Idle,
-            Some(&stretch),
-            None,
-        )
-        .await?;
-
-        if !pass.entries_written.is_empty() {
-            append_platform_message(
-                state,
-                PlatformMessage {
-                    session_id: attended.id,
-                    thread_id,
-                    turn_id: None,
-                    agent_id: attended.agent_id.clone(),
-                    origin: MessageOrigin::Platform,
-                    content: change_notice(&pass.entries_written, attended.topic_id),
-                },
-            )
-            .await?;
-        }
-        Ok(pass)
-    })
+    let ran = run_and_settle_pass(
+        state,
+        curator_session_id,
+        brief,
+        None,
+        async |turn_id, result| {
+            let pass =
+                match result {
+                    Ok(pass) => pass,
+                    Err(error) => {
+                        if sweep.stopping.is_cancelled()
+                            || !state.storage.get_turn(turn_id).await?.is_some_and(|turn| {
+                                turn.state == swage_storage::TurnState::Cancelled
+                            })
+                        {
+                            return Err(error);
+                        }
+                        stopped.insert(thread.clone(), json!(stretch.to));
+                        *attended = state
+                            .storage
+                            .set_session_metadata_key(
+                                attended.id,
+                                CURATION_STOPPED_METADATA_KEY,
+                                json!(stopped),
+                            )
+                            .await?;
+                        clear_retry(state, attended).await?;
+                        return Ok(None);
+                    }
+                };
+            record_idle_pass(state, attended, &stretch, &pass, stopped).await?;
+            Ok(Some(pass))
+        },
+    )
     .await;
     // A curator session already in use refuses the pass before it begins.
     if !matches!(ran, Err(GatewayError::TurnInProgress { .. })) {
         sweep.passes_left -= 1;
     }
-    ran.map(Some)
+    ran
+}
+
+async fn record_idle_pass(
+    state: &AppState,
+    attended: &mut Session,
+    stretch: &ReadStretch,
+    pass: &CurationPass,
+    mut stopped: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), GatewayError> {
+    // The position advances only once the pass has run: a pass that fails
+    // leaves the stretch unread for the next one. The positions are one key
+    // the curator alone writes, so it is read fresh and written whole.
+    let mut positions = state
+        .storage
+        .get_session(attended.id)
+        .await?
+        .map(|session| metadata_positions(&session))
+        .unwrap_or_default();
+    positions.insert(stretch.thread_id.to_string(), json!(stretch.to));
+    *attended = state
+        .storage
+        .set_session_metadata_key(
+            attended.id,
+            CURATION_POSITIONS_METADATA_KEY,
+            serde_json::Value::Object(positions),
+        )
+        .await?;
+    // This pass completed, so the wait after earlier failures is over
+    // whatever becomes of the threads after this one.
+    clear_retry(state, attended).await?;
+    if stopped.remove(&stretch.thread_id.to_string()).is_some() {
+        *attended = state
+            .storage
+            .set_session_metadata_key(attended.id, CURATION_STOPPED_METADATA_KEY, json!(stopped))
+            .await?;
+    }
+    record_pass(
+        state,
+        Some(attended.id),
+        pass,
+        CurationTrigger::Idle,
+        Some(stretch),
+        None,
+    )
+    .await?;
+
+    if !pass.entries_written.is_empty() {
+        append_platform_message(
+            state,
+            PlatformMessage {
+                session_id: attended.id,
+                thread_id: stretch.thread_id,
+                turn_id: None,
+                agent_id: attended.agent_id.clone(),
+                origin: MessageOrigin::Platform,
+                content: change_notice(&pass.entries_written, attended.topic_id),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn clear_retry(state: &AppState, attended: &mut Session) -> Result<(), GatewayError> {
+    if metadata_retry(attended).is_some() {
+        *attended = state
+            .storage
+            .clear_session_metadata_key(attended.id, CURATION_RETRY_METADATA_KEY)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Run a pass for an operator's instruction over one scope's memory, in a
@@ -1576,7 +1732,7 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>, mut sweep: Sweep) 
             tracing::info!(session = %session.id, %reason, "no memory curation pass");
             continue;
         }
-        match curate_attended_session(state, &session, &mut sweep).await {
+        match Box::pin(curate_attended_session(state, &session, &mut sweep)).await {
             Ok(done) => {
                 for pass in &done {
                     tracing::info!(
@@ -2254,9 +2410,6 @@ mod tests {
                     session_id,
                     None,
                     crate::turn::TurnInput::text(text),
-                    Arc::new(tokio::sync::Mutex::new(
-                        crate::subscription::SubscriptionState::new(true),
-                    )),
                 )
                 .await
             }

@@ -171,6 +171,8 @@ CREATE TABLE schedules (
     limits_handed_on_json TEXT,
     -- The script each run starts with, as JSON, and NULL where there is none.
     script_json    TEXT,
+    -- A deleted topic agent may not be replaced by a global namesake.
+    requires_topic_agent INTEGER NOT NULL DEFAULT 0 CHECK (requires_topic_agent IN (0, 1)),
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -182,6 +184,13 @@ CREATE INDEX idx_schedules_next_run
 
 CREATE INDEX idx_schedules_session_id
         ON schedules(session_id);
+
+-- Independent of run retention and of other unresolved problems.
+CREATE TABLE schedule_notices_sent (
+    schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    PRIMARY KEY (schedule_id, trouble)
+);
 
 CREATE TABLE schedule_runs (
     id             TEXT NOT NULL PRIMARY KEY,
@@ -195,6 +204,9 @@ CREATE TABLE schedule_runs (
     gate_model     TEXT,
     gate_verdict   TEXT,
     gate_reasoning TEXT,
+    -- Which unresolved problem this run tried to report. Cleared when
+    -- it ends, so retrying an old notice cannot silence a new incident.
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
     output_text    TEXT,
@@ -219,8 +231,6 @@ CREATE TABLE threads (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id   TEXT NOT NULL,
     state      TEXT NOT NULL DEFAULT 'idle',
-    codex_thread_id TEXT,
-    codex_thread_setup_json TEXT,
     -- The conversation a maker's program keeps of this thread, as a
     -- `ProgramConversation`.
     program_conversation_json TEXT,
@@ -248,7 +258,12 @@ CREATE TABLE turns (
     automation_owned   INTEGER NOT NULL DEFAULT 0,
     resume_delegation  INTEGER NOT NULL DEFAULT 0,
     client_id          TEXT,
+    -- The turn's whole cost, and what is known of it: the total is absent
+    -- where any call of the turn has no known price.
     cost_microcents INTEGER,
+    known_cost_microcents INTEGER,
+    -- Whether nothing more can be charged to the turn, its hooks included.
+    cost_settled INTEGER NOT NULL DEFAULT 0,
     structured_output TEXT,
     parent_turn_id TEXT,
     inbound_audit TEXT,
@@ -260,6 +275,7 @@ CREATE TABLE turns (
     isolation_kind TEXT,
     isolation_detail TEXT,
     failure_message TEXT,
+    provider_failure_json TEXT,
     -- Provider refusals and truncated replies have their own transcript accounts.
     provider_ending_reason TEXT,
     branch_source_turn_id TEXT,
@@ -307,6 +323,25 @@ CREATE TABLE channel_cursors (
     PRIMARY KEY (integration, account)
 );
 
+-- What each destination of a schedule's run has received, written before
+-- each message goes out and again once it is answered. A row left at
+-- 'sending' by a stopped gateway may have arrived. `received_bytes` counts
+-- the start of `content` that is known to have arrived.
+CREATE TABLE schedule_deliveries (
+    run_id         TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
+    position       INTEGER NOT NULL,
+    session_id     TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id        TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    target_json    TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN (
+                       'waiting', 'sending', 'sent', 'not_sent', 'failed', 'uncertain')),
+    error          TEXT,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (run_id, position)
+);
+
 CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
@@ -314,13 +349,16 @@ CREATE TABLE delivery_records (
     turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
     target_json  TEXT NOT NULL,
     content      TEXT NOT NULL,
-    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'not_sent', 'not_delivered')),
+    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'uncertain', 'not_sent', 'not_delivered')),
     error        TEXT,
     delivered_at TEXT NOT NULL
 );
 
 CREATE INDEX idx_delivery_records_session_id
         ON delivery_records(session_id, delivered_at);
+
+CREATE INDEX idx_delivery_records_run_id
+        ON delivery_records(run_id, delivered_at);
 
 CREATE TABLE audit_events (
     id           TEXT NOT NULL PRIMARY KEY,
@@ -409,7 +447,9 @@ CREATE TABLE model_calls (
     cache_write_long_tokens INTEGER CHECK (cache_write_long_tokens >= 0),
     cache_verdict TEXT,
     cost_usd REAL,
-    duration_ms INTEGER CHECK (duration_ms >= 0)
+    duration_ms INTEGER CHECK (duration_ms >= 0),
+    -- Whether the request may have reached its endpoint, and been charged for.
+    sent INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX idx_model_calls_session
@@ -441,6 +481,7 @@ CREATE TRIGGER trg_audit_payload_released
     END;
 
 CREATE TABLE messages (
+    workflow_run_id TEXT,
     id           TEXT    NOT NULL PRIMARY KEY,
     client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -886,7 +927,8 @@ CREATE TRIGGER trg_schedule_runs_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            NEW.session_id,
+            -- A retry can finish a retained run after its conversation is gone.
+            (SELECT id FROM sessions WHERE id = NEW.session_id),
             'schedule_run',
             NEW.id,
             'state_transition',
@@ -977,7 +1019,28 @@ CREATE TABLE secrets (
     status             TEXT NOT NULL,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
-    revoked_at         TEXT
+    revoked_at         TEXT,
+    purpose            TEXT,
+    username           TEXT,
+    -- The ids of the agents that may use a login, as a JSON list. NULL lets
+    -- any agent use it as far as its own permissions go.
+    agents_json        TEXT,
+    waits_for_yes      INTEGER NOT NULL DEFAULT 0 CHECK (waits_for_yes IN (0, 1)),
+    -- How often the login has been marked to wait for a yes. What a run was
+    -- given before a mark ends with it, and is known by an earlier count.
+    times_marked       INTEGER NOT NULL DEFAULT 0,
+    -- How long the secret is kept: until the date, or until the session or
+    -- schedule named here has ended. NULL keeps it until it is removed.
+    kept_until_kind    TEXT CHECK (kept_until_kind IN ('date', 'conversation', 'schedule')),
+    kept_until         TEXT,
+    -- When the secret was found to have reached its end. It stays ended though
+    -- what it was kept for goes on again, until it is given another end.
+    ended_at           TEXT,
+    -- When the value was last read to be used. Kept here as well as in the
+    -- audit trail because deleting a conversation deletes its records.
+    last_used_at       TEXT,
+    CHECK ((kept_until_kind IS NULL) = (kept_until IS NULL)),
+    CHECK (ended_at IS NULL OR kept_until IS NOT NULL)
 );
 
 CREATE INDEX idx_secrets_scope
@@ -989,6 +1052,16 @@ CREATE INDEX idx_secrets_material_kind
 CREATE INDEX idx_secrets_status
         ON secrets(status, created_at);
 
+-- The address of a possible value, recorded before the save command starts.
+-- A login points to the notice for its current entry in its metadata. The
+-- others survive cancellation, replacement and deletion until accounted for.
+CREATE TABLE password_store_notices (
+    id          TEXT NOT NULL PRIMARY KEY,
+    secret_id   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    detail      TEXT NOT NULL
+);
+
 CREATE TABLE managed_secret_values (
     secret_id       TEXT NOT NULL PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
     algorithm       TEXT NOT NULL,
@@ -997,6 +1070,42 @@ CREATE TABLE managed_secret_values (
     ciphertext_b64  TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+
+-- A login an agent asked the person to store: what the agent said of it and
+-- what became of the request. The login's value goes straight into `secrets`
+-- and is never held here.
+CREATE TABLE login_requests (
+    id            TEXT NOT NULL PRIMARY KEY,
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    -- A missing helper turn must remain distinguishable from a request
+    -- made outside a turn. The requesting conversation owns this row.
+    turn_id       TEXT,
+    -- The name at settlement, until the answer has reached the queue.
+    pending_name  TEXT,
+    agent_id      TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    purpose       TEXT NOT NULL,
+    material_kind TEXT NOT NULL,
+    username      TEXT,
+    site          TEXT,
+    -- The schedules whose run asked, as a JSON list of ids, so that the reply
+    -- still goes where theirs do once their history is cleared.
+    schedule_ids_json TEXT NOT NULL DEFAULT '[]',
+    state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
+    secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
+    created_at    TEXT NOT NULL,
+    settled_at    TEXT
+);
+
+CREATE INDEX idx_login_answers_pending
+        ON login_requests(settled_at) WHERE pending_name IS NOT NULL;
+
+CREATE INDEX idx_login_requests_session
+        ON login_requests(session_id, state, created_at);
+
+CREATE INDEX idx_login_requests_turn_id ON login_requests(turn_id);
+
+CREATE INDEX idx_login_requests_secret_id ON login_requests(secret_id);
 
 CREATE TABLE attachments (
     id                TEXT NOT NULL PRIMARY KEY,
@@ -1378,8 +1487,12 @@ CREATE TABLE "workflow_runs" (
     -- found it running or parked with no gateway alive to serve it.
     interruptions_json   TEXT NOT NULL DEFAULT '[]',
     dispatching_session_id TEXT,
+    dispatching_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
     limits_handed_on_json TEXT
 );
+
+CREATE INDEX idx_messages_workflow_run ON messages(workflow_run_id, thread_id) WHERE workflow_run_id IS NOT NULL;
+CREATE INDEX idx_workflow_runs_dispatch_turn ON workflow_runs(dispatching_turn_id) WHERE dispatching_turn_id IS NOT NULL;
 
 CREATE INDEX idx_workflow_runs_topic_created
         ON workflow_runs(topic_id, created_at DESC);
@@ -1424,6 +1537,8 @@ CREATE TABLE workflow_run_holds (
     answer_agent_id   TEXT,
     answer_session_id TEXT,
     answer_turn_id    TEXT,
+    -- What the answerer said beside the verdict, where they said anything.
+    answer_note       TEXT,
     raised_at         TEXT NOT NULL,
     answered_at       TEXT,
     UNIQUE (run_id, seq)

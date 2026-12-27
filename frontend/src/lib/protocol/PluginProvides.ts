@@ -3,6 +3,7 @@ import type { PluginReplyControl } from "./PluginReplyControl";
 import type { PluginSettingsSection } from "./PluginSettingsSection";
 import type { ProvidedHook } from "./ProvidedHook";
 import type { ProvidedTool } from "./ProvidedTool";
+import type { ProvidedWebAction } from "./ProvidedWebAction";
 
 /**
  * What a plugin provides, by kind.
@@ -25,4 +26,4 @@ slots?: Array<string>,
 /**
  * Hook points the plugin attaches to, with the mode it declares.
  */
-hooks?: Array<ProvidedHook>, reply_controls?: Array<PluginReplyControl>, settings_sections?: Array<PluginSettingsSection>, };
+hooks?: Array<ProvidedHook>, reply_controls?: Array<PluginReplyControl>, web_actions?: Array<ProvidedWebAction>, settings_sections?: Array<PluginSettingsSection>, };

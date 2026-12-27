@@ -9,7 +9,8 @@
   not set otherwise: a turn whose sandbox is on asks before it runs
   unsandboxed, and an approval lets the conversation's later turns do so
   without asking — or runs them so without asking where the configuration
-  permits that — and what running without isolation still confines.
+  permits that — and what running without isolation still confines, with
+  the local sockets it leaves open, since this is where a yes is asked for.
 
   Where the machine's kernel cannot keep some turn's commands from acting as
   the person, it says what they can reach and what closes it, in the
@@ -152,19 +153,24 @@
     <p>
       {firstWayOut}, or run this install without the sandbox.
       {#if finding.allow_degraded_execution}
-        Until then, the install's configuration lets a turn whose sandbox is on
-        run without isolation, without asking, unless its topic or agent sets
-        otherwise.
+        Until then, turns whose sandbox is on fall back to running without
+        isolation without asking, unless a topic or agent sets otherwise;
+        sessions with No limits skip the sandbox altogether.
       {:else}
-        Until then, unless a topic or agent sets otherwise, a turn whose sandbox
-        is on asks before it runs without isolation, and allowing it lets that
-        conversation's later attended turns do the same without asking;
-        unattended and delegated work fails.
+        Until then, unless a topic or agent sets otherwise, attended turns in a
+        session with Only what you gave it ask before falling back to running
+        without isolation (allowing once lets later attended turns in that
+        session do the same), and turns in the other sessions that use the
+        sandbox, unattended and delegated turns fail without asking; sessions
+        with No limits skip the sandbox altogether.
       {/if}
-      Without isolation, Landlock keeps what commands and Python write to the
-      turn's writable folders, and keeps them from this gateway and your
-      session's local sockets, as far as this machine's kernel supports it; a
-      kernel without Landlock confines neither.
+      For turns using that fallback, Landlock still restricts shell and Python
+      writes to the turn's writable folders and blocks them from this gateway
+      and from most of your local sockets, as far as this machine's kernel
+      supports it; a kernel without Landlock enforces neither. The sockets left
+      open to them are your SSH agent's, those in the folders the turn was
+      given, the system's lookups of names, and any you have listed under
+      Settings → Security.
     </p>
     {#if limits}<p>{limits.finding} {limits.way_out}</p>{/if}
     <div class="actions">
@@ -172,7 +178,7 @@
         Run without the sandbox
       </button>
       <button type="button" class="btn small quiet" onclick={() => (dismissed = true)}>Not now</button>
-      <span class="aside">This is recorded as a relaxed security check. Security, in Settings, turns the sandbox back on.</span>
+      <span class="aside">Recorded as a relaxed security check. You can turn the sandbox back on in Settings → Security.</span>
     </div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
@@ -184,7 +190,7 @@
     </p>
     <p>{limits.way_out}</p>
     <div class="actions">
-      <button type="button" class="btn small quiet" onclick={putLimitsAside}>Put aside</button>
+      <button type="button" class="btn small quiet" onclick={putLimitsAside}>Dismiss</button>
     </div>
   </div>
 {/if}

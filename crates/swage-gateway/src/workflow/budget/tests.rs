@@ -1063,6 +1063,7 @@ async fn assert_replayed_wind_down_transition(completed_transition: bool) {
                 },
                 working_directory: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 session_id: None,
                 thread_id: None,
@@ -1428,6 +1429,7 @@ async fn replayed_started_closing_call_keeps_its_reserved_partition() {
                 },
                 working_directory: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 session_id: None,
                 thread_id: None,
@@ -3406,6 +3408,7 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
                 thread_id: None,
                 turn_id: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 worktree: None,
             })
@@ -3471,6 +3474,7 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
                 thread_id: None,
                 turn_id: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 worktree: None,
             })
@@ -3704,6 +3708,7 @@ async fn resumed_route_restores_credit_for_work_settled_after_wind_down() {
                 },
                 working_directory: None,
                 served_model: Some("alpha".into()),
+                served_family: None,
                 provider_route: Some("alpha-route".into()),
                 worktree: None,
                 session_id: None,
@@ -3892,6 +3897,7 @@ async fn resumed_unconfigured_route_spend_uses_the_fallback_ledger() {
                 thread_id: None,
                 turn_id: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 worktree: None,
             })
@@ -4069,6 +4075,7 @@ async fn journal_routed_agent_call(
                     thread_id: None,
                     turn_id: None,
                     served_model: None,
+                    served_family: None,
                     provider_route: None,
                     worktree: None,
                 })

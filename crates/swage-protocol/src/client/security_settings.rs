@@ -112,7 +112,7 @@ pub struct EffectiveSecurityChecks {
 /// What one scope's own configuration says. Each field is absent where the
 /// scope leaves the setting to the scope beneath it (a topic to the install,
 /// the install to the shipped default).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct SecurityOverrides {
@@ -165,11 +165,15 @@ pub struct SecuritySettingsResponse {
 
 /// Changes to a scope's security overrides. Absent fields leave stored
 /// overrides unchanged; explicit null clears an override so the scope
-/// beneath decides again. A supplied list replaces the scope's stored one.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, TS)]
+/// beneath decides again. Without a baseline a supplied list replaces the scope's stored one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct SaveSecuritySettingsRequest {
+    /// Original approval rules, sockets or hosts for lists edited on the page.
+    /// Only differences from the supplied lists are applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_baseline: Option<SecurityOverrides>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

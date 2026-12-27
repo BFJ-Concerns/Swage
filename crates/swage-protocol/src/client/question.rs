@@ -543,7 +543,17 @@ impl QuestionSubject {
                 access.includes(*asked_access) && Path::new(asked_path).starts_with(Path::new(path))
             }
             (Self::Skill { .. }, Self::Skill { .. }) => self == asked,
-            (Self::Secret { .. }, Self::Secret { .. }) => self == asked,
+            // The secret's name is there to be read, and can be changed.
+            (
+                Self::Secret {
+                    secret_id, site, ..
+                },
+                Self::Secret {
+                    secret_id: asked,
+                    site: asked_site,
+                    ..
+                },
+            ) => secret_id == asked && site == asked_site,
             (Self::Site { host }, Self::Site { host: asked }) => host == asked,
             (Self::Resource { resource }, Self::Resource { resource: asked }) => {
                 resource.covers(asked)

@@ -30,6 +30,14 @@ fn told_to(caller: RouteCaller, settings: SettingsResponse) -> SettingsResponse 
     }
 }
 
+/// What the installation offers for each setting that names one of its own
+/// things.
+pub async fn get_settings_choices(
+    State(state): State<AppState>,
+) -> Result<Json<swage_protocol::client::settings_choices::SettingsChoicesResponse>, ApiError> {
+    Ok(Json(crate::settings::choices::read(&state).await?))
+}
+
 pub async fn save_settings(
     State(state): State<AppState>,
     Json(request): Json<SaveSettingsRequest>,
@@ -43,7 +51,7 @@ pub async fn change_settings(
     caller: RouteCaller,
     Json(request): Json<swage_protocol::client::settings::SettingsChangeRequest>,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    let settings = crate::settings::apply_settings_change(
+    let settings = crate::settings::apply_settings_change_expecting(
         &state,
         caller.config_change(),
         if caller.agent().is_some() {
@@ -52,6 +60,7 @@ pub async fn change_settings(
             crate::settings::ChangeMadeBy::Person
         },
         request.change,
+        request.expecting,
     )
     .await?;
     Ok(Json(told_to(caller, settings)))

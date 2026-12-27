@@ -60,9 +60,21 @@ impl<'a> ConfigChangeCaller<'a> {
         session_id: None,
     };
 
+    /// The gateway removing a login kept only until now.
+    pub const LOGIN_ENDED: Self = Self {
+        source: "login_ended",
+        session_id: None,
+    };
+
     /// The gateway following a provider's model listing.
     pub const MODEL_LISTING: Self = Self {
         source: "model_listing",
+        session_id: None,
+    };
+
+    /// The gateway keeping what a check of a model on its provider found.
+    pub const MODEL_CHECK: Self = Self {
+        source: "model_check",
         session_id: None,
     };
 
@@ -157,6 +169,9 @@ pub struct AgentCaller {
     pub turn_id: Option<Uuid>,
     /// What that turn may use, for work the call hands on.
     pub(crate) access: Option<std::sync::Arc<crate::turn::TurnAccess>>,
+    /// The reply control the call was made in, by its invocation, where it
+    /// was made in one.
+    pub reply_control: Option<Uuid>,
 }
 
 impl AgentCaller {
@@ -172,6 +187,10 @@ impl AgentCaller {
             policy: gateway.and_then(crate::tool_executor::GatewayToolContext::call_policy),
             turn_id: context.turn_id(),
             access: gateway.and_then(|gateway| gateway.access().cloned()),
+            reply_control: match crate::work_behind::Asker::of_tool(context) {
+                Some(crate::work_behind::Asker::ReplyControl(invocation)) => Some(invocation),
+                _ => None,
+            },
         })
     }
 
@@ -182,6 +201,14 @@ impl AgentCaller {
             Some(access) => access.hand_on().await,
             None => crate::turn::Limits::of(Default::default()),
         }
+    }
+
+    /// What in the session made the call.
+    pub(crate) fn asker(&self) -> Option<crate::work_behind::Asker> {
+        use crate::work_behind::Asker;
+        self.reply_control
+            .map(Asker::ReplyControl)
+            .or(self.turn_id.map(Asker::Turn))
     }
 
     /// This agent, as the audit record of what it does names it.

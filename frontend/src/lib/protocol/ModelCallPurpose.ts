@@ -3,4 +3,4 @@
 /**
  * What a model call was made for, as whoever asked for it named it.
  */
-export type ModelCallPurpose = "reply" | "conversation_summary" | "stall_diagnosis" | "delegation_brief" | "judge" | "schedule_check" | "workflow_wake_check" | "plugin";
+export type ModelCallPurpose = "reply" | "conversation_summary" | "stall_diagnosis" | "delegation_brief" | "judge" | "schedule_check" | "workflow_wake_check" | "model_check" | "plugin";

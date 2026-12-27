@@ -176,11 +176,16 @@
       "type": "object"
     },
     "CapabilitySource": {
-      "description": "Where the value a model is served with comes from.",
+      "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
       "oneOf": [
         {
           "const": "model",
-          "description": "The model's own settings.",
+          "description": "The model's own settings: what a person, or an agent they allow,\nset for it.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "The provider's own settings: what a person set for every model it\nserves.",
           "type": "string"
         },
         {
@@ -189,8 +194,18 @@
           "type": "string"
         },
         {
+          "const": "check",
+          "description": "What a check of the model on its provider found\n([`CheckedCapabilities`]).",
+          "type": "string"
+        },
+        {
           "const": "protocol_default",
-          "description": "The default for the provider's protocol, where neither says.",
+          "description": "What Swage knows of the provider's protocol, where none of the\nothers says.",
+          "type": "string"
+        },
+        {
+          "const": "not_known",
+          "description": "Not known: a check of the model ran and could not tell, and nothing\nabove it says. The value beside this source is the one Swage acts\non meanwhile, which is the protocol's; it is not a finding, and is\nshown as not known.",
           "type": "string"
         }
       ]
@@ -985,18 +1000,18 @@
         }
       ]
     },
-    "ModelAnswer": {
-      "description": "One answer about a model, with where it comes from and why it is so.",
+    "ModelAnswer_boolean": {
+      "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
       "properties": {
         "answer": {
+          "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found.",
           "type": "boolean"
         },
         "source": {
-          "$ref": "#/$defs/CapabilitySource",
-          "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+          "$ref": "#/$defs/CapabilitySource"
         },
         "why": {
-          "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+          "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
           "type": "string"
         }
       },
@@ -1825,6 +1840,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "request_id": {
           "type": [
             "string",
@@ -1851,7 +1872,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Running totals for this response, which may overlap usage chunks."
         }
       },
       "required": [
@@ -1926,7 +1948,7 @@
         "tools_withheld": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ModelAnswer"
+              "$ref": "#/$defs/ModelAnswer_boolean"
             },
             {
               "type": "null"
@@ -2359,8 +2381,19 @@
       ],
       "type": "string"
     },
+    "TokenCount": {
+      "description": "An independently reported token count within one provider call.",
+      "enum": [
+        "input",
+        "output",
+        "cache_read_input",
+        "cache_write_input",
+        "cache_write_long_input"
+      ],
+      "type": "string"
+    },
     "TokenUsage": {
-      "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nReported usage arrives in parts that are summed, so each count is the\npart's own.",
+      "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nEach count is independent. An omitted count says nothing about that\nquantity, while zero means the provider explicitly reported zero.\nStream usage chunks are increments. Witnesses, whole replies and\nattempt records hold totals for the same call.",
       "properties": {
         "cache_lifetime_renewed_by_reads": {
           "description": "Whether a read from the provider's cache restarts the lifetime of\nwhat it read, as the provider documents its cache: Anthropic's\ndoes, Gemini's explicit cache keeps the lifetime its write began.",
@@ -2408,18 +2441,28 @@
         "input_tokens": {
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "output_tokens": {
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retracted": {
+          "description": "Withdraw these earlier counts before applying this report. Each\nstays unknown until reported again, starting from a fresh total.",
+          "items": {
+            "$ref": "#/$defs/TokenCount"
+          },
+          "type": "array",
+          "uniqueItems": true
         }
       },
-      "required": [
-        "input_tokens",
-        "output_tokens"
-      ],
       "type": "object"
     },
     "ToolCall": {

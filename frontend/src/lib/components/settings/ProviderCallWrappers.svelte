@@ -45,12 +45,16 @@
     adding = "";
   }
 
+  let reading = 0;
   async function load(): Promise<void> {
+    const request = ++reading;
     problem = "";
     try {
-      show(await fetchProviderWrappers());
+      const live = await fetchProviderWrappers();
+      if (request === reading) show(live);
     } catch (err) {
-      problem = err instanceof Error ? err.message : "The saved list could not be read.";
+      if (request !== reading) return;
+      problem = err instanceof Error ? err.message : "Could not load the saved wrapper list.";
     }
   }
 
@@ -58,11 +62,13 @@
   // gateway. A change being made here stays, and with it the list it is a
   // change to: saving it is refused where that is no longer the saved one.
   async function reread(): Promise<void> {
+    const request = ++reading;
     const before = held;
     try {
       const live = await fetchProviderWrappers();
-      if (held !== before || busy) return;
-      if (edited && before) held = { ...before, restart_required: live.restart_required };
+      if (request !== reading || held !== before || busy) return;
+      if (!live.offered.some(choice => keyOf(choice) === adding)) adding = "";
+      if (edited && before) held = { ...live, saved: before.saved };
       else if (before && keysOf(live.saved) === keysOf(before.saved)) held = live;
       else show(live);
     } catch (err) {
@@ -88,19 +94,49 @@
     draft = draft.toSpliced(index - 1, 2, draft[index], draft[index - 1]);
   }
 
+  // Retain remote additions and the current revisions of untouched
+  // wrappers. A local reorder changes only the slots of wrappers the
+  // person saw. The person reviews the combined list before retrying.
+  function keepEdits(original: ProviderWrapperChoice[], live: ProviderWrapperSettings): void {
+    const id = (choice: ProviderWrapperChoice) => JSON.stringify([choice.plugin, choice.wrapper]);
+    const read = new Map(original.map(choice => [id(choice), choice]));
+    const local = new Map(draft.map(choice => [id(choice), choice]));
+    const combined = choicesIn(live.saved).filter(choice => !read.has(id(choice)) || local.has(id(choice)));
+    const expected = original.filter(choice => local.has(id(choice))).map(id);
+    for (const choice of draft) {
+      const key = id(choice);
+      const old = read.get(key);
+      if (old && keyOf(old) === keyOf(choice)) continue;
+      const index = combined.findIndex(entry => id(entry) === key);
+      if (index === -1) combined.push(choice);
+      else combined[index] = choice;
+      if (!old) expected.push(key);
+    }
+    if (JSON.stringify(expected) !== JSON.stringify(draft.map(id))) {
+      const byId = new Map(combined.map(choice => [id(choice), choice]));
+      const ordered = draft.flatMap(choice => byId.get(id(choice)) ?? []);
+      let next = 0;
+      draft = combined.map(choice => local.has(id(choice)) ? ordered[next++] : choice);
+    } else draft = combined;
+    held = live;
+    adding = "";
+  }
+
   async function save(): Promise<void> {
     if (!held) return;
     busy = true;
     problem = "";
-    const from = keysOf(held.saved);
+    ++reading;
+    const original = choicesIn(held.saved);
     try {
-      show(await saveProviderWrappers($state.snapshot(draft), choicesIn(held.saved)));
+      show(await saveProviderWrappers($state.snapshot(draft), original));
     } catch (err) {
-      problem = err instanceof Error ? err.message : "The list could not be saved.";
-      // Refused because the list has moved on, the change is made again from
-      // the list as it is; refused for any other reason, it is still here.
+      problem = err instanceof Error ? err.message : "Could not save the wrapper list.";
       const live = await fetchProviderWrappers().catch(() => null);
-      if (live && keysOf(live.saved) !== from) show(live);
+      if (live && keysOf(live.saved) !== keysOf(original)) {
+        keepEdits(original, live);
+        problem += " Check the combined list before saving again.";
+      } else if (live) held = live;
     } finally {
       busy = false;
     }
@@ -119,29 +155,29 @@
   }
 </script>
 
-<section class="settings-group" aria-label="Around every provider call">
+<section class="settings-group" aria-label="Provider call wrappers">
   <div class="setting">
     <div class="setting-text">
-      Around every provider call
-      <small>Each request to a provider passes through the plugins placed here in this order, and its reply passes back through them in reverse. Conversations that run in a maker's installed program, such as Codex, pass through none. The list is kept in <code>{placement.file}</code>.</small>
+      Provider call wrappers
+      <small>Provider requests pass through these plugins in order, and replies return in reverse order. Installed programs (such as Codex) bypass wrappers. Stored in <code>{placement.file}</code>.</small>
     </div>
     <div class="setting-control">
       {#if placement.wrappers.length === 0}
-        <span class="none">No provider call wrappers placed</span>
+        <span class="none">None active</span>
       {:else}
         <ol class="wrappers">
           {#each placement.wrappers as placed (`${placed.plugin}/${placed.wrapper}`)}
             <li>
               <span class="name">{placed.wrapper} · {placed.plugin} · revision {placed.revision}</span>
               {#if placed.problem}
-                <p class="problem" role="alert">Every provider call is stopped, but for conversations that run in an installed program: {placed.problem}.</p>
+                <p class="problem" role="alert">Provider calls are blocked (except in installed programs): {placed.problem}.</p>
               {/if}
               {#if placed.evidence?.length}
                 <div class="evidence">
-                  <span>Before it decides on a call, Swage reads from that provider's address, without your key:</span>
+                  <span>Reads from the provider's address (without your key):</span>
                   <ul aria-label="What {placed.wrapper} reads from each provider">
                     {#each placed.evidence as source (source.name)}
-                      <li><code>{source.path}</code> — {source.max_age_seconds === 0 ? "for every call" : `kept for ${keptFor(source.max_age_seconds)}`}</li>
+                      <li><code>{source.path}</code> — {source.max_age_seconds === 0 ? "before every call" : `read once, then reused by later calls for up to ${keptFor(source.max_age_seconds)}`}</li>
                     {/each}
                   </ul>
                 </div>
@@ -155,23 +191,23 @@
 
   {#if held?.restart_required}
     <div class="notice warning">
-      <span>The saved list below differs from the one in force. It takes effect when Swage restarts, which ends every running turn.{canRestart ? "" : " Stop Swage and start it again to use it."}</span>
+      <span>The saved list differs from the active one. Restart Swage to apply it (this stops any running turns).{canRestart ? "" : " Stop and start Swage to apply it."}</span>
       {#if canRestart}<button type="button" class="btn small" disabled={restarting || edited || busy} onclick={onrestart}>Restart Swage</button>{/if}
     </div>
   {/if}
   {#if held?.problem}
-    <p class="notice error" role="alert"><span>The saved list cannot be read, and Swage would not start with it: {held.problem}. Saving a list here replaces it.</span></p>
+    <p class="notice error" role="alert"><span>Could not read the saved list, and Swage cannot start with it: {held.problem}. Save a new list below to replace it.</span></p>
   {/if}
 
   <div class="setting stacked">
     <div class="setting-text">
-      Saved list
-      <small>What stands around provider calls from the next start. A wrapper is offered here once its plugin is installed. While one in the list cannot be used, as after its plugin is updated or removed, provider calls are stopped, so choose the new revision or take it out.</small>
+      Next start
+      <small>Applied after Swage restarts. If a listed wrapper cannot run (for example after its plugin is updated or removed), provider calls are blocked until you update or remove it.</small>
     </div>
     <div class="setting-control stack">
       {#if held}
         {#if draft.length === 0}
-          <span class="none">None: provider calls go out as Swage makes them</span>
+          <span class="none">None</span>
         {:else}
           <ol class="wrappers" aria-label="Saved provider call wrappers">
             {#each draft as choice, index (`${choice.plugin}/${choice.wrapper}`)}
@@ -199,13 +235,13 @@
           <small class="setting-note">No installed plugin offers a wrapper.</small>
         {/if}
         {#if edited || held.problem}
-          <button type="button" class="btn primary" disabled={busy || restarting} onclick={() => void save()}>{busy ? "Saving…" : "Save the list"}</button>
+          <button type="button" class="btn primary" disabled={busy || restarting} onclick={() => void save()}>{busy ? "Saving…" : "Save"}</button>
         {/if}
       {:else if !problem}
         <span class="none" role="status">Loading…</span>
       {/if}
       {#if problem}
-        <p class="problem" role="alert">{problem} {#if !held}<button type="button" class="text-btn" onclick={() => void load()}>Try again</button>{/if}</p>
+        <p class="problem" role="alert">{problem} {#if !held}<button type="button" class="text-btn" onclick={() => void load()}>Reload</button>{/if}</p>
       {/if}
     </div>
   </div>

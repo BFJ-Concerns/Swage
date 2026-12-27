@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,9 +13,11 @@ use swage_storage::model::{NewThread, TurnState};
 use swage_storage::store::{SessionStore, ThreadStore, ToolCallStore, TopicStore, TurnStore};
 use swage_tool::session_policy::TurnAttendance;
 use swage_tool::tool::Tool;
+use tokio::sync::Mutex;
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     CapturingMultiRoundProvider, MockProvider, MockStorage, SwageHomeGuard,
     make_state_with_provider_and_root,
@@ -121,8 +124,10 @@ async fn operation_outcome_turn_with_config(
         session.id,
         None,
         "Run the operations".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -225,6 +230,25 @@ async fn operation_outcome_failed_workflow_is_recorded_and_streamed() {
     let result: serde_json::Value = serde_json::from_str(success.result.as_ref().unwrap()).unwrap();
     assert_eq!(result["state"], "completed");
     assert_eq!(success.status.as_deref(), Some("success"));
+    // Both launches returned their endings. Neither should produce a
+    // second report on the thread or during a later recovery scan.
+    use swage_storage::store::{MessageStore, WorkflowStore};
+    let thread = storage.get_turn(turn).await.unwrap().unwrap().thread_id;
+    assert!(
+        storage
+            .list_messages_by_thread(thread)
+            .await
+            .unwrap()
+            .iter()
+            .all(|message| message.workflow_run_id.is_none())
+    );
+    assert!(
+        storage
+            .pending_workflow_notices(None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for (id, expected) in [
         ("failed-workflow", "error"),
         ("successful-workflow", "success"),
@@ -505,7 +529,7 @@ async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval =
         vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
-    let (storage, turn, events, requests) = operation_outcome_turn_with_config(
+    let (storage, turn, events, requests) = Box::pin(operation_outcome_turn_with_config(
         vec![
             (
                 "before",
@@ -525,7 +549,7 @@ async fn settlement_unattended_approval_bypass_keeps_shell_outcomes() {
         ],
         config,
         TurnAttendance::Unattended,
-    )
+    ))
     .await;
     let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
     assert_eq!(calls.len(), 3, "each requested command runs exactly once");

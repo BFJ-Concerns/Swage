@@ -15,9 +15,11 @@ use super::{
     resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
     shutdown_sandbox_guard, turn_reasoning_replay,
 };
+use crate::session_authority::AuthorityStop;
 use crate::turn::workspace::{
     ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement,
 };
+use crate::websocket::ServerEvent;
 use sha2::{Digest, Sha256};
 use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
@@ -280,12 +282,14 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 let observe_end = observe_end.unwrap_or_else(|| {
                     let state = self.state.clone();
                     let session_id = session.id;
+                    let costs = crate::completion_record::turn_cost::TurnCosts::of(turn_id);
                     Box::new(move |_: swage_storage::TurnState| {
                         Box::pin(async move {
                             if state.child_turn_ends.claim(turn_id) {
                                 // The parent can drop this future after the claim.
                                 // The task owns the telling through its last hook.
                                 let telling = tokio::spawn(async move {
+                                    let _costs = costs;
                                     super::tell_turn_end(&state, session_id, turn_id, None, None)
                                         .await;
                                 });
@@ -418,8 +422,7 @@ impl GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
-        let provider =
-            crate::startup::conversation_completion_provider(&self.state, &self.config).await;
+        let provider = crate::startup::selected_model_provider(&self.state, &self.config).await;
         let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
@@ -457,18 +460,21 @@ impl GatewayDelegatedContextAssembler {
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
         let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         let session_id = session.id;
+        if !end_hooks.is_empty() {
+            crate::completion_record::turn_cost::wait_for_hooks(turn_id);
+        }
         let ends = Arc::clone(&self.state.child_turn_ends);
+        // The hooks finish whether or not the parent still waits for them,
+        // and the child is charged for what they do.
+        let costs = crate::completion_record::turn_cost::TurnCosts::of(turn_id);
         *observe_end = Some(Box::new(move |state| {
             Box::pin(async move {
                 if !ends.claim(turn_id) {
                     return;
                 }
                 let telling = tokio::spawn(async move {
-                    crate::plugin::slot::observe(
-                        &end_hooks,
-                        "turn_end",
-                        serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
-                    ).await;
+                    let _costs = costs;
+                    super::observe_turn_end(&end_hooks, session_id, turn_id, state).await;
                 });
                 if let Err(error) = telling.await {
                     tracing::warn!(%turn_id, %error, "child end-hook task failed");
@@ -772,8 +778,7 @@ impl GatewayDelegatedContextAssembler {
             output,
             &mut context_program,
         ))
-        .await
-        .map_err(AgentError::RequiredStepFailed)?;
+        .await?;
         let mut assembly_report = output.report;
         let opened = settled
             .record(
@@ -864,6 +869,8 @@ impl GatewayDelegatedContextAssembler {
 
 struct GatewayDelegationSnapshotRecorder {
     state: AppState,
+    /// The child's conversation, as the views open on it see the child work.
+    live: std::sync::Mutex<super::LiveTurn>,
 }
 
 #[cfg(test)]
@@ -878,10 +885,16 @@ pub(crate) fn delegation_snapshot_recorder(
     Arc::new(SnapshotOnlyDelegationRecorder { storage })
 }
 
+/// The recorder for one delegation: it shows the child's work on `live` as
+/// the child does it, and records what is left once the child has run.
 pub(crate) fn delegation_snapshot_recorder_for_state(
     state: AppState,
+    live: super::LiveTurn,
 ) -> Arc<dyn DelegationSnapshotRecorder> {
-    Arc::new(GatewayDelegationSnapshotRecorder { state })
+    Arc::new(GatewayDelegationSnapshotRecorder {
+        state,
+        live: std::sync::Mutex::new(live),
+    })
 }
 
 impl GatewayDelegationSnapshotRecorder {
@@ -938,6 +951,13 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
         self.persist(session_id, turn_id, report).await
     }
 
+    fn show(&self, turn_id: Uuid, event: AgentEvent) -> Option<AgentEvent> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .show(turn_id, event)
+    }
+
     async fn record_event(&self, session_id: Uuid, event: AgentEvent) -> Result<(), AgentError> {
         if let AgentEvent::TurnCompleted {
             turn_id,
@@ -945,9 +965,9 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             ..
         } = &event
         {
-            // Delegated replies have no socket-owned token stream. Announce
-            // their persisted partial reply and account using the same view
-            // a reload reads, including any tool effects the turn recorded.
+            // The recorded partial reply and its account follow what the views
+            // were sent as they were written, as the same rows a reload reads.
+            super::turn_release::flush_turn_events(&self.state, *turn_id).await;
             let detail = crate::service::ConversationService::new(
                 self.state.storage.clone(),
                 self.state.topic_store.clone(),
@@ -962,7 +982,45 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             }) {
                 crate::service::announce_appended_message(&self.state, session_id, message);
             }
-            return Ok(());
+        }
+        // A delegated turn sends its events to this recorder instead of
+        // the ordinary projection loop. Price its rounds and auxiliary calls together.
+        if let AgentEvent::TurnCompleted {
+            turn_id,
+            input_tokens,
+            output_tokens,
+            cached_input,
+            ..
+        } = &event
+        {
+            let prices = self.state.active_config().runtime.pricing;
+            // Without prices of its own, the turn can still be costed by what
+            // the providers of its recorded calls charged.
+            let snapshot = if prices.models.is_empty() {
+                None
+            } else {
+                self.state.storage.get_snapshot(*turn_id).await?
+            };
+            let report: serde_json::Value = snapshot
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+                .unwrap_or_default();
+            if let Some(cost) = super::projection::compute_turn_cost(
+                *turn_id,
+                &report,
+                &prices,
+                report["selection"]["model_id"].as_str(),
+                *input_tokens,
+                *output_tokens,
+                *cached_input,
+            ) {
+                self.state
+                    .storage
+                    .update_cost(*turn_id, swage_storage::TurnCost::whole(cost))
+                    .await?;
+            }
         }
         if let AgentEvent::RecordIntegrityLost { turn_id, reason } = &event {
             // Constitutive record loss (record_durability.rs): the child has
@@ -1034,9 +1092,9 @@ async fn announce_delegated_outcome(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
+    cause: &AuthorityStop,
     result: &Result<swage_storage::AgentMessage, AgentError>,
 ) {
-    use crate::websocket::ServerEvent;
     use swage_storage::TurnState;
 
     let turn = match state.storage.get_turn(turn_id).await {
@@ -1056,7 +1114,17 @@ async fn announce_delegated_outcome(
             cost_microcents: None,
             structured_output: turn.structured_output,
         },
-        TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
+        TurnState::Cancelled => {
+            if let Some(message) = cause.permission_message()
+                && let Some(reason) = super::projection::record_failure_explanation(
+                    state, session_id, turn_id, message,
+                )
+                .await
+            {
+                tracing::error!(%reason, %turn_id, "delegated stop explanation lost");
+            }
+            ServerEvent::Cancelled { turn_id }
+        }
         TurnState::Failed | TurnState::Refused | TurnState::Interrupted => ServerEvent::Error {
             code: match turn.state {
                 TurnState::Refused => "provider_refused",
@@ -1074,9 +1142,8 @@ async fn announce_delegated_outcome(
         },
         _ => return,
     };
-    // Delegated children have no token stream for their open conversation.
-    // Deliver the recorded reply on the same channel as the terminal event
-    // so the view receives the reply, including partial output, first.
+    // The recorded reply, partial or whole, goes ahead of the ending, so a
+    // view that opened too late for the turn has it before the turn settles.
     match crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .get_thread_detail(turn.thread_id)
         .await
@@ -1084,7 +1151,9 @@ async fn announce_delegated_outcome(
         Ok(detail) => {
             for message in detail.messages.into_iter().filter(|message| {
                 message.turn_id == Some(turn_id)
-                    && message.origin == swage_storage::MessageOrigin::Assistant
+                    && (message.origin == swage_storage::MessageOrigin::Assistant
+                        || (message.origin == swage_storage::MessageOrigin::Delegation
+                            && message.failure_message.is_some()))
             }) {
                 state
                     .send_to_session(
@@ -1106,11 +1175,16 @@ async fn announce_delegated_outcome(
 
 // Both completion modes publish their child session through the same stop
 // registry; the executor owns the token and its lifetime remains the turn's.
+// `events` carries what the child does, which its conversation is shown from
+// the moment the child holds it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn track_delegated_session(
     state: &AppState,
     token: CancellationToken,
     withdrawal: CancellationToken,
     stopped: CancellationToken,
+    cause: AuthorityStop,
+    events: mpsc::UnboundedReceiver<ServerEvent>,
     mut started_rx: tokio::sync::oneshot::Receiver<swage_agent::ChildStart>,
     forward_started: Option<tokio::sync::oneshot::Sender<swage_agent::DetachedDelegation>>,
     mut execution: std::pin::Pin<
@@ -1125,14 +1199,28 @@ pub(crate) async fn track_delegated_session(
                     let session_id = child.child_session_id;
                     let turn_id = child.child_turn_id;
                     let owner = match state.turn_ownership.session(session_id).claim().await {
-                        Some(claim) => Some(claim.start_delegated(turn_id, token, withdrawal, stopped)),
+                        Some(claim) => {
+                            let owner = claim.start_delegated(turn_id, token, withdrawal, stopped);
+                            let opening = ServerEvent::TurnStarted {
+                                turn_id,
+                                thread_id: child.child_thread_id,
+                                client_id: None,
+                                began_ms_ago: None,
+                            };
+                            crate::turn_queue::relay_turn_to_session(
+                                state, session_id, turn_id, opening, events, None,
+                            )
+                            .await;
+                            Some(owner)
+                        }
                         None => {
                             tracing::warn!(%session_id, %turn_id, "a delegated child's session is held by another turn; Stop does not reach the child");
                             None
                         }
                     };
                     state.child_turn_ends.watch(turn_id);
-                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
+                    let costs = crate::completion_record::turn_cost::TurnCosts::watch(state, turn_id);
+                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner, cause, costs };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(child); }
                     // From here a Stop reaches the child, which may begin.
@@ -1141,7 +1229,8 @@ pub(crate) async fn track_delegated_session(
                     // The guard stays armed until the child has handed its
                     // session on: a stop can drop this future while it settles.
                     deliver_after_delegated_turn(state, session_id, turn_id).await;
-                    announce_delegated_outcome(state, session_id, turn_id, &result).await;
+                    super::turn_release::flush_turn_events(state, turn_id).await;
+                    announce_delegated_outcome(state, session_id, turn_id, &registration.cause, &result).await;
                     match registration.owner.take() {
                         Some(owner) => {
                             if let Some(permission) = super::turn_release::hand_off(state, owner, None).await {
@@ -1219,10 +1308,13 @@ async fn deliver_after_delegated_turn(state: &AppState, session_id: Uuid, turn_i
 /// the registration tells them, so they are told once. Its queue stays
 /// standing, as after any stop.
 struct RegisteredChild {
+    cause: AuthorityStop,
     state: AppState,
     session_id: Uuid,
     turn_id: Uuid,
     owner: Option<super::ownership::OwnedTurn>,
+    /// Keeps the child's cost open until its end hooks have been told.
+    costs: crate::completion_record::turn_cost::TurnCosts,
 }
 
 /// Which registered delegated children have had their `turn_end` hooks told.
@@ -1260,16 +1352,19 @@ impl ChildTurnEnds {
 
 impl Drop for RegisteredChild {
     fn drop(&mut self) {
+        let cause = self.cause.clone();
         let told = self.state.child_turn_ends.forget(self.turn_id);
         let Some(owner) = self.owner.take() else {
             return;
         };
         let (state, session_id, turn_id) = (self.state.clone(), self.session_id, self.turn_id);
+        let costs = self.costs.clone();
         // Drop is synchronous; the cleanup awaits storage and the registry.
         // Shutdown waits for it, so the child's ending is not lost at exit.
         let record_writes = self.state.record_writes.clone();
         std::mem::drop(record_writes.spawn(async move {
             use swage_storage::TurnState;
+            let _costs = costs;
             match state.storage.get_turn(turn_id).await {
                 Ok(Some(turn)) => {
                     // The child's agent went with its execution, so its
@@ -1301,8 +1396,10 @@ impl Drop for RegisteredChild {
                     tracing::warn!(%turn_id, %error, "could not read a dropped delegated turn");
                 }
             }
-            announce_delegated_outcome(&state, session_id, turn_id, &Err(AgentError::Cancelled))
+            super::turn_release::flush_turn_events(&state, turn_id).await;
+            announce_delegated_outcome(&state, session_id, turn_id, &cause, &Err(AgentError::Cancelled))
                 .await;
+            super::turn_release::forget_turn_events(&state, turn_id).await;
             // A stopped child leaves its queue standing.
             let _ = owner.release(TurnState::Cancelled).await;
             crate::service::announce_session_updated(&state.broadcast, session_id);
@@ -1310,21 +1407,23 @@ impl Drop for RegisteredChild {
     }
 }
 
-/// The approval registrar for a delegated child. A child's agent events reach
-/// no projection until it finishes, so its approval is announced here instead:
-/// views of running work hear the child's session change when a request starts
-/// waiting on the person and again when it is answered or expires.
+/// The approval registrar for a delegated child. A child has no coordinator to
+/// signal its approvals, so they are signalled here: views of running work
+/// hear the child's session change when a request starts waiting on the person
+/// and again when it is answered or expires.
 fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChannelRegistrar {
     let register = build_approval_registrar(state.approval_channels.clone());
     Arc::new(move |approval_id, sender| {
         let registration = register(approval_id, sender);
         let ended = state.clone();
         let asked = state.clone();
-        swage_agent::approval::ApprovalChannelRegistration::new(move || {
+        let login_marks = Arc::clone(&registration.login_marks);
+        let mut child = swage_agent::approval::ApprovalChannelRegistration::new(move || {
             drop(registration);
             announce_approval_session(&ended, approval_id);
-        })
-        .when_asked(move || announce_approval_session(&asked, approval_id))
+        });
+        child.login_marks = login_marks;
+        child.when_asked(move || announce_approval_session(&asked, approval_id))
     })
 }
 
@@ -1370,6 +1469,7 @@ async fn drain_queue_after_delegated_turn(state: &AppState, session_id: Uuid, tu
 
 #[derive(Clone)]
 pub(crate) struct GatewayDelegationHandler {
+    pub(crate) cause: AuthorityStop,
     state: AppState,
     /// What the turn that hands on its work may use.
     access: Option<Arc<super::TurnAccess>>,
@@ -1408,9 +1508,15 @@ impl GatewayDelegationHandler {
             state,
             access: None,
             active_delegations: swage_agent::active_delegations(),
+            cause: AuthorityStop::default(),
             depth: 0,
             depth_limit: None,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, cause: AuthorityStop) -> Self {
+        self.cause = cause;
+        self
     }
 
     async fn check_depth(
@@ -1465,12 +1571,17 @@ pub(crate) fn admit_delegation(
     state: AppState,
     work: crate::work_behind::Behind,
     limit: Option<PermissionChoice>,
+    cause: AuthorityStop,
 ) -> swage_agent::delegation::AdmitDelegation {
     Arc::new(move |session_id, choice, stop| {
         let state = state.clone();
         let work = work.clone();
+        let cause = cause.clone();
         Box::pin(async move {
-            let admission = state.session_authority.admit(session_id, stop).await;
+            let admission = state
+                .session_authority
+                .admit_with_stop(session_id, stop, &cause)
+                .await;
             let session = state
                 .storage
                 .get_session(session_id)
@@ -1549,6 +1660,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             .depth_limit
             .unwrap_or(sender_config.runtime.sessions.max_delegation_depth);
         let child_depth = self.depth + 1;
+        let cause = self.cause.child();
         let existing_named_child = match child {
             Some(name) => {
                 resolve_named_child(&self.state, sender_session_id, name, target_agent_id).await?
@@ -1710,9 +1822,13 @@ impl DelegationHandler for GatewayDelegationHandler {
         // both follow.
         let work = super::HandedWork {
             limits: self.limits().await,
-            behind: crate::work_behind::of_session(&self.state, sender_session_id)
-                .await
-                .map_err(work_unread)?,
+            behind: crate::work_behind::of_request(
+                &self.state,
+                sender_session_id,
+                Some(crate::work_behind::Asker::Turn(sender_turn_id)),
+            )
+            .await
+            .map_err(work_unread)?,
         };
         let unsettled = |error: GatewayError| AgentError::InvalidConfig(error.to_string());
         let continued = existing_named_child.as_ref().map(|child| &child.session);
@@ -1749,7 +1865,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut conversation_effort = None;
         let mut selection = match fixed_selection {
             Some(selection) => {
-                super::restore_conversation_model(&self.state, &mut target_resolved, &selection)
+                super::restore_child_model(&self.state, &mut target_resolved, &selection)
                     .await
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !selection.model_key.is_empty() {
@@ -1760,16 +1876,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                         "Start a new child under a different name with an offered model.",
                     )
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                    let offered = &target_resolved.models.entries[&selection.model_key];
-                    if selection.model.as_ref().is_some_and(|pinned| {
-                        pinned.provider_id != offered.provider_id
-                            || pinned.model_id != offered.model_id
-                    }) {
-                        return Err(AgentError::InvalidConfig(format!(
-                            "The named child's model '{}' now points to a different model. Start a new child under a different name.",
-                            selection.model_key
-                        )));
-                    }
                 }
                 selection
             }
@@ -1824,23 +1930,14 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         target_resolved.models.default = selection.model_key.clone();
-        if let Some(model) = &selection.model {
-            target_resolved
-                .models
-                .entries
-                .insert(selection.model_key.clone(), model.as_ref().clone());
-            if let Some(id) = &model.generation_preset {
-                target_resolved.generation.presets.remove(id);
-                if let Some(preset) = &selection.preset {
-                    target_resolved
-                        .generation
-                        .presets
-                        .insert(id.clone(), preset.clone());
-                }
-            }
+        tokio::select! {
+            () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+            result = crate::settings::model_check::prepare_selected_model(
+                &self.state, &mut target_resolved, Some(work.requested().to_vec()),
+            ) => result?,
         }
         let child_provider =
-            crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
+            crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.
@@ -1917,13 +2014,20 @@ impl DelegationHandler for GatewayDelegationHandler {
         let output_owner = existing_named_child
             .as_ref()
             .map_or_else(Uuid::new_v4, |child| child.session.id);
+        // The helper has no session ID on its first call. Use its recorded
+        // output folder for work too, so later calls and deletion find it.
+        if existing_named_child.is_none() {
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
+                super::configuration::delegated_tool_output_name(output_owner),
+            );
+        }
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
             &target_resolved,
-            None,
+            Some(&session_metadata),
             &topic,
-            sender_turn_id,
+            output_owner,
             active_workspace_attachment_id,
             handed_on.as_ref(),
         )
@@ -1934,18 +2038,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             child_provider.as_ref(),
             &mut target_agent_config,
         );
-        if existing_named_child.is_none() {
-            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
-                super::configuration::delegated_tool_output_name(output_owner),
-            );
-        }
-        target_agent_config.tool_output_directory =
-            Some(super::configuration::session_tool_output_directory(
-                &self.state.config_root,
-                &topic.location(),
-                output_owner,
-                Some(&session_metadata),
-            ));
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(
@@ -2037,12 +2129,9 @@ impl DelegationHandler for GatewayDelegationHandler {
             .context_transfer
             .clone();
 
-        // Delegated child agents execute within the gateway runtime, but their
-        // internal tool activity is not surfaced on the parent conversation's
-        // WebSocket stream. Shared assembly still emits ContextAssembled into
-        // this silent channel; the stored child-turn snapshot is the delegated
-        // assembly's audit record.
-        let (silent_ws_tx, _silent_ws_rx) = mpsc::unbounded_channel();
+        // What the child does is shown in its own conversation, not in its
+        // parent's.
+        let (child_events, child_events_rx) = mpsc::unbounded_channel();
         if let Some(placement) = placement.as_ref() {
             session_metadata[WORKER_PLACEMENT_CWD_METADATA_KEY] =
                 serde_json::Value::String(placement.path.to_string_lossy().into_owned());
@@ -2064,7 +2153,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 session_metadata: Some(&session_metadata),
                 topic_id: Some(topic_id),
                 active_workspace_attachment_id,
-                ws_tx: silent_ws_tx.clone(),
+                ws_tx: child_events.clone(),
                 session_id: None,
                 turn_id: Some(sender_turn_id),
                 call_hook: None,
@@ -2138,7 +2227,12 @@ impl DelegationHandler for GatewayDelegationHandler {
             .stopped_with(sender_turn_id)
             .await;
         let executor = DelegationExecutor {
-            admission: Some(admit_delegation(self.state.clone(), work.clone(), held_to)),
+            admission: Some(admit_delegation(
+                self.state.clone(),
+                work.clone(),
+                held_to,
+                cause.clone(),
+            )),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
             storage: self.state.storage.clone(),
             provider: child_provider,
@@ -2149,6 +2243,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 self.state.clone(),
             ))),
             delegation_handler: Some(Arc::new(Self {
+                cause: cause.clone(),
                 state: self.state.clone(),
                 access: Some(target_dispatcher_build.access),
                 active_delegations: self.active_delegations.clone(),
@@ -2163,7 +2258,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_resolved.clone(),
                 target_agent_id.to_string(),
                 tool_root,
-                silent_ws_tx,
+                child_events.clone(),
                 effective_tool_permissions_record(
                     target_dispatcher.permissions(),
                     &target_dispatcher.enforced_approvals(),
@@ -2178,7 +2273,14 @@ impl DelegationHandler for GatewayDelegationHandler {
                 work,
                 handed_on,
             ),
-            snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
+            snapshot_recorder: Some(delegation_snapshot_recorder_for_state(
+                self.state.clone(),
+                super::LiveTurn::new(
+                    child_events,
+                    self.state.storage.clone(),
+                    &selection.model_id,
+                ),
+            )),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
             stopped: Some(stopped.clone()),
             // A waiting parent has the Result as its tool call's answer.
@@ -2280,6 +2382,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 child_cancel_token,
                                 child_withdrawal,
                                 stopped,
+                                cause,
+                                child_events_rx,
                                 started_rx,
                                 None,
                                 execution,
@@ -2401,6 +2505,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                             child_cancel_token,
                             child_withdrawal,
                             stopped,
+                            cause,
+                            child_events_rx,
                             started_rx,
                             Some(registered_tx),
                             execution,
@@ -2559,7 +2665,7 @@ mod settlement_tests {
             })
             .await
             .unwrap();
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, mut receiver) = mpsc::unbounded_channel();
         state.listen_to_session(session_id, events).await;
         let (started, started_rx) = oneshot::channel();
         let (registered, registered_rx) = oneshot::channel();
@@ -2641,6 +2747,8 @@ mod settlement_tests {
             CancellationToken::new(),
             CancellationToken::new(),
             CancellationToken::new(),
+            AuthorityStop::default(),
+            mpsc::unbounded_channel().1,
             started_rx,
             Some(registered),
             execution,
@@ -2660,6 +2768,13 @@ mod settlement_tests {
         assert!(
             session_signals >= 2,
             "the child signals when it registers and when it settles; saw {session_signals}"
+        );
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Ok(ServerEvent::TurnStarted { turn_id, .. }) if turn_id == turn.id
+            ),
+            "the child's turn opens on its view before anything else of it"
         );
         (state, session_id, receiver)
     }
@@ -2775,7 +2890,14 @@ mod settlement_tests {
             .unwrap();
         let (sender, mut events) = mpsc::unbounded_channel();
         state.listen_to_session(session_id, sender).await;
-        announce_delegated_outcome(&state, session_id, turn.id, &Err(AgentError::Cancelled)).await;
+        announce_delegated_outcome(
+            &state,
+            session_id,
+            turn.id,
+            &AuthorityStop::default(),
+            &Err(AgentError::Cancelled),
+        )
+        .await;
         let event = events
             .try_recv()
             .expect("recorded reply must reach the open child view");
@@ -2974,6 +3096,8 @@ mod settlement_tests {
                     CancellationToken::new(),
                     CancellationToken::new(),
                     CancellationToken::new(),
+                    AuthorityStop::default(),
+                    mpsc::unbounded_channel().1,
                     started_rx,
                     None,
                     execution,

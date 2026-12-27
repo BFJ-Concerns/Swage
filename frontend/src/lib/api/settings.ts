@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import type { ProviderCapabilitiesRequest } from "../protocol/ProviderCapabilitiesRequest";
 import type { ProviderCapabilitiesResponse } from "../protocol/ProviderCapabilitiesResponse";
+import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
 import type { ProviderSignInState } from "../protocol/ProviderSignInState";
 import type { SignInMethod } from "../protocol/SignInMethod";
 import type { StartProviderSignInResponse } from "../protocol/StartProviderSignInResponse";
@@ -16,6 +17,7 @@ import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettin
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { ProviderWrapperChoice } from "../protocol/ProviderWrapperChoice";
 import type { ProviderWrapperSettings } from "../protocol/ProviderWrapperSettings";
+import type { SettingsChoicesResponse } from "../protocol/SettingsChoicesResponse";
 import * as generated from "../protocol/client";
 import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves } from "../stores/install-security";
 
@@ -23,14 +25,41 @@ export async function fetchSettings(): Promise<SettingsResponse> {
   return generated.getSettings();
 }
 
+// What the installation offers for each setting that names one of its own
+// things: its tools, models, context assemblies and the rest.
+export async function fetchSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return generated.getSettingsChoices();
+}
+
 export async function saveSettings(payload: SettingsPayload): Promise<SettingsResponse> {
-  return generated.saveSettings(payload);
+  const baseline = payload.model_baseline;
+  if (!baseline) return generated.saveSettings(payload);
+
+  // Only rows present on one side are additions or removals. Leave an
+  // unchanged row out of both, and leave gateway findings off both copies.
+  const before: SettingsPayload["models"] = Object.create(null);
+  const after: SettingsPayload["models"] = Object.create(null);
+  for (const key of new Set([...Object.keys(baseline.models), ...Object.keys(payload.models)])) {
+    const original = Object.hasOwn(baseline.models, key) ? editableModel(baseline.models[key]) : undefined;
+    const edited = Object.hasOwn(payload.models, key) ? editableModel(payload.models[key]) : undefined;
+    if (JSON.stringify(original) === JSON.stringify(edited)) continue;
+    if (original) before[key] = original;
+    if (edited) after[key] = edited;
+  }
+  return generated.saveSettings({ ...payload, models: after, model_baseline: { ...baseline, models: before } });
+}
+
+function editableModel(row: SettingsPayload["models"][string]) {
+  const { answers, found, listed, checked, missing_from_listing, from_listing, ...editable } = row;
+  return editable;
 }
 
 // Name a service address as the person's own: one an agent set is called
-// only where it leads to a public address until the person names it.
-export async function trustServiceAddress(change: Record<string, unknown>): Promise<SettingsResponse> {
-  return generated.changeSettings({ change });
+// only where it leads to a public address until the person names it. The
+// yes holds for the address named, which is the one the person was shown:
+// where the gateway holds another by now, it changes nothing and says so.
+export async function trustServiceAddress(address: Record<string, unknown>): Promise<SettingsResponse> {
+  return generated.changeSettings({ change: address, expecting: address });
 }
 
 export async function discoverModels(
@@ -53,6 +82,12 @@ export async function describeProviderCapabilities(
   request: ProviderCapabilitiesRequest,
 ): Promise<ProviderCapabilitiesResponse> {
   return generated.describeProviderCapabilities(request);
+}
+
+// Ask one of a saved provider's models what it does. What it finds arrives
+// with the settings, which the gateway announces as changed.
+export async function checkProviderModel(providerId: string, modelId: string): Promise<ModelCheckResponse> {
+  return generated.checkProviderModel(providerId, { model_id: modelId });
 }
 
 export async function fetchRestartStatus(): Promise<RestartStatusResponse> {

@@ -54,6 +54,13 @@ impl PermissionPreset {
         }
     }
 
+    /// Whether this way holds an agent to less than `other` does: what a
+    /// session is moved to with its work stopped first, and which of two
+    /// ways work handed from one agent to another runs under.
+    pub fn is_narrower_than(self, other: Self) -> bool {
+        self.freedom() < other.freedom()
+    }
+
     /// The one of the two that lets an agent do less.
     pub fn narrower(self, other: Self) -> Self {
         if other.is_narrower_than(self) {
@@ -61,13 +68,6 @@ impl PermissionPreset {
         } else {
             self
         }
-    }
-
-    /// Whether this way holds an agent to less than `other` does: what a
-    /// session is moved to with its work stopped first, and which of two
-    /// ways work handed from one agent to another runs under.
-    pub fn is_narrower_than(self, other: Self) -> bool {
-        self.freedom() < other.freedom()
     }
 
     fn freedom(self) -> u8 {

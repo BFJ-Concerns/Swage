@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
-use swage_storage::store::{SessionStore, Storage, TopicStore};
+use swage_storage::store::Storage;
 use swage_tool::{
     context::MockToolContext,
     permission::{PermissionCheckResult, PermissionConfig},
@@ -37,6 +37,8 @@ fn turn_graph_tool() -> Arc<dyn Tool> {
 /// The turn [`context`]'s calls are made in.
 pub(super) const CALLING_TURN: Uuid = Uuid::from_u128(1);
 
+pub(super) use crate::test_support::{sqlite_state_replying, sqlite_state_with_session};
+
 /// The context of a call an agent makes from `session_id`.
 pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
     let mut base = MockToolContext::new("gateway", session_id.to_string());
@@ -44,32 +46,6 @@ pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext 
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     GatewayToolContext::new(&base, ws_tx, Arc::clone(&state.storage) as Arc<dyn Storage>)
         .with_app_state(Some(state.clone()))
-}
-
-/// A gateway on a SQLite store, for a resource whose routes reach what the
-/// mock store leaves to SQLite, with a session in the general scope.
-pub(super) async fn sqlite_state_with_session() -> (AppState, Uuid) {
-    sqlite_state_replying(vec![]).await
-}
-
-/// [`sqlite_state_with_session`], on a provider that streams `reply` to
-/// every turn.
-pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -> (AppState, Uuid) {
-    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
-    let topic = storage.general_scope().await.expect("the general scope");
-    let session = storage
-        .create_session(swage_storage::fixtures::new_session(topic.id))
-        .await
-        .expect("a session");
-    let state = AppState::for_test(
-        Arc::clone(&storage) as Arc<dyn Storage>,
-        storage as Arc<dyn TopicStore>,
-        Arc::new(crate::test_support::MockProvider::new(reply)),
-        swage_config::ResolvedConfig::default(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-        None,
-    );
-    (state, session.id)
 }
 
 /// Whether the gateway has told its open views, since `events` was last
@@ -409,6 +385,69 @@ async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
     );
 }
 
+/// Which old servers may be connected to is the process's to know, and every
+/// save of settings by another test beside this one would clear it. nextest
+/// gives each test a process of its own; under any other runner this one is
+/// passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
+    use swage_outbound_tls::TooOld;
+    use swage_outbound_tls::test_peer::{self, old};
+
+    if std::env::var_os("NEXTEST").is_none() {
+        eprintln!("skipped: another test in this process may save settings");
+        return;
+    }
+
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let name = async |servers: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "connections": {"old_servers": servers}
+            }}}),
+            &context,
+        )
+        .await
+    };
+    let peer = old::serve(old::OldPeer::rc4()).await;
+    let client = swage_outbound_tls::http_client_builder(&test_peer::trusting(&[&peer.root]))
+        .unwrap()
+        .build()
+        .unwrap();
+    let ask = || {
+        client
+            .get(format!("https://localhost:{}/", peer.port))
+            .send()
+    };
+
+    let refused = ask().await.unwrap_err();
+    assert!(TooOld::beneath(&refused).is_some(), "{refused:?}");
+    let told = refused.to_string();
+    let server = format!("localhost:{}", peer.port);
+    assert!(
+        told.contains("the best it offers is the TLS_RSA_WITH_RC4_128_SHA cipher suite")
+            && told.contains(&format!("add {server} to")),
+        "{told}"
+    );
+
+    name(json!([server])).await.expect("the server is named");
+    assert_eq!(ask().await.unwrap().text().await.unwrap(), "ok");
+
+    let error = name(json!([server, "http://printer.example"]))
+        .await
+        .expect_err("an entry that names no server");
+    assert!(
+        error.to_string().contains("`http://printer.example`"),
+        "{error}"
+    );
+    assert_eq!(ask().await.unwrap().text().await.unwrap(), "ok");
+
+    name(json!([])).await.expect("the server is removed");
+    assert!(TooOld::beneath(&ask().await.unwrap_err()).is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     let (state, session_id, _home) = configured_state().await;
@@ -458,6 +497,13 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
             "`plaintext_credentials`",
         ),
         (
+            json!({"providers": {"program": {
+                "protocol": "claude-subscription",
+                "program_setup": true,
+            }}}),
+            "`program_setup`",
+        ),
+        (
             json!({"tools": {"python_execute": {"runtime_path": "/workspace/python"}}}),
             "`tools.python_execute.runtime_path`",
         ),
@@ -495,6 +541,7 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         Some("https://provider.example/v1")
     );
     assert!(!held.providers.entries.contains_key("elsewhere"));
+    assert!(!held.providers.entries.contains_key("program"));
     assert!(held.runtime.tools.python_execute.runtime_path.is_none());
     assert!(held.runtime.tools.browser.binary_path.is_none());
     assert!(held.runtime.tools.browser.allow_hosts.is_empty());
@@ -610,6 +657,7 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
             metadata: None,
             value: Some("the agent's first key".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

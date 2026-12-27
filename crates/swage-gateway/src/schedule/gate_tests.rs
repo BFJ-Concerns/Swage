@@ -37,13 +37,12 @@ impl LlmProvider for Skips {
         self.shown.lock().unwrap().push(shown);
         Ok(CompletionResponse {
             content: r#"{"decision": "skip", "reasoning": "nothing new"}"#.into(),
-            input_tokens: 0,
-            output_tokens: 0,
-            usage_reported: false,
+            usage: None,
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 

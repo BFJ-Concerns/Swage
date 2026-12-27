@@ -8,7 +8,9 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { addressedThread, conversationPath, messageAnchor, parseRoute, type Route } from "../router";
+  import {
+    addressedThread, conversationThreadPath, messageAnchor, parseRoute, type Route,
+  } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -28,7 +30,6 @@
   import xml from "highlight.js/lib/languages/xml";
   import yaml from "highlight.js/lib/languages/yaml";
 
-  const childSessionAddress = /^(?:swage:\/\/session|\/sessions)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
   // ---- Markdown configuration -----------------------------------------------
   // Module-level setup: runs once when this module is first imported.
   // highlight.js provides syntax colouring for fenced code blocks.
@@ -89,17 +90,18 @@
 
 <script lang="ts">
   import { setContext, tick } from "svelte";
-  import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
-  import type { StreamingStore } from "../stores/streaming";
+  import type { SendSource, StreamingStore } from "../stores/streaming";
+  import { keepsBetweenVisits } from "../kept-in-browser";
+  import { followPageLinks, sessionLinkPath } from "../session-links";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView, TurnPrompt } from "../types";
-  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, type DrawnPart } from "../message-parts";
+  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, textOf, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
@@ -110,7 +112,10 @@
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
+  import { unscopedWebActions, type WebActions } from "../web-actions";
+  import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
+  import WorkflowRunStanding from "./WorkflowRunStanding.svelte";
 
   // What the person opened stays open when a reply's record replaces the
   // running reply and its calls are drawn again from the record.
@@ -133,6 +138,7 @@
   interface Props {
     /** Injected by App.svelte once all stores are wired. */
     store?: ConversationStore;
+    actions?: WebActions;
     /** Injected by App.svelte — provides streaming state. */
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
@@ -144,12 +150,12 @@
     onNavigate?: (path: string) => void;
     sendBlockedReason?: () => string | null | undefined;
     refreshSendModels?: () => Promise<void>;
-    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[]) => void | Promise<string | null>;
+    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) => void | Promise<string | null>;
     prepareSendRequest?: () => Props["sendRequest"];
   }
 
   let {
-    store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
+    actions = unscopedWebActions, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
     surfaces = [],
@@ -169,15 +175,16 @@
   // ordinary click.
   function replyHref(href: string, parsed?: URL): string {
     if (!conversationInView || !href || href.startsWith("#")) return href;
-    const thread = addressedThread(route, conversationInView, store?.activeThreadId ?? null);
-    if (thread === null) return href;
+    const branchId = store?.activeThreadId ?? null;
+    if (addressedThread(route, conversationInView, branchId) === null) return href;
     try {
       const url = parsed ?? new URL(href, window.location.href);
       if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
       const link = parseRoute(url.pathname + url.search);
       if (!link.surfaceId || link.conversationId !== conversationInView || link.namesThread) return href;
-      url.searchParams.set("branch", thread);
-      return url.pathname + url.search + url.hash;
+      return conversationThreadPath(
+        conversationInView, branchId, link.surfaceId, { query: url.search, fragment: url.hash },
+      );
     } catch {
       // Leave malformed addresses to the normal URI checks.
       return href;
@@ -197,20 +204,14 @@
       return;
     }
     attribute.attrValue = replyHref(attribute.attrValue, url);
-    // Fragments keep browser scrolling, including on child-session paths.
-    if (url.href.includes("#")) return;
-    const childAddress = url.protocol === "swage:"
-      ? attribute.attrValue.split("?")[0]
-      : url.origin === window.location.origin ? url.pathname : "";
-    const childId = childSessionAddress.exec(childAddress)?.[1];
-    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
+    attribute.attrValue = sessionLinkPath(attribute.attrValue, url) ?? attribute.attrValue;
   });
 
   // A surface is named by its title as it now stands; anything else by the
   // headline of the call that made it.
   function openableTitle(result: OpenableResult): string {
     const surface = result.surfaceId ? surfaces.find((candidate) => candidate.id === result.surfaceId) : undefined;
-    return surface?.title ?? result.headline ?? (result.kind === "surface" ? "Open the surface" : "Open the result");
+    return surface?.title ?? result.headline ?? (result.kind === "surface" ? "Open surface" : "Open result");
   }
 
   /** The time a message was sent, with the day where that was not today. */
@@ -221,30 +222,7 @@
   }
 
   function messageLinks(node: HTMLElement) {
-    return {
-      destroy: on(node, "click", (event) => {
-        if (!onNavigate || event.defaultPrevented || event.button !== 0 ||
-            event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
-        if (!(link instanceof HTMLAnchorElement) || !node.contains(link) ||
-            link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-        const url = new URL(link.href);
-        // Fragments keep browser scrolling, including on child-session paths.
-        if (url.href.includes("#")) return;
-        if (url.origin !== window.location.origin) return;
-        // Unknown paths are gateway resources.
-        try {
-          if (parseRoute(url.pathname).path !== url.pathname) return;
-        } catch {
-          // Malformed encoded addresses are not app routes.
-          return;
-        }
-        const path = url.pathname + url.search;
-        if (window.location.hash && path === window.location.pathname + window.location.search) return;
-        event.preventDefault();
-        onNavigate(path);
-      }),
-    };
+    return followPageLinks(node, () => onNavigate);
   }
 
   // ---- Auto-scroll ----------------------------------------------------------
@@ -379,6 +357,8 @@
   );
   const recordedFailure = $derived(
     messages.at(-1)?.failure_message === turnError?.message ||
+    (turnError?.code === "gateway_shutdown" &&
+      (messages.at(-1)?.turn_state === "interrupted" || messages.at(-1)?.turn_state === "completed")) ||
     (turnError?.code === "provider_refused" &&
       messages.at(-1)?.origin === "platform" && messages.at(-1)?.turn_state === "refused"),
   );
@@ -401,13 +381,18 @@
 
   // The settings link opens Providers with the provider the failure names
   // in view.
-  function providerSettingsLink(detail: string): string {
-    const { provider } = failureDiagnostic(detail);
+  function providerSettingsLink(detail: string, failure?: MessageView["provider_failure"]): string {
+    const provider = failure ? failure.provider_id : failureDiagnostic(detail).provider;
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
-  function errorSummary(detail: string, model?: string | null, interrupted = false): string {
+  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"]): string {
     if (interrupted) return detail;
+    if (failure) {
+      const route = failure.provider_id ? ` to provider ${failure.provider_id}` : "";
+      const selection = failure.model ? ` using model ${failure.model}` : "";
+      return `Request${route}${selection} failed: ${failure.cause}`;
+    }
     if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
     let reportedCause: string | undefined;
@@ -421,7 +406,7 @@
     const route = provider ? ` to provider ${provider}` : "";
     const effectiveModel = recordedModel ?? model;
     const selection = effectiveModel ? ` using model ${effectiveModel}` : "";
-    return `The request${route}${selection} failed. ${reportedCause ? `Reported cause: ${reportedCause}` : "See the details for the reported cause."}`;
+    return `Request${route}${selection} failed${reportedCause ? `: ${reportedCause}` : ". See Full error for details."}`;
   }
   const retryWaitSeconds = $derived(
     providerRetry ? Math.max(1, Math.ceil(providerRetry.wait_ms / 1000)) : 0,
@@ -433,13 +418,22 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const NOT_SENT_YET =
-    "This message has not been sent yet. It goes as soon as it can, and comes back to you to send again if it cannot.";
+  // A message that has not gone is kept by the browser, where the browser
+  // keeps anything: where it does not, the page alone holds it.
+  const notSentYet = $derived($keepsBetweenVisits
+    ? "Not sent yet. It will send when connected, or stay saved in this browser for you to send again if it cannot."
+    : "Not sent yet. It will send when connected, or be given back here for you to send again if it cannot. This browser is storing nothing for Swage, so the message is lost if this page is closed or reloaded before then.");
   // The messages sent here that have not gone yet: each waits for the
   // conversation's connection, and no reply is being prepared for it.
   const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
   const requestNotYetSent = $derived(streamInView && messages.some((message) =>
     message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)));
+  let clearFailed = $state<string | null>(null);
+  async function clearSend(clientId: string): Promise<void> {
+    clearFailed = null;
+    if (!await streamingStore?.clearUnconfirmedSend?.(clientId)) clearFailed = clientId;
+  }
+
   const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping && !requestNotYetSent);
   // The cursor follows the answer. Active reasoning has its own indicator.
   const preparingTools = $derived(isGenerating ? stream?.preparingTools ?? [] : []);
@@ -455,15 +449,22 @@
   });
   const preparing = $derived(isGenerating && (preparingTool || !hasReplyOutput(liveParts)) && !providerRetry);
   const preparation = $derived(preparingTool ? `Preparing ${preparingTool}`
-    : stream?.compacting ? "Summarising conversation history" : "Preparing reply");
-  let waitingSeconds = $state(0);
+    : stream?.compactingSince ? "Summarising conversation history" : "Preparing reply");
+  // The figure beside a wait counts from when what the words name began, as
+  // the gateway tells it, so every window gives the same one. Until that is
+  // known the words stand alone.
+  const preparingSince = $derived(preparingTools.length
+    ? preparingTools.reduce((first, tool) => tool.startedAt < first ? tool.startedAt : first, preparingTools[0].startedAt)
+    : stream?.compactingSince ?? stream?.turnStartedAt ?? null);
+  let now = $state(Date.now());
+  const waitingSeconds = $derived(preparingSince === null
+    ? 0 : Math.max(0, Math.floor((now - Date.parse(preparingSince)) / 1000)));
   const preparationLabel = $derived(preparation + "…" + (waitingSeconds > 0
     ? ` ${Math.floor(waitingSeconds / 60)}:${String(waitingSeconds % 60).padStart(2, "0")}` : ""));
   $effect(() => {
     if (!preparing) return;
-    const started = Date.now();
-    waitingSeconds = 0;
-    const timer = setInterval(() => { waitingSeconds = Math.floor((Date.now() - started) / 1000); }, 1000);
+    now = Date.now();
+    const timer = setInterval(() => { now = Date.now(); }, 1000);
     return () => clearInterval(timer);
   });
 
@@ -476,7 +477,15 @@
   };
 
   function turnEnding(message: (typeof messages)[number]): string | undefined {
-    return message.role === "assistant" ? TURN_ENDINGS[message.turn_state ?? ""] : undefined;
+    if (message.role !== "assistant") return undefined;
+    return stopAccount(message) ?? TURN_ENDINGS[message.turn_state ?? ""];
+  }
+
+  // What stopped a turn, where its record says, such as a change to the
+  // conversation's permissions. It is said where the stop is said, in place
+  // of the bare account, and never as a failure: the turn did as it was told.
+  function stopAccount(message: (typeof messages)[number]): string | undefined {
+    return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
   // A recorded message as it is drawn: its passages and calls in the order
@@ -682,10 +691,14 @@
 
   // A retry names its failed attempt. Edits and Ask again already have a
   // branch ending before the request, so they send ordinary input.
-  function retry(request: Resubmission) {
+  function retry(request: Resubmission, source?: SendSource) {
     const prompt = request.retryOf
       ? { content: request.content, retry_of: request.retryOf }
       : request.content;
+    if (source) {
+      if (sendRequest) return sendRequest(prompt, request.attachments, source);
+      return streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments, source);
+    }
     if (sendRequest) return sendRequest(prompt, request.attachments);
     if (request.attachments?.length) {
       streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments);
@@ -713,7 +726,7 @@
       : awaitingApproval
         ? "Waiting for your answer"
         : turnError
-          ? errorSummary(turnError.message, undefined, liveInterruption)
+          ? errorSummary(turnError.message, undefined, liveInterruption, turnError.provider_failure)
           : providerRetry
             ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
             : requestNotYetSent
@@ -818,7 +831,7 @@
               {@render attachedImages(message.attachments)}
             </div>
             {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
-              <p class="waiting-note" role="status">{NOT_SENT_YET} Stop takes it back now.</p>
+              <p class="waiting-note" role="status">{notSentYet} Click Stop to cancel sending it.</p>
             {/if}
           {/if}
         {:else}
@@ -853,10 +866,15 @@
             {/if}
           {/each}
         {/if}
+        {#if message.workflow_run_id}
+          {#key message.workflow_run_id}
+            <WorkflowRunStanding runId={message.workflow_run_id} notice />
+          {/key}
+        {/if}
         {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
-            <button class="text-btn" disabled={isStreaming} onclick={() => retry(input)}>Send the request again</button>
+            <button class="text-btn" disabled={isStreaming} onclick={() => retry(input)}>Send again</button>
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
@@ -870,7 +888,7 @@
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
             <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
-              {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
+              {message.turn_state === "cancelled" ? stopAccount(message) ?? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
         {/if}
@@ -879,8 +897,8 @@
             <p class="turn-note">{notice}</p>
           {/if}
         {/each}
-        {#if message.failure_message && isLastTurnMessage(message)}
-          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
+        {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
+          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure)}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
           <button class="text-btn" onclick={() => retry(retryRequest(message)!)}>Try again</button>
@@ -892,8 +910,9 @@
           {@const request = askFrom ? turnRequest(message) : null}
           {@const showsModel = shouldShowModel(message.role) && !!message.model}
           {@const opensRecord = !!message.turn_id && opensTurnRecord(message)}
-          {#if showsModel || opensRecord || (store?.branchFrom && (id || request))}
+          {#if message.content || showsModel || opensRecord || (store?.branchFrom && (id || request))}
             <div class="colophon message-actions">
+              {#if message.content}<CopyMessage {actions} text={message.content} />{/if}
               {#if showsModel}<span class="tag message-model">{message.model}</span>{/if}
               {#if message.turn_id && opensRecord}
                 <!-- Everything the model was given for this turn is one click away. -->
@@ -944,6 +963,7 @@
          each run of calls where it happened, as its record will be drawn ---- -->
     {#if liveDrawing.length > 0}
       {@const opened = openableByRun(liveDrawing)}
+      {@const replyText = textOf(liveParts)}
       <article class="message assistant streaming" class:generating={isGenerating} aria-label="Assistant message">
         <header class="margin">
           <span class="role-label">Assistant</span>
@@ -969,6 +989,9 @@
             </div>
           {/if}
         {/each}
+        {#if replyText}
+          <div class="colophon message-actions"><CopyMessage {actions} text={replyText} /></div>
+        {/if}
         {#if preparing}
           <div class="preparation">
             {#if preparingTools.length}
@@ -999,16 +1022,16 @@
 
     {#if store?.historyRecoveryIncomplete}
       <div class="notice warning" role="status">
-        <span>Some of this session could not be read, so the messages and queued messages shown may be incomplete.</span>
+        <span>Some messages in this session could not be loaded, so the history or queue may be incomplete.</span>
         {#if store.selectThread}
-          <button type="button" class="text-btn" onclick={() => store?.selectThread?.(store.activeThreadId ?? null)}>Read it again</button>
+          <button type="button" class="text-btn" onclick={() => store?.selectThread?.(store.activeThreadId ?? null)}>Reload</button>
         {/if}
       </div>
     {/if}
 
     <!-- ---- A failure of the running turn, after whatever it wrote ---- -->
     {#if turnError && !recordedFailure}
-      {@render failureNotice(turnError.message, undefined, null, liveInterruption)}
+      {@render failureNotice(turnError.message, undefined, null, liveInterruption, turnError.provider_failure)}
     {/if}
 
     <!-- ---- Messages held for the next turn ---- -->
@@ -1019,7 +1042,7 @@
           <span class="margin-note">held for the next turn</span>
         </header>
         <div class="body">
-          <div class="message-content user-content slip queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+          {@render pendingMessage(held.content, held.attachments)}
           {#if queueStands && index === queued.length - 1}
             <p class="waiting-note" role="status">
               {queued.length === 1
@@ -1035,23 +1058,34 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
+          <span class="margin-note">{
+            send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent")
+              : send.checkingDelivery ? "checking delivery"
+              : notYetSent.has(send.client_id) ? "not sent yet" : "sending"
+          }</span>
         </header>
         <div class="body">
-          <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+          {@render pendingMessage(send.content, send.attachments)}
           {#if notYetSent.has(send.client_id)}
-            <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
+            <p class="waiting-note" role="status">{notSentYet}</p>
           {/if}
           {#if send.unconfirmed}
             <p class="waiting-note" role="status">{send.unconfirmed}</p>
             <div class="error-actions">
               {#if !threadAbandoned}
                 <button type="button" class="text-btn" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
-                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+                  if (sendBlockedReason?.()) return;
+                  retry(
+                    { content: send.content, attachments: send.attachments, retryOf: send.retry_of },
+                    { replaces: send.client_id },
+                  );
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"
-                onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
+                onclick={() => clearSend(send.client_id)}>Clear</button>
+              {#if clearFailed === send.client_id}
+                <span role="alert">Your browser could not clear this message. Free some space and try again.</span>
+              {/if}
             </div>
           {/if}
         </div>
@@ -1060,6 +1094,13 @@
     </div>
   {/if}
 </div>
+
+{#snippet pendingMessage(content: string, attachments: MessageAttachment[] | null | undefined)}
+  <div class="message-content user-content slip queued-content">{content}{@render attachedImages(attachments)}</div>
+  {#if content}
+    <div class="colophon message-actions"><CopyMessage {actions} text={content} /></div>
+  {/if}
+{/snippet}
 
 <!-- When a message was sent: the time, and the day where it was not today. -->
 {#snippet sentAt(timestamp: string)}
@@ -1091,23 +1132,25 @@
       </span>
       <span class="plate-text">
         <span class="plate-title">{openableTitle(result)}</span>
-        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}</span>
+        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}{#if result.workflowRunId}<WorkflowRunStanding runId={result.workflowRunId} />{/if}</span>
       </span>
       <span class="plate-open" aria-hidden="true"><Icon name="external" size={0.85} /></span>
     </a>
   {/each}
 {/snippet}
 
-{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false)}
+{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"])}
   <div class="turn-error" role="alert">
     <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
-      <p>{errorSummary(detail, model, interrupted)}</p>
+      <p>{errorSummary(detail, model, interrupted, failure)}</p>
       <div class="error-actions">
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
-        <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+        {#if !interrupted}
+          <a class="text-btn" href={providerSettingsLink(detail, failure)}>Provider settings</a>
+        {/if}
       </div>
       <details><summary>Full error</summary><pre>{detail}</pre></details>
     </div>

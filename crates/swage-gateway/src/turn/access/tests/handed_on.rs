@@ -244,3 +244,84 @@ async fn a_listed_tool_the_sender_lacked_is_never_had_with_nobody_asked() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Which logins the person lets an agent use is theirs to say at any time, so
+/// a sender is held to it as it stands when the work runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_kept_from_the_sender_is_kept_from_the_work_it_handed_on() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let sender = |preset| {
+        Limits::of(RunAccess {
+            preset,
+            agents: vec!["diary".into()],
+            held: vec![Resource::here(ResourceItem::Tool {
+                name: "shell".into(),
+            })],
+            ..RunAccess::default()
+        })
+    };
+    let free = PermissionPreset::Unrestricted;
+    for (preset, given) in [
+        (PermissionPreset::TakesWhatItNeeds, true),
+        (PermissionPreset::Workspace, false),
+    ] {
+        let Some(turn) = turn_under(sender(preset), free, None, None, |_| {}).await else {
+            return;
+        };
+        turn.store_login("bank", "the-bank-password", Some(&["gateway"]), false)
+            .await;
+        turn.store_login("mail", "a-stored-password", None, false)
+            .await;
+        turn.store_login("post", "the-post-password", None, true)
+            .await;
+        for (name, may) in [("bank", false), ("mail", given), ("post", false)] {
+            let result = turn
+                .shell(&format!("{ASK_FOR_LOGIN} {name} value > /dev/null"), &[])
+                .await
+                .unwrap();
+            assert_eq!(result["success"], may, "{preset:?}, {name}: {result}");
+        }
+        turn.end().await;
+    }
+}
+
+/// What a sender had of a login goes with its work, until the person marks
+/// the login as one to be asked about first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_ends_what_the_sender_had_of_a_login() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let strict = PermissionPreset::Workspace;
+    let Some(mut turn) = turn(PermissionPreset::Unrestricted, None).await else {
+        return;
+    };
+    let mail = turn
+        .store_login(
+            "mail",
+            "a-stored-password",
+            Some(&["agent", "gateway"]),
+            false,
+        )
+        .await;
+    let session = turn.ctx.session_id().parse().unwrap();
+    let sender = TurnAccess::for_tests(&turn.state, session, strict);
+    let kept = sender.hand_on().await.stored();
+    turn.handed_on = Limits::from_stored(kept.as_ref())
+        .unwrap()
+        .hold(&mut turn.config);
+    let turn = turn.next().await;
+    let fetch = format!("{ASK_FOR_LOGIN} mail value > /dev/null");
+    let had = turn.shell(&fetch, &[]).await.unwrap();
+    assert_eq!(had["success"], true, "{had}");
+
+    turn.person_changes(mail, |login| login.waits_for_yes = true)
+        .await;
+    // What it is refused for has to be seen.
+    let printed = format!("{ASK_FOR_LOGIN} mail value");
+    let withheld = turn.shell(&printed, &[]).await.unwrap();
+    assert_eq!(
+        withheld[REFUSED]["lacks"],
+        json!([{ "name": "login:mail", "standing": "must_ask" }]),
+        "{withheld}"
+    );
+    turn.end().await;
+}

@@ -1,11 +1,19 @@
 <script lang="ts">
+  import { showNumber } from "../../runtime-settings";
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { SettingsResponse } from "../../types";
 
   // refusal says which presets the page will not send as they stand.
   // metadataDrafts holds each preset's metadata text that does not yet parse.
-  interface Props { settings: SettingsResponse; refusal?: string; metadataDrafts?: Record<string, string>; }
-  let { settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
+  interface Props {
+    settings: SettingsResponse;
+    heldPresets: ReadonlySet<string>;
+    discardHeld: (group: "generation_presets", id: string) => boolean;
+    unreadable?: Partial<Record<NumberSetting, true>>;
+    refusal?: string;
+    metadataDrafts?: Record<string, string>;
+  }
+  let { heldPresets, discardHeld, unreadable = $bindable({}), settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
   const id = $props.id();
   let selectedPreset = $state(Object.keys(settings.generation_presets)[0] ?? "");
   const presetIds = $derived(Object.keys(settings.generation_presets));
@@ -16,9 +24,27 @@
   // A number field is read once its number has been typed, on the field's
   // change event, which the person leaving it or pressing Enter raises: the
   // page saves by itself, and the digits typed so far are not a value
-  // anyone chose. An emptied field holds no number.
-  function typedNumber(input: HTMLInputElement): number | null {
-    return input.value === "" ? null : input.valueAsNumber;
+  // anyone chose. An emptied field holds no number. Text the browser cannot
+  // read as a number, such as 2e, reads as empty too, and is neither: taking
+  // it would clear a limit nobody cleared, so the preset keeps what it held
+  // and the field says why.
+  type NumberSetting = "max_tokens" | "temperature";
+  const hasPreset = $derived(Boolean(currentPreset));
+  // Only the mounted input holds the invalid text. Drop its warning when
+  // switching presets or leaving this panel along with the input.
+  $effect(() => {
+    if (selectedPreset && hasPreset) return () => { unreadable = {}; };
+  });
+  function takeNumber(setting: NumberSetting, input: HTMLInputElement): void {
+    if (!currentPreset) return;
+    const { [setting]: _was, ...readable } = unreadable;
+    if (input.validity.badInput) {
+      unreadable = { ...readable, [setting]: true };
+      return;
+    }
+    unreadable = readable;
+    currentPreset[setting] = input.value === "" ? null : input.valueAsNumber;
+    changed();
   }
   function addPreset(): void {
     let index = presetIds.length + 1;
@@ -46,7 +72,7 @@
       JSON.parse(text);
       return null;
     } catch {
-      return "Metadata must be JSON; it stays as last saved until it parses.";
+      return "Metadata must be valid JSON. The previous saved value is kept until this parses.";
     }
   }
   function updateMetadata(presetId: string, text: string): void {
@@ -61,6 +87,10 @@
     changed();
   }
   function deletePreset(): void {
+    if (discardHeld("generation_presets", selectedPreset)) {
+      if (!currentPreset) selectedPreset = presetIds[0] ?? "";
+      return;
+    }
     const { [selectedPreset]: _dropped, ...rest } = metadataDrafts;
     metadataDrafts = rest;
     for (const model of Object.values(settings.models)) if (model.generation_preset === selectedPreset) model.generation_preset = null;
@@ -76,17 +106,22 @@
   {#if refusal}<small class="refusal" role="alert">{refusal}</small>{/if}
 </div></div>
 {#if currentPreset}
-  <div class="field"><div class="key">{settingsLabels["generation_presets.*.max_tokens"]}<small>Upper bound on generated output length.</small></div><div class="val"><input type="number" class="text small" value={currentPreset.max_tokens ?? ""} onchange={(event) => { currentPreset.max_tokens = typedNumber(event.currentTarget); changed(); }} min="0" step="1" placeholder="—" /></div></div>
-  <div class="field"><div class="key">{settingsLabels["generation_presets.*.temperature"]}<small>0 is deterministic, 2 is most varied. Provider default if blank.</small></div><div class="val"><input type="number" class="text small" value={currentPreset.temperature ?? ""} onchange={(event) => { currentPreset.temperature = typedNumber(event.currentTarget); changed(); }} min="0" max="2" step="0.1" placeholder="—" /></div></div>
-  <div class="field"><div class="key">{settingsLabels["generation_presets.*.stop_sequences"]}<small>One per line. Generation halts as soon as any sequence is produced.</small></div><div class="val"><textarea class="text" rows="4" value={(currentPreset.stop_sequences ?? []).join("\n")} oninput={(event) => { currentPreset.stop_sequences = event.currentTarget.value.split("\n").filter(Boolean); changed(); }} placeholder="One stop sequence per line"></textarea></div></div>
-  <div class="field"><div class="key"><label for={`${id}-metadata`}>{settingsLabels["generation_presets.*.metadata"]}</label><small>Any JSON value, passed with each request to a provider that reads request metadata, such as a plugin model provider. Leave empty for none.</small></div><div class="val val-stack"><textarea class="text" rows="4" id={`${id}-metadata`} aria-invalid={selectedPreset in metadataDrafts ? "true" : undefined} aria-describedby={selectedPreset in metadataDrafts ? `${id}-metadata-error` : undefined} value={metadataText(selectedPreset)} oninput={(event) => updateMetadata(selectedPreset, event.currentTarget.value)} placeholder={'{ "tier": "fast" }'}></textarea>{#if selectedPreset in metadataDrafts}<small id={`${id}-metadata-error`} role="alert">{metadataProblem(metadataDrafts[selectedPreset])}</small>{/if}</div></div>
+  {#key selectedPreset}
+  <div class="field"><div class="key">{settingsLabels["generation_presets.*.max_tokens"]}<small>Maximum number of tokens to generate.</small></div><div class="val"><input type="number" data-preset={selectedPreset} class="text small" use:showNumber={currentPreset.max_tokens} aria-invalid={unreadable.max_tokens ? "true" : undefined} onchange={(event) => takeNumber("max_tokens", event.currentTarget)} min="0" step="1" placeholder="—" />{#if unreadable.max_tokens}<small class="refusal" role="alert">That is not a number, so the limit stays as it was.</small>{/if}</div></div>
+  <div class="field"><div class="key">{settingsLabels["generation_presets.*.temperature"]}<small>0 is most deterministic, 2 is most varied. Leave blank for the provider default.</small></div><div class="val"><input type="number" data-preset={selectedPreset} class="text small" use:showNumber={currentPreset.temperature} aria-invalid={unreadable.temperature ? "true" : undefined} onchange={(event) => takeNumber("temperature", event.currentTarget)} min="0" max="2" step="0.1" placeholder="—" />{#if unreadable.temperature}<small class="refusal" role="alert">That is not a number, so the temperature stays as it was.</small>{/if}</div></div>
+  <div class="field"><div class="key">{settingsLabels["generation_presets.*.stop_sequences"]}<small>One per line. Generation stops when the model outputs any of these.</small></div><div class="val"><textarea class="text" rows="4" value={(currentPreset.stop_sequences ?? []).join("\n")} oninput={(event) => { currentPreset.stop_sequences = event.currentTarget.value.split("\n").filter(Boolean); changed(); }} placeholder="One stop sequence per line"></textarea></div></div>
+  <div class="field"><div class="key"><label for={`${id}-metadata`}>{settingsLabels["generation_presets.*.metadata"]}</label><small>JSON value sent with each request to providers that read request metadata (such as plugin providers). Leave blank for none.</small></div><div class="val val-stack"><textarea class="text" rows="4" id={`${id}-metadata`} aria-invalid={selectedPreset in metadataDrafts ? "true" : undefined} aria-describedby={selectedPreset in metadataDrafts ? `${id}-metadata-error` : undefined} value={metadataText(selectedPreset)} oninput={(event) => updateMetadata(selectedPreset, event.currentTarget.value)} placeholder={'{ "tier": "fast" }'}></textarea>{#if selectedPreset in metadataDrafts}<small id={`${id}-metadata-error`} role="alert">{metadataProblem(metadataDrafts[selectedPreset])}</small>{/if}</div></div>
+  {/key}
 {:else}
   <div class="field"><div class="key">No preset selected<small>Pick a preset above, or create one.</small></div><div class="val"><p class="empty">Models without a preset use the provider's defaults.</p></div></div>
 {/if}
-{#if modelIds.length > 0}<div class="field"><div class="key">{settingsLabels["models.*.generation_preset"]}<small>Bind a preset to each model. None means the provider default.</small></div><div class="val val-stack">
-  {#each modelIds as id (id)}<div class="model-row"><span class="model-id">{id}</span><div class="opt-row">
+{#if modelIds.length > 0}<div class="field"><div class="key">{settingsLabels["models.*.generation_preset"]}<small>Choose a preset for each model, or None for the provider default.</small></div><div class="val val-stack">
+  {#each modelIds as id (id)}
+    {@const binding = settings.models[id].generation_preset}
+    <div class="model-row"><span class="model-id">{id}</span><div class="opt-row">
     <button type="button" class="opt" class:active={!settings.models[id].generation_preset} onclick={() => { settings.models[id].generation_preset = null; changed(); }}>None</button>
     {#each presetIds as presetId (presetId)}<button type="button" class="opt" class:active={settings.models[id].generation_preset === presetId} onclick={() => { settings.models[id].generation_preset = presetId; changed(); }}>{presetId}</button>{/each}
+    {#if binding && heldPresets.has(binding)}<small>Changes to this choice wait for you to save or discard the preset draft.</small>{/if}
   </div></div>{/each}
 </div></div>{/if}
 

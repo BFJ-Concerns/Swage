@@ -118,6 +118,13 @@ pub struct GatewayToolContext {
     /// stop, and has one of its own only where its caller gives it one
     /// ([`Self::with_call_stop`]).
     call_stop: Option<swage_tool::call_stop::CallStop>,
+    /// What a program this call starts on the host fetches logins with
+    /// (`crate::login`).
+    program_environment: Vec<(String, String)>,
+    /// What the programs of this call show that they are its own with.
+    call_environment: Vec<(String, String)>,
+    /// What the turn may use, where this context was built inside one.
+    turn_access: Option<Arc<crate::turn::TurnAccess>>,
     /// The registered secret this call's parameters named by reference, as
     /// resolved for it: a tool that shows its work, as a browser does in
     /// screenshots, keeps the value out of what it records.
@@ -169,6 +176,9 @@ impl GatewayToolContext {
             plugin_completion_config: None,
             call_admission: None,
             call_stop: None,
+            program_environment: Vec::new(),
+            call_environment: Vec::new(),
+            turn_access: None,
             resolved_secret: None,
             on_session_behalf: false,
             call_progress: ctx.call_progress().cloned(),
@@ -310,6 +320,11 @@ impl GatewayToolContext {
         self.session_dispatcher.as_ref()
     }
 
+    /// What the turn may use, when this context was built inside one.
+    pub(crate) fn turn_access(&self) -> Option<&Arc<crate::turn::TurnAccess>> {
+        self.turn_access.as_ref()
+    }
+
     pub(crate) fn plugin_completion_config(&self) -> Option<&Arc<ResolvedConfig>> {
         self.plugin_completion_config.as_ref()
     }
@@ -384,6 +399,14 @@ impl ToolContext for GatewayToolContext {
     fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
         self.call_stop.as_ref()
     }
+
+    fn program_environment(&self) -> &[(String, String)] {
+        &self.program_environment
+    }
+
+    fn call_environment(&self) -> &[(String, String)] {
+        &self.call_environment
+    }
 }
 
 /// Routes tool execution through a bubblewrap sandbox.
@@ -414,7 +437,12 @@ impl ToolExecutionStrategy for SandboxedExecutor {
     ) -> Result<Value, ToolError> {
         match self
             .sandbox
-            .execute_tool_with_stop(tool_name, params.clone(), ctx.call_stop())
+            .execute_tool_in_call(
+                tool_name,
+                params.clone(),
+                ctx.call_stop(),
+                ctx.call_environment(),
+            )
             .await
         {
             Ok(result) => match result.error {
@@ -583,6 +611,7 @@ impl GatewayExecutionStrategy {
         gateway_ctx.access = self.access.clone();
         gateway_ctx._admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();
+        gateway_ctx.turn_access = self.access.clone();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         gateway_ctx
@@ -611,6 +640,15 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         ctx: &dyn ToolContext,
     ) -> Result<Option<QuestionSubject>, ToolError> {
         if let Some(secret) = self.secret_use(tool, params, ctx).await? {
+            if let Some(access) = &self.access {
+                let call = crate::turn::NamingCall {
+                    tool,
+                    arguments: params,
+                    ctx,
+                    here: self.remote_device().is_none(),
+                };
+                access.refuse_sign_in(&secret.record, call).await?;
+            }
             return Ok(Some(secret.subject()));
         }
         if let Some(message) =
@@ -648,10 +686,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             ));
         }
         if let Ok(Some(secret)) = self.secret_use(tool, params, ctx).await {
-            return Some(format!(
-                "This enters the secret “{}” in the page at {}. The site {} then has its value.",
-                secret.record.name, secret.destination.address, secret.destination.site
-            ));
+            return Some(secret.note());
         }
         // A context the gateway already built — a nested call's — carries
         // what the note reads as it is.
@@ -747,8 +782,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             ctx: &naming_ctx,
             here: self.remote_device().is_none(),
         };
+        let mut of_this_call = None;
         if let Some(access) = &self.access {
-            access.obtain(&needs, call).await?;
+            access.running_in(ctx);
+            of_this_call = Some(access.obtain(&needs, call).await?);
         } else if !needs.is_empty() {
             return Err(ToolError::ExecutionFailed {
                 name: tool_name.to_owned(),
@@ -765,6 +802,20 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             .any(|named| named.item == ResourceItem::Unconfined);
         if unconfined && let Some(python) = &mut gateway_ctx.python_execution {
             python.boundary = PythonBoundary::Host;
+        }
+        // A program run on this machine can ask for a login.
+        let runs_programs = self.access.as_ref().filter(|_| {
+            self.remote_device().is_none()
+                && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
+        });
+        if let Some(access) = runs_programs {
+            gateway_ctx.program_environment = access.login_environment();
+            let own = of_this_call
+                .as_ref()
+                .and_then(|logins| logins.environment());
+            if let Some(own) = own {
+                gateway_ctx.call_environment = vec![own];
+            }
         }
         let started = chrono::Utc::now();
         let mut result = loop {
@@ -814,22 +865,26 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 admission.hand_over(tool_name, &arguments).await;
             }
         };
-        if self.remote_device().is_none()
-            && !unconfined
-            && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
-        {
-            let kept = match &self.turn_sandbox {
-                Some(sandbox) => {
-                    crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox, started)
+        drop(of_this_call);
+        if let Some(access) = runs_programs {
+            if !unconfined {
+                let kept = match &self.turn_sandbox {
+                    Some(sandbox) => {
+                        crate::tool::sandbox_refusal::explain(
+                            &params,
+                            &mut result,
+                            sandbox,
+                            started,
+                        )
                         .await
+                    }
+                    None => Vec::new(),
+                };
+                if self.call_policy.is_some_and(|policy| policy.sandboxed) {
+                    access.explain(call, kept, &mut result).await;
                 }
-                None => Vec::new(),
-            };
-            if let Some(access) = &self.access
-                && self.call_policy.is_some_and(|policy| policy.sandboxed)
-            {
-                access.explain(call, kept, &mut result).await;
             }
+            access.explain_logins(tool, &mut result).await;
         }
         crate::tool::result_images::save_result_images(
             &mut result,
@@ -941,7 +996,22 @@ impl GatewayExecutionStrategy {
             .before_execution());
         }
         if let Some(secret) = secret {
-            let value = self
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: params,
+                ctx,
+                here: self.remote_device().is_none(),
+            };
+            let entry = secret.subject();
+            let allowed = match &self.access {
+                Some(access) => {
+                    access
+                        .sign_in_with(&secret.record, &entry, secret.note(), call)
+                        .await?
+                }
+                None => None,
+            };
+            let resolved = self
                 .secret_manager
                 .resolve_for_site(
                     &secret.record.reference,
@@ -949,8 +1019,26 @@ impl GatewayExecutionStrategy {
                     &secret.destination.site,
                 )
                 .await
-                .map_err(secret_refusal)?
-                .value;
+                .map_err(secret_refusal)?;
+            let value = resolved.value;
+            if let Some(access) = &self.access {
+                access
+                    .finish_sign_in(&resolved.record, &entry, allowed, call)
+                    .await?;
+                access.keep_masked(&resolved.record, &value);
+            }
+            self.secret_manager
+                .record_given(
+                    &resolved.record,
+                    ctx.session_id().parse().ok(),
+                    crate::secret::Given::Value,
+                    serde_json::json!({
+                        "site": secret.destination.site,
+                        "observed_at": resolved.observed_at,
+                    }),
+                )
+                .await
+                .map_err(secret_refusal)?;
             resolved_params[secret.key.as_str()] = Value::String(value.clone());
             gateway_ctx.resolved_secret = Some(SecretForSite {
                 value,
@@ -1067,6 +1155,13 @@ struct SecretUse {
 }
 
 impl SecretUse {
+    fn note(&self) -> String {
+        format!(
+            "This enters the secret “{}” in the page at {}. The site {} then has its value.",
+            self.record.name, self.destination.address, self.destination.site
+        )
+    }
+
     /// The question a review of the call asks.
     fn subject(&self) -> QuestionSubject {
         QuestionSubject::Secret {
@@ -1198,11 +1293,12 @@ mod tests {
             Ok(())
         }
 
-        async fn execute_tool_with_stop(
+        async fn execute_tool_in_call(
             &self,
             tool_name: &str,
             params: Value,
             _stop: Option<&swage_tool::call_stop::CallStop>,
+            _environment: &[(String, String)],
         ) -> Result<ToolCallResult, SandboxError> {
             *self.last_call.lock().await = Some((tool_name.to_owned(), params.clone()));
 
@@ -1916,6 +2012,7 @@ mod tests {
                 metadata: None,
                 value: Some("host-only-secret".into()),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -2038,6 +2135,7 @@ mod tests {
                 metadata: None,
                 value: Some(format!("the value of {name}")),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .unwrap()

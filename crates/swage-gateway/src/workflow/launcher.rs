@@ -37,6 +37,8 @@ pub trait WorkflowLauncher: Send + Sync {
 }
 
 pub struct GatewayWorkflowLauncher {
+    starting_turn: Option<Uuid>,
+    asker: Option<crate::work_behind::Asker>,
     state: AppState,
     /// The limits of the turn that starts the run.
     limits: Limits,
@@ -48,6 +50,8 @@ impl GatewayWorkflowLauncher {
     pub fn new(state: AppState) -> Self {
         Self {
             state,
+            starting_turn: None,
+            asker: None,
             limits: Limits::NONE,
             wait_limit: std::time::Duration::from_secs(600),
         }
@@ -56,6 +60,13 @@ impl GatewayWorkflowLauncher {
     /// Start runs held to `limits`, those of the turn that asks for them.
     pub(crate) fn within(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Start runs for the tool call `ctx` serves.
+    pub(crate) fn called_by(mut self, ctx: &dyn swage_tool::context::ToolContext) -> Self {
+        self.starting_turn = ctx.turn_id();
+        self.asker = crate::work_behind::Asker::of_tool(ctx);
         self
     }
 
@@ -196,6 +207,8 @@ impl GatewayWorkflowLauncher {
             self.state.clone(),
             session.topic_id,
             Some(session.id),
+            self.starting_turn,
+            self.asker,
             script_version_id,
             inline_identity,
             source,

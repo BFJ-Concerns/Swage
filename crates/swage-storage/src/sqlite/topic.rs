@@ -7,7 +7,7 @@ use swage_core::StorageError;
 
 use crate::model::{NewTopic, Topic, TopicSlug};
 use crate::sqlite::SqliteStorage;
-use crate::store::{TopicDeletion, TopicStore};
+use crate::store::{TopicDeletion, TopicStore, TopicTags};
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -185,30 +185,40 @@ impl TopicStore for SqliteStorage {
         name: Option<String>,
         description: Option<String>,
         slug: Option<TopicSlug>,
-        tags: Option<Vec<String>>,
+        tags: Option<TopicTags>,
     ) -> Result<Topic, StorageError> {
-        // Pre-flight: verify the topic exists.
-        if self.get(id).await?.is_none() {
-            return Err(StorageError::NotFound {
-                entity: "Topic".into(),
-                id: id.to_string(),
-            });
-        }
-
         self.with_conn(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let tx = conn.unchecked_transaction()?;
             let id_str = id.to_string();
+            let held: Option<String> = tx
+                .query_row("SELECT tags FROM topics WHERE id = ?1", [&id_str], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(held) = held else {
+                return Ok(None);
+            };
+            let tags = tags.and_then(|edit| {
+                let current = decode_tags(&held);
+                let next = edit.apply(current.clone());
+                (next != current).then_some(next)
+            });
+            let now = Utc::now().to_rfc3339();
 
             // COALESCE preserves the existing value when the parameter is NULL,
             // so None fields stay unchanged while Some fields are overwritten.
-            conn.execute(
+            tx.execute(
                 "UPDATE topics
                  SET name           = COALESCE(?2, name),
                      description    = COALESCE(?3, description),
                      slug           = COALESCE(?4, slug),
                      tags           = COALESCE(?6, tags),
                      updated_at     = ?5
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND (
+                    COALESCE(?2, name) IS NOT name OR
+                    COALESCE(?3, description) IS NOT description OR
+                    COALESCE(?4, slug) IS NOT slug OR ?6 IS NOT NULL
+                 )",
                 params![
                     id_str,
                     name,
@@ -219,16 +229,22 @@ impl TopicStore for SqliteStorage {
                 ],
             )?;
 
-            conn.query_row(
+            let updated = tx.query_row(
                 &format!(
                     "SELECT {TOPIC_COLUMNS}
                  FROM topics WHERE id = ?1"
                 ),
                 params![id_str],
                 row_to_topic,
-            )
+            )?;
+            tx.commit()?;
+            Ok(Some(updated))
         })
-        .await
+        .await?
+        .ok_or_else(|| StorageError::NotFound {
+            entity: "Topic".into(),
+            id: id.to_string(),
+        })
     }
 
     async fn check_deletable(&self, id: Uuid) -> Result<(), StorageError> {
@@ -305,13 +321,11 @@ fn delete_topic_rows(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Resu
         crate::sqlite::turn_queue::QueueRemoval::Topic,
         id,
     )?;
-    // A schedule outlives the session its run is in where it has since been
-    // pointed elsewhere. A run left open would hold it for good.
-    super::schedule::end_open_runs(
+    super::schedule::before_conversations_deleted(
         tx,
-        "session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
-        params![id.to_string()],
-        super::schedule::CONVERSATION_DELETED,
+        "SELECT id FROM sessions WHERE topic_id = ?1",
+        id,
+        Some(id),
     )?;
     // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
     if tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])? == 0 {
@@ -423,7 +437,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(vec!["ops".into(), "status".into()]),
+                Some(TopicTags {
+                    tags: vec!["ops".into(), "status".into()],
+                    baseline: None,
+                }),
             )
             .await
             .unwrap();
@@ -437,6 +454,40 @@ mod tests {
         assert_eq!(renamed.tags, vec!["ops", "status"]);
         let listed = storage.list_all().await.unwrap();
         assert_eq!(listed[0].tags, vec!["ops", "status"]);
+        // The editor never saw status, and someone else removed retired.
+        let merged = storage
+            .update(
+                created.id,
+                None,
+                None,
+                None,
+                Some(TopicTags {
+                    baseline: Some(vec!["ops".into(), "retired".into()]),
+                    tags: vec!["retired".into(), "daily".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.tags, ["status", "daily"]);
+        let repeated = storage
+            .update(
+                created.id,
+                Some("Operations".into()),
+                None,
+                None,
+                Some(TopicTags {
+                    baseline: Some(vec!["ops".into()]),
+                    tags: vec!["daily".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated.updated_at, merged.updated_at);
+        assert_eq!(repeated.tags, merged.tags);
+        assert_eq!(
+            storage.get(created.id).await.unwrap().unwrap().tags,
+            merged.tags
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

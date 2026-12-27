@@ -18,6 +18,7 @@ export type SettingsTab =
   | "turn-graph"
   | "tools"
   | "security"
+  | "logins"
   | "recovery"
   | "channels"
   | "devices"
@@ -26,7 +27,7 @@ export type SettingsTab =
 
 const SETTINGS_TABS: readonly SettingsTab[] = [
   "providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph",
-  "tools", "security", "recovery", "channels", "devices", "appearance", "accessibility",
+  "tools", "security", "logins", "recovery", "channels", "devices", "appearance", "accessibility",
 ];
 
 // Slugs an address may still carry for a page that has since been renamed.
@@ -53,6 +54,10 @@ export interface Route {
   surfaceId: string | null;
   // Set when the URL is the shared surface library's catalogue.
   library: boolean;
+  // Set with `library` when the URL's `?session=` names the session the
+  // library was opened from: where an entry is added, and where the way
+  // back leads, on a page that was reloaded and has no session open.
+  librarySessionId: string | null;
   // Set when the URL names a place that spans every session.
   place: Place | null;
   // Set with the activity place when the URL's `?calls=` asks for model
@@ -91,6 +96,7 @@ function rootRoute(pathname = "/", notFound = false, deleted = false): Route {
     branchId: null,
     surfaceId: null,
     library: false,
+    librarySessionId: null,
     place: null,
     modelCalls: null,
     workflowRunId: null,
@@ -189,6 +195,7 @@ export interface BrowserAddress {
  *   /conversations/:id/surfaces/:sid    → that conversation with one of its surfaces open
  *                                         (also accepts ?branch=)
  *   /library                            → the shared surface library's catalogue
+ *   /library?session=:id                → the same, opened from that session
  *   /activity                           → what is running and waiting across every session
  *   /activity?calls=:id                 → the model calls that session caused (`none`: those of no session)
  *   /schedules                          → the schedules, and their runs
@@ -217,7 +224,7 @@ export function parseRoute(location: string): Route {
     };
   }
   if (pathname === "/library") {
-    return { ...rootRoute(pathname), library: true };
+    return { ...rootRoute(pathname), library: true, librarySessionId: query.get("session") };
   }
   if (pathname === "/activity") {
     return { ...rootRoute(pathname), place: "activity", modelCalls: modelCallsAddress(query) };
@@ -297,12 +304,22 @@ const MESSAGE_ANCHOR = /#(?:branch-.+-)?message-[0-9]+$/;
  * The address of one thread of a conversation, optionally beside an open
  * surface: a branch by its id, the main thread for null. It always says
  * which thread, so it opens there whatever has happened on another since.
+ *
+ * `rest` is what an address being given its thread already carried: its
+ * query, whose other parameters are kept in their order with the thread
+ * named among them, and its fragment, `#` included.
  */
 export function conversationThreadPath(
   conversationId: string, branchId: string | null, surfaceId?: string | null,
+  rest: { query?: string; fragment?: string } = {},
 ): string {
   const path = conversationPath(conversationId, surfaceId);
-  return `${path}?branch=${encodeURIComponent(branchId ?? MAIN_THREAD)}`;
+  const thread = branchId ?? MAIN_THREAD;
+  const fragment = rest.fragment ?? "";
+  if (!rest.query) return `${path}?branch=${encodeURIComponent(thread)}${fragment}`;
+  const query = new URLSearchParams(rest.query);
+  query.set("branch", thread);
+  return `${path}?${query}${fragment}`;
 }
 
 /**
@@ -340,6 +357,11 @@ export function shownThreadPath(
 export function conversationPath(conversationId: string, surfaceId?: string | null): string {
   const base = `/conversations/${encodeURIComponent(conversationId)}`;
   return surfaceId ? `${base}/surfaces/${encodeURIComponent(surfaceId)}` : base;
+}
+
+/** The address of the surface library, opened from a session where one is given. */
+export function libraryPath(sessionId?: string | null): string {
+  return sessionId ? `/library?session=${encodeURIComponent(sessionId)}` : "/library";
 }
 
 /** The address of the model calls a session caused, or of those that belong to no session. */
@@ -390,6 +412,15 @@ export function createRouter(options?: RouterOptions): Router {
     updateRoute(parseRoute(path));
   }
 
+  // The session the library's address names is gone. The library stays in
+  // view and stops naming it, with the notice that a session is gone.
+  // `wasOpen` says the session had been open on this page.
+  function leaveLibrarySession(wasOpen: boolean): void {
+    const path = libraryPath();
+    window.history.replaceState(null, "", path);
+    updateRoute({ ...parseRoute(path), notFound: true, deleted: wasOpen });
+  }
+
   // The thread an address says to show: a branch by its id, null for the
   // main thread, and undefined where it names none. A message's fragment
   // with no thread named is a message of the main thread.
@@ -429,6 +460,24 @@ export function createRouter(options?: RouterOptions): Router {
     const route = parseRoute(location);
     const selectThread = addressesThread(route, location);
     updateRoute(route);
+
+    // With no session open, the library adds to the session its address
+    // names, as on a page reloaded there. One that is gone is not offered:
+    // the address stops naming it. With a session open the page acts on
+    // that one and puts the address right itself.
+    if (route.library && route.librarySessionId && store && !store.activeConversationId) {
+      try {
+        await store.checkConversationExists(route.librarySessionId);
+      } catch (error) {
+        // A check that could not be made leaves the address as it is. If
+        // the session is gone after all, the gateway refuses what is added
+        // to it and the page is told then.
+        if (generation === navigationGeneration && error instanceof Error && isNotAConversation(error)) {
+          leaveLibrarySession(false);
+        }
+      }
+      return;
+    }
 
     if (route.conversationId && store) {
       const isActiveConversation = route.conversationId === store.activeConversationId;
@@ -524,13 +573,18 @@ export function createRouter(options?: RouterOptions): Router {
 
     conversationDeleted(conversationId) {
       const addressed = currentRoute.conversationId === conversationId;
-      if (store?.activeConversationId !== conversationId && !addressed) return;
+      const wasOpen = store?.activeConversationId === conversationId;
+      // The library adds to the session its address names where none is open.
+      const namedByLibrary = currentRoute.library && currentRoute.librarySessionId === conversationId;
+      if (!wasOpen && !addressed && !namedByLibrary) return;
       // Whatever was being opened or switched to in it has nothing to open.
       navigationGeneration += 1;
-      if (store?.activeConversationId === conversationId) store.clearActiveConversation();
+      if (wasOpen) store?.clearActiveConversation();
       if (addressed) {
         window.history.replaceState(null, "", "/");
         updateRoute(rootRoute("/", true, true));
+      } else if (namedByLibrary) {
+        leaveLibrarySession(wasOpen);
       } else {
         // Another place is in view, a settings page say: it stays, and the
         // notice is shown over it.

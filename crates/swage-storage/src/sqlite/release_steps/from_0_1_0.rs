@@ -548,7 +548,7 @@ mod model_call_tests {
         assert_eq!(served.call.cost_usd, Some(0.25));
         assert_eq!(served.call.duration_ms, Some(1200));
         assert_eq!(of_session.totals.calls, 1);
-        assert_eq!(of_session.totals.input_tokens, 1000);
+        assert_eq!(of_session.totals.input_tokens, Some(1000));
 
         let of_none = store
             .list_model_calls(ModelCallFilter {

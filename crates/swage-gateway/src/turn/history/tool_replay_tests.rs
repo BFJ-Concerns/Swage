@@ -380,6 +380,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
             metadata: None,
             value: Some(secret),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -503,7 +504,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
         })
         .unwrap();
     let result: swage_core::CompactToolReplay = serde_json::from_str(result).unwrap();
-    assert_eq!(result.preview, r#"{"output":"prefix [REDACTED_SECRET]"}"#);
+    assert_eq!(result.preview, r#"{"output":"prefix [REDACTED_SECRET]\n"}"#);
     assert_eq!(result.full_result_ref, stored_result.full_result_ref);
     assert!(!result.truncated);
     for content in [&wire, &snapshot] {

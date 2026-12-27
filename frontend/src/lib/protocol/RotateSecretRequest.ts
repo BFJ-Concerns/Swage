@@ -6,8 +6,8 @@ export type RotateSecretRequest = {
  */
 value?: string | null,
 /**
- * Where an `env` or `file` secret is read from now on. An agent cannot
- * change it.
+ * Where an `env`, `file` or `command` secret is read from now on. An
+ * agent cannot change it.
  */
 external_reference?: string | null,
 /**

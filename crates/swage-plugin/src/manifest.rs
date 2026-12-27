@@ -7,12 +7,14 @@
 //! kind of provision the kernel cannot load) is refused at parse, never
 //! accepted and ignored.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use swage_isolate::IsolateLimits;
 use swage_protocol::client::plugin::{
-    PluginReplyControl, PluginSettingSelector, PluginSettingValue, PluginSettingsSection,
+    PluginReplyControl, PluginSettingValue, PluginSettingsSection,
 };
 use swage_protocol::client::turn_graph::{
     GraphPlacement, HookMode, HookPoint, StepPosition, TurnSlot,
@@ -20,6 +22,9 @@ use swage_protocol::client::turn_graph::{
 
 /// The manifest's file name at a package's root.
 pub const MANIFEST_FILE: &str = "plugin.toml";
+
+/// Web actions always stand in for a built-in at this location.
+pub const WEB_ACTION_NAMESPACE: &str = "web_actions";
 
 /// Why a manifest was refused.
 #[derive(Debug, thiserror::Error)]
@@ -236,6 +241,10 @@ pub struct Provides {
     /// Hook points the script attaches to with
     /// `swage.provide.hook(point, handler)`.
     pub hooks: Vec<HookDeclaration>,
+    /// Browser-only WebAssembly modules, by action name, in standard base64.
+    /// Kept with the selected revision. No plugin script runs in the page.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub web_actions: BTreeMap<String, String>,
     pub reply_controls: Vec<PluginReplyControl>,
     pub settings_sections: Vec<PluginSettingsSection>,
 }
@@ -484,10 +493,12 @@ impl PluginManifest {
                 && self.provides.slots.is_empty()
                 && self.provides.hooks.is_empty()
                 && self.provides.reply_controls.is_empty()
+                && self.provides.web_actions.is_empty()
                 && self.provides.settings_sections.is_empty())
         {
             return Err(ManifestError::Invalid(
-                "a process plugin provides tools only; providers, provider wrappers, slots, hooks, reply controls and settings sections run in an isolate".into(),
+                "a process plugin provides tools only. Use a script package for other provisions"
+                    .into(),
             ));
         }
         if self.grants(HostGrant::RunTurn) && self.provides.slots.is_empty() {
@@ -520,6 +531,28 @@ impl PluginManifest {
             }
         }
         self.validate_provider_wrappers()?;
+        for (name, module) in &self.provides.web_actions {
+            validate_tool_name(name).map_err(|_| {
+                ManifestError::Invalid(format!(
+                    "web action name '{name}' must match [a-z][a-z0-9_]*"
+                ))
+            })?;
+            let location = format!("{WEB_ACTION_NAMESPACE}.{name}");
+            if !self.shares_location(&location) {
+                return Err(ManifestError::Invalid(format!(
+                    "include '{location}' in variant_of to replace this web action"
+                )));
+            }
+            // Only the browser compiles the module and checks its exports.
+            if !base64::engine::general_purpose::STANDARD
+                .decode(module)
+                .is_ok_and(|bytes| bytes.starts_with(b"\0asm\x01\0\0\0"))
+            {
+                return Err(ManifestError::Invalid(format!(
+                    "web action '{name}' needs a base64 WebAssembly module"
+                )));
+            }
+        }
         let mut seen_slots = std::collections::HashSet::new();
         for slot in &self.provides.slots {
             validate_tool_name(&slot.name).map_err(|_| {
@@ -590,11 +623,13 @@ impl PluginManifest {
                 )));
             }
             for (name, field) in &section.fields {
-                if field.selector == Some(PluginSettingSelector::CompletionModel)
+                // A manifest cannot know what an installation offers, so a
+                // field chosen from a catalogue starts with nothing chosen.
+                if field.selector.is_some()
                     && !matches!(&field.default, PluginSettingValue::Text(value) if value.is_empty())
                 {
                     return Err(ManifestError::Invalid(format!(
-                        "completion model setting '{}.{name}' needs an empty text default",
+                        "setting '{}.{name}' is chosen from what the installation offers, so it needs an empty text default",
                         section.name
                     )));
                 }
@@ -731,10 +766,11 @@ impl PluginManifest {
             && self.provides.providers.is_empty()
             && self.provides.slots.is_empty()
             && self.provides.hooks.is_empty()
+            && self.provides.web_actions.is_empty()
             && self.provides.reply_controls.is_empty())
         {
             return Err(ManifestError::Invalid(
-                "a package that provides a provider wrapper holds no grants and provides no tools, providers, slots, hooks or reply controls: its isolate is called for every request to a provider and must be serving nothing else; put the rest in a package of its own".into(),
+                "a package that provides a provider wrapper holds no grants and provides no tools, providers, slots, hooks, web actions or reply controls: its isolate is called for every request to a provider and must be serving nothing else; put the rest in a package of its own".into(),
             ));
         }
         // A wrapper's handlers are handed a request's bytes, not the model
@@ -941,28 +977,53 @@ mod tests {
         parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
     "#;
 
+    /// A field chosen from a catalogue names any catalogue the installation
+    /// keeps, and starts with nothing chosen whichever it names.
     #[test]
-    fn completion_model_selectors_default_to_the_conversation_model() {
-        let declaration = r#"
+    fn a_field_chosen_from_a_catalogue_starts_with_nothing_chosen() {
+        use swage_protocol::client::settings_choices::SettingsCatalogue;
+        for catalogue in SettingsCatalogue::ALL {
+            let declaration = format!(
+                r#"
+                [[provides.settings_sections]]
+                name = "writing"
+                label = "Writing"
+                [provides.settings_sections.fields.writer]
+                label = "Writer"
+                selector = "{}"
+            "#,
+                catalogue.as_str()
+            );
+            let parse = |default: &str| {
+                PluginManifest::parse(&format!("{ECHO}{declaration}default = {default}"))
+            };
+            let manifest = parse(r#""""#).unwrap();
+            assert_eq!(
+                manifest.provides.settings_sections[0].fields["writer"].selector,
+                Some(catalogue)
+            );
+            for default in ["false", "42", r#""some-model""#] {
+                let error = parse(default).unwrap_err();
+                assert!(error.to_string().contains("writing.writer"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_cannot_be_chosen_from_a_catalogue_nobody_keeps() {
+        let error = PluginManifest::parse(&format!(
+            r#"{ECHO}
             [[provides.settings_sections]]
             name = "writing"
             label = "Writing"
             [provides.settings_sections.fields.writer]
             label = "Writer"
-            selector = "completion_model"
-        "#;
-        let parse = |default: &str| {
-            PluginManifest::parse(&format!("{ECHO}{declaration}default = {default}"))
-        };
-        let manifest = parse(r#""""#).unwrap();
-        assert_eq!(
-            manifest.provides.settings_sections[0].fields["writer"].selector,
-            Some(PluginSettingSelector::CompletionModel)
-        );
-        for default in ["false", "42", r#""some-model""#] {
-            let error = parse(default).unwrap_err();
-            assert!(error.to_string().contains("writing.writer"), "{error}");
-        }
+            selector = "weather"
+            default = ""
+        "#
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("weather"), "{error}");
     }
 
     #[test]

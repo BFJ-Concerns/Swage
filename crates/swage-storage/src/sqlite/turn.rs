@@ -5,7 +5,9 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 
-use crate::model::{InboundAudit, NewTurn, Turn, TurnAttribution, TurnIsolation, TurnState};
+use crate::model::{
+    InboundAudit, NewTurn, Turn, TurnAttribution, TurnCost, TurnIsolation, TurnState,
+};
 use crate::sqlite::SqliteStorage;
 use crate::store::{SecretStore, TurnStore};
 
@@ -53,7 +55,8 @@ struct RecordedStepNotice {
 /// completed_at, cost_microcents, structured_output, parent_turn_id,
 /// delegated_input_tokens, delegated_output_tokens, isolation_kind,
 /// isolation_detail, failure_message, attendance, delivery, automation,
-/// resume_delegation, client_id, step_failure_notices, branch_source_turn_id, limits_handed_on_json
+/// resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json,
+/// known_cost_microcents, limits_handed_on_json
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     let id: String = row.get(0)?;
     let thread_id: String = row.get(1)?;
@@ -106,6 +109,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
         input_tokens: row.get(6)?,
         output_tokens: row.get(7)?,
         cost_microcents: row.get(11)?,
+        known_cost_microcents: row.get(27)?,
         structured_output,
         parent_turn_id,
         delegated_input_tokens: row.get(14)?,
@@ -124,6 +128,18 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
                 })?
         },
         failure_message: row.get(18)?,
+        provider_failure: row
+            .get::<_, Option<String>>(26)?
+            .map(|text| {
+                serde_json::from_str(&text).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        26,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
         branch_source_turn_id: row
             .get::<_, Option<String>>(25)?
             .as_deref()
@@ -159,7 +175,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
                 },
             )?,
             automation_owned: row.get(21)?,
-            limits_handed_on: crate::sqlite::optional_json(row, 26)?,
+            limits_handed_on: crate::sqlite::optional_json(row, 28)?,
         },
         resume_delegation: row.get(22)?,
         created_at: parse_dt(&created)?,
@@ -226,6 +242,24 @@ fn append_notice(conn: &rusqlite::Connection, id: Uuid, message: &str) -> rusqli
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     Ok(())
+}
+
+pub(super) fn thread_turns(
+    conn: &rusqlite::Connection,
+    thread_id: Uuid,
+) -> rusqlite::Result<Vec<Turn>> {
+    let mut stmt = conn.prepare(
+                "SELECT id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
+                        input_tokens, output_tokens, state, created_at, completed_at, cost_microcents,
+                        structured_output, parent_turn_id,
+                        delegated_input_tokens, delegated_output_tokens,
+                        isolation_kind, isolation_detail, failure_message,
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
+                 FROM turns WHERE thread_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+    let rows = stmt.query_map(params![thread_id.to_string()], row_to_turn)?;
+    rows.collect()
 }
 
 #[async_trait]
@@ -295,6 +329,7 @@ impl TurnStore for SqliteStorage {
                 input_tokens: None,
                 output_tokens: None,
                 cost_microcents: None,
+                known_cost_microcents: None,
                 structured_output: None,
                 parent_turn_id: turn.parent_turn_id,
                 created_at: now,
@@ -303,6 +338,7 @@ impl TurnStore for SqliteStorage {
                 delegated_output_tokens: None,
                 execution_isolation: None,
                 failure_message: None,
+                provider_failure: None,
                 step_failure_notices: Vec::new(),
                 branch_source_turn_id: None,
                 attribution,
@@ -323,7 +359,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -354,21 +390,7 @@ impl TurnStore for SqliteStorage {
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
-                        input_tokens, output_tokens, state, created_at, completed_at, cost_microcents,
-                        structured_output, parent_turn_id,
-                        delegated_input_tokens, delegated_output_tokens,
-                        isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, limits_handed_on_json
-                 FROM turns WHERE thread_id = ?1
-                 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map(params![thread_id.to_string()], row_to_turn)?;
-            rows.collect()
-        })
-        .await
+        self.with_conn(|conn| thread_turns(conn, thread_id)).await
     }
 
     async fn list_turn_ids_in_written_order(
@@ -403,7 +425,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -468,6 +490,18 @@ impl TurnStore for SqliteStorage {
             reason
         });
         let shut_down = matches!(ending, crate::model::TurnEnding::ShutDown(_));
+        let provider_failure = match &ending {
+            crate::model::TurnEnding::ProviderFailed { failure, .. } => {
+                let mut failure = failure.clone();
+                failure.mask(|text| self.mask(text));
+                Some(serde_json::to_string(&failure).map_err(|error| {
+                    StorageError::Serialisation {
+                        message: error.to_string(),
+                    }
+                })?)
+            }
+            _ => None,
+        };
         let ending = ending.state();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -502,6 +536,7 @@ impl TurnStore for SqliteStorage {
                 // `interrupt_turn_for_shutdown`'s does.
                 tx.execute(
                     "UPDATE turns SET state = ?2, completed_at = ?3,
+                                      provider_failure_json = CASE WHEN failure_message IS NULL THEN ?6 ELSE provider_failure_json END,
                                       failure_message = COALESCE(failure_message, ?4),
                                       resume_delegation = CASE WHEN ?5
                                           THEN state = 'delegating' AND parent_turn_id IS NULL
@@ -513,7 +548,8 @@ impl TurnStore for SqliteStorage {
                         ending.to_string(),
                         Utc::now().to_rfc3339(),
                         reason,
-                        shut_down
+                        shut_down,
+                        provider_failure
                     ],
                 )?;
                 ending
@@ -607,7 +643,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, limits_handed_on_json
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;
@@ -656,7 +692,12 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE turns SET input_tokens = ?1, output_tokens = ?2 WHERE id = ?3",
@@ -686,11 +727,13 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+    async fn update_cost(&self, id: Uuid, cost: TurnCost) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE turns SET cost_microcents = ?1 WHERE id = ?2",
-                params![cost, id.to_string()],
+                "UPDATE turns SET cost_microcents = ?1, known_cost_microcents = ?2,
+                                  cost_settled = 1
+                 WHERE id = ?3",
+                params![cost.total(), cost.known_microcents, id.to_string()],
             )?;
             Ok(())
         })
@@ -1730,10 +1773,39 @@ mod tests {
         let (storage, thread_id) = make_thread().await;
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
 
-        storage.update_cost(turn.id, 1_050).await.unwrap();
+        storage
+            .update_cost(turn.id, TurnCost::whole(1_050))
+            .await
+            .unwrap();
 
         let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(updated.cost_microcents, Some(1_050));
+        assert_eq!(updated.known_cost_microcents, Some(1_050));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cost_known_in_part_has_no_total() {
+        let (storage, thread_id) = make_thread().await;
+        for known_microcents in [None, Some(30)] {
+            let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+            storage
+                .update_cost(
+                    turn.id,
+                    TurnCost {
+                        known_microcents,
+                        complete: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
+            assert_eq!(updated.cost_microcents, None);
+            assert_eq!(updated.known_cost_microcents, known_microcents);
+            storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

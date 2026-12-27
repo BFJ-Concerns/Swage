@@ -40,6 +40,10 @@ pub struct TurnInput {
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
     pub origin: MessageOrigin,
+    /// Where a direct turn's reply goes, kept before the first tool call.
+    pub(crate) delivery_targets: Vec<serde_json::Value>,
+    /// The asking turn whose Stop still counts until admission.
+    pub(crate) resume_from: Option<Uuid>,
     /// What a plugin's reply control asked of the reply it started, for
     /// that plugin's hooks, slots and steps in this turn.
     pub(crate) reply_request: Option<Box<ReplyControlRequest>>,
@@ -55,10 +59,8 @@ pub struct TurnInput {
     /// waits, and a choice the catalogue no longer offers by that key
     /// refuses the turn.
     pub(crate) model_choice: Option<String>,
-    /// The turn runs on the model its agent's configuration names now,
-    /// whatever model the session holds, and leaves the session's own as it
-    /// stands. For a turn the platform makes on its own account.
-    pub(crate) on_configured_model: bool,
+    /// Where the turn's model comes from.
+    pub(crate) model_from: crate::turn::ModelFrom,
     /// Skills the person's message named, activated by this turn once its
     /// admission has let the message through.
     pub(crate) skill_names: Vec<String>,
@@ -83,11 +85,13 @@ impl TurnInput {
             text: text.into(),
             attachments,
             origin: MessageOrigin::User,
+            delivery_targets: Vec::new(),
+            resume_from: None,
             reply_request: None,
             step_failure_plan: None,
             held_turn_end: None,
             model_choice: None,
-            on_configured_model: false,
+            model_from: crate::turn::ModelFrom::Session,
             skill_names: Vec::new(),
         }
     }
@@ -115,10 +119,9 @@ impl TurnInput {
         self
     }
 
-    /// Run this turn on the model its agent's configuration names now, in
-    /// place of any the session holds.
-    pub(crate) fn on_configured_model(mut self) -> Self {
-        self.on_configured_model = true;
+    /// Take this turn's model from `model_from`.
+    pub(crate) fn with_model_from(mut self, model_from: crate::turn::ModelFrom) -> Self {
+        self.model_from = model_from;
         self
     }
 
@@ -345,10 +348,11 @@ pub(crate) async fn resolve_turn_config_within(
     // cannot be read, the worker cannot run under that task's authority.
     // A session holding its own choice of model runs on that; the task's
     // model is then not the turn's, and is left unread.
-    let holds_its_model = session
-        .selected_model_id
-        .as_deref()
-        .is_some_and(|model| !model.trim().is_empty());
+    let holds_its_model = super::inherited_selection(session).is_some()
+        || session
+            .selected_model_id
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
     let (config, task_defines_output_retries) = match bounds.task_definition_id.as_deref() {
         Some(task_id) => {
             let mut definition =
@@ -400,11 +404,15 @@ pub(crate) async fn resolve_turn_model_and_attachments(
             ("request", Some(key))
         }
         None => {
+            super::restore_session_model(state, &mut config, session).await?;
             config = conversation_model_config(config, session, super::ModelUse::Message)?;
             let selected = session
                 .selected_model_id
                 .clone()
-                .filter(|key| !key.trim().is_empty());
+                .filter(|key| !key.trim().is_empty())
+                .or_else(|| {
+                    super::inherited_selection(session).map(|selection| selection.model_key.clone())
+                });
             let source = if selected.is_some() {
                 "conversation"
             } else {

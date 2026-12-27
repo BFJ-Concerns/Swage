@@ -61,7 +61,8 @@
 //! A `tool_start` ends the passage
 //! and begins a call, which the next `tool_end` carrying its `call_id`
 //! settles. A call that carries a `parent_call_id` was made by the call it
-//! names and is drawn with it. The reply the turn records holds the same
+//! names and is drawn with it. A `tool_start` sent again in a replay says
+//! how long ago its call began (`began_ms_ago`). The reply the turn records holds the same
 //! passages and calls, in the same order, as its parts
 //! ([`MessagePart`](super::conversation::MessagePart)), so a view that
 //! drew the turn as it ran and a view that reads it afterwards show the
@@ -88,7 +89,8 @@
 //! A view attached while a turn runs is given that turn from its start.
 //! The replay is the frames the view would have been sent had it been
 //! attached, with the channels it named, since the turn opened: in the
-//! order they were sent and each as it was sent, except that text is
+//! order they were sent and each as it was sent, except that what began says
+//! how long ago it did, that text is
 //! coalesced, so a run of `token` frames may arrive as fewer and longer
 //! ones, and if a turn's retained tool arguments and results exceed the
 //! replay payload budget, the oldest oversized payloads are replaced in
@@ -103,6 +105,10 @@
 //!   whatever it holds of a running turn's output, which may be left from
 //!   an earlier socket or another turn, and builds the output again from
 //!   the frames that follow.
+//! - **A replayed beginning says how long ago it was.** The frames that open
+//!   a turn, begin a shorter history or begin a proposed call carry
+//!   `began_ms_ago` in a replay, so a view counts a wait from when it began
+//!   and not from when the view attached.
 //! - **`turn_replay_ended` means caught up.** The frames after it are sent
 //!   as they happen. A turn that ends while its replay is being sent says
 //!   so after this frame, as any live turn does.
@@ -179,6 +185,10 @@ pub struct ConversationSocketQuery {
     /// recognise is ignored, as `subscribe` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<String>,
+    /// A name the view gives itself, the same on every socket it opens. The
+    /// conversation's record names the view that holds its socket by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Uuid>,
 }
 
 impl ConversationSocketQuery {
@@ -187,6 +197,7 @@ impl ConversationSocketQuery {
         let names: Vec<&str> = channels.into_iter().collect();
         Self {
             channels: (!names.is_empty()).then(|| names.join(",")),
+            view: None,
         }
     }
 
@@ -342,18 +353,37 @@ pub enum ServerEvent {
         /// Recognised channels from this request, in the order requested.
         channels: Vec<String>,
     },
-    /// A piece of the running turn's reply text, as the model wrote it and in
-    /// the order it did. A registered secret in it is not masked. A replay may
-    /// carry several pieces as one.
+    /// A piece of the running turn's reply, in order, with registered
+    /// secrets masked. A possible match can wait for the next piece.
+    /// A replay may carry several pieces as one.
     Token { content: String },
-    /// A fragment of the model's readable reasoning, separate from the reply
-    /// and, like it, as the model wrote it.
+    /// A fragment of the model's readable reasoning, separate from the
+    /// reply and with registered secrets masked.
     Reasoning { content: String },
     /// Preparation of a shorter conversation history has begun or ended.
-    ContextCompaction { active: bool },
+    ContextCompaction {
+        active: bool,
+        /// How long ago the preparation began, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
+    },
     /// A proposed call, indexed within this provider attempt. Only
     /// `tool_start` means execution has begun.
-    ToolPreparing { index: u32, tool: String },
+    ToolPreparing {
+        index: u32,
+        tool: String,
+        /// How long ago the model began the call, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
+    },
     /// Unfinished JSON for the indexed proposal. A subscription starts
     /// with a snapshot, then sends fragments to append. Display only.
     ToolArguments {
@@ -382,6 +412,13 @@ pub enum ServerEvent {
         /// hints. Omitted when the tool declares none.
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// How long ago the call began, in milliseconds, on a frame sent again
+        /// in a replay of the running turn, so that a view opened part-way
+        /// through a call counts its time from when it began. Absent on the
+        /// frame sent as the call begins, which a view reads as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {
@@ -423,7 +460,8 @@ pub enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         module_id: Option<Uuid>,
     },
-    /// The shared surface library changed: an entry was saved or removed.
+    /// The shared surface library changed: an entry was saved, changed or
+    /// removed.
     /// Clients showing the catalogue refetch it — the event is the signal,
     /// not the content.
     LibraryUpdated { entry_id: Uuid },
@@ -472,27 +510,39 @@ pub enum ServerEvent {
         queued_id: Uuid,
         message: super::conversation::MessageView,
     },
-    /// The saved request and its turn state. The view adopts it when the
-    /// turn ends or when inbound hooks rewrite a queued request. Match by
-    /// the originating client ID if present, or by the saved message ID.
+    /// The saved request and its turn state, sent as soon as the gateway
+    /// holds the message and its attachments, again when its turn ends,
+    /// and when inbound hooks rewrite a queued request.
+    /// Match by the originating client ID if present, or by the saved
+    /// message ID.
     RequestRecorded {
         session_id: Uuid,
         message: super::conversation::MessageView,
     },
-    /// Messages the conversation no longer holds — queued input an inbound
-    /// hook vetoed, which is not kept — so the views showing them drop them.
+    /// Messages the conversation no longer holds: queued input that a plugin
+    /// refused, which is not kept, that a stop returned to the queue, or, by
+    /// its queued ID, that was to go on with work since stopped. The views
+    /// showing them drop them. `message_refused` follows for a refused
+    /// one, and `queue_restored` for those returned.
     MessagesRemoved {
         session_id: Uuid,
         message_ids: Vec<Uuid>,
     },
-    /// The gateway assigned a turn to this submitted request. The turn's
-    /// first frame, live and in a replay.
+    /// A turn has begun, whoever or whatever started it. The turn's first
+    /// frame, live and in a replay.
     TurnStarted {
         turn_id: Uuid,
         thread_id: Uuid,
         /// Correlates a WebSocket submission with its local request.
         #[serde(skip_serializing_if = "Option::is_none")]
         client_id: Option<Uuid>,
+        /// How long ago the turn began, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A batch of queued messages became a turn. The turn's first frame,
     /// live and in a replay.
@@ -501,6 +551,13 @@ pub enum ServerEvent {
         turn_id: Uuid,
         thread_id: Uuid,
         queued_ids: Vec<Uuid>,
+        /// How long ago the turn began, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A Stop put inputs back at the front of their conversation's queue
     /// before they passed admission.
@@ -622,10 +679,12 @@ pub enum ServerEvent {
     },
     /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
-    /// A message this client sent neither started a turn nor joined the
-    /// queue, and nothing of it was recorded: the view gives its text and
-    /// attachments back to the composer and shows why. Any running turn
-    /// carries on.
+    /// A message this client sent did not reach the agent, and the
+    /// conversation does not hold it: it neither started a turn nor joined
+    /// the queue, or it waited there and a plugin refused it as its turn
+    /// began. The view gives its text and attachments back to the composer
+    /// and shows why, so it keeps its copy of a queued message until its turn
+    /// answers. Any running turn carries on.
     MessageRefused {
         /// The client id the message was sent with, when it carried one.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -636,6 +695,9 @@ pub enum ServerEvent {
     /// The identified turn ended on this error. Its recorded requests name
     /// the same turn, including requests announced after a view reconnects.
     TurnFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider_failure: Option<super::conversation::ProviderFailure>,
         turn_id: Uuid,
         code: String,
         message: String,
@@ -874,6 +936,7 @@ mod tests {
     fn the_upgrade_query_passes_over_empty_names() {
         let query = ConversationSocketQuery {
             channels: Some(" tools,, retry ,".into()),
+            view: None,
         };
 
         assert_eq!(query.channel_names(), ["tools", "retry"]);

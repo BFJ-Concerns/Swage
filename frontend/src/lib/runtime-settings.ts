@@ -1,6 +1,7 @@
 import { settingsControls } from "./protocol/settings-controls";
 import type { SaveSettingsRequest } from "./protocol/SaveSettingsRequest";
 import type { RuntimeSettings } from "./protocol/RuntimeSettings";
+import type { SettingsCatalogue } from "./protocol/SettingsCatalogue";
 
 // A renderer handles only schema shapes it understands. A new kind of field
 // needs a matching editor and draft check before it joins the Settings panel.
@@ -13,6 +14,8 @@ interface FieldLabels {
   "x-unit"?: string;
   /** What each entry of a list field must be, in words, for its refusal. */
   "x-item-rule"?: string;
+  /** The catalogue of the installation's own things the field's values name. */
+  "x-settings-offers"?: SettingsCatalogue;
   "x-settings-levels": readonly string[];
 }
 
@@ -78,7 +81,7 @@ export const searchProviders = settingsControls
 // no words here is shown as it is declared.
 const CHOICE_WORDS: Record<string, Record<string, string>> = {
   "hitl.timeout_policy": {
-    reject: "Refuse the request and carry on",
+    reject: "Deny request and continue",
     interrupt: "Stop the turn",
   },
 };
@@ -86,6 +89,27 @@ const CHOICE_WORDS: Record<string, Record<string, string>> = {
 export function choiceWords(path: string, choice: string | null): string {
   if (choice === null) return "Not set";
   return CHOICE_WORDS[path]?.[choice] ?? choice;
+}
+
+// What an empty field means, for a setting chosen from what the installation
+// offers. One with no words here is shown as not set.
+const EMPTY_WORDS: Record<string, string> = {
+  "judge.model": "No judge",
+  "voice.provider": "The one provider that serves audio",
+  "voice.transcription_model": "Off",
+  "voice.speech_model": "Off",
+};
+
+/**
+ * What a chosen text setting holds when nothing is chosen, and what the page
+ * calls that: null clears a setting that can be unset, and an empty string
+ * one that takes it. A setting that must name something has neither.
+ */
+export function emptyChoice(path: string, field: Field): { value: string | null; words: string } | null {
+  if (field.type === "array" || field.type === "boolean" || isIntegerField(field)) return null;
+  const words = EMPTY_WORDS[path] ?? "Not set";
+  if (canClear(field)) return { value: null, words };
+  return (field.minLength ?? 0) > 0 ? null : { value: "", words };
 }
 
 export type RuntimeFieldPath = `${keyof RuntimeSettings}.${string}`;
@@ -127,6 +151,13 @@ export function runtimeFieldRefusals(current: RuntimeSettings): RuntimeRefusals 
       refusals[path] = `${schema.title} must be one of ${schema.enum.join(", ")}.`;
     }
   }
+  // The gateway takes the three commands together or none of them, so the
+  // section waits here until it is whole.
+  const commands = runtimeControls.filter(({ section }) => section === "logins");
+  const given = commands.filter(({ name }) => (current.logins as Record<string, string>)[name]?.trim());
+  if (given.length > 0 && given.length < commands.length) {
+    for (const { path } of commands) refusals[path] = "Not saved yet. Your own password store needs all three commands.";
+  }
   return refusals;
 }
 
@@ -160,4 +191,15 @@ export function runtimeSections(settings: RuntimeSettings): Record<string, objec
 export function rangeHint(schema: Field): string {
   if (!isIntegerField(schema) || schema.maximum == null || !schema["x-unit"]) return "";
   return `From ${schema.minimum} to ${schema.maximum} ${schema["x-unit"]}. `;
+}
+
+// A number input exposes incomplete text (such as 2e) as an empty value.
+// Assigning even that empty string loses both the text and badInput. Let
+// the native control keep the draft until the person corrects or clears it.
+export function showNumber(input: HTMLInputElement, value: number | null | undefined) {
+  function update(next: number | null | undefined): void {
+    if (!input.validity.badInput) input.value = next == null ? "" : String(next);
+  }
+  update(value);
+  return { update };
 }

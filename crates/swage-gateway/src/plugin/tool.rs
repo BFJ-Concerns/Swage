@@ -204,6 +204,7 @@ impl Tool for PluginTool {
             lifetime: Arc::clone(&lifetime),
             completion_config: gateway_ctx.plugin_completion_config().cloned(),
             caller: CompletionCaller {
+                causes: Vec::new(),
                 kind: "tool",
                 name: self.name().to_owned(),
                 turn_id: ctx.turn_id(),
@@ -522,6 +523,7 @@ mod tests {
             lifetime: Arc::clone(&lifetime),
             completion_config: None,
             caller: CompletionCaller {
+                causes: Vec::new(),
                 kind: "tool",
                 name: "probe".into(),
                 turn_id: Some(turn_id),

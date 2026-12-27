@@ -143,6 +143,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             arguments: arguments.clone(),
             parent_call_id: Some(self.parent_call_id.clone()),
             summary: display_summary.clone(),
+            began_ms_ago: None,
         });
 
         let new_call = NewToolCall {
@@ -845,7 +846,7 @@ impl NestedToolRuntime {
                                 &gateway_ctx,
                             )
                             .await;
-                        ask(
+                        let login_marks = ask(
                             &gateway_ctx,
                             ToolQuestion {
                                 subject,
@@ -860,6 +861,7 @@ impl NestedToolRuntime {
                         )
                         .await
                         .map_err(swage_core::ToolError::before_execution)?;
+                        admission.allow(login_marks);
                     }
                     action = (gated_name, gated_arguments);
                     reviewed = true;
@@ -1030,10 +1032,13 @@ impl NestedToolRuntime {
 async fn ask(
     ctx: &crate::tool_executor::GatewayToolContext,
     question: ToolQuestion,
-) -> Result<(), swage_core::ToolError> {
+) -> Result<Option<u32>, swage_core::ToolError> {
     match &ctx.access {
         Some(access) => access.ask_about_call(question, ctx).await,
-        None => (ctx as &dyn ToolContext).ask(question).await.map(drop),
+        None => (ctx as &dyn ToolContext)
+            .ask_with_marks(question)
+            .await
+            .map(|(_, marks)| marks),
     }
 }
 

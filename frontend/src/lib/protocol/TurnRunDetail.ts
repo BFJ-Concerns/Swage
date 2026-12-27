@@ -2,6 +2,11 @@
 
 export type TurnRunDetail = { thread_id: string, agent_id: string, user_input?: string | null, assistant_response?: string | null, failure_message?: string | null, parent_turn_id?: string | null, input_tokens?: number | null, output_tokens?: number | null, cost_microcents?: number | null,
 /**
+ * What is known of the cost, which came to at least this; absent where
+ * nothing is.
+ */
+known_cost_microcents?: number | null,
+/**
  * Output defined by the agent's own response schema.
  */
 structured_output?: unknown | null, };

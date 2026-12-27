@@ -29,6 +29,7 @@ pub mod schedule;
 pub mod security_settings;
 pub mod settings;
 pub mod settings_change;
+pub mod settings_choices;
 pub mod settings_labels;
 pub mod settings_section;
 pub mod skill;
@@ -55,6 +56,12 @@ use schemars::JsonSchema;
 pub struct ClientSurface {
     secret_list: crate::hosting::SecretListResponse,
     create_secret_request: crate::hosting::CreateSecretRequest,
+    change_secret_request: crate::hosting::ChangeSecretRequest,
+    secret_removal: crate::hosting::SecretRemovalResponse,
+    login_request: crate::hosting::LoginRequest,
+    login_request_list: crate::hosting::LoginRequestListResponse,
+    store_requested_login_request: crate::hosting::StoreRequestedLoginRequest,
+    allow_stored_login_request: crate::hosting::AllowStoredLoginRequest,
     rotate_secret_request: crate::hosting::RotateSecretRequest,
     generate_secret_request: crate::hosting::GenerateSecretRequest,
     secret_validation: crate::hosting::SecretValidationResponse,
@@ -88,6 +95,7 @@ pub struct ClientSurface {
     surface: surface::SurfaceResponse,
     surface_list: surface::SurfaceListResponse,
     save_surface_to_library_request: surface::SaveSurfaceToLibraryRequest,
+    update_library_entry_request: surface::UpdateLibraryEntryRequest,
     library_entry: surface::LibraryEntryResponse,
     library_list: surface::LibraryListResponse,
     topic_default_surface_request: surface::TopicDefaultSurfaceRequest,
@@ -142,12 +150,15 @@ pub struct ClientSurface {
     plugin_list: plugin::PluginListResponse,
     provider_wrapper_settings: plugin::ProviderWrapperSettings,
     save_provider_wrappers: plugin::SaveProviderWrappersRequest,
+    plugin_control_preview: plugin::PluginControlPreview,
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
     set_plugin_secret_binding: plugin::SetPluginSecretBinding,
+    plugin_list_query: plugin::PluginListQuery,
     plugin_settings_query: plugin::PluginSettingsQuery,
     save_plugin_settings_section: plugin::SavePluginSettingsSection,
     plugin_settings_section_values: plugin::PluginSettingsSectionValues,
+    web_action_modules: plugin::WebActionModules,
     reply_control_offers: plugin::ReplyControlOffers,
     invoke_offered_reply_control: plugin::InvokeOfferedReplyControlRequest,
     invoke_reply_control: plugin::InvokeReplyControlRequest,
@@ -157,6 +168,7 @@ pub struct ClientSurface {
     turn_graph_diff: turn_graph::TurnGraphDiff,
     save_settings: settings::SaveSettingsRequest,
     settings_change: settings::SettingsChangeRequest,
+    settings_choices: settings_choices::SettingsChoicesResponse,
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
     browser_pages: browser_page::BrowserPageListResponse,
@@ -164,6 +176,7 @@ pub struct ClientSurface {
     browser_page_view_query: browser_page::BrowserPageViewQuery,
     browser_page_view: browser_page::BrowserPageView,
     browser_page_input: browser_page::BrowserPageInputRequest,
+    browser_page_input_response: browser_page::BrowserPageInputResponse,
     close_browser_page: browser_page::CloseBrowserPageRequest,
     pending_questions: crate::hosting::ApprovalListResponse,
     answer_pending_question: crate::hosting::ApprovalDecisionRequest,
@@ -185,6 +198,8 @@ pub struct ClientSurface {
     save_security_settings: security_settings::SaveSecuritySettingsRequest,
     model_discovery_query: settings::ModelDiscoveryQuery,
     model_discovery: settings::ModelDiscoveryResponse,
+    check_model_request: settings::CheckModelRequest,
+    model_check: settings::ModelCheckResponse,
     workflow_capabilities: host::WorkflowCapabilitiesResponse,
     provider_capabilities_request: settings::ProviderCapabilitiesRequest,
     provider_capabilities: settings::ProviderCapabilitiesResponse,
@@ -205,6 +220,7 @@ pub struct ClientSurface {
     orientation_find: knowledge::OrientationFindResponse,
     create_schedule_request: schedule::CreateScheduleRequest,
     update_schedule_request: schedule::UpdateScheduleRequest,
+    send_run_again_request: schedule::SendRunAgainRequest,
     schedule: schedule::Schedule,
     schedule_list: schedule::ScheduleListResponse,
     schedule_run: schedule::ScheduleRun,
@@ -220,6 +236,7 @@ pub struct ClientSurface {
     post_workflow_run_event_request: workflow::PostWorkflowRunEventRequest,
     post_workflow_run_event_response: workflow::PostWorkflowRunEventResponse,
     workflow_decision_event_payload: workflow::WorkflowDecisionEventPayload,
+    workflow_run_standing: workflow::WorkflowRunStanding,
     workflow_run_detail: workflow::WorkflowRunDetailResponse,
     workflow_run_list_query: workflow::WorkflowRunListQuery,
     workflow_run_list: workflow::WorkflowRunListResponse,

@@ -9,12 +9,15 @@
 //! is given.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
-use swage_core::ToolCall;
+use swage_core::{ToolCall, ToolError};
 use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::resource::ResourceRefusal;
 use swage_sandbox::SandboxConfig;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -24,8 +27,17 @@ use super::record_audit;
 use crate::state::AppState;
 use crate::turn::{GrantedReach, ProgramAction, resolved};
 
+/// A command a program runs itself is judged, and told, as this tool's call.
+pub(super) const COMMAND_TOOL: &str = "shell";
+/// A file it reads itself.
+pub(super) const READ_TOOL: &str = "file_read";
+/// Files that exist, which it changes itself.
+pub(super) const EDIT_TOOL: &str = "file_edit";
+/// Files it creates, deletes or moves itself.
+pub(super) const WRITE_TOOL: &str = "file_write";
+
 /// One request, and where its answer goes. A request left unanswered is one
-/// whose turn is ending.
+/// whose turn is ending. A program that no longer waits drops the other end.
 pub(super) enum Asked {
     /// A call of one of the session's tools.
     Call {
@@ -35,13 +47,74 @@ pub(super) enum Asked {
     /// Leave for something the program would carry out itself.
     Action {
         action: OwnAction,
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<Answer>,
     },
+}
+
+/// Whether an action goes ahead, once the answer is on the record.
+pub(super) struct Answer {
+    pub(super) allowed: bool,
+    /// Why it was refused, where it was.
+    pub(super) refused: Option<Refused>,
+}
+
+/// Why a program is given no leave, or not all that it asked for.
+pub(super) struct Refused {
+    /// In words for the record.
+    pub(super) reason: String,
+    /// What the session lacked, for the program's model.
+    pub(super) lacked: Option<ResourceRefusal>,
+    pub(super) nameable: Nameable,
+}
+
+/// Where a program's model could name what was lacked, for what the program
+/// does itself to have it in this turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Nameable {
+    WithTheAction,
+    ForTheTurn,
+    Nowhere,
+}
+
+impl From<&str> for Refused {
+    fn from(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+            lacked: None,
+            nameable: Nameable::WithTheAction,
+        }
+    }
+}
+
+impl From<ToolError> for Refused {
+    fn from(error: ToolError) -> Self {
+        Self {
+            reason: error.to_string(),
+            lacked: match error {
+                ToolError::ResourceRefused { refusal, .. } => Some(*refusal),
+                _ => None,
+            },
+            nameable: Nameable::WithTheAction,
+        }
+    }
+}
+
+/// What a program names in its own protocol that it lacks for what it does
+/// itself. The outer error of each ends the turn.
+#[async_trait]
+pub(super) trait Named: Send + Sync {
+    /// Have it for the run, as a call of the session's own tool would.
+    async fn have(&self, action: &ProgramAction<'_>) -> Result<Result<(), Refused>, AgentError>;
+
+    /// Let the program have it, once nothing more is asked about the action.
+    async fn give(&self, action: &ProgramAction<'_>) -> Result<Result<(), Refused>, AgentError>;
 }
 
 /// Something a program would carry out itself.
 pub(super) struct OwnAction {
-    pub(super) kind: ActionKind,
+    /// What it does, whole or not at all: one entry for each of the
+    /// session's tools it amounts to a call of.
+    pub(super) parts: Vec<ActionKind>,
     /// The program's name for it.
     pub(super) id: String,
     /// The request as the program made it, for the record.
@@ -52,9 +125,15 @@ pub(super) enum ActionKind {
     Command {
         /// What the person is shown of it.
         shown: Value,
-        /// Whether the program's own sandbox holds the command to the
-        /// session's roots.
-        confined: bool,
+        sandbox: OwnSandbox,
+        /// What its model names for it, where the program has a way to.
+        named: Option<Arc<dyn Named>>,
+    },
+    /// Having what its model names for the rest of the turn.
+    More {
+        /// What the person is shown of it.
+        shown: Value,
+        named: Arc<dyn Named>,
     },
     Read {
         paths: Vec<PathBuf>,
@@ -71,8 +150,19 @@ pub(super) enum ActionKind {
     },
     /// Reading or changing files the program keeps for itself.
     OwnBusiness,
-    /// Anything no tool of the session stands for.
-    Other,
+    /// Anything the session never gives a program leave for, and why.
+    Never(&'static str),
+}
+
+/// How far a program's own sandbox holds a command it runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnSandbox {
+    /// Not at all.
+    Open,
+    /// To the session's roots, each of which it opens whole.
+    Roots,
+    /// To what the session may reach, which it was told.
+    Reach,
 }
 
 /// What the turn has taken up of a program's requests.
@@ -86,8 +176,9 @@ pub(super) struct TakenUp {
 }
 
 /// Serve the turn's requests one at a time in the order they were made,
-/// until `closing`. One being served by then is seen to its end; any left
-/// after it was asked by a program that has gone. An error ends the turn.
+/// until `closing`. One being served by then is seen to its end where the
+/// program still waits on it, and stopped where it does not; any left after
+/// it was asked by a program that has gone. An error ends the turn.
 pub(super) async fn serve(
     state: &AppState,
     turn: &HostedTurn,
@@ -108,162 +199,350 @@ pub(super) async fn serve(
         };
         taken_up.any.store(true, Ordering::Relaxed);
         match next {
-            Asked::Call { call, answer } => {
+            Asked::Call { call, mut answer } => {
                 taken_up.calls.fetch_add(1, Ordering::Relaxed);
-                // The program may have given up on the call meanwhile.
-                let _ = answer.send(turn.call_tool(&call, round).await?);
+                let result = turn.call_tool(&call, round, answer.closed()).await?;
+                let _ = answer.send(result);
             }
-            Asked::Action { action, answer } => {
-                let _ = answer.send(judge(state, turn, reach, action).await?);
+            Asked::Action { action, mut answer } => {
+                let gone = CancellationToken::new();
+                let mut judging = std::pin::pin!(judge(state, turn, reach, action, &gone));
+                let judged = tokio::select! {
+                    biased;
+                    judged = &mut judging => judged?,
+                    () = answer.closed() => {
+                        gone.cancel();
+                        // Seen to its end, so its record says how it went.
+                        judging.await?
+                    }
+                };
+                let _ = answer.send(judged);
             }
         }
     }
 }
 
-/// Whether the program may go ahead with `action`.
+/// Whether the program may go ahead with `action`, which it stops waiting to
+/// hear once `gone` is cancelled.
 async fn judge(
     state: &AppState,
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
     action: OwnAction,
-) -> Result<bool, AgentError> {
-    let OwnAction { kind, id, request } = action;
-    let (reviewed, review) = if matches!(kind, ActionKind::OwnBusiness) {
-        let reason = "it is a file the program keeps for itself";
-        (None, ActionReview::Allowed(reason.to_owned()))
+    gone: &CancellationToken,
+) -> Result<Answer, AgentError> {
+    let OwnAction { parts, id, request } = action;
+    let own_business = !parts.is_empty()
+        && parts
+            .iter()
+            .all(|part| matches!(part, ActionKind::OwnBusiness));
+    let Judged { reviewed, outcome } = if own_business {
+        Judged {
+            reviewed: None,
+            outcome: Ok("it is a file the program keeps for itself".to_owned()),
+        }
     } else {
-        judge_as_the_session_s(turn, reach, &id, &kind).await?
+        judge_as_the_session_s(turn, reach, &id, &parts, gone).await?
     };
-    let (allowed, reason) = match &review {
-        ActionReview::Allowed(reason) => (true, reason),
-        ActionReview::Declined(reason) => (false, reason),
+    let reason = match &outcome {
+        Ok(reason) => reason,
+        Err(refused) => &refused.reason,
     };
+    let metadata = json!({
+        "request": request,
+        "reviewed_as": reviewed,
+        "allowed": outcome.is_ok(),
+        "reason": reason,
+    });
+    // A Stop that came while the request was judged is owed to the person
+    // before any answer is to the program, which would act on a leave at
+    // once.
+    let recorded = tokio::select! {
+        biased;
+        () = turn.stopped() => return Err(AgentError::Cancelled),
+        recorded = record_audit(
+            &state.storage,
+            turn.execution(),
+            "installed_program_action",
+            reason,
+            metadata,
+        ) => recorded,
+    };
+    if turn.is_stopped() {
+        return Err(AgentError::Cancelled);
+    }
     // An action allowed without a durable record would make this path less
     // strict than a call the session runs itself.
-    let recorded = record_audit(
-        &state.storage,
-        turn.execution(),
-        "installed_program_action",
-        reason,
-        json!({
-            "request": request,
-            "reviewed_as": reviewed,
-            "allowed": allowed,
-            "reason": reason,
-        }),
-    )
-    .await
-    .inspect_err(|error| {
-        tracing::warn!(%error, "failed to record the answer to a maker's program");
+    let recorded = recorded
+        .inspect_err(|error| {
+            tracing::warn!(%error, "failed to record the answer to a maker's program");
+        })
+        .is_ok();
+    Ok(Answer {
+        allowed: outcome.is_ok() && recorded,
+        refused: outcome.err(),
     })
-    .is_ok();
-    Ok(allowed && recorded)
+}
+
+/// How an action was judged.
+struct Judged {
+    /// The calls of the session's tools it was judged as.
+    reviewed: Option<Value>,
+    /// Why it goes ahead, or why not.
+    outcome: Result<String, Refused>,
+}
+
+impl Judged {
+    fn refused(reviewed: Option<Value>, why: impl Into<Refused>) -> Self {
+        Self {
+            reviewed,
+            outcome: Err(why.into()),
+        }
+    }
 }
 
 /// What a file action does to its files.
 type Opens = fn(&SandboxConfig, &Path) -> bool;
 
-/// Judge `kind` as the call of the session's tool it amounts to, which comes
-/// with the review as the record has it. The program says which files it
-/// would touch, and that names them: one the session does not have is had as
-/// the session's own tools would have it. A command its sandbox does not
-/// hold to what the session may reach waits for the yes that running outside
-/// Swage's limits does.
+/// Judge `parts` as the calls of the session's tools they amount to. The
+/// program says which files it would touch, and that names them: one the
+/// session does not have is had as the session's own tools would have it, and
+/// so is what a command names. A command no sandbox holds to what the session
+/// may reach waits for the yes that running outside Swage's limits does.
 async fn judge_as_the_session_s(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
     id: &str,
-    kind: &ActionKind,
-) -> Result<(Option<Value>, ActionReview), AgentError> {
-    let declined = |reason: &str| ActionReview::Declined(reason.to_owned());
+    parts: &[ActionKind],
+    gone: &CancellationToken,
+) -> Result<Judged, AgentError> {
+    // Whatever is refused wherever it would happen says so.
+    if let Some(reason) = parts.iter().find_map(|part| match part {
+        ActionKind::Never(reason) => Some(*reason),
+        _ => None,
+    }) {
+        return Ok(Judged::refused(None, reason));
+    }
     // The program works on this machine alone.
     let Some(reach) = reach else {
         let reason = "the session's commands and files are on another machine";
-        return Ok((None, declined(reason)));
+        return Ok(Judged::refused(None, reason));
     };
-    let roots = &turn.config().allowed_paths;
-    let (tool, arguments, files) = match kind {
-        ActionKind::Command { shown, .. } => ("shell", shown.clone(), None),
-        ActionKind::Read { paths } => (
-            "file_read",
-            json!({ "path": paths.first() }),
-            Some((paths, LocationAccess::Read, reach::may_read as Opens)),
-        ),
-        ActionKind::Write { paths, shown } => (
-            "file_write",
-            shown.clone(),
-            Some((paths, LocationAccess::Write, reach::may_write as Opens)),
-        ),
-        ActionKind::Edit { paths, shown } => (
-            "file_edit",
-            shown.clone(),
-            Some((paths, LocationAccess::Write, reach::may_write as Opens)),
-        ),
-        ActionKind::OwnBusiness | ActionKind::Other => {
-            return Ok((None, declined("it is nothing a tool of the session does")));
+    if let [ActionKind::More { shown, named }] = parts {
+        let action = ProgramAction::new(turn, reach, COMMAND_TOOL, id, shown.clone(), gone);
+        return have_more(action, named.as_ref()).await;
+    }
+    let Some(proposed) = parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| propose(id, parts, at, part))
+        .collect::<Option<Vec<_>>>()
+    else {
+        let reason = "it is nothing a tool of the session does";
+        return Ok(Judged::refused(None, reason));
+    };
+    let reviewed: Value = proposed
+        .iter()
+        .map(|part| json!({"tool": part.tool, "arguments": part.arguments}))
+        .collect();
+    let refuse = |why: Refused| Ok(Judged::refused(Some(reviewed.clone()), why));
+    // Each part is another tool's, which the run may lack by itself.
+    let mut actions = Vec::with_capacity(parts.len());
+    for part in &proposed {
+        let arguments = part.arguments.clone();
+        match ProgramAction::new(turn, reach, &part.tool, id, arguments, gone) {
+            Some(action) => actions.push(action),
+            None => return refuse("the session has no tool that does this".into()),
         }
-    };
-    let reviewed = Some(json!({ "tool": tool, "arguments": arguments }));
-    let Some(action) = ProgramAction::new(turn, reach, tool, id, arguments.clone()) else {
-        return Ok((reviewed, declined("the session has no tool that does this")));
-    };
-    if let Err(error) = action.have_the_tool().await? {
-        return Ok((reviewed, ActionReview::Declined(error.to_string())));
     }
-    let mut touched = Vec::new();
-    if let Some((paths, access, opens)) = files {
-        let resolved: Option<Vec<_>> = paths
-            .iter()
-            .map(|path| resolved(path, &turn.config().working_directory))
-            .collect();
-        let Some(files) = resolved.filter(|files| !files.is_empty()) else {
-            return Ok((reviewed, declined("the files it would touch are not known")));
-        };
-        if let Err(error) = action.have_files(&files, access, opens).await? {
-            return Ok((reviewed, ActionReview::Declined(error.to_string())));
+    for action in &actions {
+        if let Err(error) = action.have_the_tool().await? {
+            return refuse(error.into());
         }
-        touched = files;
     }
-    // The program's sandbox opens every root whole, however little of one the
-    // session may write in by now.
-    let stays_held = async || {
-        matches!(kind, ActionKind::Command { confined: true, .. })
-            && (action.reach_now().await).is_ok_and(|now| reach::holds_whole(&now, roots))
+    let Some(touched) = touched(parts, &turn.config().working_directory) else {
+        return refuse("the files it would touch are not known".into());
     };
-    let held = stays_held().await;
-    let review = turn
-        .review(ProposedAction {
-            id: id.to_owned(),
-            tool: tool.to_owned(),
-            arguments,
-            confined: true,
-            note: None,
-        })
-        .await?;
-    if matches!(review, ActionReview::Declined(_)) {
-        return Ok((reviewed, review));
+    for files in &touched {
+        let had = actions[files.part]
+            .have_files(&files.paths, files.access, files.opens)
+            .await?;
+        if let Err(error) = had {
+            return refuse(error.into());
+        }
     }
+    for (part, action) in parts.iter().zip(&actions) {
+        if let ActionKind::Command {
+            named: Some(named), ..
+        } = part
+            && let Err(refused) = named.have(action).await?
+        {
+            return refuse(refused);
+        }
+    }
+    let mut held = Vec::with_capacity(parts.len());
+    for (part, action) in parts.iter().zip(&actions) {
+        held.push(is_held(turn, part, action).await);
+    }
+    let reason = match turn.review(proposed, gone.cancelled()).await? {
+        ActionReview::Allowed(reason) => reason,
+        ActionReview::Declined(reason) => return refuse(reason.as_str().into()),
+    };
     // The program goes ahead on this answer alone, and what the session may
     // touch can have narrowed while the person thought.
-    let narrowed = match files {
-        Some((_, access, opens)) => !action.still_open(&touched, access, opens).await,
-        None => held && !stays_held().await,
+    let narrowed = "what the session may reach narrowed while it was reviewed";
+    for files in &touched {
+        let still_open = actions[files.part]
+            .still_open(&files.paths, files.access, files.opens)
+            .await;
+        if !still_open {
+            return refuse(narrowed.into());
+        }
+    }
+    for ((part, action), was_held) in parts.iter().zip(&actions).zip(held) {
+        let ActionKind::Command { named, .. } = part else {
+            continue;
+        };
+        if was_held {
+            if !is_held(turn, part, action).await {
+                return refuse(narrowed.into());
+            }
+        } else if let Err(error) = action.run_unconfined().await? {
+            return refuse(error.into());
+        }
+        if let Some(named) = named
+            && let Err(refused) = named.give(action).await?
+        {
+            return refuse(refused);
+        }
+    }
+    Ok(Judged {
+        reviewed: Some(reviewed),
+        outcome: Ok(reason),
+    })
+}
+
+/// Have what `named` says for the rest of the turn, which is no tool's call to
+/// review: what the session lacks of it is asked about by itself.
+async fn have_more(
+    action: Option<ProgramAction<'_>>,
+    named: &dyn Named,
+) -> Result<Judged, AgentError> {
+    let Some(action) = action else {
+        let reason = "the session has no tool that does this";
+        return Ok(Judged::refused(None, reason));
     };
-    if narrowed {
-        let reason = "what the session may reach narrowed while it was reviewed";
-        return Ok((reviewed, declined(reason)));
+    let had = match named.have(&action).await? {
+        Ok(()) => named.give(&action).await?,
+        Err(refused) => Err(refused),
+    };
+    Ok(Judged {
+        reviewed: None,
+        outcome: had.map(|()| "the session has what was named".to_owned()),
+    })
+}
+
+/// Whether a command is kept to what the session may reach as it stands now.
+/// A sandbox of the program's that opens every root whole does that only
+/// where the session may write everywhere in them.
+async fn is_held(turn: &HostedTurn, part: &ActionKind, action: &ProgramAction<'_>) -> bool {
+    match part {
+        ActionKind::Command { sandbox, .. } => match sandbox {
+            OwnSandbox::Open => false,
+            OwnSandbox::Roots => (action.reach_now().await)
+                .is_ok_and(|now| reach::holds_whole(&now, &turn.config().allowed_paths)),
+            OwnSandbox::Reach => true,
+        },
+        _ => true,
     }
-    if files.is_none()
-        && !held
-        && let Err(error) = action.run_unconfined().await?
-    {
-        return Ok((reviewed, ActionReview::Declined(error.to_string())));
+}
+
+/// `part`, the `at`th of `parts`, as the call of the session's tool it amounts
+/// to. None where it amounts to none.
+fn propose(id: &str, parts: &[ActionKind], at: usize, part: &ActionKind) -> Option<ProposedAction> {
+    let (tool, arguments) = match part {
+        ActionKind::Command { shown, .. } => (COMMAND_TOOL, shown.clone()),
+        ActionKind::Read { paths } => (READ_TOOL, json!({ "path": paths.first() })),
+        ActionKind::Write { shown, .. } => (WRITE_TOOL, shown.clone()),
+        ActionKind::Edit { shown, .. } => (EDIT_TOOL, shown.clone()),
+        ActionKind::More { .. } | ActionKind::OwnBusiness | ActionKind::Never(_) => return None,
+    };
+    let also: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .filter(|(other, _)| *other != at)
+        .filter_map(|(_, part)| does(part))
+        .collect();
+    Some(ProposedAction {
+        id: id.to_owned(),
+        tool: tool.to_owned(),
+        arguments,
+        confined: true,
+        note: (!also.is_empty()).then(|| {
+            format!(
+                "This is one part of a change the program makes whole or not at all. The change also {}.",
+                also.join(" and ")
+            )
+        }),
+    })
+}
+
+/// What `part` does, said after "The change also".
+fn does(part: &ActionKind) -> Option<&'static str> {
+    match part {
+        ActionKind::Command { .. } => Some("runs a command"),
+        ActionKind::Read { .. } => Some("reads files"),
+        ActionKind::Write { .. } => Some("creates, deletes or moves files"),
+        ActionKind::Edit { .. } => Some("edits files"),
+        ActionKind::More { .. } | ActionKind::OwnBusiness | ActionKind::Never(_) => None,
     }
-    Ok((reviewed, review))
+}
+
+/// The files of an action that it reads, or that it changes.
+struct Files {
+    /// The first of its parts that does.
+    part: usize,
+    paths: Vec<PathBuf>,
+    access: LocationAccess,
+    opens: Opens,
+}
+
+/// The files `parts` touch, with their links resolved: those read together and
+/// those changed together, so that the person is asked about the whole of
+/// each at once. None where a part does not say which it touches.
+fn touched(parts: &[ActionKind], working_directory: &Path) -> Option<Vec<Files>> {
+    let mut touched: Vec<Files> = Vec::new();
+    for (part, kind) in parts.iter().enumerate() {
+        let (paths, access, opens) = match kind {
+            ActionKind::Read { paths } => (paths, LocationAccess::Read, reach::may_read as Opens),
+            ActionKind::Write { paths, .. } | ActionKind::Edit { paths, .. } => {
+                (paths, LocationAccess::Write, reach::may_write as Opens)
+            }
+            _ => continue,
+        };
+        if paths.is_empty() {
+            return None;
+        }
+        let paths = paths
+            .iter()
+            .map(|path| resolved(path, working_directory))
+            .collect::<Option<Vec<_>>>()?;
+        match touched.iter_mut().find(|files| files.access == access) {
+            Some(files) => files.paths.extend(paths),
+            None => touched.push(Files {
+                part,
+                paths,
+                access,
+                opens,
+            }),
+        }
+    }
+    Some(touched)
 }
 
 /// Record what the session lacked where the program's own sandbox stopped a
-/// command, which `item` is. The program has no way for its model to be told.
+/// command, which `item` is. The program whose items look so has no way for its
+/// model to be told.
 pub(super) async fn note_what_stopped(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
@@ -273,8 +552,10 @@ pub(super) async fn note_what_stopped(
         return;
     }
     let id = item["id"].as_str().unwrap_or_default();
-    let action =
-        reach.and_then(|reach| ProgramAction::new(turn, reach, "shell", id, item["input"].clone()));
+    let action = reach.and_then(|reach| {
+        let gone = CancellationToken::new();
+        ProgramAction::new(turn, reach, COMMAND_TOOL, id, item["input"].clone(), &gone)
+    });
     if let Some(action) = action {
         let roots = &turn.config().allowed_paths;
         let open = |folder: &Path| roots.iter().any(|root| folder.starts_with(root));
@@ -289,5 +570,31 @@ fn said_in(output: &Value) -> String {
         Value::Array(parts) => parts.iter().map(said_in).collect::<Vec<_>>().join("\n"),
         Value::Object(fields) => fields.values().map(said_in).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_beneath_a_link_that_leaves_the_workspace_is_judged_where_it_leads() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("escape")).unwrap();
+        let parts = [ActionKind::Write {
+            paths: vec!["escape/new-file.txt".into(), "beside".into()],
+            shown: Value::Null,
+        }];
+        let touched = touched(&parts, workspace.path()).unwrap();
+        let leads_to = |folder: &Path, file| folder.canonicalize().unwrap().join(file);
+        assert_eq!(
+            touched[0].paths,
+            [
+                leads_to(outside.path(), "new-file.txt"),
+                leads_to(workspace.path(), "beside"),
+            ]
+        );
     }
 }

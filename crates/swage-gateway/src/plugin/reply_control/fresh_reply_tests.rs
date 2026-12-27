@@ -1094,6 +1094,7 @@ async fn step_failure_notice_masks_secrets_and_uses_a_generic_reason_for_host_fa
             metadata: None,
             value: None,
             external_reference: Some(secret_file.display().to_string()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -1216,6 +1217,7 @@ async fn a_fresh_reply_an_agent_asked_for_is_its_work_before_it_begins() {
         policy: None,
         turn_id: None,
         access: None,
+        reply_control: None,
     }
     .into();
     let (events, mut heard) = mpsc::unbounded_channel();

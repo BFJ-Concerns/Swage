@@ -8,7 +8,7 @@
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { ProviderProtocol } from "../../types";
 
-  export type ProviderKind = "OpenAi" | "OpenAiResponses" | "Anthropic" | "Google" | "OpenRouter" | "OpenAiCompatible" | "Plugin" | "Codex" | "Antigravity" | "ClaudeSubscription";
+  export type ProviderKind = "OpenAi" | "Anthropic" | "Google" | "OpenRouter" | "OpenAiCompatible" | "Plugin" | "Codex" | "Antigravity" | "ClaudeSubscription";
   export type ProviderKindDefinition = { id: ProviderKind; label: string; description: string; protocol: ProviderProtocol };
   /** An installed plugin's model provider adapter, by function or package. */
   export type ProviderAdapterChoice = { value: string; label: string };

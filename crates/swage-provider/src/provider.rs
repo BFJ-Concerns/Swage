@@ -25,6 +25,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
+        | StreamChunk::Upstream(_)
         | StreamChunk::Usage(_)
         | StreamChunk::ProviderResponseWitness(_)
         | StreamChunk::Done { .. }
@@ -33,9 +34,11 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestRefused { .. }
         | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderFailure(_)
         | StreamChunk::ProviderClientUnavailable { .. }
         | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
@@ -49,6 +52,21 @@ pub(crate) fn without_key(text: &str, key: Option<&str>) -> String {
     match key.filter(|key| !key.is_empty()) {
         Some(key) => text.replace(key, "REDACTED"),
         None => text.to_owned(),
+    }
+}
+
+/// Mask a key echoed in a failure without losing the HTTP status.
+pub(crate) fn mask_failure(chunk: &mut StreamChunk, key: Option<&str>) {
+    match chunk {
+        StreamChunk::Error { message }
+        | StreamChunk::ProviderFailure(
+            ProviderError::HttpError { body: message, .. }
+            | ProviderError::NotConnected(message)
+            | ProviderError::AfterRedirect(message),
+        ) => {
+            *message = without_key(message, key);
+        }
+        _ => {}
     }
 }
 
@@ -97,6 +115,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestRefused { .. }
         | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::ProviderResponseWitness(_) => true,
         // A caller that stops before the attempt commits keeps the text it
@@ -107,10 +126,12 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         // takes its reasoning with it, so none is sent back for output the
         // caller never received.
         StreamChunk::NativeReasoning(_)
+        | StreamChunk::Upstream(_)
         | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderFailure(_)
         | StreamChunk::ProviderClientUnavailable { .. }
         | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
@@ -137,7 +158,7 @@ impl Drop for AbortTaskOnDrop {
 /// unchanged.
 #[derive(Default)]
 pub(crate) struct ModelOutputWitness {
-    saw_output: bool,
+    pub(crate) saw_output: bool,
     /// The stream delivered a completion with model output or a cause for
     /// having none.
     pub(crate) completed: bool,
@@ -175,80 +196,6 @@ impl ModelOutputWitness {
     pub(crate) fn failure(&self, protocol: &str) -> Option<ProviderError> {
         (!self.completed)
             .then(|| ProviderError::ProviderAnomaly(ended_early_message(protocol, self.saw_output)))
-    }
-}
-
-/// Streaming providers report usage as running totals for the response,
-/// in any frame, including after the finish. A caller sums the usage it is
-/// sent, so each adapter forwards a report as it arrives, as the growth over
-/// what it has already sent: counts reach the caller before an interruption
-/// or a failure, and are never counted twice.
-#[derive(Default)]
-pub(crate) struct ReportedUsage {
-    sent: Option<swage_core::TokenUsage>,
-}
-
-impl ReportedUsage {
-    /// The part of `reported` not yet sent, or `None` when nothing grew
-    /// after the first report and the report says no cache count the
-    /// earlier ones left out: a count first said as zero is sent, so that
-    /// the caller knows the provider reported it.
-    pub(crate) fn growth(
-        &mut self,
-        reported: swage_core::TokenUsage,
-    ) -> Option<swage_core::TokenUsage> {
-        fn grown(reported: Option<u32>, sent: &mut Option<u32>) -> Option<u32> {
-            let reported = reported?;
-            let before = sent.unwrap_or(0);
-            *sent = Some(before.max(reported));
-            Some(reported.saturating_sub(before))
-        }
-        let first = self.sent.is_none();
-        let sent = self.sent.get_or_insert_with(Default::default);
-        let newly_said =
-            |reported: Option<u32>, sent: Option<u32>| reported.is_some() && sent.is_none();
-        let cache_said = newly_said(
-            reported.cache_read_input_tokens,
-            sent.cache_read_input_tokens,
-        ) || newly_said(
-            reported.cache_write_input_tokens,
-            sent.cache_write_input_tokens,
-        ) || newly_said(
-            reported.cache_write_long_input_tokens,
-            sent.cache_write_long_input_tokens,
-        );
-        let growth = swage_core::TokenUsage::new(
-            reported.input_tokens.saturating_sub(sent.input_tokens),
-            reported.output_tokens.saturating_sub(sent.output_tokens),
-        )
-        .with_cache(
-            grown(
-                reported.cache_read_input_tokens,
-                &mut sent.cache_read_input_tokens,
-            ),
-            grown(
-                reported.cache_write_input_tokens,
-                &mut sent.cache_write_input_tokens,
-            ),
-            grown(
-                reported.cache_write_long_input_tokens,
-                &mut sent.cache_write_long_input_tokens,
-            ),
-        )
-        // A lifetime is said whole, not in parts.
-        .with_write_lifetime(reported.cache_write_lifetime_seconds)
-        .with_lifetime_renewed_by_reads(reported.cache_lifetime_renewed_by_reads);
-        sent.input_tokens = sent.input_tokens.max(reported.input_tokens);
-        sent.output_tokens = sent.output_tokens.max(reported.output_tokens);
-        let cache_grew = [
-            growth.cache_read_input_tokens,
-            growth.cache_write_input_tokens,
-            growth.cache_write_long_input_tokens,
-        ]
-        .into_iter()
-        .any(|count| count.is_some_and(|count| count > 0));
-        (first || growth.input_tokens > 0 || growth.output_tokens > 0 || cache_grew || cache_said)
-            .then_some(growth)
     }
 }
 
@@ -391,6 +338,12 @@ pub struct ProviderConfig {
     pub(crate) switches_reasoning_itself: bool,
     /// How a Chat Completions request asks its endpoint's prompt cache.
     pub(crate) chat_prompt_cache: ChatPromptCache,
+    /// The upstream provider a relay is asked to try first, by the name its
+    /// replies give it.
+    pub(crate) upstream: Option<String>,
+    /// Whether the model may make several tool calls in one reply, over an
+    /// API that is told either way.
+    pub(crate) several_tool_calls: bool,
 }
 
 /// How a Chat Completions request asks its endpoint to cache the opening it
@@ -431,6 +384,22 @@ impl ChatPromptCache {
 }
 
 impl ProviderConfig {
+    /// A configured environment source must supply a usable key. Never
+    /// include the value, even when the OS could not decode it.
+    pub fn environment_key(name: &str) -> Result<String, ProviderError> {
+        let unavailable = |why: &str| ProviderError::KeyUnavailable {
+            message: format!("Environment variable '{name}' {why}."),
+        };
+        let key = std::env::var(name).map_err(|error| match error {
+            std::env::VarError::NotPresent => unavailable("is not set"),
+            std::env::VarError::NotUnicode(_) => unavailable("is not valid Unicode"),
+        })?;
+        if key.trim().is_empty() {
+            return Err(unavailable("is empty"));
+        }
+        Ok(key)
+    }
+
     /// Construct a config with an API key (remote providers).
     pub fn new(
         api_key: impl Into<String>,
@@ -449,6 +418,8 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            upstream: None,
+            several_tool_calls: false,
         }
     }
 
@@ -466,6 +437,8 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            upstream: None,
+            several_tool_calls: false,
         }
     }
 
@@ -533,6 +506,22 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_chat_prompt_cache(mut self, cache: ChatPromptCache) -> Self {
         self.chat_prompt_cache = cache;
+        self
+    }
+
+    /// Ask a relay to try `upstream` first, a provider named as its replies
+    /// name it. Only OpenRouter's requests carry this.
+    #[must_use]
+    pub fn with_upstream(mut self, upstream: Option<String>) -> Self {
+        self.upstream = upstream;
+        self
+    }
+
+    /// Let the model make several tool calls in one reply. A turn runs one
+    /// at a time and never sets it.
+    #[must_use]
+    pub fn with_several_tool_calls(mut self, let_it: bool) -> Self {
+        self.several_tool_calls = let_it;
         self
     }
 
@@ -638,6 +627,10 @@ pub(crate) struct ReasoningOrigin {
 }
 
 impl ReasoningOrigin {
+    pub(crate) fn provider_id(&self) -> &str {
+        &self.provider
+    }
+
     /// `item`, reasoning in `format`, kept to be sent back to its origin.
     pub(crate) fn keep(
         &self,
@@ -672,15 +665,14 @@ impl
             &swage_config::ModelEndpointConfig,
         ),
     ) -> Result<Self, Self::Error> {
-        let api_key_env = provider
-            .api_key_env
-            .as_deref()
-            .ok_or_else(|| ProviderError::Auth {
-                provider: "provider has no api_key_env fallback configured".into(),
-            })?;
-        let api_key = std::env::var(api_key_env).map_err(|_| ProviderError::Auth {
-            provider: format!("environment variable '{api_key_env}' is not set"),
-        })?;
+        let api_key_env =
+            provider
+                .api_key_env
+                .as_deref()
+                .ok_or_else(|| ProviderError::KeyUnavailable {
+                    message: "No environment variable is configured for the key.".into(),
+                })?;
+        let api_key = Self::environment_key(api_key_env)?;
 
         Ok(Self {
             api_key: Some(api_key.into()),
@@ -697,6 +689,8 @@ impl
                 &provider.protocol,
                 provider.request_base_url(),
             ),
+            upstream: None,
+            several_tool_calls: false,
         })
     }
 }
@@ -712,7 +706,17 @@ pub enum CallObservation {
         model: String,
         request: serde_json::Value,
     },
+    /// The endpoint refused the request last sent. With `resending`, the
+    /// call goes on to correct it: what follows is told of the request
+    /// that replaces it, which has not left yet. Otherwise this is why the
+    /// replacement itself was refused, where the call goes on to fail for
+    /// the first refusal instead.
+    Refused {
+        message: String,
+        resending: bool,
+    },
     ResponseModel(String),
+    /// A snapshot of this call’s totals, possibly repeated in the reply.
     Usage(TokenUsage),
     /// Reasoning a whole reply carried apart from its text, where the
     /// adapter reads it; a streamed reply sends its reasoning as chunks.
@@ -892,31 +896,35 @@ pub trait LlmProvider: Send + Sync {
 /// This preserves gateway startup for recoverable configuration workflows while
 /// ensuring a broken provider/model link never falls through to a real backend.
 pub struct UnsupportedLlmProvider {
-    reason: String,
+    error: ProviderError,
     model_id: Option<String>,
 }
 
 impl UnsupportedLlmProvider {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
-            reason: reason.into(),
+            error: ProviderError::InvalidConfig {
+                message: reason.into(),
+            },
             model_id: None,
         }
     }
 
-    /// Stand in for a configured model that sends nothing: a request that
-    /// names the model is routed here and answered with the reason, rather
-    /// than by another model.
+    /// Stand in for a configured model that sends nothing.
     pub fn for_model(reason: impl Into<String>, model_id: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-            model_id: Some(model_id.into()),
-        }
+        Self::unavailable(
+            ProviderError::InvalidConfig {
+                message: reason.into(),
+            },
+            model_id,
+        )
     }
 
-    fn error(&self) -> ProviderError {
-        ProviderError::InvalidConfig {
-            message: self.reason.clone(),
+    /// Preserve the local cause for calls with and without streaming.
+    pub fn unavailable(error: ProviderError, model_id: impl Into<String>) -> Self {
+        Self {
+            error,
+            model_id: Some(model_id.into()),
         }
     }
 }
@@ -935,14 +943,14 @@ impl LlmProvider for UnsupportedLlmProvider {
         &self,
         _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        Err(self.error())
+        Err(self.error.clone())
     }
 
     async fn complete_with_tools(
         &self,
         _request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        Err(self.error())
+        Err(self.error.clone())
     }
 
     fn stream(
@@ -950,8 +958,11 @@ impl LlmProvider for UnsupportedLlmProvider {
         _request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         Box::pin(futures::stream::once(std::future::ready(
-            StreamChunk::Error {
-                message: self.reason.clone(),
+            match &self.error {
+                ProviderError::InvalidConfig { message } => StreamChunk::Error {
+                    message: message.clone(),
+                },
+                error => crate::http::failure_chunk(error.clone()),
             },
         )))
     }
@@ -1062,30 +1073,6 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 mod tests {
     use super::*;
 
-    /// A stream that first reports its totals without a cache count and
-    /// then repeats them with the count at zero sends the zero, so the
-    /// call's record holds a reported miss rather than nothing said.
-    #[test]
-    fn a_cache_count_first_said_as_zero_is_sent() {
-        let mut usage = ReportedUsage::default();
-        let totals = swage_core::TokenUsage::new(900, 10);
-        assert_eq!(usage.growth(totals.clone()), Some(totals.clone()));
-        assert_eq!(
-            usage.growth(totals.clone().with_cache(Some(0), None, None)),
-            Some(swage_core::TokenUsage::new(0, 0).with_cache(Some(0), None, None))
-        );
-        assert_eq!(
-            usage.growth(totals.clone().with_cache(Some(0), None, None)),
-            None,
-            "a zero said again is nothing new"
-        );
-        assert_eq!(
-            usage.growth(totals.with_cache(Some(0), Some(0), None)),
-            Some(swage_core::TokenUsage::new(0, 0).with_cache(Some(0), Some(0), None)),
-            "a write count said for the first time"
-        );
-    }
-
     #[test]
     fn whitespace_delta_does_not_commit_the_attempt() {
         assert!(!contains_user_visible_content(&StreamChunk::Delta {
@@ -1148,13 +1135,12 @@ mod tests {
         ) -> Result<CompletionResponse, ProviderError> {
             Ok(CompletionResponse {
                 content: "mock response".into(),
-                input_tokens: 10,
-                output_tokens: 5,
-                usage_reported: true,
+                usage: Some(TokenUsage::new(10, 5)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1164,9 +1150,7 @@ mod tests {
         ) -> Result<ToolCompletionResponse, ProviderError> {
             Ok(ToolCompletionResponse {
                 content: String::new(),
-                input_tokens: 10,
-                output_tokens: 5,
-                usage_reported: true,
+                usage: Some(TokenUsage::new(10, 5)),
                 finish_reason: FinishReason::ToolUse,
                 cost: None,
                 tool_calls: vec![ToolCall {
@@ -1175,6 +1159,7 @@ mod tests {
                     arguments: serde_json::json!({}),
                 }],
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1232,8 +1217,10 @@ mod tests {
             base_url: None,
             command: None,
             state_dir: None,
+            program_setup: false,
             worker_staleness_threshold_ms: None,
             plaintext_credentials: Default::default(),
+            api: None,
         };
         let model = swage_config::ModelEndpointConfig {
             provider_id: "anthropic".into(),
@@ -1244,9 +1231,11 @@ mod tests {
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.
@@ -1254,7 +1243,10 @@ mod tests {
 
         let result = ProviderConfig::try_from((&provider, &model));
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ProviderError::Auth { .. }));
+        assert!(matches!(
+            result.unwrap_err(),
+            ProviderError::KeyUnavailable { .. }
+        ));
     }
 
     #[test]
@@ -1268,8 +1260,10 @@ mod tests {
             base_url: Some("http://127.0.0.1:11434/v1".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             worker_staleness_threshold_ms: None,
             plaintext_credentials: Default::default(),
+            api: None,
         };
         let model = swage_config::ModelEndpointConfig {
             provider_id: "anthropic".into(),
@@ -1280,9 +1274,11 @@ mod tests {
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         };
 
         // Safety: unsafe needed in edition 2024 for env mutation; only in tests.
@@ -1367,8 +1363,7 @@ mod tests {
         };
         let response = provider.complete(request).await.unwrap();
         assert_eq!(response.content, "mock response");
-        assert_eq!(response.input_tokens, 10);
-        assert_eq!(response.output_tokens, 5);
+        assert_eq!(response.usage, Some(TokenUsage::new(10, 5)));
         assert_eq!(response.finish_reason, FinishReason::Stop);
     }
 

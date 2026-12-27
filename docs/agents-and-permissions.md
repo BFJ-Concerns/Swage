@@ -102,8 +102,9 @@ The agent needs the `agent_definition` tool. Its shipped bundle,
 `definition-authoring`, also includes `task_definition` for delegated work
 contracts. In **Settings → Tools**, add `definition-authoring` to
 **Tool allow rules** if you use restricted rules; the default `*` already
-allows it. If you have overridden the shipped bundle mapping, **Tool bundles**
-must map `definition-authoring` to `["agent_definition", "task_definition"]`.
+allows it. If you have overridden the shipped bundle mapping, the
+`definition-authoring` bundle under **Tool bundles** must hold
+`agent_definition` and `task_definition`.
 Denies and narrower agent or delegation grants still apply. An agent that
 lacks this tool cannot grant itself access.
 
@@ -159,8 +160,8 @@ A complete creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
-`deny`, and `bundles`. `bundles` says which tools a bundle name in this
-`allow` list stands for. The bundles in **Settings → Tools** are not read
+`deny`, and `bundles`. `bundles` says which tools a bundle name in either
+`allow` or `deny` stands for. The bundles in **Settings → Tools** are not read
 here, so with `"bundles": {}` name each tool. An explicit `require_approval`
 field is refused before saving, including an empty list. Set approval
 requirements in the config files. Optional fields not shown above are
@@ -205,7 +206,8 @@ one. It cannot:
   variable in `config.toml`;
 - change where or how a provider that holds a key sends it: its address, its
   protocol, or whether the key may travel unencrypted;
-- sign a provider in or out, such as Codex;
+- sign a provider in or out, such as Codex, or choose whether Claude Code may
+  run turns on whatever it is set up with;
 - choose or clear a program the gateway runs on its own machine, such as the
   Python interpreter or the browser. You set these in `config.toml`;
 - change the sites the browser opens without asking, which `security_settings`
@@ -279,7 +281,8 @@ the conversation it came from is deleted.
 `surface` lists and reads any conversation's surfaces and the surface library,
 and makes the changes the surface panel and the library make: create and
 rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, save a surface to the library and delete a library entry. A note
+delete notes, save a surface to the library, change a library entry's name,
+description or tags, and delete a library entry. A note
 it leaves or edits is recorded as that agent's.
 
 `workflow` lists a topic's saved workflows and reads one with its script, so
@@ -310,19 +313,26 @@ plugin it grants to. A plugin runs code outside the sandbox in every turn
 where it is enabled, so in a session that reviews actions the person is asked
 before each install, enablement or secret grant, even in a sandboxed turn. The
 question for an install or enablement says how the plugin runs, its grants,
-tools, hooks, placements and secrets. A disablement, a removal or taking a
-grant away is reviewed like any other action. See [Installing from a
-conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+tools, hooks, placements and secrets. It names the browser controls the
+plugin can replace and the setting for each in the requested scope. For
+the conversation’s topic it also shows any different choice configured
+for the conversation’s agent. A disablement,
+a removal or taking a grant away is reviewed like any other action. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
-stores, rotates, revokes, restores and checks them. The secrets an agent
+stores, changes, rotates, revokes, restores, removes and checks them. It
+removes only a secret an agent stored. Once a login is stored, which agents may
+use it, whether it waits for your yes and how long it is kept are yours to
+change, under Settings → Logins. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
 `agent`, an owner Swage gives to no secret anyone else stores. No answer
 gives the agent a value, one it had generated included, and no page shows you
 one, so a generated value is used only through the secret: by a plugin
-granted it, or by a tool given its `secret://` reference. Registering a
-secret read from the gateway's environment or a file on its host, or changing
-where one is read from, stays yours. It can rotate a managed secret you
+granted it, by a tool given its `secret://` reference, or by a program that
+[fetches it by name](interfaces-and-tooling.md#logins-in-programs).
+Registering a secret read from the gateway's environment, a file on its host
+or a command, or changing where one is read from, stays yours. It can rotate a managed secret you
 stored by giving its new value, so it can put a new key you give it in place.
 A secret an agent stored becomes yours once you give it a new value, and any
 plugin an agent had granted it to loses the grant. A wildcard grant excludes
@@ -696,11 +706,13 @@ open session the question is shown by the same card as every other question
 and to every client the conversation is open in, until you answer it; "don't
 ask again" is remembered like any other answer, and covers a session you are
 about to start too. Each switch, each refusal, and each start under a way
-chosen for that session is recorded in the audit trail. After a switch, a
-browser page the session left open is held to the new choice: a site it
-opened under the old one is decided again, unless the browser's allowed sites
-or a remembered answer cover it. A process a plugin kept for the session
-stops, and starts under the new choice when it is next needed.
+chosen for that session is recorded in the audit trail. A switch to a way
+that allows less stops the turn the conversation is running, and the
+conversation says that the change stopped it. After a switch, a browser page
+the session left open is held to the new choice: a site it opened under the
+old one is decided again, unless the browser's allowed sites or a remembered
+answer cover it. A process a plugin kept for the session stops, and starts
+under the new choice when it is next needed.
 
 An agent cannot raise its own level. One that starts a conversation for you
 can name a way of running for it no freer than its own, and no agent switches
@@ -749,7 +761,7 @@ A topic that says nothing of its own about how its agents run asks as the
 install does. One that sets a `permission_preset` asks only where it says so
 itself.
 
-Releases up to 0.2.0 had a **Read-only** preset, which refused changes
+Releases up to 0.3.0 had a **Read-only** preset, which refused changes
 without asking. A conversation, topic or install that used it now runs with **Only
 what you gave it**, asking before changes, and `permission_preset = "read_only"` in a configuration file
 is read as those two lines.
@@ -768,8 +780,8 @@ work was not given to read, the work is done in the folder Swage makes instead.
 
 What you gave the conversation that does the work is for your own work in it,
 a website whose [page you handed
-back](interfaces-and-tooling.md#using-a-website-yourself) included. Where it was given a tool, a folder or a website that the agent handing it
-work was not, it has that thing as the other agent would have had to: with
+back](interfaces-and-tooling.md#using-a-website-yourself) included. Where it was given a tool, a folder, a website or a login that the agent
+handing it work was not, it has that thing as the other agent would have had to: with
 nobody asked, by asking you, or not at all where nobody attends. You are asked
 once for a piece of work, and can let your yes stand for the topic or
 everywhere. A tool on the other agent's `require_approval` list is reviewed at
@@ -879,6 +891,45 @@ agent's own `config.toml` instead (see [How the overlay
 works](#how-the-overlay-works) for where it is) and name the tool in its
 definition as well.
 
+### Finding a tool in Settings
+
+**Tool allow rules**, **Tool deny rules** and each bundle under **Tool
+bundles** are lists you add to from the tools this installation has: Swage's
+own, those offered only where named, and those of each plugin that is
+serving. Type in the field under a list to find a tool by its name or by what
+it does, and each tool says what it does beside its name. The arrow keys move
+through the matches and Enter takes the one marked.
+
+A list also takes what no tool is called. Type it and choose the entry that
+adds it as typed, or leave the field. Both lists take bundle names.
+Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
+**Tool deny rules**. An entry that names no
+tool the installation has, such as a tool of a plugin since removed, stays in
+its list and says so until you remove it.
+
+When you rename a bundle, the allow and deny rules on this page follow
+the new name. A tool that shared the original name stays on the list under
+its own name, even if it is switched off. Swage checks both names against
+the rules for each topic and agent. If the rename would change which tools
+a rule covers, Swage leaves the settings alone and tells you which rule
+needs attention.
+
+Wait for **All changes saved** before reusing a name. If a rename fails,
+you can put the original name back on the bundle with its original tools.
+If you removed a bundle by mistake and the removal has yet to save, type
+its name under **Tool bundles** and choose **Restore saved bundle**.
+
+A bundle named in **Settings → Security** keeps its name until you change
+the approval rule there. To keep asking about the same tools while you
+rename the bundle, list them individually in the approval rule first.
+
+The other settings that name something the installation holds work the same
+way: the judge's model, the context assembly, the voice provider and its two
+models, and the schemes an image reference may arrive under. Each still takes
+a name its list does not hold, such as a model no provider's listing names.
+Text typed into one of these fields is taken when you press Enter or leave the
+field.
+
 ### Tools a definition names but does not get
 
 An agent definition can name a tool that another rule withholds. **Settings →
@@ -907,7 +958,7 @@ The dispatcher combines the turn's deny list with the install's current
 deny list. Changes saved in Settings apply to new turns. The dispatcher
 checks permissions in this order:
 
-1. **Deny list.** A tool name or glob pattern in `deny` rejects every
+1. **Deny list.** A tool name, bundle or glob pattern in `deny` rejects every
    matching call.
 2. **Allow gate.** The tool must appear in `allow`, either by direct name,
    the `"*"` wildcard, or through a named bundle that expands to include it.
@@ -981,8 +1032,8 @@ Dispatch-bound intersection also handles approval requirements:
 ### Audit record
 
 After applying all bounds, the gateway records the effective `allow`,
-`deny` and `require_approval` lists. It expands bundle labels in `allow` and
-`require_approval` and retains the names and patterns in `deny`. The
+`deny` and `require_approval` lists. It expands bundle labels in all three lists
+and retains deny patterns. The
 `require_approval` list shows which calls the turn reviews under its
 session preset. It is empty under **No limits** or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
@@ -1135,9 +1186,13 @@ Over HTTPS, the
 sandboxed git's one credential helper asks the gateway through the turn's
 private socket, and the gateway runs `git credential fill` on the host, so
 the operator's own helpers answer with their own stores. A secret
-registered with the gateway is never an answer: governed secrets do not
-reach the sandbox. Nothing prompts, and every lookup is in the audit
-trail.
+registered with the gateway is never an answer to git. Nothing prompts, and
+every lookup is in the audit trail.
+
+A sandboxed command can also ask the gateway for a stored login by name, over
+a private socket of its own, where the agent running it may use that login. No
+other secret is given to it. See [Logins in
+programs](interfaces-and-tooling.md#logins-in-programs).
 
 Commit signing runs on the host: when the operator signs commits with SSH
 (`gpg.format ssh` and a `user.signingkey`), the sandboxed git is configured
@@ -1333,7 +1388,9 @@ the list is passed as it stands, with no exception for credentials: naming a
 provider key or the secret store's key there hands it to every command. The
 programs of an Antigravity or Claude subscription provider are the exception:
 they are given none of the list, so that a key on it is never billed for a
-turn meant to run on your subscription.
+turn meant to run on your subscription. To have Claude Code use a gateway or a
+key, see
+[Claude Code on a gateway or a key](interfaces-and-tooling.md#claude-code-on-a-gateway-or-a-key).
 
 ```toml
 [sandbox]
@@ -1416,8 +1473,11 @@ turn's commands do:
 - **Run without isolation after the sandbox could not start** (the question
   allowed, or `allow_degraded_execution`): the shell and Python run on the
   host, held by Landlock to what the turn may write and kept from the
-  gateway's port and your local sockets, as far as the running kernel's
-  Landlock supports; on a kernel without Landlock nothing confines them.
+  gateway's port and from your local sockets, as far as the running kernel's
+  Landlock supports; on a kernel without Landlock nothing confines them. The
+  sockets a sandboxed command reaches stay open to them: your SSH agent,
+  those in the folders the turn was given, the system's lookups of names,
+  and any you list as `sandbox.local_sockets`.
 - **Sandbox turned off** (`enabled = false`, or *Sandbox: Off*): both run
   on the host with no such rules.
 
@@ -1444,6 +1504,7 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| A login | The agent wants to use a login you marked to be asked about first |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked however the session runs, since nobody else can do it |
 | Switching to no limits | You choose **No limits** from the conversation's **Permissions** menu |
 
@@ -1728,10 +1789,11 @@ refused.
 
 Installed plugins add their own locations, named by what they share:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>` (see
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>` (see
 [plugins](interfaces-and-tooling.md#plugins)). Their variants are the names of
 the plugins that share the function and, for a slot, the filler the turn graph
-names. The same `enabled` and
+names. A web action also has the built-in choice `built_in`, which serves
+when the location is absent. The same `enabled` and
 `forced_variant` keys control them.
 
 The request judge is configured at install scope. Set

@@ -193,6 +193,7 @@ mod tests {
             policy: None,
             turn_id: None,
             access: None,
+            reply_control: None,
         }
         .into();
         let config = swage_config::ResolvedConfig::default();

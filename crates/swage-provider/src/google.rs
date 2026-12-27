@@ -180,6 +180,8 @@ struct GeminiThinkingConfig {
 /// The request builder expresses an already-resolved control only.
 fn google_thinking_config(control: EffortControl) -> Option<GeminiThinkingConfig> {
     match control {
+        // A caller supplying an unresolved zero must not disable thinking.
+        EffortControl::Budget { tokens: 0 } => None,
         EffortControl::Budget { tokens } => Some(GeminiThinkingConfig {
             thinking_budget: tokens,
         }),
@@ -325,6 +327,7 @@ struct GeminiFunctionDeclaration {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct GenerateContentResponse {
+    error: Option<serde_json::Value>,
     model_version: Option<String>,
     #[serde(default)]
     candidates: Vec<Candidate>,
@@ -420,9 +423,11 @@ impl Candidate {
 #[serde(rename_all = "camelCase")]
 struct UsageMetadata {
     #[serde(default)]
-    prompt_token_count: u32,
+    prompt_token_count: Option<u32>,
     #[serde(default)]
-    candidates_token_count: u32,
+    candidates_token_count: Option<u32>,
+    /// Gemini bills thoughts as output but counts them separately.
+    thoughts_token_count: Option<u32>,
     /// The part of the prompt the model's cache served, implicitly or from
     /// a cached content; Gemini reports no writes.
     #[serde(default)]
@@ -431,7 +436,10 @@ struct UsageMetadata {
 
 impl From<&UsageMetadata> for TokenUsage {
     fn from(usage: &UsageMetadata) -> Self {
-        Self::new(usage.prompt_token_count, usage.candidates_token_count).with_cache(
+        let output = usage
+            .candidates_token_count
+            .and_then(|candidates| candidates.checked_add(usage.thoughts_token_count.unwrap_or(0)));
+        Self::reported(usage.prompt_token_count, output).with_cache(
             usage.cached_content_token_count,
             None,
             None,
@@ -513,10 +521,10 @@ impl GoogleProvider {
             ));
         }
 
-        let gemini_response: GenerateContentResponse = crate::http::reply_json(
+        let gemini_response: GenerateContentResponse = crate::http::completion_json(
             response,
             &self.config.base_url,
-            ProviderError::InvalidResponse,
+            self.config.provider_id_or(ADAPTER),
         )
         .await?;
 
@@ -546,27 +554,12 @@ impl GoogleProvider {
             generate_content_path(model, stream)
         );
         let api_key = self.config.api_key.as_deref();
-        let authenticated = api_key.is_some();
-        // reqwest does not strip custom auth headers on cross-origin redirects.
-        let follows = || {
-            reqwest::redirect::Policy::custom(move |attempt| {
-                if authenticated
-                    && attempt
-                        .previous()
-                        .first()
-                        .is_some_and(|original| original.origin() != attempt.url().origin())
-                {
-                    return attempt.stop();
-                }
-                reqwest::redirect::Policy::default().redirect(attempt)
-            })
-        };
         let client = build_provider_client(
             self.config.provider_id_or(ADAPTER),
             &url,
             self.config.call_wrapper(),
             |builder| provider_read_bound(builder, stream),
-            follows,
+            || crate::http::key_redirects(api_key.is_some()),
         )?;
         let mut request = client.post(url).json(body);
         if let Some(key) = self.config.api_key.as_deref() {
@@ -1092,27 +1085,47 @@ struct GeminiStream {
     saw_tool_call: bool,
     finish_reason: Option<FinishReason>,
     stop_reason: Option<String>,
-    usage: Option<TokenUsage>,
+    model_version: Option<String>,
+    usage: Option<UsageMetadata>,
 }
 
 impl GeminiStream {
-    /// The usage an event after the finish reason reports, and nothing
-    /// else of it: the reply was settled at its finish. An event that is
-    /// not a reply's shape reports none.
+    // Counts are cumulative and may arrive on different frames. Reconcile
+    // each component before adding candidates and thoughts together.
+    fn report_usage(&mut self, report: UsageMetadata) {
+        let Some(total) = self.usage.as_mut() else {
+            self.usage = Some(report);
+            return;
+        };
+        total.prompt_token_count = total.prompt_token_count.max(report.prompt_token_count);
+        total.candidates_token_count = total
+            .candidates_token_count
+            .max(report.candidates_token_count);
+        total.thoughts_token_count = total.thoughts_token_count.max(report.thoughts_token_count);
+        total.cached_content_token_count = total
+            .cached_content_token_count
+            .max(report.cached_content_token_count);
+    }
+
+    fn totals(&self) -> Option<TokenUsage> {
+        self.usage.as_ref().map(TokenUsage::from)
+    }
+
+    /// After the finish only the accounting fields can still change.
     fn read_trailing_usage(&mut self, data: &str) {
-        /// The usage an event reports, read without the rest of it, so that
-        /// a part of the event this adapter does not take cannot lose it.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct TrailingUsage {
-            #[serde(default)]
+            model_version: Option<String>,
             usage_metadata: Option<UsageMetadata>,
         }
-        if let Ok(TrailingUsage {
-            usage_metadata: Some(usage),
-        }) = serde_json::from_str(data)
-        {
-            self.usage = Some((&usage).into());
+        if let Ok(frame) = serde_json::from_str::<TrailingUsage>(data) {
+            if let Some(model) = frame.model_version.filter(|name| !name.trim().is_empty()) {
+                self.model_version = Some(model);
+            }
+            if let Some(usage) = frame.usage_metadata {
+                self.report_usage(usage);
+            }
         }
     }
 
@@ -1121,14 +1134,32 @@ impl GeminiStream {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
         })?;
 
+        if let Some(error) = &response.error {
+            let provider = self
+                .origin
+                .as_ref()
+                .map_or(ADAPTER, ReasoningOrigin::provider_id);
+            return Ok(vec![crate::http::stream_failure(provider, error, || {
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Gemini stream error")
+                    .to_owned()
+            })]);
+        }
         if let Some(reason) = response.stop_reason() {
             if response.candidates.is_empty() {
                 self.finish_reason = Some(FinishReason::ContentFilter);
             }
             self.stop_reason = Some(reason);
         }
-        if let Some(usage) = &response.usage_metadata {
-            self.usage = Some(usage.into());
+        if let Some(model) = response
+            .model_version
+            .filter(|model| !model.trim().is_empty())
+        {
+            self.model_version = Some(model);
+        }
+        if let Some(usage) = response.usage_metadata {
+            self.report_usage(usage);
         }
 
         let mut chunks = Vec::new();
@@ -1267,13 +1298,12 @@ impl LlmProvider for GoogleProvider {
         let usage = gemini_response.usage_metadata.as_ref();
         Ok(CompletionResponse {
             content,
-            input_tokens: usage.map_or(0, |u| u.prompt_token_count),
-            output_tokens: usage.map_or(0, |u| u.candidates_token_count),
-            usage_reported: usage.is_some(),
+            usage: usage.map(TokenUsage::from),
             finish_reason,
             provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
             model: gemini_response.model_version.clone(),
+            upstream: None,
         })
     }
 
@@ -1298,13 +1328,12 @@ impl LlmProvider for GoogleProvider {
         let usage = gemini_response.usage_metadata.as_ref();
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: usage.map_or(0, |u| u.prompt_token_count),
-            output_tokens: usage.map_or(0, |u| u.candidates_token_count),
-            usage_reported: usage.is_some(),
+            usage: usage.map(TokenUsage::from),
             finish_reason,
             cost: None,
             tool_calls,
             model: gemini_response.model_version.clone(),
+            upstream: None,
         })
     }
 
@@ -1363,9 +1392,7 @@ impl LlmProvider for GoogleProvider {
                     }
                 };
                 let err = crate::http::map_http_error(&provider_id, status, body_text, None);
-                let _ = tx.send(StreamChunk::Error {
-                    message: err.to_string(),
-                });
+                let _ = tx.send(crate::http::failure_chunk(err));
                 return;
             }
 
@@ -1378,7 +1405,7 @@ impl LlmProvider for GoogleProvider {
                 origin: Some(origin),
                 ..GeminiStream::default()
             };
-            let mut forwarded = crate::provider::ReportedUsage::default();
+            let mut forwarded = crate::usage::ReportedUsage::default();
             let mut saw_output = false;
             // Heard at the finish reason, the provider's last word: what
             // follows it is read for a bounded time for the usage it
@@ -1387,6 +1414,7 @@ impl LlmProvider for GoogleProvider {
             // of the reply has been given.
             let mut read_on = crate::http::ReadOn::default();
             let mut stopped = None;
+            let mut serving_model = None;
 
             loop {
                 let Some(event) = read_on.next(&mut events).await else {
@@ -1395,7 +1423,7 @@ impl LlmProvider for GoogleProvider {
                 if matches!(&event, Ok(event) if event.data == crate::http::END_OF_EVENTS) {
                     break;
                 }
-                if read_on.has_heard() {
+                let parsed = if read_on.has_heard() {
                     match event {
                         Ok(event) => stream.read_trailing_usage(&event.data),
                         Err(error @ ProviderError::CallStopped { .. }) => {
@@ -1404,14 +1432,30 @@ impl LlmProvider for GoogleProvider {
                         }
                         Err(_) => break,
                     }
-                    if let Some(growth) = stream.usage.clone().and_then(|u| forwarded.growth(u))
-                        && tx.send(StreamChunk::Usage(growth)).is_err()
+                    Ok(Vec::new())
+                } else {
+                    event.and_then(|event| stream.parse_event(&event.data))
+                };
+                // Forward the model before a later stop or transport error can
+                // end the stream. A normal STOP often carries no explanation.
+                if let Some(model) = stream.model_version.take()
+                    && serving_model.as_ref() != Some(&model)
+                {
+                    serving_model =
+                        Some(GoogleProvider::redact_api_key(&model, api_key.as_deref()));
+                    let witness = ProviderResponseWitness {
+                        http_status,
+                        model: serving_model.clone(),
+                        ..Default::default()
+                    };
+                    if tx
+                        .send(StreamChunk::ProviderResponseWitness(witness))
+                        .is_err()
                     {
                         return;
                     }
-                    continue;
                 }
-                let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
+                let chunks = match parsed {
                     Ok(chunks) => chunks,
                     Err(error @ ProviderError::CallStopped { .. }) => {
                         let _ = tx.send(crate::http::failure_chunk(error));
@@ -1433,7 +1477,20 @@ impl LlmProvider for GoogleProvider {
                         .await;
                     }
                 };
-                for chunk in chunks {
+                for mut chunk in chunks {
+                    if matches!(
+                        chunk,
+                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                    ) {
+                        crate::provider::mask_failure(&mut chunk, api_key.as_deref());
+                        return crate::http::end_reply(
+                            &tx,
+                            events.as_mut(),
+                            chunk,
+                            wrapped.as_ref(),
+                        )
+                        .await;
+                    }
                     saw_output |= matches!(
                         &chunk,
                         StreamChunk::Delta { content } if !content.is_empty()
@@ -1442,14 +1499,14 @@ impl LlmProvider for GoogleProvider {
                         return;
                     }
                 }
-                if let Some(growth) = stream.usage.clone().and_then(|u| forwarded.growth(u))
+                if let Some(growth) = stream.totals().and_then(|u| forwarded.growth(u))
                     && tx.send(StreamChunk::Usage(growth)).is_err()
                 {
                     return;
                 }
                 // A finish reason is the provider's last word: the reply is
                 // settled on it, not on the body's end.
-                if stream.finish_reason.is_some() {
+                if stream.finish_reason.is_some() && !read_on.has_heard() {
                     read_on.heard();
                 }
             }
@@ -1460,7 +1517,8 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
-                        usage: stream.usage.clone(),
+                        model: serving_model,
+                        usage: stream.totals(),
                         ..ProviderResponseWitness::default()
                     },
                 ));
@@ -1475,15 +1533,16 @@ impl LlmProvider for GoogleProvider {
                 }
             }
             let finish_reason = stream.take_finish_reason();
-            if let Some(reason) = stream.stop_reason {
+            if let Some(reason) = stream.stop_reason.take() {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
+                        model: serving_model,
                         stop_reason: Some(GoogleProvider::redact_api_key(
                             &reason,
                             api_key.as_deref(),
                         )),
-                        usage: stream.usage.clone(),
+                        usage: stream.totals(),
                         ..ProviderResponseWitness::default()
                     },
                 ));
@@ -1820,6 +1879,46 @@ mod tests {
             snapshot["body"]["tools"][0]["functionDeclarations"][0]["name"],
             "ping"
         );
+    }
+
+    #[test]
+    fn only_explicit_supported_off_sends_a_zero_google_budget() {
+        use swage_core::Effort;
+        assert!(google_thinking_config(EffortControl::Budget { tokens: 0 }).is_none());
+        for (model, floor) in [
+            ("gemini-2.5-flash", 1),
+            ("gemini-2.5-flash-lite", 512),
+            ("custom", 1),
+        ] {
+            for can_disable in [false, true] {
+                for max_tokens in [0, 1, 24576] {
+                    let capability = swage_config::Protocol::Google.served_effort_capability(
+                        model,
+                        Some(EffortCapability::Budget {
+                            min_tokens: 0,
+                            max_tokens,
+                            can_disable,
+                        }),
+                        None,
+                    );
+                    for level in Effort::ALL {
+                        let resolved = swage_core::resolve_effort(level, &capability);
+                        let sent = google_thinking_config(resolved.control)
+                            .map(|config| config.thinking_budget);
+                        if can_disable && level == Effort::Off {
+                            assert_eq!(sent, Some(0));
+                        } else if max_tokens < floor {
+                            assert_eq!(sent, None);
+                        } else {
+                            assert!((floor..=max_tokens).contains(&sent.unwrap()));
+                            if matches!(level, Effort::Off | Effort::Minimal) {
+                                assert_eq!(sent, Some(floor));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2279,6 +2378,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn plain_stop_and_trailing_frames_both_report_the_serving_model() {
+        let chunks = stopped_at_the_end(&[
+            r#"{"modelVersion":"first"}"#,
+            r#"{"modelVersion":"first","candidates":[{"finishReason":"STOP"}]}"#,
+            r#"{"modelVersion":"served","usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#,
+        ]).await;
+        let models: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderResponseWitness(w) => w.model.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, ["first", "served"]);
+    }
+
     /// Usage after the finish reason is kept though a part of its event
     /// that the adapter does not take cannot be read.
     #[tokio::test]
@@ -2287,8 +2403,11 @@ mod tests {
         stream.read_trailing_usage(
             r#"{"candidates":"not a list","usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
         );
-        let usage = stream.usage.expect("the usage is kept");
-        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
+        let usage = stream.totals().expect("the usage is kept");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(7), Some(2))
+        );
     }
 
     #[test]
@@ -2401,6 +2520,7 @@ mod tests {
     #[test]
     fn parse_response_extracts_text() {
         let response = GenerateContentResponse {
+            error: None,
             model_version: None,
             candidates: vec![Candidate {
                 content: Some(GeminiContent {
@@ -2420,8 +2540,9 @@ mod tests {
                 safety_ratings: Vec::new(),
             }],
             usage_metadata: Some(UsageMetadata {
-                prompt_token_count: 10,
-                candidates_token_count: 5,
+                prompt_token_count: Some(10),
+                candidates_token_count: Some(5),
+                thoughts_token_count: None,
                 cached_content_token_count: None,
             }),
             prompt_feedback: None,
@@ -2435,6 +2556,7 @@ mod tests {
     #[test]
     fn parse_response_extracts_function_calls() {
         let response = GenerateContentResponse {
+            error: None,
             model_version: None,
             candidates: vec![Candidate {
                 content: Some(GeminiContent {
@@ -2471,6 +2593,7 @@ mod tests {
     #[test]
     fn parse_response_errors_on_empty_candidates() {
         let response = GenerateContentResponse {
+            error: None,
             model_version: None,
             candidates: vec![],
             usage_metadata: None,
@@ -2620,7 +2743,7 @@ mod tests {
     /// ahead of which the stream keeps them.
     #[tokio::test]
     async fn a_streamed_reply_goes_back_as_its_signed_parts() {
-        let frame = r#"{"candidates":[{"content":{"role":"model","parts":[
+        let frame = r#"{"modelVersion":"served","candidates":[{"content":{"role":"model","parts":[
             {"text":"First part.","thoughtSignature":"sig-first"},
             {"text":"Last part.","thoughtSignature":"sig-last"}
         ]},"finishReason":"STOP"}]}"#
@@ -2648,6 +2771,8 @@ mod tests {
             .iter()
             .position(|chunk| matches!(chunk, StreamChunk::Done { .. }))
             .expect("the stream completes");
+        assert!(chunks[..done].iter().any(|chunk| matches!(chunk,
+            StreamChunk::ProviderResponseWitness(w) if w.model.as_deref() == Some("served"))));
         let mut text = String::new();
         let mut kept = Vec::new();
         for chunk in &chunks[..done] {
@@ -2823,7 +2948,7 @@ mod tests {
                 .as_deref(),
             Some("Hi"),
         );
-        assert_eq!(response.usage_metadata.unwrap().prompt_token_count, 5);
+        assert_eq!(response.usage_metadata.unwrap().prompt_token_count, Some(5));
     }
 
     #[test]

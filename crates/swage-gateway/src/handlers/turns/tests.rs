@@ -56,13 +56,12 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
                 .push(request);
             Ok(CompletionResponse {
                 content: "Compacted history".to_string(),
-                input_tokens: 10,
-                output_tokens: 2,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(10, 2)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1204,6 +1203,19 @@ fn serving_evidence_keeps_partial_output_and_distinguishes_same_model_on_two_pro
         })
     );
 
+    // An installed program names its models itself, and by names of its own.
+    let mut handed_over = attempt("f", Some("program"), "succeeded", true);
+    handed_over["route_id"] = crate::installed_program::ATTEMPT_ROUTE.into();
+    let served = json!({
+        "model_id": "shared-in-full", "provider": "maker", "provider_id": "program",
+    });
+    let snapshot = json!({
+        "provider_attempts": [handed_over],
+        "provider_visible": { "runtime_serving_models": [served] },
+    });
+    let models = super::serving_models(&snapshot.to_string()).unwrap();
+    assert_eq!(json!(models), json!([served]));
+
     let mut legacy = attempt("legacy", None, "succeeded", false);
     legacy.as_object_mut().unwrap().remove("provider_id");
     legacy.as_object_mut().unwrap().remove("contributed_output");
@@ -1247,7 +1259,19 @@ async fn polling_does_not_expose_a_success_while_its_audit_is_pending() {
         })
         .await
         .unwrap();
-    let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn.id).await;
+    let events = crate::turn_queue::deliver_turn_to_session(
+        &state,
+        session_id,
+        turn.id,
+        crate::websocket::ServerEvent::TurnStarted {
+            turn_id: turn.id,
+            thread_id: turn.thread_id,
+            client_id: None,
+            began_ms_ago: None,
+        },
+        None,
+    )
+    .await;
     state
         .storage
         .update_turn_state(turn.id, TurnState::Completed)

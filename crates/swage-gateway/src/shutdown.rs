@@ -24,6 +24,119 @@ use crate::state::AppState;
 
 pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the turn was running.";
 
+/// The one line added to a conversation after a restart its agent asked for
+/// completes and the gateway is running again.
+pub(crate) const RESTART_COMPLETED_LINE: &str = "Swage restarted and is running.";
+
+const RESTART_NOTICE_FILE: &str = "restart-notice.json";
+
+/// Persist the conversation turn that asked for a restart so the freshly
+/// started gateway can post its confirmation line once running.
+pub(crate) fn save_pending_restart_notice(
+    config_root: &std::path::Path,
+    requester: &crate::state::RestartRequester,
+) {
+    let path = config_root.join(RESTART_NOTICE_FILE);
+    match serde_json::to_string(requester) {
+        Ok(json) => {
+            if let Err(error) = std::fs::write(&path, json) {
+                warn!(path = %path.display(), %error, "failed to record pending restart notice");
+            }
+        }
+        Err(error) => warn!(%error, "failed to serialise pending restart notice"),
+    }
+}
+
+/// Remove any pending restart notice without posting it (e.g. when a stop
+/// signal overtakes a restart).
+pub(crate) fn clear_pending_restart_notice(config_root: &std::path::Path) {
+    let path = config_root.join(RESTART_NOTICE_FILE);
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = %path.display(), %error, "failed to remove pending restart notice");
+    }
+}
+
+/// Post the one confirmation line to the conversation whose agent asked for
+/// this restart, if a pending notice was left by the previous run.
+pub(crate) async fn announce_completed_restart(
+    state: &AppState,
+    config_root: &std::path::Path,
+) -> Result<bool, StorageError> {
+    let path = config_root.join(RESTART_NOTICE_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "failed to read pending restart notice");
+            return Ok(false);
+        }
+    };
+    clear_pending_restart_notice(config_root);
+    let requester: crate::state::RestartRequester = match serde_json::from_str(&raw) {
+        Ok(requester) => requester,
+        Err(error) => {
+            warn!(%error, "ignoring unreadable pending restart notice");
+            return Ok(false);
+        }
+    };
+    if state
+        .storage
+        .get_session(requester.session_id)
+        .await?
+        .is_none()
+        || state.storage.get(requester.thread_id).await?.is_none()
+    {
+        return Ok(false);
+    }
+    let existing = state
+        .storage
+        .list_messages_by_thread(requester.thread_id)
+        .await?;
+    let turn_has_reply = existing.iter().any(|message| {
+        message.turn_id == Some(requester.turn_id) && message.role == swage_core::Role::Assistant
+    });
+    // When the turn had no assistant reply yet, attach this line to the turn
+    // so its tool call (`settings(restart_gateway)`) and turn context remain
+    // reachable on it. When the agent already wrote a reply, keep that reply
+    // as the turn's own and append this confirmation line right after it.
+    let message = state
+        .storage
+        .append_message(swage_storage::model::AppendMessage {
+            client_id: None,
+            thread_id: requester.thread_id,
+            attachments: Vec::new(),
+            turn_id: (!turn_has_reply).then_some(requester.turn_id),
+            role: swage_core::Role::Assistant,
+            origin: MessageOrigin::Platform,
+            delivered: false,
+            content: RESTART_COMPLETED_LINE.to_owned(),
+            agent_id: requester.agent_id,
+        })
+        .await?;
+    if !turn_has_reply {
+        let _ = state
+            .storage
+            .update_response(requester.turn_id, RESTART_COMPLETED_LINE)
+            .await;
+    }
+    if let Ok(view) = crate::service::message_view(
+        message,
+        Some(swage_protocol::client::conversation::TurnState::Completed),
+        Vec::new(),
+    ) {
+        let _ = state
+            .broadcast
+            .send(crate::websocket::ServerEvent::MessageAppended {
+                session_id: requester.session_id,
+                message: view,
+            });
+    }
+    crate::service::announce_session_updated(&state.broadcast, requester.session_id);
+    Ok(true)
+}
+
 /// Why start-up recovery interrupted a turn: the gateway stopped under it
 /// without recording its ending.
 pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
@@ -77,6 +190,7 @@ pub async fn shutdown_active_turns(state: &AppState) {
     }
     let turns = state.turn_ownership.held().await;
     let count = turns.len();
+    let restart_turn = state.restart_requester().map(|req| req.turn_id);
     let mut sealed = std::collections::HashMap::with_capacity(count);
     for held in &turns {
         let session_id = held.session_id;
@@ -85,10 +199,17 @@ pub async fn shutdown_active_turns(state: &AppState) {
         // acknowledged keeps its cancellation and cannot resume delegation;
         // record it before shutdown's reason is published so the turn's own
         // ending keeps `Cancelled` and restores any unadmitted queue.
+        // The turn that asked for a restart seals as Completed instead of
+        // Interrupted so it ends without a fault.
+        let desired_ending = if Some(turn_id) == restart_turn {
+            swage_storage::TurnState::Completed
+        } else {
+            swage_storage::TurnState::Interrupted
+        };
         let ending = state
             .turn_ownership
             .session(session_id)
-            .conclude(turn_id, swage_storage::TurnState::Interrupted)
+            .conclude(turn_id, desired_ending)
             .await;
         if ending == swage_storage::TurnState::Cancelled
             && let Err(error) = crate::turn::turn_release::record_terminal_state(
@@ -134,6 +255,8 @@ pub async fn shutdown_active_turns(state: &AppState) {
                     if !turn.state.is_terminal() {
                         let ending = if sealed.get(&turn.id) == Some(&TurnState::Cancelled) {
                             TurnEnding::Cancelled
+                        } else if Some(turn.id) == restart_turn {
+                            TurnEnding::Completed
                         } else {
                             TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.to_owned())
                         };
@@ -497,19 +620,25 @@ async fn resume_delegating_parent(
     // A parent that drained the queue continues for the inputs it admitted:
     // their attendance and destinations, not those of a neighbour refused
     // at admission. Any other parent keeps its own attribution.
-    let (attended, delivery_targets) = match storage.admitted_queued_sources(parent.id).await? {
-        Some(sources) => (
-            sources.iter().any(|source| source.attended),
-            sources
-                .iter()
-                .flat_map(|source| source.delivery_targets.iter().cloned())
-                .collect(),
-        ),
-        None => (
-            parent.attribution.attended,
-            parent.attribution.delivery_targets.clone(),
-        ),
-    };
+    // Work it had taken up goes on under the Stops and for the schedules it
+    // already had.
+    let (attended, delivery_targets, turn_options) =
+        match storage.admitted_queued_sources(parent.id).await? {
+            Some(sources) => (
+                sources.iter().any(|source| source.attended),
+                sources
+                    .iter()
+                    .flat_map(|source| source.delivery_targets.iter().cloned())
+                    .collect(),
+                Some(swage_storage::QueuedTurnOptions::carried_on(&sources))
+                    .filter(swage_storage::QueuedTurnOptions::continues_work),
+            ),
+            None => (
+                parent.attribution.attended,
+                parent.attribution.delivery_targets.clone(),
+                None,
+            ),
+        };
     let channel_message_ids = storage
         .list_channel_messages_by_turn(parent.id)
         .await?
@@ -523,7 +652,7 @@ async fn resume_delegating_parent(
             NewQueuedTurnInput {
                 own_turn: false,
                 requested_model: None,
-                turn_options: None,
+                turn_options,
                 skill_names: Vec::new(),
                 delivery_targets,
                 client_id: None,
@@ -545,21 +674,22 @@ async fn resume_delegating_parent(
 /// Counts returned by [`recover_orphaned_background_runs`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BackgroundRunRecoveryCounts {
-    pub schedule_runs_failed: u64,
+    pub schedule_runs_ended: u64,
     pub background_jobs_retried: u64,
 }
 
 /// Repair background maintenance rows left mid-run by an unclean shutdown.
 ///
-/// Schedule runs are marked failed because their durable run row already
-/// belongs to a previous process. Attachment jobs are moved back to
+/// A schedule run cannot go on, since it belongs to a previous process. It is
+/// ended by what it had recorded: completed where its output had reached every
+/// destination, and failed or stopped otherwise. Attachment jobs are moved back to
 /// `retried`, which is already part of the runnable-job selector and lets
 /// ingestion safely resume on the next tick.
 pub async fn recover_orphaned_background_runs(
     storage: &dyn Storage,
 ) -> Result<BackgroundRunRecoveryCounts, StorageError> {
     Ok(BackgroundRunRecoveryCounts {
-        schedule_runs_failed: storage
+        schedule_runs_ended: storage
             .recover_incomplete_schedule_runs(SCHEDULE_INTERRUPTION_REASON)
             .await?,
         background_jobs_retried: storage
@@ -3579,5 +3709,142 @@ mod tests {
         assert_eq!(counts.rejected_by_timeout, 0);
         assert_eq!(counts.interrupted_by_timeout, 0);
         assert_eq!(counts.orphaned_cleaned, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_requester_turn_completes_cleanly_while_other_turns_are_interrupted() {
+        use swage_storage::model::{NewThread, NewTurn};
+        use swage_storage::store::{
+            MessageStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+        };
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let req_session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let req_thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: req_session.id,
+                agent_id: "default".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let req_turn = storage
+            .create_turn(NewTurn {
+                thread_id: req_thread.id,
+                agent_id: "default".into(),
+                state: TurnState::Processing,
+                user_input: Some("Restart Swage".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+
+        let other_session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let other_thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: other_session.id,
+                agent_id: "default".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let other_turn = storage
+            .create_turn(NewTurn {
+                thread_id: other_thread.id,
+                agent_id: "default".into(),
+                state: TurnState::Processing,
+                user_input: Some("Unrelated work".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all([]),
+            None,
+            root.path().to_path_buf(),
+        );
+        let _req_owner = state
+            .turn_ownership
+            .session(req_session.id)
+            .claim()
+            .await
+            .unwrap()
+            .start(req_turn.id, tokio_util::sync::CancellationToken::new());
+        let _other_owner = state
+            .turn_ownership
+            .session(other_session.id)
+            .claim()
+            .await
+            .unwrap()
+            .start(other_turn.id, tokio_util::sync::CancellationToken::new());
+
+        let requester = crate::state::RestartRequester {
+            session_id: req_session.id,
+            thread_id: req_thread.id,
+            turn_id: req_turn.id,
+            agent_id: "default".into(),
+        };
+        state.set_restart_requester(requester.clone());
+        shutdown_active_turns(&state).await;
+
+        let settled_req = storage.get_turn(req_turn.id).await.unwrap().unwrap();
+        assert_eq!(settled_req.state, TurnState::Completed);
+        assert_eq!(settled_req.failure_message, None);
+
+        let settled_other = storage.get_turn(other_turn.id).await.unwrap().unwrap();
+        assert_eq!(settled_other.state, TurnState::Interrupted);
+        assert_eq!(
+            settled_other.failure_message.as_deref(),
+            Some(TURN_SHUTDOWN_REASON)
+        );
+
+        // Saving and announcing the restart notice posts one clean platform line
+        // on the requesting conversation and consumes the file so it posts once.
+        save_pending_restart_notice(root.path(), &requester);
+        let mut events = state.broadcast.subscribe();
+        assert!(
+            announce_completed_restart(&state, root.path())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !announce_completed_restart(&state, root.path())
+                .await
+                .unwrap()
+        );
+
+        let messages = storage
+            .list_messages_by_thread(req_thread.id)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, RESTART_COMPLETED_LINE);
+        assert_eq!(messages[0].role, swage_core::Role::Assistant);
+        assert_eq!(messages[0].origin, MessageOrigin::Platform);
+        assert_eq!(messages[0].turn_id, Some(req_turn.id));
+
+        let announced = events
+            .try_recv()
+            .expect("expected MessageAppended broadcast");
+        assert!(matches!(
+            announced,
+            crate::websocket::ServerEvent::MessageAppended { session_id, message }
+                if session_id == req_session.id && message.content == RESTART_COMPLETED_LINE
+        ));
     }
 }

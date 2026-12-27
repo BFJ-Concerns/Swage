@@ -22,8 +22,8 @@ use uuid::Uuid;
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::QueuedMessageView;
 use swage_protocol::client::websocket::ServerEvent;
-use swage_storage::TurnState;
 use swage_storage::model::{MessageOrigin, NewQueuedTurnInput, QueuedTurnInput};
+use swage_storage::{Turn, TurnState};
 
 use crate::service::{message_view, pending_turn_state};
 use crate::state::AppState;
@@ -83,8 +83,7 @@ pub async fn queue_input(
     let requested_model = input.model_choice.clone();
     let options = input.retry_of.map(|id| swage_storage::QueuedTurnOptions {
         retry_of: Some(id),
-        output_schema: None,
-        compaction_focus: None,
+        ..Default::default()
     });
     queue_input_with_options(
         state,
@@ -145,18 +144,14 @@ pub(crate) async fn queue_input_with_attribution(
     schedule_run_id: Option<Uuid>,
     channel_message_ids: Vec<Uuid>,
     attendance: QueueAttendance,
-    delivery_targets: Vec<crate::channel_gateway::DeliveryTarget>,
+    delivery_targets: Vec<crate::channel_gateway::ReplyDestination>,
     found_holding: Option<Uuid>,
     limits: crate::turn::Limits,
 ) -> Result<QueuedMessageView, GatewayError> {
     let input = NewQueuedTurnInput {
         requested_model,
         turn_options,
-        delivery_targets: delivery_targets
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
+        delivery_targets: crate::channel_gateway::stored_destinations(&delivery_targets)?,
         attended: matches!(attendance, QueueAttendance::Attended),
         own_turn: false,
         client_id: input.client_id,
@@ -196,6 +191,9 @@ pub(crate) async fn queue_arrival(
 ) -> Result<Vec<QueuedMessageView>, GatewayError> {
     let arrival = state.queue_arrivals.lock().await;
     let queued = persist.await?;
+    if queued.is_empty() {
+        return Ok(Vec::new());
+    }
     let views = publish_queued_inputs(state, session_id, &queued).await?;
     drop(arrival);
     if let Some(claim) = state
@@ -255,47 +253,103 @@ pub fn drains_queue_after(turn_state: TurnState) -> bool {
     !matches!(turn_state, TurnState::Interrupted | TurnState::Cancelled)
 }
 
-/// The channel a turn sends its events into so that they reach every view
-/// open on its session — those open when the turn starts and those that
-/// connect, or reconnect, while it runs. The turn's release waits for the
-/// events already sent to enter the session's listeners, so whatever the
-/// session does next reaches them after the turn's own ending.
+/// Something that reads a turn's events beside the views open on its
+/// session. It is given each event before those views are, its opening and
+/// what is said once the turn has handed on excepted.
+pub(crate) struct TurnEventReader {
+    events: mpsc::UnboundedSender<ServerEvent>,
+    subscription: Arc<Mutex<SubscriptionState>>,
+}
+
+impl TurnEventReader {
+    /// Read the events `subscription` takes, on `events`.
+    pub(crate) fn new(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        subscription: Arc<Mutex<SubscriptionState>>,
+    ) -> Self {
+        Self {
+            events,
+            subscription,
+        }
+    }
+
+    async fn read(&self, event: &ServerEvent) {
+        let mut event = event.clone();
+        if self
+            .subscription
+            .lock()
+            .await
+            .prepare_for_delivery(&mut event)
+        {
+            let _ = self.events.send(event);
+        }
+    }
+}
+
+/// Open `turn_id` on the views of its session with `opening`, and return the
+/// channel its events go into. They reach every view open on the session —
+/// those open when the turn starts and those that connect, or reconnect,
+/// while it runs, which are sent the turn from its opening. The coordinator
+/// calls this for every turn it runs, whatever started it, so nothing that
+/// starts a turn has to.
 pub(crate) async fn deliver_turn_to_session(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
+    opening: ServerEvent,
+    reader: Option<TurnEventReader>,
 ) -> mpsc::UnboundedSender<ServerEvent> {
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ServerEvent>();
-    let listeners = state.clone();
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    relay_turn_to_session(state, session_id, turn_id, opening, events_rx, reader).await;
+    events_tx
+}
+
+/// As [`deliver_turn_to_session`], for a turn whose events already go into a
+/// channel. The turn's release waits for the events already sent to enter
+/// the session's listeners, so whatever the session does next reaches them
+/// after the turn's own ending.
+pub(crate) async fn relay_turn_to_session(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    opening: ServerEvent,
+    mut events_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    reader: Option<TurnEventReader>,
+) {
+    state.turn_followers.relay(turn_id, &opening);
+    state.send_to_session(session_id, &opening).await;
+    let relay_state = state.clone();
     let finish = tokio_util::sync::CancellationToken::new();
     let relay_finish = finish.clone();
     let task = tokio::spawn(async move {
+        let relay = async |event: ServerEvent| {
+            if let Some(reader) = &reader {
+                reader.read(&event).await;
+            }
+            relay_state.turn_followers.relay(turn_id, &event);
+            relay_state.send_to_session(session_id, &event).await;
+        };
         loop {
             tokio::select! {
                 _ = relay_finish.cancelled() => {
                     events_rx.close();
                     while let Some(event) = events_rx.recv().await {
-                        listeners.turn_followers.relay(turn_id, &event);
-                        listeners.send_to_session(session_id, &event).await;
+                        relay(event).await;
                     }
                     break;
                 }
                 event = events_rx.recv() => match event {
-                    Some(event) => {
-                        listeners.turn_followers.relay(turn_id, &event);
-                        listeners.send_to_session(session_id, &event).await;
-                    }
+                    Some(event) => relay(event).await,
                     None => break,
                 },
             }
         }
-        listeners.finish_turn_events(session_id, turn_id).await;
+        relay_state.finish_turn_events(session_id, turn_id).await;
     });
     state.turn_event_deliveries.lock().await.insert(
         turn_id,
         Arc::new(Mutex::new(Some(SessionEventDelivery { finish, task }))),
     );
-    events_tx
 }
 
 /// Run the queue's drain on its own task, if no turn holds the session; a
@@ -375,6 +429,7 @@ async fn drain_claimed(
             let Some(session) = state.storage.get_session(session_id).await? else {
                 return Ok(None);
             };
+            drop_stopped_continuations(state).await?;
             state
                 .storage
                 .drain_queued_turn_inputs_before_shutdown(
@@ -399,12 +454,31 @@ async fn drain_claimed(
             }
         }
     };
-    let turn = drained.turn;
+    // Held until the chats behind the messages have been told how it went.
+    let _sending = state.sends.token();
+    // Read while the conversation and its chats' links are sure to be here:
+    // one deleted under the turn takes both with it, and these are then who
+    // is told so.
+    let destinations = reply_destinations(state, session_id, &drained).await;
+    let batch = Box::new(drained);
+    let turn = batch.turn.clone();
+    let attended = batch.attended;
+    let request_origin = batch
+        .messages
+        .first()
+        .map(|message| message.origin)
+        .unwrap_or(MessageOrigin::User);
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
-    let request = drained.inputs.first();
+    let request = batch.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());
     let turn_options = request.and_then(|input| input.turn_options.clone());
+    let resume_from = turn_options
+        .as_ref()
+        .and_then(|options| options.resume_turns.first().copied());
+    let continues = turn_options
+        .clone()
+        .filter(swage_storage::QueuedTurnOptions::continues_work);
     let (output_schema, compaction_focus, retry_of) = match turn_options {
         Some(options) => (
             options.output_schema,
@@ -416,111 +490,55 @@ async fn drain_claimed(
 
     let mut owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
     let settlement = owner.observe_settlement();
-    // No single client owns a turn the queue started.
-    let events_tx = deliver_turn_to_session(state, session_id, turn_id).await;
-    let result = async {
-        // A schedule's queued brief brings the work behind its firing to the
-        // turn that runs it.
-        for run_id in &drained.schedule_run_ids {
-            if let Some(behind) = crate::work_behind::kept(state, "schedule_run", *run_id).await? {
-                crate::work_behind::keep(
-                    state,
-                    Some(session_id),
-                    crate::work_behind::TURN,
-                    turn_id,
-                    &behind,
-                )
-                .await?;
-            }
-        }
-        for input in &drained.inputs {
-            if input.origin != MessageOrigin::Delegation {
-                continue;
-            }
-            let behind =
-                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?;
-            crate::work_behind::keep(
-                state,
-                Some(session_id),
-                crate::work_behind::TURN,
-                turn_id,
-                &behind,
-            )
-            .await?;
-        }
-        // Each recorded row replaces the queued input it came from. Then
-        // the view starts displaying the new turn on that thread.
-        for (recorded, input) in drained.messages.iter().zip(&drained.inputs) {
-            state
-                .send_to_session(
-                    session_id,
-                    &ServerEvent::QueuedMessageSent {
-                        session_id,
-                        queued_id: input.id,
-                        message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
-                    },
-                )
-                .await;
-        }
-        let started = ServerEvent::QueueDrained {
-            session_id,
-            turn_id,
-            thread_id,
-            queued_ids: drained.inputs.iter().map(|input| input.id).collect(),
-        };
-        state.turn_followers.relay(turn_id, &started);
-        state.send_to_session(session_id, &started).await;
-
-        // The recorded rows hold the attachments the turn's history is
-        // rebuilt from, and the turn admits each row's against its provider.
-        let input = TurnInput {
-            client_id: None,
-            retry_of,
-            instructions: None,
-            text: turn.user_input.clone().unwrap_or_default(),
-            attachments: Vec::new(),
-            origin: drained
-                .messages
-                .first()
-                .map(|message| message.origin)
-                .unwrap_or(MessageOrigin::User),
-            reply_request: None,
-            step_failure_plan: None,
-            held_turn_end: None,
-            model_choice: None,
-            on_configured_model: false,
-            // Each admitted row's own skills are read from its account.
-            skill_names: Vec::new(),
-        };
-        Box::pin(crate::turn::process_turn_with_composition_and_focus(
-            state,
-            session_id,
-            Some(thread_id),
-            input,
-            events_tx,
-            Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
-            output_schema,
-            None,
-            None,
-            crate::turn::TurnAuthority::Owned(owner),
-            // Person-facing inputs make the whole batch attended; a batch of
-            // channel and schedule inputs keeps their unattended execution.
-            if drained.attended {
-                TurnAttendance::Attended
-            } else {
-                TurnAttendance::Unattended
-            },
-            Default::default(),
-            None,
-            compaction_focus,
-            requested_model,
-            None,
-            None,
-            None,
-            true,
-        ))
-        .await
-    }
+    // The store has taken the inputs, so nothing may fail between here and the
+    // coordinator, which settles a turn that cannot start. What a queued turn
+    // needs set up first is done there (`keep_origins`).
+    //
+    // The recorded rows hold the attachments the turn's history is
+    // rebuilt from, and the turn admits each row's against its provider.
+    let input = TurnInput {
+        client_id: None,
+        retry_of,
+        instructions: None,
+        text: turn.user_input.clone().unwrap_or_default(),
+        resume_from,
+        delivery_targets: Vec::new(),
+        attachments: Vec::new(),
+        origin: request_origin,
+        reply_request: None,
+        step_failure_plan: None,
+        held_turn_end: None,
+        model_choice: None,
+        model_from: crate::turn::ModelFrom::Session,
+        // Each admitted row's own skills are read from its account.
+        skill_names: Vec::new(),
+    };
+    let result = Box::pin(crate::turn::process_turn_with_composition_and_focus(
+        state,
+        session_id,
+        Some(thread_id),
+        input,
+        None,
+        output_schema,
+        None,
+        None,
+        crate::turn::TurnAuthority::Drained { owner, batch },
+        // Person-facing inputs make the whole batch attended; a batch of
+        // channel and schedule inputs keeps their unattended execution.
+        if attended {
+            TurnAttendance::Attended
+        } else {
+            TurnAttendance::Unattended
+        },
+        Default::default(),
+        None,
+        compaction_focus,
+        requested_model,
+        None,
+        None,
+        None,
+        true,
+    ))
     .await;
     // The coordinator can return while hand-off retries a failed ending.
     // Keep schedule accounting and channel delivery behind that hand-off.
@@ -534,8 +552,20 @@ async fn drain_claimed(
         }
     };
     let Some(settled) = settled else {
-        // An independent request stopped during admission keeps its ID in
-        // the queue. Its provisional turn has no deliveries to settle.
+        if state.storage.get_session(session_id).await?.is_some() {
+            // An independent request stopped during admission keeps its ID in
+            // the queue. Its provisional turn has no deliveries to settle.
+            return Ok(None);
+        }
+        crate::channel_gateway::deliver_to_targets(
+            state,
+            None,
+            // The turn went with its conversation, so no record can name it.
+            crate::channel_gateway::DeliveryAttribution::default(),
+            &destinations?,
+            &crate::channel_gateway::reply::Reply::conversation_deleted().text,
+        )
+        .await?;
         return Ok(None);
     };
     let mut delivery_error = None;
@@ -543,19 +573,14 @@ async fn drain_claimed(
     // refused took a failed turn of its own — or, the last of a batch none of
     // which passed, the batch's — while the rest ran as this one. Its
     // schedule run ends on that turn, its inbox rows are attributed to it,
-    // and only admitted inputs' destinations are sent the batch's reply.
-    let mut answered_targets = Vec::new();
-    let mut answered_channel_messages = Vec::new();
+    // and its destinations, as they stand now, are sent what came of that turn.
+    let mut to_tell: Vec<(Turn, Vec<crate::channel_gateway::DeliveryTarget>)> = Vec::new();
     for account in state.storage.turn_input_accounts(turn.id).await? {
         let input = account.source;
         if account.outcome == swage_storage::turn_input_account::InputOutcome::Requeued {
             continue;
         }
-        let admitted = account.outcome == swage_storage::turn_input_account::InputOutcome::Admitted;
-        if admitted {
-            answered_targets.extend(input.delivery_targets.iter().cloned());
-            answered_channel_messages.extend(input.channel_message_ids.iter().copied());
-        } else if account.turn_id != settled.id
+        if account.turn_id != settled.id
             && !input.channel_message_ids.is_empty()
             && let Err(error) = state
                 .storage
@@ -564,9 +589,6 @@ async fn drain_claimed(
         {
             delivery_error.get_or_insert(error.into());
         }
-        let Some(run_id) = input.schedule_run_id else {
-            continue;
-        };
         let ended_on = if account.turn_id == settled.id {
             settled.clone()
         } else {
@@ -574,6 +596,27 @@ async fn drain_claimed(
                 Some(turn) => turn,
                 None => settled.clone(),
             }
+        };
+        let targets = crate::channel_gateway::reply_targets(
+            state,
+            session_id,
+            account.turn_id,
+            input.clone(),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            delivery_error.get_or_insert(error);
+            Vec::new()
+        });
+        let told = match to_tell.iter().position(|(turn, _)| turn.id == ended_on.id) {
+            Some(index) => &mut to_tell[index].1,
+            None => &mut to_tell.push_mut((ended_on.clone(), Vec::new())).1,
+        };
+        for target in targets {
+            crate::channel_gateway::push_unique_target(told, target);
+        }
+        let Some(run_id) = input.schedule_run_id else {
+            continue;
         };
         if ended_on.id != settled.id
             && let Err(error) = state
@@ -593,56 +636,146 @@ async fn drain_claimed(
             delivery_error.get_or_insert(error);
         }
     }
-    if settled.state == TurnState::Completed {
-        let mut targets = answered_targets
-            .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<Vec<crate::channel_gateway::DeliveryTarget>, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
-        let mut origins: Vec<swage_storage::PendingChannelOrigin> = Vec::new();
-        for row in state
-            .storage
-            .list_channel_messages_by_turn(settled.id)
-            .await?
-            .into_iter()
-            .filter(|row| answered_channel_messages.contains(&row.id))
-        {
-            let origin = swage_storage::PendingChannelOrigin {
-                integration: row.integration,
-                account: row.account,
-                conversation: row.conversation,
-            };
-            if !origins.contains(&origin) {
-                origins.push(origin);
-            }
+    for (turn, targets) in to_tell {
+        if targets.is_empty() {
+            continue;
         }
-        for origin in origins {
-            targets.extend(crate::channel_gateway::queued_response_targets(state, origin).await?);
-        }
-        let mut unique = Vec::new();
-        for target in targets {
-            crate::channel_gateway::push_unique_target(&mut unique, target);
-        }
+        let Some(reply) = crate::channel_gateway::reply::Reply::of(state, &turn).await else {
+            continue;
+        };
         if let Err(error) = crate::channel_gateway::deliver_to_targets(
             state,
             session_id,
             crate::channel_gateway::DeliveryAttribution {
                 schedule_run: None,
-                turn_id: Some(settled.id),
+                turn_id: Some(turn.id),
             },
-            &unique,
-            settled.assistant_response.as_deref().unwrap_or_default(),
+            &targets,
+            &reply.text,
         )
         .await
         {
             delivery_error.get_or_insert(error);
         }
     }
+    // A Stop of the conversation leaves its queue standing. This turn ended
+    // with work stopped elsewhere, so what waits behind it goes on.
+    if settled.state == TurnState::Cancelled
+        && let Some(options) = &continues
+        && state.storage.work_stopped(options).await?
+    {
+        spawn_drain(state.clone(), session_id);
+    }
     result?;
     if let Some(error) = delivery_error {
         return Err(error);
     }
     Ok(Some(turn.id))
+}
+
+/// Where the replies to a batch's inputs go, as the turn begins.
+async fn reply_destinations(
+    state: &AppState,
+    session_id: Uuid,
+    batch: &swage_storage::DrainedTurnQueue,
+) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
+    let mut targets = Vec::new();
+    for input in &batch.inputs {
+        for target in
+            crate::channel_gateway::reply_targets(state, session_id, batch.turn.id, input.into())
+                .await?
+        {
+            crate::channel_gateway::push_unique_target(&mut targets, target);
+        }
+    }
+    Ok(targets)
+}
+
+/// Take out of the queues what would go on with work the person has stopped,
+/// and out of the views that show it waiting.
+pub(crate) async fn drop_stopped_continuations(
+    state: &AppState,
+) -> Result<(), swage_core::StorageError> {
+    let mut dropped: std::collections::BTreeMap<Uuid, Vec<Uuid>> = Default::default();
+    for (session_id, queued_id) in state.storage.take_stopped_continuations().await? {
+        dropped.entry(session_id).or_default().push(queued_id);
+    }
+    for (session_id, message_ids) in dropped {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::MessagesRemoved {
+                    session_id,
+                    message_ids,
+                },
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Tell the session's views that each recorded row has replaced the queued
+/// input it came from. Said before the turn opens on them.
+pub(crate) async fn announce_taken(
+    state: &AppState,
+    session_id: Uuid,
+    batch: &swage_storage::DrainedTurnQueue,
+) -> Result<(), GatewayError> {
+    for (recorded, input) in batch.messages.iter().zip(&batch.inputs) {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::QueuedMessageSent {
+                    session_id,
+                    queued_id: input.id,
+                    message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
+                },
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Keep with the queued turn what each of its inputs came from, before the
+/// turn is admitted under it: the work behind a schedule's firing, that an
+/// answer goes on from, and that behind a message another agent sent.
+pub(crate) async fn keep_origins(
+    state: &AppState,
+    session_id: Uuid,
+    batch: &swage_storage::DrainedTurnQueue,
+) -> Result<(), GatewayError> {
+    let keep = async |behind: &crate::work_behind::Behind| {
+        crate::work_behind::keep(
+            state,
+            Some(session_id),
+            crate::work_behind::TURN,
+            batch.turn.id,
+            behind,
+        )
+        .await
+    };
+    for run_id in &batch.schedule_run_ids {
+        if let Some(behind) = crate::work_behind::kept(state, "schedule_run", *run_id).await? {
+            keep(&behind).await?;
+        }
+    }
+    for input in &batch.inputs {
+        if let Some(options) = &input.turn_options {
+            crate::resumption::keep_limits(state, session_id, batch.turn.id, options).await?;
+        }
+        if input.origin == MessageOrigin::Delegation {
+            keep(
+                &crate::work_behind::of_continued_turn(
+                    state,
+                    batch.turn.thread_id,
+                    input.created_at,
+                )
+                .await?,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// After a restart: every session with a queue and no live turn runs its
@@ -1244,6 +1377,7 @@ mod tests {
                     turn_id,
                     thread_id,
                     queued_ids: vec![Uuid::new_v4()],
+                    began_ms_ago: None,
                 },
             )
             .await;
@@ -1767,9 +1901,10 @@ mod tests {
         );
         assert_eq!(users[0].turn_id, Some(ran));
         assert_eq!(users[3].turn_id, Some(ran));
-        assert!(
-            users[2].attachments.is_empty(),
-            "a refused row keeps only its text"
+        assert_eq!(
+            users[2].attachments.len(),
+            1,
+            "a refused message keeps its picture"
         );
         let mut causes = Vec::new();
         for refused in [&users[1], &users[2]] {
@@ -1964,8 +2099,8 @@ mod tests {
         let blocked = queue_and_drain(&state, session_id, thread.id, TurnInput::text("BLOCK this"))
             .await
             .expect_err("the hook blocks the queued input");
-        // A refused attachment fails its turn the same way, keeping only
-        // the text.
+        // A refused attachment fails its turn the same way, and stays with
+        // its message for the person to send again.
         let refused = queue_and_drain(
             &state,
             session_id,
@@ -2004,7 +2139,7 @@ mod tests {
             ]
         );
         assert_eq!(users[0].turn_id, Some(rewritten));
-        assert!(users[2].attachments.is_empty());
+        assert_eq!(users[2].attachments.len(), 1);
         for (message, error) in [(users[1], &blocked), (users[2], &refused)] {
             let turn = state
                 .storage
@@ -2056,15 +2191,9 @@ mod tests {
             .collect();
         assert_eq!(endings, [blocked.to_string(), refused.to_string()]);
 
-        crate::turn::process_person_turn(
-            &state,
-            session_id,
-            None,
-            TurnInput::text("next"),
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-        )
-        .await
-        .expect("the next turn runs");
+        crate::turn::process_person_turn(&state, session_id, None, TurnInput::text("next"))
+            .await
+            .expect("the next turn runs");
         assert_eq!(
             user_texts(&captured)[1],
             ["my [redacted] plan".to_owned(), "next".to_owned()],
@@ -2139,6 +2268,176 @@ mod tests {
         assert_eq!(order, ["drained", "first_failed", "drained", "completed"]);
     }
 
+    /// Records of whose work a queued input came from are written once the
+    /// store has taken the input and opened its turn. One that cannot be
+    /// written ends that turn as any refused at admission, so the person sees
+    /// what did not run and the next message does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_turn_whose_origin_cannot_be_kept_ends_and_the_next_message_runs() {
+        use swage_storage::{MessageStore, ScheduleStore, TurnQueueStore, TurnStore};
+        for scheduled in [true, false] {
+            let (mut state, _) = make_state_with_session(reply("next answered")).await;
+            let root = tempfile::tempdir().unwrap();
+            let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+            let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+                .await
+                .unwrap();
+            state.storage = storage.clone();
+            state.topic_store = storage.clone();
+            state.config_root = root.path().to_path_buf();
+            let session_id = swage_storage::store::SessionStore::create_session(
+                storage.as_ref(),
+                swage_storage::fixtures::new_session(topic.id),
+            )
+            .await
+            .unwrap()
+            .id;
+            let thread = swage_storage::store::ThreadStore::create(
+                storage.as_ref(),
+                swage_storage::model::NewThread {
+                    session_id,
+                    agent_id: "gateway".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let work = crate::work_behind::Behind::of_one(session_id);
+            let earlier = crate::automated_turn::create_placeholder_turn(
+                &state, session_id, "gateway", "earlier",
+            )
+            .await
+            .unwrap();
+            crate::work_behind::keep(
+                &state,
+                Some(session_id),
+                crate::work_behind::TURN,
+                earlier,
+                &work,
+            )
+            .await
+            .unwrap();
+            state
+                .occupy_session(session_id, CancellationToken::new())
+                .await;
+            let run_id = if scheduled {
+                use swage_protocol::client::schedule::{
+                    CreateScheduleRequest, ScheduleCreator, ScheduleSpec, SessionPolicy,
+                };
+                let schedule = crate::schedule::create_schedule(
+                    &state,
+                    CreateScheduleRequest {
+                        message: "first".into(),
+                        spec: ScheduleSpec::Interval {
+                            every: "every 5 hours".into(),
+                        },
+                        session: SessionPolicy::Continuation { session_id },
+                        routing: None,
+                        gate: None,
+                        script: None,
+                    },
+                    ScheduleCreator::User,
+                )
+                .await
+                .unwrap();
+                crate::schedule::trigger_schedule(&state, schedule.id)
+                    .await
+                    .unwrap();
+                let run_id = storage.list_queued_turn_inputs(session_id).await.unwrap()[0]
+                    .schedule_run_id
+                    .unwrap();
+                crate::work_behind::keep(&state, Some(session_id), "schedule_run", run_id, &work)
+                    .await
+                    .unwrap();
+                Some(run_id)
+            } else {
+                queue_input(
+                    &state,
+                    session_id,
+                    thread.id,
+                    TurnInput::text("first").with_origin(MessageOrigin::Delegation),
+                    None,
+                )
+                .await
+                .unwrap();
+                None
+            };
+            state
+                .storage
+                .update_turn_state(earlier, TurnState::Failed)
+                .await
+                .unwrap();
+            state.vacate_session(session_id).await;
+            let (listener, mut events) = mpsc::unbounded_channel();
+            state.listen_to_session(session_id, listener).await;
+            storage
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER no_room BEFORE INSERT ON audit_events
+                         WHEN NEW.event_kind = 'work_behind'
+                         BEGIN SELECT RAISE(ABORT, 'no room for the record'); END;",
+                    )
+                })
+                .await
+                .unwrap();
+
+            let error = drain_queue(&state, session_id)
+                .await
+                .expect_err("the origin could not be kept")
+                .to_string();
+            assert!(error.contains("no room for the record"), "{error}");
+
+            let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+            let failed = turns.last().unwrap();
+            assert_eq!(failed.state, TurnState::Failed, "scheduled: {scheduled}");
+            assert!(
+                failed
+                    .failure_message
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("no room for the record"))
+            );
+            let shown = storage.list_messages_by_thread(thread.id).await.unwrap();
+            assert!(
+                shown
+                    .iter()
+                    .any(|message| message.turn_id == Some(failed.id)
+                        && message.content.contains("first")),
+                "the conversation keeps what did not run"
+            );
+            if let Some(run_id) = run_id {
+                assert_eq!(
+                    storage
+                        .get_schedule_run(run_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    swage_protocol::client::schedule::ScheduleRunState::Failed
+                );
+            }
+            let mut told = false;
+            while let Ok(event) = events.try_recv() {
+                told |= matches!(event, ServerEvent::TurnFailed { turn_id, .. } if turn_id == failed.id);
+            }
+            assert!(told, "an open view hears that the turn failed");
+            assert!(!state.session_is_occupied(session_id).await);
+
+            storage
+                .with_conn(|conn| conn.execute_batch("DROP TRIGGER no_room"))
+                .await
+                .unwrap();
+            queue_input(&state, session_id, thread.id, TurnInput::text("next"), None)
+                .await
+                .unwrap();
+            let next = completed_turn_on(&state, thread.id).await;
+            assert_eq!(next.user_input.as_deref(), Some("next"));
+            assert_eq!(
+                storage.list_turns_by_thread(thread.id).await.unwrap().len(),
+                turns.len() + 1,
+                "the turn that failed is not run again"
+            );
+        }
+    }
+
     /// A person's turn that fails tells the views so while the session is
     /// still its own: the queue behind it starts only afterwards, so the
     /// ending cannot be taken for the queued turn's.
@@ -2177,16 +2476,9 @@ mod tests {
         .await
         .unwrap();
 
-        let blocked = crate::turn::run_person_turn(
-            &state,
-            session_id,
-            turn,
-            owner,
-            person,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-        )
-        .await
-        .expect_err("the hook blocks the person's message");
+        let blocked = crate::turn::run_person_turn(&state, session_id, turn, owner, person)
+            .await
+            .expect_err("the hook blocks the person's message");
         let mut order = Vec::new();
         loop {
             let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())

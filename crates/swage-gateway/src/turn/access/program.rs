@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use swage_agent::context::AgentToolContext;
-use swage_agent::{AgentError, HostedTurn};
+use swage_agent::{AgentError, HostedTurn, NO_LONGER_WANTED};
 use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
 use swage_protocol::client::resource::{
@@ -21,11 +21,12 @@ use swage_protocol::client::resource::{
 use swage_sandbox::SandboxConfig;
 use swage_tool::run_access::RunAccess;
 use swage_tool::tool::Tool;
+use tokio_util::sync::CancellationToken;
 
 use super::super::GrantedReach;
 use swage_storage::Decision;
 
-use super::{Complaint, NamingCall, TurnAccess, lacked, path_text, refusal, refused};
+use super::{Complaint, NamingCall, TurnAccess, lacked, path_text, refusal};
 
 /// Something the program would carry out itself, or has, as a call of the
 /// session's tool that does the same.
@@ -36,6 +37,8 @@ pub(crate) struct ProgramAction<'a> {
     /// The program's name for it.
     id: String,
     arguments: Value,
+    /// Cancelled once the program waits for no answer about it.
+    gone: CancellationToken,
 }
 
 /// Whether an action goes on to a review as a call of the session's tool.
@@ -56,6 +59,7 @@ impl<'a> ProgramAction<'a> {
         tool: &str,
         id: &str,
         arguments: Value,
+        gone: &CancellationToken,
     ) -> Option<Self> {
         Some(Self {
             turn,
@@ -63,7 +67,31 @@ impl<'a> ProgramAction<'a> {
             tool: turn.dispatcher()?.registry().get(tool)?,
             id: id.to_owned(),
             arguments,
+            gone: gone.clone(),
         })
+    }
+
+    /// Decide something of the action by `settle` ([`HostedTurn::settling`]).
+    /// The program is refused what it stopped waiting for. The outer error
+    /// ends the turn.
+    async fn settling<T, F>(
+        &self,
+        settle: impl FnOnce(AgentToolContext) -> F,
+    ) -> Result<Result<T, ToolError>, AgentError>
+    where
+        F: Future<Output = Result<T, ToolError>>,
+    {
+        let settled = self
+            .turn
+            .settling(&self.id, self.gone.cancelled(), settle)
+            .await?;
+        Ok(settled.unwrap_or_else(|| {
+            Err(ToolError::ExecutionFailed {
+                name: self.tool.name().to_owned(),
+                message: NO_LONGER_WANTED.to_owned(),
+            }
+            .before_execution())
+        }))
     }
 
     fn call<'c>(&'c self, ctx: &'c AgentToolContext) -> NamingCall<'c> {
@@ -91,11 +119,10 @@ impl<'a> ProgramAction<'a> {
                 Err(ToolError::RequiresApproval { .. })
             )
         });
-        self.turn
-            .settling(&self.id, |ctx| async move {
-                access.have_granted_tool(reviewed, self.call(&ctx)).await
-            })
-            .await
+        self.settling(
+            |ctx| async move { access.have_granted_tool(reviewed, self.call(&ctx)).await },
+        )
+        .await
     }
 
     /// Have the tool, and each of `wanted`, a path the action touches and
@@ -155,13 +182,10 @@ impl<'a> ProgramAction<'a> {
         }
         let needs = &needs;
         let obtained = self
-            .turn
-            .settling(&self.id, |ctx| async move {
-                access.obtain(needs, self.call(&ctx)).await
-            })
+            .settling(|ctx| async move { access.obtain(needs, self.call(&ctx)).await })
             .await?;
-        if obtained.is_err() {
-            return Ok(obtained);
+        if let Err(refused) = obtained {
+            return Ok(Err(refused));
         }
         let now = match self.reach_now().await {
             Ok(now) => now,
@@ -242,11 +266,10 @@ impl<'a> ProgramAction<'a> {
     /// The outer error ends the turn.
     pub(crate) async fn run_unconfined(&self) -> Result<Result<(), ToolError>, AgentError> {
         let access = self.reach.access();
-        self.turn
-            .settling(&self.id, |ctx| async move {
-                access.obtain(&[unconfined()], self.call(&ctx)).await
-            })
-            .await
+        let had = self
+            .settling(|ctx| async move { access.obtain(&[unconfined()], self.call(&ctx)).await })
+            .await?;
+        Ok(had.map(drop))
     }
 
     /// Refuse and record `resource`, which the program could not be given by
@@ -361,7 +384,7 @@ impl TurnAccess {
             return unrecorded;
         }
         let lacks = vec![lacked(resource, standing, because)];
-        refused(call, lacks, &self.now().await)
+        self.refused(call, lacks, &self.now().await).await
     }
 
     /// What of the run's limits stopped the command `call` that a program ran

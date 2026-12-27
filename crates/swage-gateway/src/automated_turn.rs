@@ -1,15 +1,13 @@
-use std::sync::Arc;
-
-use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, StorageError};
 use swage_storage::NewTurn;
 
 use crate::state::AppState;
-use crate::subscription::SubscriptionState;
 use crate::thread_selection::resolve_thread_for_session;
 use crate::turn::Limits;
+use crate::turn::ownership::OwnedTurn;
+use crate::turn::{TurnAuthority, TurnInput};
 
 /// Map a placeholder-turn insertion failure to a gateway error.
 ///
@@ -45,11 +43,40 @@ pub(crate) async fn create_placeholder_turn_within(
     message: &str,
     limits: &Limits,
 ) -> Result<Uuid, GatewayError> {
+    if state.turn_ownership.session(session_id).is_held().await {
+        return Err(GatewayError::TurnInProgress { session_id });
+    }
+    record_placeholder(state, session_id, agent_id, message, limits).await
+}
+
+/// Hold the session from the moment the placeholder is recorded so Stop
+/// reaches work done before the turn enters the coordinator.
+pub(crate) async fn claim_placeholder_turn(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    message: &str,
+) -> Result<OwnedTurn, GatewayError> {
+    let claim = state
+        .turn_ownership
+        .session(session_id)
+        .claim()
+        .await
+        .ok_or(GatewayError::TurnInProgress { session_id })?;
+    let turn_id = record_placeholder(state, session_id, agent_id, message, &Limits::NONE).await?;
+    Ok(claim.start(turn_id, tokio_util::sync::CancellationToken::new()))
+}
+
+async fn record_placeholder(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    message: &str,
+    limits: &Limits,
+) -> Result<Uuid, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let existing_turns = state.storage.list_turns_by_thread(thread.id).await?;
-    if existing_turns.iter().any(|turn| !turn.state.is_terminal())
-        || state.turn_ownership.session(session_id).is_held().await
-    {
+    if existing_turns.iter().any(|turn| !turn.state.is_terminal()) {
         return Err(GatewayError::TurnInProgress { session_id });
     }
 
@@ -80,24 +107,53 @@ pub async fn run_placeholder_turn(
     input: impl Into<crate::turn::TurnInput>,
     turn_id: Uuid,
 ) -> Result<String, GatewayError> {
-    let input: crate::turn::TurnInput = input.into();
-    let has_step_dependencies = input.step_failure_plan.is_some();
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
-    tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
-
-    Box::pin(crate::turn::process_turn_with_existing_turn(
+    execute_placeholder(
         state,
         session_id,
         Some(thread.id),
+        input.into(),
+        turn_id,
+        TurnAuthority::Recorded(turn_id),
+    )
+    .await
+}
+
+pub(crate) async fn run_claimed_turn(
+    state: &AppState,
+    owner: OwnedTurn,
+    input: TurnInput,
+) -> Result<String, GatewayError> {
+    execute_placeholder(
+        state,
+        owner.session_id(),
+        None,
         input,
-        ws_tx,
-        subscription,
+        owner.id(),
+        TurnAuthority::Owned(owner),
+    )
+    .await
+}
+
+async fn execute_placeholder(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Option<Uuid>,
+    input: TurnInput,
+    turn_id: Uuid,
+    authority: TurnAuthority,
+) -> Result<String, GatewayError> {
+    let has_step_dependencies = input.step_failure_plan.is_some();
+    Box::pin(crate::turn::process_turn_with_existing_turn(
+        state,
+        session_id,
+        thread_id,
+        input,
         None,
         None,
         None,
-        crate::turn::TurnAuthority::Recorded(turn_id),
+        None,
+        authority,
         crate::turn::TurnAttendance::Unattended,
     ))
     .await?;
@@ -127,6 +183,8 @@ pub async fn run_placeholder_turn(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::Value;
 
     use swage_core::{FinishReason, StreamChunk};
@@ -246,6 +304,31 @@ mod tests {
             session_id,
         );
         assert!(matches!(mapped, GatewayError::Storage(_)));
+    }
+
+    /// What a schedule and a memory pass run.
+    #[tokio::test]
+    async fn a_view_opened_on_an_automated_turn_is_given_the_turn_so_far() {
+        let (state, session_id) = crate::test_support::make_state_with_tool_provider(
+            crate::test_support::half_written_turn("echo"),
+        )
+        .await;
+        let turn_id = create_placeholder_turn(&state, session_id, "gateway", "Sort the entries")
+            .await
+            .unwrap();
+        let running = tokio::spawn({
+            let state = state.clone();
+            async move { run_placeholder_turn(&state, session_id, "Sort the entries", turn_id).await }
+        });
+
+        let (opened, mut events) =
+            crate::test_support::open_half_written_turn(&state, session_id).await;
+        assert_eq!(opened, turn_id);
+        crate::turn::cancel_turn(&state, session_id).await.unwrap();
+        let _ = running.await.unwrap();
+        let ended = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, crate::websocket::ServerEvent::Cancelled { turn_id } if turn_id == opened));
+        assert!(ended, "the view hears the turn end");
     }
 
     #[tokio::test]

@@ -13,8 +13,8 @@
 use uuid::Uuid;
 
 use swage_core::{
-    ChatMessage, CompletionRequest, ContentPart, Role, ToolReplayPart, UnusableSummary,
-    transcript_for_model_context,
+    ChatMessage, CompletionRequest, ContentPart, ProviderError, Role, ToolReplayPart,
+    UnusableSummary, transcript_for_model_context,
 };
 use swage_protocol::client::context::{CompactionRecord, SuccessionCall};
 use swage_provider::LlmProvider;
@@ -97,7 +97,7 @@ impl SuppliedReasoning {
 /// it made so the compaction record carries them.
 #[async_trait::async_trait]
 pub trait CompactionSummariser: Send + Sync {
-    async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer;
+    async fn summarise(&self, request: CompletionRequest) -> Result<SummaryAnswer, ProviderError>;
 
     fn required_step_failure(&self) -> Option<&str> {
         None
@@ -146,7 +146,7 @@ pub async fn compact_restating(
     if let Some(changes) = changes {
         let evaluation =
             exceeds_threshold_with_model(&messages, threshold, provider, model, supplied, false)
-                .await;
+                .await?;
         if !evaluation.exceeds {
             return Ok((messages, None));
         }
@@ -192,6 +192,7 @@ pub struct ThresholdEvaluation {
 /// breach if a later provider count is unavailable, unless the current
 /// text-only prompt has a byte upper bound within the threshold. Estimate-only
 /// breaches do not set that flag and continue to fall back to the local estimate.
+/// A failed key stops the turn here, before another request can use it.
 pub async fn exceeds_threshold_with_model(
     messages: &[ChatMessage],
     threshold: &CompactionThreshold,
@@ -199,16 +200,16 @@ pub async fn exceeds_threshold_with_model(
     model: Option<&str>,
     supplied: SuppliedReasoning,
     threshold_known_exceeded: bool,
-) -> ThresholdEvaluation {
+) -> Result<ThresholdEvaluation, ProviderError> {
     let messages = supplied.as_sent(messages);
     let messages = messages.as_ref();
-    match threshold {
+    Ok(match threshold {
         CompactionThreshold::TokenCount(max_tokens) => {
             if token_count_byte_upper_bound(messages).is_some_and(|bound| bound <= *max_tokens) {
-                return ThresholdEvaluation {
+                return Ok(ThresholdEvaluation {
                     exceeds: false,
                     native_breach: false,
-                };
+                });
             }
 
             match provider
@@ -222,6 +223,7 @@ pub async fn exceeds_threshold_with_model(
                         native_breach: exceeds,
                     }
                 }
+                Err(error) if error.is_key_failure() => return Err(error),
                 Ok(None) | Err(_) => ThresholdEvaluation {
                     exceeds: threshold_known_exceeded
                         || estimated_tokens(messages) > *max_tokens as usize,
@@ -233,7 +235,7 @@ pub async fn exceeds_threshold_with_model(
             exceeds: messages.len() > *max_count as usize,
             native_breach: false,
         },
-    }
+    })
 }
 
 /// Compact a history using the tokenizer and completion model selected for the
@@ -266,7 +268,7 @@ pub async fn compact_with_model(
             supplied,
             false,
         )
-        .await;
+        .await?;
         native_breach |= evaluation.native_breach;
         if !evaluation.exceeds {
             return Ok((messages, None));
@@ -276,14 +278,15 @@ pub async fn compact_with_model(
 
     // Tier 1 — Summarise: condense the older half of the conversation via an
     // LLM call on the turn's model. Falls back gracefully if the provider
-    // call fails or its reply cannot stand in for the messages.
+    // call fails or its reply cannot stand in for the messages, unless
+    // the key itself failed and we must stop using it.
     let SummaryOutcome {
         messages,
         removed: mut messages_removed,
         staying,
         failure_reason,
         calls,
-    } = try_summarise(messages, provider, summariser, focus, model).await;
+    } = try_summarise(messages, provider, summariser, focus, model).await?;
     if let Some(reason) = summariser.and_then(CompactionSummariser::required_step_failure) {
         return Err(AgentError::RequiredStepFailed(reason.to_owned()));
     }
@@ -296,7 +299,7 @@ pub async fn compact_with_model(
         supplied,
         native_breach,
     )
-    .await;
+    .await?;
     native_breach |= evaluation.native_breach;
     if !evaluation.exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
@@ -328,7 +331,7 @@ pub async fn compact_with_model(
         supplied,
         &mut native_breach,
     )
-    .await;
+    .await?;
     messages_removed += messages_before_tier.saturating_sub(messages.len());
     if !exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
@@ -357,7 +360,7 @@ pub async fn compact_with_model(
         supplied,
         &mut native_breach,
     )
-    .await;
+    .await?;
     messages_removed += messages_before_tier.saturating_sub(messages.len());
     if !exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
@@ -408,7 +411,7 @@ async fn first_fitting(
     model: Option<&str>,
     supplied: SuppliedReasoning,
     native_breach: &mut bool,
-) -> (Vec<ChatMessage>, bool) {
+) -> Result<(Vec<ChatMessage>, bool), ProviderError> {
     let mut first = None;
     for cut in cuts {
         let evaluation = exceeds_threshold_with_model(
@@ -419,14 +422,14 @@ async fn first_fitting(
             supplied,
             *native_breach,
         )
-        .await;
+        .await?;
         *native_breach |= evaluation.native_breach;
         if !evaluation.exceeds {
-            return (cut, false);
+            return Ok((cut, false));
         }
         first.get_or_insert(cut);
     }
-    (first.unwrap_or_default(), true)
+    Ok((first.unwrap_or_default(), true))
 }
 
 /// Return a safe byte upper bound for a text-only prompt.
@@ -564,7 +567,7 @@ async fn try_summarise(
     summariser: Option<&dyn CompactionSummariser>,
     focus: Option<&str>,
     model: Option<&str>,
-) -> SummaryOutcome {
+) -> Result<SummaryOutcome, ProviderError> {
     let conversation: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -572,7 +575,7 @@ async fn try_summarise(
         .map(|(index, _)| index)
         .collect();
     if conversation.len() < 2 {
-        return SummaryOutcome::unchanged(messages, None);
+        return Ok(SummaryOutcome::unchanged(messages, None));
     }
 
     // The cut falls between two conversation messages, never inside a tool
@@ -590,7 +593,7 @@ async fn try_summarise(
         .find(|&position| summarises_something(position))
         .or_else(|| (half..conversation.len()).find(|&position| summarises_something(position)))
     else {
-        return SummaryOutcome::unchanged(messages, None);
+        return Ok(SummaryOutcome::unchanged(messages, None));
     };
     let cut = conversation[kept_from];
     let carried = outliving_request(&messages, cut);
@@ -649,22 +652,16 @@ async fn try_summarise(
         tool_definitions: vec![],
     };
 
-    let (written, calls) = match summariser {
-        Some(summariser) => {
-            let answer = summariser.summarise(summarise_request).await;
-            (answer.summary, answer.calls)
-        }
-        None => (
-            provider_summary(provider, summarise_request).await,
-            Vec::new(),
-        ),
+    let SummaryAnswer { summary, calls } = match summariser {
+        Some(summariser) => summariser.summarise(summarise_request).await?,
+        None => provider_summary(provider, summarise_request).await?,
     };
-    let text = match written {
+    let text = match summary {
         Ok(text) => text,
         Err(reason) => {
             let mut outcome = SummaryOutcome::unchanged(messages, Some(reason));
             outcome.calls = calls;
-            return outcome;
+            return Ok(outcome);
         }
     };
     let summary = ChatMessage::new(
@@ -675,13 +672,13 @@ async fn try_summarise(
     compacted.push(summary);
     compacted.extend(carried.map(|index| messages[index].clone()));
     compacted.extend_from_slice(&messages[cut..]);
-    SummaryOutcome {
+    Ok(SummaryOutcome {
         messages: compacted,
         removed,
         staying: carried.map(|index| messages[index].id()),
         failure_reason: None,
         calls,
-    }
+    })
 }
 
 /// The tags the summary request wraps its parts in, as
@@ -720,19 +717,26 @@ fn inert_request_tags(text: &str) -> std::borrow::Cow<'_, str> {
 async fn provider_summary(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
-) -> Result<String, String> {
+) -> Result<SummaryAnswer, ProviderError> {
     let response = swage_provider::attribution::made_for(
         swage_provider::attribution::MadeFor::purpose(
             swage_provider::attribution::ModelCallPurpose::ConversationSummary,
         ),
         provider.complete(request),
     )
-    .await
-    .map_err(|error| format!("the summary could not be written: {error}"))?;
-    if let Some(unusable) = UnusableSummary::of(&response.finish_reason, &response.content) {
-        return Err(unusable.to_string());
-    }
-    Ok(response.content)
+    .await;
+    let summary = match response {
+        Err(error) if error.is_key_failure() => return Err(error),
+        Err(error) => Err(format!("the summary could not be written: {error}")),
+        Ok(response) => match UnusableSummary::of(&response.finish_reason, &response.content) {
+            Some(unusable) => Err(unusable.to_string()),
+            None => Ok(response.content),
+        },
+    };
+    Ok(SummaryAnswer {
+        summary,
+        calls: Vec::new(),
+    })
 }
 
 /// What the summarising tier left: the message list, how many source
@@ -1100,13 +1104,12 @@ mod tests {
             self.requests.lock().expect("request lock").push(request);
             Ok(CompletionResponse {
                 content: self.summary.clone(),
-                input_tokens: 10,
-                output_tokens: 20,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(10, 20)),
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1126,7 +1129,7 @@ mod tests {
     }
 
     /// Provider that always fails — forces tier 1 to fall through.
-    struct ErrorProvider;
+    struct ErrorProvider(ProviderError);
 
     #[async_trait]
     impl LlmProvider for ErrorProvider {
@@ -1138,9 +1141,7 @@ mod tests {
             &self,
             _request: CompletionRequest,
         ) -> Result<CompletionResponse, ProviderError> {
-            Err(ProviderError::InvalidResponse(
-                "provider unavailable in test".into(),
-            ))
+            Err(self.0.clone())
         }
 
         async fn complete_with_tools(
@@ -1162,6 +1163,7 @@ mod tests {
     enum CountOutcome {
         Count(u64),
         Unavailable,
+        Refused,
         Failed,
     }
 
@@ -1310,6 +1312,9 @@ mod tests {
                 .push(request.clone());
             match self.outcome {
                 CountOutcome::Count(count) => Ok(Some(count)),
+                CountOutcome::Refused => Err(ProviderError::Auth {
+                    provider: "office: backup".into(),
+                }),
                 CountOutcome::Unavailable => Ok(None),
                 CountOutcome::Failed => Err(ProviderError::InvalidResponse(
                     "counting unavailable in test".into(),
@@ -1357,6 +1362,46 @@ mod tests {
     // -----------------------------------------------------------------------
     // exceeds_threshold unit tests
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_count_refusing_the_key_stops_before_another_count_or_completion() {
+        let messages = vec![image_msg(Role::User, "https://example.org/image")];
+        let threshold = CompactionThreshold::TokenCount(500);
+        let storage = stub_storage();
+        for known_exceeded in [false, true] {
+            let provider = CapturingCountProvider::new(CountOutcome::Refused);
+            let result = compact_with_model(
+                messages.clone(),
+                &threshold,
+                provider.as_ref(),
+                storage.as_ref(),
+                Uuid::new_v4(),
+                None,
+                None,
+                SuppliedReasoning::Sent,
+                known_exceeded,
+                None,
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(AgentError::ProviderFailed(ProviderError::Auth { .. }))
+            ));
+            assert_eq!(provider.count_requests.lock().unwrap().len(), 1);
+        }
+        let provider = CapturingCountProvider::new(CountOutcome::Refused);
+        let result = first_fitting(
+            vec![messages.clone(), messages],
+            &threshold,
+            provider.as_ref(),
+            None,
+            SuppliedReasoning::Sent,
+            &mut true,
+        )
+        .await;
+        assert!(matches!(result, Err(ProviderError::Auth { .. })));
+        assert_eq!(provider.count_requests.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn replayed_reasoning_counts_towards_the_estimate_and_skips_the_byte_bound() {
@@ -1417,7 +1462,8 @@ mod tests {
                 SuppliedReasoning::LeftOut,
                 false,
             )
-            .await;
+            .await
+            .unwrap();
             assert!(evaluation.exceeds, "1000 estimated tokens pass 500");
             assert!(!evaluation.native_breach);
         }
@@ -1467,6 +1513,7 @@ mod tests {
                     false,
                 )
                 .await
+                .unwrap()
                 .exceeds,
                 exceeds,
                 "{supplied:?}"
@@ -1500,7 +1547,8 @@ mod tests {
             SuppliedReasoning::LeftOut,
             false,
         )
-        .await;
+        .await
+        .unwrap();
         let counted = counted.count_requests.lock().unwrap();
         assert_eq!(counted.len(), 1);
         assert!(
@@ -1530,6 +1578,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
     }
@@ -1554,6 +1603,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
     }
@@ -1578,6 +1628,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
     }
@@ -1599,6 +1650,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
         assert!(
@@ -1611,6 +1663,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
 
@@ -1632,6 +1685,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
     }
@@ -1654,6 +1708,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
         assert!(
@@ -1680,6 +1735,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
         assert!(
@@ -1708,6 +1764,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
 
@@ -1739,6 +1796,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
         assert_eq!(
@@ -1766,6 +1824,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
         assert_eq!(
@@ -1793,6 +1852,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds
         );
         let requests = provider.count_requests.lock().expect("count request lock");
@@ -1862,6 +1922,7 @@ mod tests {
                         "summary",
                         try_summarise(messages.clone(), provider.as_ref(), None, None, None)
                             .await
+                            .unwrap()
                             .messages,
                     ),
                     (
@@ -1939,6 +2000,7 @@ mod tests {
                 "summary",
                 try_summarise(messages.clone(), provider.as_ref(), None, None, None)
                     .await
+                    .unwrap()
                     .messages,
             ),
             (
@@ -1981,7 +2043,9 @@ mod tests {
             messages.extend(round(id));
         }
         let provider = SummaryProvider::new("summary");
-        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None)
+            .await
+            .unwrap();
         let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
         let transcript = request
             .split("<conversation_to_summarise>")
@@ -2034,7 +2098,9 @@ mod tests {
         messages.push(text_msg(Role::User, "second request"));
         messages.extend(round("b"));
         let provider = SummaryProvider::new("summary");
-        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None)
+            .await
+            .unwrap();
         let texts: Vec<String> = outcome
             .messages
             .iter()
@@ -2065,7 +2131,9 @@ mod tests {
             text_msg(Role::Assistant, "answer"),
         ];
         let provider = SummaryProvider::new("summary");
-        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None)
+            .await
+            .unwrap();
         let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
         let transcript = request
             .split("<conversation_to_summarise>")
@@ -2110,8 +2178,9 @@ mod tests {
                 messages.extend(round(id));
             }
             let provider = SummaryProvider::new("summary");
-            let outcome =
-                try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+            let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None)
+                .await
+                .unwrap();
             let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
             assert!(
                 request.contains(
@@ -2161,7 +2230,9 @@ mod tests {
             text_msg(Role::Assistant, "done"),
         ];
         let provider = SummaryProvider::new("summary");
-        try_summarise(messages, provider.as_ref(), None, None, None).await;
+        try_summarise(messages, provider.as_ref(), None, None, None)
+            .await
+            .unwrap();
         let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
         assert!(
             !request.contains("<message_that_stays>keep me"),
@@ -2191,7 +2262,9 @@ mod tests {
             messages.extend(round(id));
         }
         let provider = SummaryProvider::new("summary");
-        let outcome = try_summarise(messages, provider.as_ref(), None, None, None).await;
+        let outcome = try_summarise(messages, provider.as_ref(), None, None, None)
+            .await
+            .unwrap();
         let staying = outcome.staying.expect("the request stays");
         for kept in [
             truncate(
@@ -2229,7 +2302,9 @@ mod tests {
         }
         messages.push(text_msg(Role::User, "stop and summarise instead"));
         let provider = SummaryProvider::new("summary");
-        let outcome = try_summarise(messages, provider.as_ref(), None, None, None).await;
+        let outcome = try_summarise(messages, provider.as_ref(), None, None, None)
+            .await
+            .unwrap();
         let staying = outcome.staying.expect("the interrupted request stays");
         let kept = truncate(
             outcome.messages,
@@ -2346,6 +2421,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_summary_refusing_the_key_stops_before_falling_back_to_truncation() {
+        let storage = stub_storage();
+        let provider = ErrorProvider(ProviderError::Auth {
+            provider: "office: backup".into(),
+        });
+        let result = compact_with_model(
+            vec![text_msg(Role::User, "first"), text_msg(Role::User, "next")],
+            &CompactionThreshold::MessageCount(1),
+            &provider,
+            storage.as_ref(),
+            Uuid::new_v4(),
+            None,
+            None,
+            SuppliedReasoning::Sent,
+            false,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AgentError::ProviderFailed(ProviderError::Auth { .. }))
+        ));
+    }
+
+    #[tokio::test]
     async fn compact_below_threshold_returns_unchanged() {
         let messages = vec![
             text_msg(Role::User, "first message"),
@@ -2389,9 +2489,12 @@ mod tests {
             self.summary.as_ref().err().map(String::as_str)
         }
 
-        async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer {
+        async fn summarise(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<SummaryAnswer, ProviderError> {
             self.requests.lock().expect("request lock").push(request);
-            SummaryAnswer {
+            Ok(SummaryAnswer {
                 summary: self.summary.clone(),
                 calls: vec![SuccessionCall {
                     stage: swage_protocol::client::context::SuccessionStage::Summary,
@@ -2406,7 +2509,7 @@ mod tests {
                     provider_stop_reason: None,
                     duration_ms: None,
                 }],
-            }
+            })
         }
     }
 
@@ -2755,7 +2858,9 @@ mod tests {
             text_msg(Role::User, "m5"),
         ];
         let storage = stub_storage();
-        let provider = Arc::new(ErrorProvider);
+        let provider = Arc::new(ErrorProvider(ProviderError::InvalidResponse(
+            "provider unavailable in test".into(),
+        )));
 
         let (result, record) = compact_with_model(
             messages,
@@ -2794,6 +2899,7 @@ mod tests {
                 false,
             )
             .await
+            .unwrap()
             .exceeds,
             "result should be within threshold, got {} messages",
             result.len()
@@ -2940,7 +3046,9 @@ mod tests {
             text_msg(Role::Assistant, "some response"),
         ];
         let storage = stub_storage();
-        let provider = Arc::new(ErrorProvider);
+        let provider = Arc::new(ErrorProvider(ProviderError::InvalidResponse(
+            "provider unavailable in test".into(),
+        )));
 
         let result = compact_with_model(
             messages,

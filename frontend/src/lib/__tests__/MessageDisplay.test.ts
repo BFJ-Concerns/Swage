@@ -28,7 +28,7 @@ import MessageDisplay from "../components/MessageDisplay.svelte";
 import { componentStyles, renderedStyles } from "./rendered-styles";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
 import { DEFAULT_DISPLAY_PREFERENCES } from "../display-preferences";
-import { parseRoute } from "../router";
+import { conversationThreadPath, parseRoute } from "../router";
 import type { ConversationStore } from "../stores/conversations";
 import {
   createStreamingStore,
@@ -373,6 +373,48 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error p")?.textContent).toBe(reason);
   });
 
+  it("counts a wait from when what it names began", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-26T12:02:05Z") });
+    try {
+      let preparingTools: { index: number; tool: string; arguments: string; startedAt: string }[] = [];
+      let since: { turnStartedAt: string | null; compactingSince: string | null } =
+        { turnStartedAt: "2026-12-26T12:00:00Z", compactingSince: null };
+      const label = () => {
+        if (component) unmount(component);
+        const streaming = Object.create(makeStreamingStore([], true), {
+          turnStartedAt: { value: since.turnStartedAt },
+          compactingSince: { value: since.compactingSince },
+          preparingTools: { value: preparingTools },
+        }) as StreamingStore;
+        Object.defineProperty(streaming, "streamFor", { value: () => streaming });
+        component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-12-26T12:00:00Z" }]), streamingStore: streaming } });
+        flushSync();
+        return document.querySelector(".preparation")?.textContent?.trim();
+      };
+      expect(label()).toBe("Preparing reply… 2:05");
+      vi.advanceTimersByTime(1_000);
+      flushSync();
+      expect(document.querySelector(".preparation")?.textContent?.trim()).toBe("Preparing reply… 2:06");
+
+      since = { ...since, compactingSince: "2026-12-26T12:02:00Z" };
+      expect(label()).toBe("Summarising conversation history… 0:06");
+      preparingTools = [
+        { index: 1, tool: "file_read", arguments: "", startedAt: "2026-12-26T12:01:58Z" },
+        { index: 0, tool: "file_list", arguments: "", startedAt: "2026-12-26T12:01:56Z" },
+      ];
+      expect(label()).toBe("Preparing file_read, file_list… 0:10");
+
+      preparingTools = [];
+      since = { turnStartedAt: null, compactingSince: null };
+      expect(label(), "a wait whose start is not known gives no figure").toBe("Preparing reply…");
+      vi.advanceTimersByTime(3_000);
+      flushSync();
+      expect(document.querySelector(".preparation")?.textContent?.trim()).toBe("Preparing reply…");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("links a provider failure to that provider's settings", () => {
     const streaming = makeStreamingStore();
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "Model openai-2:m: provider 'openai-2' at http://127.0.0.1:1/v1: error sending request" }) });
@@ -390,12 +432,46 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=backup");
   });
 
+  it.each([
+    ["the connection to https://models.example/v1/chat/completions could not be made: its certificate is not one this machine trusts: the authority that signed it is not among those the machine knows", ""],
+    ["the connection to 127.0.0.1:55709 could not be opened: nothing is listening there (Connection refused (os error 111))", "stream error: ", " for url (http://127.0.0.1:55709/v1/chat/completions)"],
+    ["the connection to models.example was not made within 30 seconds", ""],
+    ["provider hosted refused the key it was sent, or wants one and was sent none", ""],
+    ["the call to provider hosted was stopped before sending the request: the wrapper 'check' of plugin 'peer-check' placed around provider calls said: no evidence at /report {404}", ""],
+  ])("says in the notice itself what failed: %s", (cause, kind, address = "") => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: `Model m: provider 'hosted' at https://models.example/v1: ${kind}${cause}${address}`, provider_failure: { provider_id: "hosted", model: "m", cause } }) });
+    component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z" }]), streamingStore: streaming } });
+    flushSync();
+    expect(document.querySelector(".turn-error p")?.textContent).toBe(`Request to provider hosted using model m failed: ${cause}`);
+    expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=hosted");
+  });
+
+  it.each(["live", "recorded"])("shows the %s provider cause and route independently of the diagnostic", (when) => {
+    const provider_failure = { provider_id: "office: backup", model: "large: latest", cause: "The server refused this key." };
+    const message = "Diagnostic with a different route: provider primary overloaded: 503";
+    const store = makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z",
+      ...(when === "recorded" ? { turn_state: "failed" as const, failure_message: message, provider_failure } : {}) }]);
+    Object.defineProperty(store.activeConversation!, "root_thread_id", { value: "main" });
+    const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage: vi.fn() } });
+    if (when === "live") {
+      streaming.startTurn("Hello");
+      streaming.handleServerEvent({ type: "turn_started", turn_id: "t", thread_id: "main" });
+      streaming.handleServerEvent({ type: "turn_failed", turn_id: "t", code: "agent_error", message, provider_failure });
+    }
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore: streaming } });
+    flushSync();
+    expect(document.querySelector(".turn-error p")?.textContent).toBe("Request to provider office: backup using model large: latest failed: The server refused this key.");
+    expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=office%3A%20backup");
+    expect(document.querySelector(".turn-error pre")?.textContent).toBe(message);
+  });
+
   it("shows an unassociated failure without offering to resend an earlier message", () => {
     const streaming = makeStreamingStore();
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "opaque diagnostic" }) });
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z" }]), streamingStore: streaming } });
     flushSync();
-    expect(document.querySelector(".turn-error p")?.textContent).toBe("The request failed. See the details for the reported cause.");
+    expect(document.querySelector(".turn-error p")?.textContent).toBe("Request failed. See Full error for details.");
     expect(document.querySelector(".turn-error button")).toBeNull();
     expect(document.querySelector(".turn-error a")?.textContent).toBe("Provider settings");
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers");
@@ -424,7 +500,7 @@ describe("turn context inspector trigger", () => {
       streaming.startTurn = vi.fn();
       component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
       expect(document.body.textContent).toContain("The model refused this request");
-      const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send the request again");
+      const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send again");
       expect(retry, "a refused request has a usable retry action").toBeDefined();
       retry!.click();
       expect(streaming.startTurn).toHaveBeenCalledWith(request.content);
@@ -449,7 +525,7 @@ describe("turn context inspector trigger", () => {
     expect(document.body.textContent).toContain("The turn failed before a reply.");
     const buttons = Array.from(document.querySelectorAll("button"), button => button.textContent?.trim());
     expect(buttons).not.toContain("Try again");
-    expect(buttons).not.toContain("Send the request again");
+    expect(buttons).not.toContain("Send again");
   });
 
   it("retries every person input in a drained refused turn in recorded order", async () => {
@@ -462,7 +538,7 @@ describe("turn context inspector trigger", () => {
     const streaming = makeStreamingStore();
     streaming.startTurn = vi.fn();
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
-    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send the request again");
+    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send again");
     expect(retry).toBeDefined();
     retry!.click();
     expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith("Inspect the files.\n\nInclude their sizes.");
@@ -1046,10 +1122,14 @@ describe("turns that ended without a reply, as loaded", () => {
     flushSync();
 
     const request = document.body.querySelector('[aria-label="Your message"]')!;
+    // The person's own Stop is no fault: nothing of the call is drawn as one.
+    expect(request.querySelector(".tool-run")?.getAttribute("data-state")).toBe("done");
+    expect(request.querySelector(".tool-run .problems")).toBeNull();
+    expect(request.querySelector(".run-line")?.textContent).toMatch(/Stopped\s+shell/);
     openToolRuns(request);
-    expect(request.querySelector(".tool-call")?.textContent).toContain(
-      "Call cancelled.",
-    );
+    const call = request.querySelector(".tool-call")!;
+    expect(call.textContent).toContain("Stopped part-way. It may not have finished.");
+    expect(call.classList.contains("error")).toBe(false);
     expect(request.textContent).toContain("Stopped before a reply.");
   });
 
@@ -1093,6 +1173,44 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note).toBeDefined();
     // A Stop is somebody's choice, so it is not drawn as an error.
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
+  });
+
+  it("says what stopped a turn in place of the bare account, and not as a failure", () => {
+    const account = "Stopped because this conversation's permissions were changed.";
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store: makeConversationStore([makeRequest({ turn_state: "cancelled", failure_message: account })]),
+        streamingStore: makeStreamingStore(),
+      },
+    });
+
+    const notes = [...document.querySelectorAll("article.message .turn-note")];
+    expect(notes.map((note) => note.textContent?.trim())).toEqual([account]);
+    expect(notes[0].classList.contains("stopped")).toBe(true);
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
+    // The account is the turn's own, so no failure is drawn and nothing offers to try again.
+    expect(document.querySelector(".turn-error")).toBeNull();
+    expect([...document.querySelectorAll("button")].some((button) => button.textContent?.includes("Try again")))
+      .toBe(false);
+  });
+
+  it("says what stopped a turn after the part of its reply that was written", () => {
+    const account = "Stopped because this conversation's permissions were changed.";
+    const store = makeConversationStore([
+      makeRequest({ content: "Hi", turn_state: "cancelled" }),
+      { ...makeAssistantMessage("Partial", undefined, undefined, "cancelled", "turn-1"), failure_message: account },
+    ]);
+
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+
+    const note = document.querySelector("article.message .turn-note.stopped");
+    expect(note?.textContent?.trim()).toBe(account);
+    expect(document.body.textContent).not.toContain("Stopped before the reply was finished.");
+    expect(document.querySelector(".turn-error")).toBeNull();
   });
 
   it("leaves a request whose turn replied without a failure account", () => {
@@ -1976,6 +2094,13 @@ describe("branching from a message", () => {
     vi.advanceTimersByTime(1000);
     flushSync();
     expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    for (const row of document.querySelectorAll('[aria-label="Queued message"]')) {
+      [...row.querySelectorAll("button")].find(button => button.textContent === "Copy message")!.click();
+    }
+    expect(writeText.mock.calls).toEqual(contents.map(text => [text]));
   });
 
   it("leaves the held messages without that note while a turn runs ahead of them", () => {
@@ -2179,6 +2304,19 @@ describe("message link navigation", () => {
       .toEqual([surface + expected, surface + expected]);
   });
 
+  it("gives a surface link the address the router gives that surface and thread", () => {
+    // An id the router escapes, so an address written here by hand would differ.
+    const store = makeConversationStore([makeAssistantMessage("[Chart](/conversations/conv-1/surfaces/chart+1?tab=plot#legend)")]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    expect(document.querySelector(".markdown-body a")?.getAttribute("href")).toBe(
+      conversationThreadPath("conv-1", "alternative", "chart+1", { query: "?tab=plot", fragment: "#legend" }),
+    );
+  });
+
   it("leaves explicit destinations, other sessions, external sites and malformed links alone", () => {
     const addresses = [
       surface + "?branch=elsewhere", "/conversations/conv-2/surfaces/chart",
@@ -2335,4 +2473,146 @@ describe("message link navigation", () => {
     expect(onNavigate).not.toHaveBeenCalled();
     expect(intercepted).toBe(false);
   });
+});
+
+describe("restarts and interruptions", () => {
+  it("does not show Provider settings on an interrupted turn or duplicate a live shutdown box", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", {
+      get: () => ({ code: "gateway_shutdown", message: "the gateway is restarting" }),
+    });
+    const interrupted: MessageView = {
+      id: "msg-1",
+      role: "user",
+      origin: "user",
+      content: "Restart please",
+      timestamp: "2026-12-26T00:00:00Z",
+      turn_id: "turn-1",
+      turn_state: "interrupted",
+      failure_message: "The gateway shut down while the turn was running.",
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([interrupted]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    const boxes = document.querySelectorAll(".turn-error");
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].textContent).toContain("The gateway shut down while the turn was running.");
+    expect(boxes[0].textContent).not.toContain("the gateway is restarting");
+    expect(boxes[0].querySelector("a")).toBeNull();
+  });
+
+  it("shows a completed agent-requested restart line without fault or Provider settings", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", {
+      get: () => ({ code: "gateway_shutdown", message: "the gateway is restarting" }),
+    });
+    const request: MessageView = {
+      id: "msg-1",
+      role: "user",
+      origin: "user",
+      content: "Please restart Swage.",
+      timestamp: "2026-12-26T00:00:00Z",
+      turn_id: "turn-1",
+      turn_state: "completed",
+    };
+    const restarted: MessageView = {
+      id: "msg-2",
+      role: "assistant",
+      origin: "platform",
+      content: "Swage restarted and is running.",
+      timestamp: "2026-12-26T00:00:02Z",
+      turn_id: "turn-1",
+      turn_state: "completed",
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([request, restarted]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    expect(document.querySelector(".turn-error")).toBeNull();
+    expect(document.body.textContent).not.toContain("Interrupted before a reply");
+    expect(document.body.textContent).not.toContain("Provider settings");
+    expect(document.body.textContent).toContain("Swage restarted and is running.");
+  });
+
+  it("preserves retry_of when clicking Send again on an unconfirmed retry", () => {
+    const clearUnconfirmedSend = vi.fn(() => true);
+    const startTurn = vi.fn();
+    const streaming = {
+      ...makeStreamingStore(),
+      startTurn,
+      clearUnconfirmedSend,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [{
+          client_id: "unconfirmed-retry",
+          content: "Retry my request",
+          retry_of: "failed-turn-42",
+          thread_id: null,
+          timestamp: "2026-12-26T00:00:00Z",
+          unconfirmed: "This message did not arrive: Swage has no record of it.",
+        }],
+        refusedSends: [],
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    const sendAgain = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((b) => b.textContent?.trim() === "Send again");
+    expect(sendAgain).toBeDefined();
+    flushSync(() => sendAgain!.click());
+    expect(startTurn).toHaveBeenCalledExactlyOnceWith(
+      { content: "Retry my request", retry_of: "failed-turn-42" },
+      undefined, undefined, undefined, undefined, { replaces: "unconfirmed-retry" },
+    );
+    expect(clearUnconfirmedSend).not.toHaveBeenCalled();
+  });
+});
+
+it("copies each message as written, including a partial reply, without tool or reasoning text", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const store = makeConversationStore([
+    { role: "user", content: "My question\n", timestamp: "2026-03-20T09:00:00Z" },
+    makeAssistantMessage("**Answer**", [makeToolCall()]),
+  ]);
+  const streamingStore = makeStreamingStore([], true, null, "Part", [
+    { type: "reasoning", text: "Thinking" }, { type: "text", text: "Part" },
+  ]);
+  component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+  flushSync();
+  const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+  expect(buttons).toHaveLength(3);
+  for (const button of buttons) button.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Copied"));
+  expect(writeText.mock.calls).toEqual([["My question\n"], ["**Answer**"], ["Part"]]);
+
+  writeText.mockRejectedValueOnce(new Error("Permission denied"));
+  buttons[0].click();
+  await vi.waitFor(() => expect(buttons[0].parentElement?.textContent).toContain("Could not copy"));
 });

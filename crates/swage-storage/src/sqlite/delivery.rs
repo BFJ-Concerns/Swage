@@ -4,8 +4,9 @@ use rusqlite::params;
 use uuid::Uuid;
 
 use swage_core::StorageError;
+use swage_protocol::client::schedule::RunDeliveryStatus;
 
-use crate::model::{DeliveryRecord, NewDeliveryRecord};
+use crate::model::{DeliveryRecord, NewDeliveryRecord, NewScheduleDeliveries, ScheduleDelivery};
 use crate::sqlite::SqliteStorage;
 use crate::store::DeliveryStore;
 
@@ -92,6 +93,127 @@ pub(super) fn insert_delivery_record(
     })
 }
 
+const DELIVERY_COLUMNS: &str = "run_id, position, session_id, turn_id, target_json, content, \
+     received_bytes, status, error, updated_at";
+
+fn row_to_schedule_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleDelivery> {
+    let conversion = |column, error| {
+        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, error)
+    };
+    let session_id: Option<String> = row.get(2)?;
+    let turn_id: Option<String> = row.get(3)?;
+    Ok(ScheduleDelivery {
+        run_id: parse_uuid(&row.get::<_, String>(0)?)?,
+        position: row.get(1)?,
+        session_id: session_id.as_deref().map(parse_uuid).transpose()?,
+        turn_id: turn_id.as_deref().map(parse_uuid).transpose()?,
+        target: serde_json::from_str(&row.get::<_, String>(4)?)
+            .map_err(|error| conversion(4, Box::new(error)))?,
+        content: row.get(5)?,
+        received_bytes: row.get::<_, u32>(6)? as usize,
+        status: row
+            .get::<_, String>(7)?
+            .parse()
+            .map_err(|error: String| conversion(7, error.into()))?,
+        error: row.get(8)?,
+        updated_at: parse_dt(&row.get::<_, String>(9)?)?,
+    })
+}
+
+/// The deliveries `selection` picks of the runs it names, by run and in the
+/// order each run sends in.
+fn schedule_deliveries(
+    conn: &rusqlite::Connection,
+    selection: &str,
+    id: &str,
+) -> rusqlite::Result<Vec<ScheduleDelivery>> {
+    conn.prepare(&format!(
+        "SELECT {DELIVERY_COLUMNS} FROM schedule_deliveries WHERE {selection}
+         ORDER BY run_id, position"
+    ))?
+    .query_map([id], row_to_schedule_delivery)?
+    .collect()
+}
+
+/// Answers whether there was a delivery to write to: a deleted schedule's
+/// runs are gone with it, and with `while_running` a run that has ended is
+/// left as it is.
+fn write_progress(
+    conn: &rusqlite::Connection,
+    delivery: &ScheduleDelivery,
+    while_running: bool,
+) -> rusqlite::Result<bool> {
+    let written = conn.execute(
+        "UPDATE schedule_deliveries
+         SET status = ?3, received_bytes = ?4, error = ?5, updated_at = ?6
+         WHERE run_id = ?1 AND position = ?2
+           AND (NOT ?7 OR EXISTS (SELECT 1 FROM schedule_runs
+                                  WHERE id = ?1 AND state IN ('pending', 'running')))",
+        params![
+            delivery.run_id.to_string(),
+            delivery.position,
+            delivery.status.to_string(),
+            delivery.received_bytes as i64,
+            delivery.error,
+            Utc::now().to_rfc3339(),
+            while_running,
+        ],
+    )?;
+    Ok(written > 0)
+}
+
+/// Record how sending `delivery` ended and, where the run was sending word of
+/// its schedule's trouble, that it has been told: once somebody outside the
+/// gateway has that word or may have, or nobody is left to send it to. One
+/// write holds both, so no later run repeats word that got somewhere.
+fn write_ending(
+    tx: &rusqlite::Transaction<'_>,
+    delivery: &ScheduleDelivery,
+) -> rusqlite::Result<()> {
+    if !write_progress(tx, delivery, false)? {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.execute(
+        "INSERT INTO schedule_notices_sent (schedule_id, trouble)
+         SELECT schedule_id, active_notice FROM schedule_runs
+         WHERE id = ?1 AND active_notice IS NOT NULL
+           AND (EXISTS (SELECT 1 FROM schedule_deliveries
+                        WHERE run_id = ?1 AND status IN ('sent', 'uncertain')
+                          AND json_extract(target_json, '$.kind') <> 'local_storage')
+                OR NOT EXISTS (SELECT 1 FROM schedule_deliveries
+                               WHERE run_id = ?1 AND status NOT IN ('sent', 'not_sent')))
+         ON CONFLICT DO NOTHING",
+        [delivery.run_id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// The delivery log's entry for an attempt that has ended.
+fn log_entry(delivery: &ScheduleDelivery) -> NewDeliveryRecord {
+    NewDeliveryRecord {
+        session_id: delivery.session_id,
+        run_id: Some(delivery.run_id),
+        turn_id: delivery.turn_id,
+        target: delivery.target.clone(),
+        content: delivery.content.clone(),
+        status: delivery.status.to_string(),
+        error: delivery.error.clone(),
+    }
+}
+
+/// Account for the messages a stopped gateway was in the middle of sending.
+/// Each may have arrived, so nothing sends one again unasked, word of a
+/// schedule's trouble included.
+pub(super) fn settle_interrupted_sends(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    for mut delivery in schedule_deliveries(tx, "status = ?1", "sending")? {
+        delivery.status = RunDeliveryStatus::Uncertain;
+        delivery.error = Some("Swage stopped before it was answered.".into());
+        write_ending(tx, &delivery)?;
+        insert_delivery_record(tx, log_entry(&delivery))?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl DeliveryStore for SqliteStorage {
     async fn create_delivery_record(
@@ -100,6 +222,95 @@ impl DeliveryStore for SqliteStorage {
     ) -> Result<DeliveryRecord, StorageError> {
         self.with_conn(move |conn| insert_delivery_record(conn, delivery))
             .await
+    }
+
+    async fn begin_schedule_deliveries(
+        &self,
+        new: NewScheduleDeliveries,
+    ) -> Result<Vec<ScheduleDelivery>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let run_id = new.run_id.to_string();
+            if new.is_output {
+                tx.execute(
+                    "UPDATE schedule_runs SET output_text = ?2 WHERE id = ?1",
+                    params![run_id, new.content],
+                )?;
+            }
+            let begun = schedule_deliveries(&tx, "run_id = ?1", &run_id)?;
+            if !begun.is_empty() && begun.iter().all(|one| one.content == new.content) {
+                tx.commit()?;
+                return Ok(begun);
+            }
+            tx.execute("DELETE FROM schedule_deliveries WHERE run_id = ?1", [&run_id])?;
+            for (position, target) in (0u32..).zip(&new.targets) {
+                tx.execute(
+                    "INSERT INTO schedule_deliveries
+                     (run_id, position, session_id, turn_id, target_json, content, status, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7)",
+                    params![
+                        run_id,
+                        position,
+                        new.session_id.map(|id| id.to_string()),
+                        new.turn_id.map(|id| id.to_string()),
+                        target.to_string(),
+                        new.content,
+                        Utc::now().to_rfc3339(),
+                    ],
+                )?;
+            }
+            // Read back, since what is kept has any registered secret masked
+            // and `received_bytes` counts along it.
+            let begun = schedule_deliveries(&tx, "run_id = ?1", &run_id)?;
+            tx.commit()?;
+            Ok(begun)
+        })
+        .await
+    }
+
+    async fn record_schedule_progress(
+        &self,
+        delivery: &ScheduleDelivery,
+        while_running: bool,
+    ) -> Result<bool, StorageError> {
+        let delivery = delivery.clone();
+        self.with_conn(move |conn| write_progress(conn, &delivery, while_running))
+            .await
+    }
+
+    async fn settle_schedule_delivery(
+        &self,
+        delivery: &ScheduleDelivery,
+        problem: Option<crate::store::DeliveryProblem>,
+    ) -> Result<(), StorageError> {
+        let mut delivery = delivery.clone();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let entry = log_entry(&delivery);
+            // For the gateway's own log the entry is the delivery itself.
+            // Anywhere else the run's own account of it is enough.
+            if let Err(error) = insert_delivery_record(&tx, entry) {
+                tracing::warn!(run_id = %delivery.run_id, %error, "a delivery was not logged");
+                if delivery.target["kind"] == "local_storage" {
+                    delivery.status = RunDeliveryStatus::Failed;
+                    delivery.error =
+                        Some("The gateway could not save the message in its own log.".into());
+                }
+            }
+            write_ending(&tx, &delivery)?;
+            if let Some(problem) = problem {
+                let id = delivery.run_id.to_string();
+                let remaining = problem(&schedule_deliveries(&tx, "run_id = ?1", &id)?);
+                tx.execute(
+                    "UPDATE schedule_runs SET error_message = ?2,
+                     state = CASE WHEN ?2 IS NULL THEN 'completed' ELSE 'failed' END
+                     WHERE id = ?1 AND state = 'failed'",
+                    params![id, remaining],
+                )?;
+            }
+            tx.commit()
+        })
+        .await
     }
 
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -128,6 +339,46 @@ impl DeliveryStore for SqliteStorage {
             )?;
             let rows = stmt.query_map(params![session_id.to_string()], row_to_delivery)?;
             rows.collect()
+        })
+        .await
+    }
+
+    async fn list_run_deliveries(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<ScheduleDelivery>, StorageError> {
+        self.with_conn(move |conn| schedule_deliveries(conn, "run_id = ?1", &run_id.to_string()))
+            .await
+    }
+
+    async fn list_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<ScheduleDelivery>, StorageError> {
+        self.with_conn(move |conn| {
+            schedule_deliveries(
+                conn,
+                "run_id IN (SELECT id FROM schedule_runs WHERE schedule_id = ?1)",
+                &schedule_id.to_string(),
+            )
+        })
+        .await
+    }
+
+    async fn list_latest_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<ScheduleDelivery>, StorageError> {
+        self.with_conn(move |conn| {
+            schedule_deliveries(
+                conn,
+                "run_id = (
+                     SELECT run.id FROM schedule_runs AS run
+                     WHERE run.schedule_id = ?1 AND run.state NOT IN ('pending', 'running')
+                       AND EXISTS (SELECT 1 FROM schedule_deliveries s WHERE s.run_id = run.id)
+                     ORDER BY run.created_at DESC LIMIT 1)",
+                &schedule_id.to_string(),
+            )
         })
         .await
     }

@@ -21,8 +21,8 @@
 #
 # A classical exchange is an elliptic-curve group: P-256, P-384, P-521,
 # X25519, X448, the Brainpool curves and SM2, each where the OpenSSL offers
-# it. Finite-field groups are left out, since Swage refuses a server that
-# offers only those.
+# it. Finite-field groups are left out: Swage reaches a server that offers only
+# those by another handshake, which this does not drive.
 #
 # Each serves an OpenAI-compatible model listing. The gateway is given one
 # provider for each peer and asked for each listing, which is an HTTPS

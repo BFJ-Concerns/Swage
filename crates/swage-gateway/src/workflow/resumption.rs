@@ -218,19 +218,20 @@ async fn resume_detached(
             .await
             .map_err(ResumeFailure::TryAgain);
     }
-    let (source, grant) = resume_source(&state, &run)
-        .await
-        .map_err(ResumeFailure::NotResumable)?;
+    let (source, grant) = resume_source(&state, &run).await?;
     claim_and_relaunch(state, run, source, grant)
         .await
         .map_err(ResumeFailure::TryAgain)
 }
 
-/// A run's recorded source and delivery grant.
+/// A run's recorded source and delivery grant. A store that cannot be read
+/// says nothing about whether they are there.
 async fn resume_source(
     state: &AppState,
     run: &WorkflowRunRecord,
-) -> Result<(String, Option<serde_json::Value>), ApiError> {
+) -> Result<(String, Option<serde_json::Value>), ResumeFailure> {
+    let unread = |error| ResumeFailure::TryAgain(internal(error));
+    let missing = |what: &str| ResumeFailure::NotResumable(internal(what));
     let source = match (&run.source, run.script_version_id) {
         (Some(source), _) => source.clone(),
         (None, Some(version_id)) => {
@@ -238,24 +239,24 @@ async fn resume_source(
                 .storage
                 .get_workflow_script_version(version_id)
                 .await
-                .map_err(internal)?
-                .ok_or_else(|| internal("workflow script version is missing"))?
+                .map_err(unread)?
+                .ok_or_else(|| missing("workflow script version is missing"))?
                 .source
         }
-        (None, None) => return Err(internal("workflow run has no source")),
+        (None, None) => return Err(missing("workflow run has no source")),
     };
     let grant = if let Some(version_id) = run.script_version_id {
         let version = state
             .storage
             .get_workflow_script_version(version_id)
             .await
-            .map_err(internal)?
-            .ok_or_else(|| internal("workflow script version is missing"))?;
+            .map_err(unread)?
+            .ok_or_else(|| missing("workflow script version is missing"))?;
         state
             .storage
             .get_workflow_script(version.script_id)
             .await
-            .map_err(internal)?
+            .map_err(unread)?
             .and_then(|script| script.effective_delivery_grant())
     } else {
         None
@@ -380,6 +381,7 @@ pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
     for run in due {
         let run_id = run.id;
         let was = run.state.clone();
+        let accounted_for = run.terminal_account.is_some();
         if end_if_owed(state, &run).await {
             continue;
         }
@@ -416,8 +418,14 @@ pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = result {
-                    tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account");
+                match result {
+                    // Every pass comes back to this run, and its ending is
+                    // news only once.
+                    Ok(()) if accounted_for => {}
+                    Ok(()) => announce_ending(state, run_id).await,
+                    Err(error) => {
+                        tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account")
+                    }
                 }
             }
         }
@@ -426,7 +434,8 @@ pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
 }
 
 /// Durable waits need no held-open process: this loop is what wakes parked
-/// runs when they are due (and re-checks for interrupted strays). One pass
+/// runs when they are due (and re-checks for interrupted strays), and what
+/// tries again to tell a conversation about a run that ended. One pass
 /// runs immediately at spawn — the boot resume — then every tick until
 /// cancelled.
 pub(crate) fn spawn_workflow_wake_loop(
@@ -434,8 +443,10 @@ pub(crate) fn spawn_workflow_wake_loop(
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        crate::turn::deliver_workflow_arrivals(&state, None).await;
         loop {
             resume_owed_workflow_runs(&state).await;
+            crate::turn::retry_workflow_notices(&state).await;
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(WORKFLOW_WAKE_TICK) => {}

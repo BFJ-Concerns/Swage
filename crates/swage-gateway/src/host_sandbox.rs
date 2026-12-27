@@ -241,13 +241,19 @@ pub(crate) fn limits_notice(limits: &HostSandboxLimits) -> String {
 /// remembered), and an unattended or delegated turn fails. Then what running
 /// without isolation still confines: the governor's Landlock rules, as far
 /// as the running kernel's Landlock supports them.
-pub fn until_then(allow_degraded_execution: bool) -> &'static str {
-    if allow_degraded_execution {
-        "Until then, the install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking, unless its topic or agent sets otherwise. Without isolation, Landlock keeps what commands and Python write to the turn's writable folders, and keeps them from this gateway and your session's local sockets, as far as this machine's kernel supports it; a kernel without Landlock confines neither."
+pub fn until_then(allow_degraded_execution: bool) -> String {
+    let falls_back = if allow_degraded_execution {
+        "Until then, the install's configuration (sandbox.allow_degraded_execution) lets a turn whose sandbox is on run without isolation, without asking, unless its topic or agent sets otherwise."
     } else {
-        "Until then, unless a topic or agent sets otherwise, a turn whose sandbox is on asks before it runs without isolation, and allowing it lets that session's later attended turns do the same without asking; an unattended or delegated turn fails. Without isolation, Landlock keeps what commands and Python write to the turn's writable folders, and keeps them from this gateway and your session's local sockets, as far as this machine's kernel supports it; a kernel without Landlock confines neither."
-    }
+        "Until then, unless a topic or agent sets otherwise, a turn whose sandbox is on asks before it runs without isolation, and allowing it lets that session's later attended turns do the same without asking; an unattended or delegated turn fails."
+    };
+    format!("{falls_back} {WITHOUT_ISOLATION}")
 }
+
+/// What Landlock still keeps a turn from that runs without isolation, and
+/// the local sockets it leaves open to one: those the turn's policy names
+/// (`swage_sandbox`'s `local_sockets`), which a sandboxed command reaches too.
+const WITHOUT_ISOLATION: &str = "Without isolation, Landlock keeps what commands and Python write to the turn's writable folders, and keeps them from this gateway and from most of your local sockets, as far as this machine's kernel supports it; a kernel without Landlock confines neither. The sockets left open to them are your SSH agent's, those in the folders the turn was given, the system's lookups of names, and any you have listed in the security settings.";
 
 pub(crate) const EMPTY_AGENT_NOTICE: &str = "\
 Sandboxed SSH and Git over SSH use your SSH agent because the sandbox hides private keys in ~/.ssh. \
@@ -617,6 +623,15 @@ mod tests {
         let permitted = notice(&response(Some(HostSandboxProblem::Missing), true, true)).unwrap();
         assert!(permitted.contains("without asking"), "{permitted}");
         assert!(!permitted.contains("asks before"), "{permitted}");
+        // Either way a turn without isolation keeps the sockets its policy
+        // names, and the notice says which.
+        for told in [&told, &permitted] {
+            assert!(told.contains("from most of your local sockets"), "{told}");
+            assert!(
+                told.contains("The sockets left open to them are your SSH agent's"),
+                "{told}"
+            );
+        }
         assert!(notice(&response(Some(HostSandboxProblem::Missing), false, false)).is_none());
         let mut running = response(None, true, false);
         assert!(notice(&running).is_none());

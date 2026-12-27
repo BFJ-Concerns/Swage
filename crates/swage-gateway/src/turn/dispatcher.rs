@@ -19,17 +19,22 @@ pub(crate) fn build_approval_registrar(
     >,
 ) -> swage_agent::ApprovalChannelRegistrar {
     Arc::new(move |approval_id, sender| {
-        approval_channels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(approval_id, sender.into());
         let channels = Arc::clone(&approval_channels);
-        swage_agent::approval::ApprovalChannelRegistration::new(move || {
+        let registration = swage_agent::approval::ApprovalChannelRegistration::new(move || {
             channels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&approval_id);
-        })
+        });
+        let waiter = crate::state::ApprovalWaiter {
+            sender: Some(sender),
+            login_marks: Arc::clone(&registration.login_marks),
+        };
+        approval_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(approval_id, waiter);
+        registration
     })
 }
 
@@ -820,8 +825,10 @@ pub(super) fn build_sandbox_config_with_placement(
     );
     let remembered: Vec<_> = policy
         .flat_map(|policy| &policy.remembered_locations)
-        .filter(|(path, _)| path.exists())
-        .map(|(path, access)| (sandbox_path(path), *access))
+        // The answer names the canonical place. Never substitute the
+        // destination of a link put there since the answer was read.
+        .filter(|(path, _)| path.canonicalize().ok().as_ref() == Some(path))
+        .cloned()
         .collect();
     let mut writable = Vec::new();
     if agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch) {
@@ -1443,10 +1450,19 @@ struct PolicyEnforcingTestSandbox {
 impl PolicyEnforcingTestSandbox {
     /// Run a command under the policy's own mounts, without the agent
     /// process a turn's real sandbox runs it through.
-    async fn shell(&self, command: &serde_json::Value) -> Result<serde_json::Value, String> {
+    async fn shell(
+        &self,
+        command: &serde_json::Value,
+        environment: &[(String, String)],
+    ) -> Result<serde_json::Value, String> {
         let bwrap = swage_sandbox::find_bwrap().map_err(|error| error.to_string())?;
         let output = swage_sandbox::policy_command(&bwrap, &self.config, &[], &[], None)
             .map_err(|error| error.to_string())?
+            .args(
+                environment
+                    .iter()
+                    .flat_map(|(name, value)| ["--setenv", name, value]),
+            )
             .args(["--", "sh", "-c", command.as_str().unwrap_or_default()])
             .output()
             .await
@@ -1470,11 +1486,12 @@ impl Sandbox for PolicyEnforcingTestSandbox {
         Ok(())
     }
 
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: serde_json::Value,
         _stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         let path = params
             .get("path")
@@ -1497,7 +1514,7 @@ impl Sandbox for PolicyEnforcingTestSandbox {
                         .map_err(|error| error.to_string())
                 }
             }
-            ("shell", None) => self.shell(&params["command"]).await,
+            ("shell", None) => self.shell(&params["command"], environment).await,
             _ => Err(format!("unsupported test sandbox tool {tool_name}")),
         };
         Ok(match result {
@@ -1733,6 +1750,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         handed_on,
         taken: Default::default(),
+        logins: Default::default(),
     });
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
@@ -3118,6 +3136,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,

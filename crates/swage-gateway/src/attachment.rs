@@ -227,8 +227,9 @@ async fn session_turn_capabilities(
             id: session.topic_id,
         })?
         .location();
-    let (config, _) =
+    let (mut config, _) =
         crate::turn::resolve_turn_admission_config(state, &scope, session, None).await?;
+    crate::turn::restore_session_model(state, &mut config, session).await?;
     let config =
         crate::turn::conversation_model_config(config, session, crate::turn::ModelUse::Image)?;
     Ok(crate::capabilities::WorkflowCapabilities::for_config(

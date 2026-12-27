@@ -29,16 +29,19 @@ pub(crate) enum DeliveryPoint {
 /// turn ends is delivered by one of them and never by both. A thread's gate
 /// is dropped once nobody waits on it.
 #[derive(Default)]
-pub(crate) struct ThreadDeliveries(
-    std::sync::Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
-);
+pub(crate) struct ThreadDeliveries {
+    gates: std::sync::Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Whether a workflow notice could not be delivered since the last scan
+    /// for the ones that wait.
+    workflow_notice_missed: std::sync::atomic::AtomicBool,
+}
 
 impl ThreadDeliveries {
     fn gates(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>
     {
-        self.0
+        self.gates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -57,6 +60,11 @@ impl ThreadDeliveries {
             gates.remove(&thread_id);
         }
     }
+
+    fn workflow_notice_missed(&self) {
+        self.workflow_notice_missed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Deliver completed detached delegations. A detached child's Result is
@@ -64,8 +72,9 @@ impl ThreadDeliveries {
 /// ([`deliver_on_arrival`]), unless it is the turn running on the parent's
 /// thread that should report it; as a turn of the thread ends, so the child
 /// is reported with that turn's reply rather than left standing as the
-/// launch state the reply gave; or as the thread's next turn begins, so its
-/// model reads the result. Each point
+/// launch state the reply gave, or as the turn lets the conversation go
+/// where it never got that far ([`deliver_as_turn_lets_go`]); or as the
+/// thread's next turn begins, so its model reads the result. Each point
 /// delivers everything addressed to the thread that waits, so a delivery
 /// that fails is made by the next. Each Result is appended as a durable
 /// platform message of origin `delegation`, so the result enters the thread
@@ -114,6 +123,108 @@ pub(crate) async fn deliver_on_arrival(
     .await
 }
 
+/// Deliver what waited for the turn letting its conversation go. Called once
+/// the turn's ending is recorded, whichever way it ended and whether or not
+/// it ever opened, so a result that arrives later no longer waits for it. A
+/// Stop that gave the turn's messages back leaves no turn to name a thread,
+/// and each of the session's is looked at.
+pub(super) async fn deliver_as_turn_lets_go(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Option<Uuid>,
+) {
+    let threads = match thread_id {
+        Some(thread_id) => vec![thread_id],
+        None => match state.storage.list_by_session(session_id).await {
+            Ok(threads) => threads.into_iter().map(|thread| thread.id).collect(),
+            Err(error) => {
+                state.thread_deliveries.workflow_notice_missed();
+                tracing::warn!(%error, %session_id, "could not find the threads a stopped turn may have kept waiting");
+                return;
+            }
+        },
+    };
+    for thread_id in threads {
+        if let Err(error) = deliver_on_arrival(state, thread_id).await {
+            state.thread_deliveries.workflow_notice_missed();
+            tracing::warn!(%error, %thread_id, "could not deliver what waited for the turn; it is tried again");
+        }
+    }
+}
+
+/// Try again to deliver workflow notices, where a delivery has failed since
+/// this last ran.
+pub(crate) async fn retry_workflow_notices(state: &AppState) {
+    if state
+        .thread_deliveries
+        .workflow_notice_missed
+        .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        deliver_workflow_arrivals(state, None).await;
+    }
+}
+
+/// A run can end on an idle thread, or during another reply. At boot
+/// recover any notices left between recording the ending and delivery.
+pub(crate) async fn deliver_workflow_arrivals(state: &AppState, run_id: Option<Uuid>) {
+    let pending = match state.storage.pending_workflow_notices(None, run_id).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            state.thread_deliveries.workflow_notice_missed();
+            tracing::warn!(%error, "could not find workflow notices waiting for delivery");
+            return;
+        }
+    };
+    let threads: std::collections::HashSet<_> =
+        pending.into_iter().map(|notice| notice.thread_id).collect();
+    for thread in threads {
+        if let Err(error) = deliver_on_arrival(state, thread).await {
+            state.thread_deliveries.workflow_notice_missed();
+            tracing::warn!(%error, %thread, "could not deliver a workflow notice");
+        }
+    }
+}
+
+async fn deliver_workflow_notices(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    thread_id: Uuid,
+) -> Result<(), GatewayError> {
+    // Re-read under the same thread gate as detached workers. The message
+    // and its run link are written together, so a retry sees the receipt.
+    for notice in state
+        .storage
+        .pending_workflow_notices(Some(thread_id), None)
+        .await?
+    {
+        let id = notice.run_id;
+        let content = match notice.state.as_str() {
+            _ if notice.not_resumable => {
+                format!("Workflow run {id} was interrupted and could not be resumed.")
+            }
+            "completed" => format!("Workflow run {id} finished."),
+            "failed" => format!("Workflow run {id} failed."),
+            "cancelled" => format!("Workflow run {id} was cancelled."),
+            _ => format!("The reply was stopped. Workflow run {id} was still in progress."),
+        };
+        crate::service::record_platform_message(
+            state,
+            PlatformMessage {
+                session_id,
+                thread_id,
+                turn_id: notice.stopped_turn,
+                origin: MessageOrigin::Workflow,
+                content,
+                agent_id: agent_id.to_owned(),
+            },
+            Some(id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn deliver_waiting(
     state: &AppState,
     session_id: Uuid,
@@ -125,6 +236,13 @@ async fn deliver_waiting(
     // read makes its own delivery once the gate is free.
     let turns = state.storage.list_turns_by_thread(thread_id).await?;
     let turn_running = turns.last().is_some_and(|turn| !turn.state.is_terminal());
+    if (!turn_running || matches!(point, DeliveryPoint::Turn(_)))
+        && let Err(error) = deliver_workflow_notices(state, session_id, agent_id, thread_id).await
+    {
+        // Tried again shortly, without holding up delegated results.
+        state.thread_deliveries.workflow_notice_missed();
+        tracing::warn!(%error, %thread_id, "could not deliver workflow notices");
+    }
     let pending_results = swage_agent::mailbox::pending_results(&state.storage, agent_id)
         .await
         .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;

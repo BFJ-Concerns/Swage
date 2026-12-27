@@ -4,6 +4,7 @@ use swage_codex::{
     AppServerClient, AppServerConfig, AppServerSupervisor, ClientError, SupervisorError,
     ThreadEvent, ThreadEvents,
 };
+use swage_core::RegisteredSecretValues;
 
 /// The method of the thread's next event, with `request:` before a request's.
 async fn next_method(events: &mut ThreadEvents) -> Option<String> {
@@ -214,11 +215,14 @@ async fn a_slow_listener_loses_nothing() {
 #[tokio::test]
 async fn failed_start_is_backed_off_before_another_spawn() {
     let state = tempfile::tempdir().expect("temporary state");
-    let supervisor = AppServerSupervisor::new(AppServerConfig {
-        command: "/bin/false".to_string(),
-        state_dir: state.path().to_path_buf(),
-        request_timeout: Duration::from_millis(250),
-    });
+    let supervisor = AppServerSupervisor::new(
+        AppServerConfig {
+            command: "/bin/false".to_string(),
+            state_dir: state.path().to_path_buf(),
+            request_timeout: Duration::from_millis(250),
+        },
+        RegisteredSecretValues::default(),
+    );
 
     assert!(supervisor.ensure_running().await.is_err());
     assert!(matches!(
@@ -227,16 +231,86 @@ async fn failed_start_is_backed_off_before_another_spawn() {
     ));
 }
 
+#[tokio::test]
+async fn a_changed_command_is_not_held_back_by_the_former_ones_failures() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let config = |command: &str| AppServerConfig {
+        command: command.to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_millis(250),
+    };
+    let supervisor =
+        AppServerSupervisor::new(config("/bin/false"), RegisteredSecretValues::default());
+    assert!(supervisor.ensure_running().await.is_err());
+
+    // Being told again what it already does lifts nothing.
+    supervisor.reconfigure(config("/bin/false")).await;
+    assert!(matches!(
+        supervisor.ensure_running().await,
+        Err(SupervisorError::Backoff { .. })
+    ));
+
+    let missing = config("/nonexistent/codex");
+    assert!(supervisor.differs_from(&missing).await);
+    supervisor.reconfigure(missing.clone()).await;
+    assert!(!supervisor.differs_from(&missing).await);
+    assert!(matches!(
+        supervisor.ensure_running().await,
+        Err(SupervisorError::Spawn(_))
+    ));
+}
+
+#[cfg(feature = "fake-app-server")]
+#[tokio::test]
+async fn a_changed_folder_starts_another_server_and_leaves_the_running_one_to_its_turn() {
+    let fake = env!("CARGO_BIN_EXE_fake-app-server");
+    let (before, after) = (
+        tempfile::tempdir().expect("temporary state"),
+        tempfile::tempdir().expect("temporary state"),
+    );
+    let config = |state: &tempfile::TempDir| AppServerConfig {
+        command: fake.to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_secs(2),
+    };
+    let supervisor = AppServerSupervisor::new(config(&before), RegisteredSecretValues::default());
+    let mut runtime = supervisor.subscribe_runtime();
+    let first = supervisor.client().await.expect("start the first");
+    let _turn = first.subscribe_thread("fake-thread");
+
+    supervisor.reconfigure(config(&after)).await;
+    assert_eq!(supervisor.state_dir(), after.path());
+    supervisor.client().await.expect("start the second");
+    first
+        .request("account/read", serde_json::json!({}))
+        .await
+        .expect("the first still serves the turn on it");
+
+    supervisor.shutdown().await;
+    let mut seen = Vec::new();
+    while let Ok(event) = runtime.try_recv() {
+        seen.push(match event {
+            swage_codex::RuntimeEvent::Spawned { .. } => "spawned",
+            swage_codex::RuntimeEvent::Stopped { .. } => "stopped",
+            _ => continue,
+        });
+    }
+    assert_eq!(seen, ["spawned", "spawned", "stopped", "stopped"]);
+}
+
 #[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_handshakes_and_serves_requests() {
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-app-server"));
     let state = tempfile::tempdir().expect("temporary state");
-    let supervisor = AppServerSupervisor::new(AppServerConfig {
-        command: fake.display().to_string(),
-        state_dir: state.path().to_path_buf(),
-        request_timeout: Duration::from_secs(2),
-    });
+    let supervisor = AppServerSupervisor::new(
+        AppServerConfig {
+            command: fake.display().to_string(),
+            state_dir: state.path().to_path_buf(),
+            request_timeout: Duration::from_secs(2),
+        },
+        RegisteredSecretValues::default(),
+    );
     let handle = supervisor.ensure_running().await.expect("start fake");
     assert_eq!(
         handle.user_agent.as_deref(),
@@ -251,16 +325,47 @@ async fn fake_server_handshakes_and_serves_requests() {
     supervisor.shutdown().await;
 }
 
+/// A program that hangs at being asked its version is started all the same:
+/// everything that needs it waits for that start.
+#[cfg(feature = "fake-app-server")]
+#[tokio::test]
+async fn a_program_that_never_says_its_version_is_started_without_it() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let program = state.path().join("codex");
+    let fake = env!("CARGO_BIN_EXE_fake-app-server");
+    swage_sandbox::fixtures::write_executable(
+        &program,
+        &format!("#!/bin/sh\n[ \"$1\" = --version ] && exec sleep 60\nexec '{fake}' \"$@\"\n"),
+    );
+    let supervisor = AppServerSupervisor::new(
+        AppServerConfig {
+            command: program.display().to_string(),
+            state_dir: state.path().to_path_buf(),
+            request_timeout: Duration::from_secs(2),
+        },
+        RegisteredSecretValues::default(),
+    );
+    let started = tokio::time::timeout(Duration::from_secs(20), supervisor.ensure_running())
+        .await
+        .expect("the start does not wait for its version")
+        .expect("start the program");
+    assert_eq!(started.cli_version, None);
+    supervisor.shutdown().await;
+}
+
 #[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_pins_thread_start_and_stream_order() {
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-app-server"));
     let state = tempfile::tempdir().expect("temporary state");
-    let supervisor = AppServerSupervisor::new(AppServerConfig {
-        command: fake.display().to_string(),
-        state_dir: state.path().to_path_buf(),
-        request_timeout: Duration::from_secs(2),
-    });
+    let supervisor = AppServerSupervisor::new(
+        AppServerConfig {
+            command: fake.display().to_string(),
+            state_dir: state.path().to_path_buf(),
+            request_timeout: Duration::from_secs(2),
+        },
+        RegisteredSecretValues::default(),
+    );
     let client = supervisor.client().await.expect("client");
     let mut events = client.subscribe_thread("fake-thread");
     let thread = client
@@ -302,8 +407,10 @@ async fn fake_server_pins_thread_start_and_stream_order() {
 #[ignore = "requires the operator-installed Codex CLI and its managed account"]
 async fn live_cli_initialises_and_reads_account_and_models() {
     let home = std::env::var_os("HOME").expect("HOME");
-    let supervisor =
-        AppServerSupervisor::new(AppServerConfig::codex(PathBuf::from(home).join(".codex")));
+    let supervisor = AppServerSupervisor::new(
+        AppServerConfig::codex(PathBuf::from(home).join(".codex")),
+        RegisteredSecretValues::default(),
+    );
     let client = supervisor.client().await.expect("live Codex client");
     client
         .request("account/read", serde_json::json!({"refreshToken":true}))

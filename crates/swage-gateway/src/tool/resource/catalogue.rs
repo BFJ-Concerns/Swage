@@ -38,11 +38,22 @@ const SERVED_BY_A_SIBLING: &[(&str, &str)] = &[("save_settings", "change_setting
 /// Routes that change nothing a person changes by hand, each with why: a
 /// client's own plumbing, which no agent acts through.
 #[cfg(test)]
-const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
-    "pair_client",
-    "A client on another machine redeems a pairing code for its own token. \
-     The code is the person's to issue, with `issue_pairing_code`.",
-)];
+const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
+    (
+        "preview_plugin_controls",
+        "Reading a package for the install form changes nothing.",
+    ),
+    (
+        "select_web_actions",
+        "A page records the session's configured choices when it loads its controls. \
+         No action is invoked and the page supplies no choices.",
+    ),
+    (
+        "pair_client",
+        "A client on another machine redeems a pairing code for its own token. \
+         The code is the person's to issue, with `issue_pairing_code`.",
+    ),
+];
 
 /// Changes the person makes that no agent makes for them, whatever it is
 /// granted, each with why. None is owed a resource, and none may be reached
@@ -59,6 +70,20 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
         "answer_setup",
         "A new install asks the person how its agents run, and an agent's \
          answer would leave them unasked.",
+    ),
+    (
+        "store_requested_login",
+        "The person enters the login in a box of Swage's own so that no model has it. \
+         An agent with the value in hand stores it with `create_secret`.",
+    ),
+    (
+        "allow_stored_login",
+        "Which agents may use a login is the person's to say, and this opens one to an agent \
+         that asked for it.",
+    ),
+    (
+        "decline_login_request",
+        "It is the person's answer to an agent that asked them for a login.",
     ),
     (
         "open_browser_page",

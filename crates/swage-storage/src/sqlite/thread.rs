@@ -86,6 +86,7 @@ struct BranchMessage {
     delivered: bool,
     transcript_only: bool,
     client_id: Option<String>,
+    workflow_run_id: Option<String>,
     branch_input_source_id: Option<String>,
 }
 
@@ -466,70 +467,6 @@ impl ThreadStore for SqliteStorage {
         Ok(())
     }
 
-    async fn get_codex_thread_id(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT codex_thread_id FROM threads WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(|value| value.flatten())
-        })
-        .await
-    }
-
-    async fn set_codex_thread_id(
-        &self,
-        id: Uuid,
-        codex_thread_id: Option<&str>,
-    ) -> Result<(), StorageError> {
-        if self.get(id).await?.is_none() {
-            return Err(StorageError::NotFound {
-                entity: "thread".to_string(),
-                id: id.to_string(),
-            });
-        }
-        let codex_thread_id = codex_thread_id.map(ToString::to_string);
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE threads SET codex_thread_id = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id.to_string(), codex_thread_id, Utc::now().to_rfc3339()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn get_codex_thread_setup_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT codex_thread_setup_json FROM threads WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(|value| value.flatten())
-        })
-        .await
-    }
-
-    async fn set_codex_thread_setup_json(
-        &self,
-        id: Uuid,
-        setup_json: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let setup_json = setup_json.map(ToString::to_string);
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE threads SET codex_thread_setup_json = ?2, updated_at = ?3 WHERE id = ?1",
-                params![id.to_string(), setup_json, Utc::now().to_rfc3339()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn get_program_conversation(
         &self,
         id: Uuid,
@@ -653,7 +590,7 @@ impl ThreadStore for SqliteStorage {
             let mut stmt = tx.prepare(
                 "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
                         m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
-                        m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
+                        m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id), m.workflow_run_id
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
                  WHERE m.thread_id = ?1 AND (
@@ -678,6 +615,7 @@ impl ThreadStore for SqliteStorage {
                         delivered: row.get(10)?,
                         transcript_only: row.get(11)?,
                         client_id: row.get(12)?,
+                        workflow_run_id: row.get(14)?,
                         branch_input_source_id: row.get(13)?,
                     })
                 },
@@ -721,7 +659,7 @@ impl ThreadStore for SqliteStorage {
                                           WHERE turn_id = turns.id AND recorded_at > ?3)
                                 OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
                                           WHERE value ->> 'recorded_at' > ?3),
-                                step_failure_notices, branch_source_turn_id
+                                step_failure_notices, branch_source_turn_id, provider_failure_json
                          FROM turns WHERE id = ?1",
                         params![original_turn_id, last_position, through_text, reaches_settlement],
                         |row| {
@@ -743,6 +681,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, bool>(14)?,
                                 row.get::<_, String>(15)?,
                                 row.get::<_, Option<String>>(16)?,
+                                row.get::<_, Option<String>>(17)?,
                             ))
                         },
                     )
@@ -766,6 +705,7 @@ impl ThreadStore for SqliteStorage {
                     later_activity,
                     step_failure_notices,
                     branch_source_turn_id,
+                    provider_failure,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -836,8 +776,8 @@ impl ThreadStore for SqliteStorage {
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
-                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices, branch_source_turn_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices, branch_source_turn_id, provider_failure_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                         params![
                             &child_turn_id,
                             child_thread_id.to_string(),
@@ -858,6 +798,7 @@ impl ThreadStore for SqliteStorage {
                             failure_message.filter(|_| keeps_turn_outcome),
                             step_failure_notices,
                             branch_source_turn_id.as_deref().unwrap_or(original_turn_id),
+                            provider_failure.filter(|_| keeps_turn_outcome),
                         ],
                     )?;
                     // A retained turn keeps its compaction fact whether or
@@ -866,11 +807,17 @@ impl ThreadStore for SqliteStorage {
                     // copied here, and the history it compacted precedes
                     // the turn's first input, so it is in the prefix.
                     tx.execute(
-                        "UPDATE turns SET (history_compacted, loaded_skills) =
-                            (SELECT history_compacted, CASE WHEN ?3 THEN loaded_skills END
+                        "UPDATE turns SET (history_compacted, loaded_skills, known_cost_microcents) =
+                            (SELECT history_compacted, CASE WHEN ?3 THEN loaded_skills END,
+                                    CASE WHEN ?4 THEN known_cost_microcents END
                              FROM turns WHERE id = ?1)
                          WHERE id = ?2",
-                        params![original_turn_id, &child_turn_id, keeps_activity],
+                        params![
+                            original_turn_id,
+                            &child_turn_id,
+                            keeps_activity,
+                            keeps_turn_outcome
+                        ],
                     )?;
 
                     tx.execute(
@@ -928,14 +875,15 @@ impl ThreadStore for SqliteStorage {
                     transcript_only,
                     client_id,
                     branch_input_source_id,
+                    workflow_run_id,
                 } = row;
                 let child_turn_id = turn_id
                     .as_ref()
                     .and_then(|turn_id| turn_id_map.get(turn_id))
                     .cloned();
                 tx.execute(
-                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    "INSERT INTO messages (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id, branch_input_source_id, workflow_run_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                     params![
                         Uuid::new_v4().to_string(),
                         child_thread_id.to_string(),
@@ -953,6 +901,7 @@ impl ThreadStore for SqliteStorage {
                         transcript_only,
                         client_id,
                         branch_input_source_id,
+                        workflow_run_id,
                     ],
                 )?;
             }
@@ -1619,7 +1568,10 @@ mod tests {
             .await
             .unwrap();
         storage.update_tokens(turn.id, 9, 3).await.unwrap();
-        storage.update_cost(turn.id, 42).await.unwrap();
+        storage
+            .update_cost(turn.id, crate::model::TurnCost::whole(42))
+            .await
+            .unwrap();
         storage
             .update_turn_state(turn.id, state.clone())
             .await
@@ -2111,7 +2063,10 @@ mod tests {
 
         storage.update_response(turn.id, "answer").await.unwrap();
         storage.update_tokens(turn.id, 8, 4).await.unwrap();
-        storage.update_cost(turn.id, 50).await.unwrap();
+        storage
+            .update_cost(turn.id, crate::model::TurnCost::whole(50))
+            .await
+            .unwrap();
         storage
             .update_structured_output(turn.id, &serde_json::json!({"answer": true}))
             .await
@@ -2287,7 +2242,10 @@ mod tests {
             .await
             .unwrap();
         storage.update_tokens(turn.id, 8, 4).await.unwrap();
-        storage.update_cost(turn.id, 50).await.unwrap();
+        storage
+            .update_cost(turn.id, crate::model::TurnCost::whole(50))
+            .await
+            .unwrap();
         storage
             .record_turn_failure_message(turn.id, "later failure")
             .await
