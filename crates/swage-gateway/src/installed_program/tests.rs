@@ -1312,6 +1312,19 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
             [part(|mut stage: Stage| async move {
                 stage.everything_heard().await;
                 stage.say(claude_opens("kept")).await;
+                claude_says(&mut stage, "m1", "I was given handed-").await;
+                let rest = json!({ "type": "text_delta", "text": "over-9Xw4 to use." });
+                stage
+                    .say(json!({ "type": "stream_event", "event": {
+                        "type": "content_block_delta", "index": 0, "delta": rest,
+                    }}))
+                    .await;
+                stage
+                    .say(json!({
+                        "type": "assistant", "error": "authentication_failed",
+                        "message": { "content": [{ "type": "text", "text": "401" }] },
+                    }))
+                    .await;
                 stage
                     .say(json!({
                         "type": "result", "subtype": "success", "is_error": true,
@@ -1325,9 +1338,19 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
         .await;
     let error = ran.result.as_ref().unwrap_err().to_string();
     assert!(error.contains("401 for builders"), "{error}");
+    // Signing in to a plan mends nothing where the gateway refused the key.
+    assert!(!error.contains("auth login"), "{error}");
+    let (views, mut seen) = mpsc::unbounded_channel();
+    let mut live =
+        crate::turn::live_turn::LiveTurn::new(views, session.state.storage.clone(), "a-model");
+    let kept_back = ran.events.into_iter();
+    let not_shown: Vec<_> = kept_back
+        .filter_map(|event| live.show(ran.turn_id, event))
+        .collect();
+    let shown: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+    assert!(format!("{shown:?}").contains("I was given"), "{shown:?}");
     let told = format!(
-        "{error} {:?} {:?}",
-        ran.events,
+        "{error} {shown:?} {not_shown:?} {:?}",
         session.turn(ran.turn_id).await
     );
     for key in [

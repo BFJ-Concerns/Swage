@@ -476,14 +476,14 @@ async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(),
             .await
             .map_err(|_| Failure::closed(&running))?;
         running.close_input();
-        listen(task, &mut running).await
+        listen(task, &mut running, on_own_setup).await
     }
     .await;
     running.finish().await;
     done
 }
 
-async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
+async fn listen(task: &Task<'_>, running: &mut Running, on_own_setup: bool) -> Result<(), Failure> {
     let mut said = Said::default();
     while let Some(message) = running
         .next()
@@ -511,7 +511,10 @@ async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
             }
             "stream_event" => said.piece(task, &message["event"]),
             "assistant" if message["error"].is_string() => {
-                if message["error"] == "authentication_failed" {
+                // On the person's own setup it is their gateway or key that
+                // was refused, which signing in would not mend: the result
+                // that follows says what was answered.
+                if message["error"] == "authentication_failed" && !on_own_setup {
                     return Err(Failure::SignedOut);
                 }
             }
