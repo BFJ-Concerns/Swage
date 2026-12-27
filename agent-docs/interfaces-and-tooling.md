@@ -448,8 +448,8 @@ run begins and again after its gate. Where no agent has that id, the run fails
 before a session opens, with an `error_message` that names the agent and what to
 do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
 Creating a schedule for an agent that does not exist answers `validation_error`.
-`Schedule.agent_missing` says so on a list, and is left out once a schedule has
-finished. Deleting an agent definition answers with
+`Schedule.agent_missing` says so on a list, including for a finished one-off
+that can be run again. Deleting an agent definition answers with
 `schedules_without_agent`, the schedules that ran as it; the
 `agent_definition` tool gives them as `schedules_that_no_longer_run`.
 
