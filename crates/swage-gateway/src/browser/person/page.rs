@@ -1352,9 +1352,7 @@ pub(in super::super) async fn keep_fields_drawn_again(
     hidden.on_original = main.loader_id == hidden.document;
     let mut again = Vec::new();
     for (field, value) in filled_fields(nodes) {
-        if session.masked_backend_nodes.contains(&field)
-            || !holds_one_of(&hidden.values, &value, Some(1))
-        {
+        if session.kept_fields.contains(&field) || !holds_one_of(&hidden.values, &value, Some(1)) {
             continue;
         }
         let told = reading::field_told(&session.page, &main.id, field).await;
@@ -1369,8 +1367,8 @@ pub(in super::super) async fn keep_fields_drawn_again(
 }
 
 async fn keep_field(session: &mut PageSession, field: BackendNodeId) {
-    session.mask_ref_target(&filled_field(field)).await;
     session.kept_fields.insert(field);
+    session.mask_ref_target(&filled_field(field)).await;
 }
 
 async fn main_document(page: &Page) -> Result<Frame, CdpError> {

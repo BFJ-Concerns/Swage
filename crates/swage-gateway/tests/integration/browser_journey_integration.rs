@@ -4535,6 +4535,33 @@ async fn typing_that_is_cut_short_says_how_much_was_taken() {
     pages.host.shutdown().await;
 }
 
+/// A message that opens as Swage hides a field puts that off and does not
+/// undo it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_is_hidden_whole_though_a_message_opens_meanwhile() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let given = pages
+        .used(
+            "/drawn-again-in-pieces",
+            &[&fill("Code", SITE_CODE), &press("Continue")],
+        )
+        .await;
+    let asked = click_on(&given.agent, &given.read, "Back").await;
+    assert!(asked.contains("Still there?"), "{asked}");
+    let restored = click_on(&given.agent, &asked, "OK").await;
+    assert!(restored.contains("Restored"), "{restored}");
+    assert!(!restored.contains(SITE_CODE), "{restored}");
+    assert!(
+        !pictured(&given.agent).await,
+        "a picture would show the code"
+    );
+    pages.host.shutdown().await;
+}
+
 /// The pointer's button does not stay down on a page that showed a message as
 /// it was pressed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6292,6 +6319,35 @@ async fn ax_typed_field_stays_masked_when_snapshot_falls_back_to_dom() {
     host.shutdown().await;
 }
 
+/// The website answers typing with a message, so what hides the field has to
+/// wait for the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typed_field_stays_masked_though_a_message_came_as_it_was_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let agent = host.turn("asked-session");
+    let first = agent
+        .navigate(&fixture.url("/fallback-mask?asks"))
+        .await
+        .expect("open the page");
+    let token = extract_ref_for_name(&first.output, "Token").expect("the field");
+    let (asked, _) = agent
+        .type_text(&token, "dom-fallback-secret", true, false)
+        .await
+        .expect("type");
+    assert!(asked.output.contains("Typed?"), "{}", asked.output);
+    click_on(&agent, &asked.output, "OK").await;
+    let fallback = agent.snapshot().await.expect("read").output;
+    assert!(fallback.contains("Below fold"), "{fallback}");
+    assert!(!fallback.contains("dom-fallback-secret"), "{fallback}");
+    host.shutdown().await;
+}
+
 #[test]
 fn browser_permission_bundles_split_read_from_actions() {
     let defaults = ToolPermissionConfig::default();
@@ -7205,6 +7261,10 @@ async fn fallback_mask_page() -> Html<&'static str> {
         </main>
         <script>
         document.querySelector('input[name="token"]').addEventListener('input', () => {
+            if (location.search === '?asks' && !window.asked) {
+                window.asked = true;
+                alert('Typed?');
+            }
             document.querySelector('#ax-region').setAttribute('aria-hidden', 'true');
             document.querySelector('#ax-region').style.display = 'none';
             const button = document.createElement('button');
@@ -7377,7 +7437,8 @@ impl SignInSite {
                     <script>if(sessionStorage.pin) { pin.value=sessionStorage.pin; document.getElementById('title').textContent='Restored' }</script>"#)
             }))
             .route("/continue", get(|| async {
-                Html(r#"<h1>Finished</h1><button onclick="location.assign('/restore-code')">Back</button>"#)
+                Html(r#"<h1>Finished</h1>
+                    <button onclick="location.assign(location.search ? '/drawn-again-in-pieces' : '/restore-code')">Back</button>"#)
             }))
             .route("/automatic-code", get(|| async {
                 Html(r#"<h1>Enter code</h1><label>Code <input inputmode="numeric"
@@ -7407,6 +7468,7 @@ impl SignInSite {
             }))
             .route("/asks-as-it-loads", get(asks_as_it_loads_page))
             .route("/asks-once-loaded", get(asks_once_loaded_page))
+            .route("/drawn-again-in-pieces", get(drawn_again_in_pieces_page))
             .route("/stuck", get(stuck_page))
             .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
             .route("/allowed", get(allowed_page));
@@ -7948,6 +8010,31 @@ async fn touch_page() -> Html<&'static str> {
         const say = () => { wide.textContent = innerWidth + " wide"; };
         addEventListener("resize", say);
         say();
+        </script>"#,
+    )
+}
+
+/// A field for a code that is drawn again, in pieces, when the website is
+/// gone back to, and that shows a message the moment it is looked at.
+async fn drawn_again_in_pieces_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Drawn again</title>
+        <h1 id="title">Enter your code</h1>
+        <div contenteditable role="textbox" aria-label="Code" inputmode="numeric" class="code"></div>
+        <button onclick="sessionStorage.code = field.innerText; location.assign('/continue?drawn-again')">Continue</button>
+        <script>
+        const field = document.querySelector(".code");
+        const code = sessionStorage.code;
+        if (code) {
+            title.textContent = "Restored";
+            field.innerHTML = `<b>${code.slice(0, 3)}</b>${code.slice(3)}`;
+            let asked = false;
+            Object.defineProperty(field, "id", { get() {
+                if (!asked) { asked = true; alert("Still there?"); }
+                return "";
+            } });
+        }
         </script>"#,
     )
 }
