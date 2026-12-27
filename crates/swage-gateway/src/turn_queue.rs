@@ -455,8 +455,7 @@ async fn drain_claimed(
     // Read while the conversation and its chats' links are sure to be here:
     // one deleted under the turn takes both with it. A fault is raised only
     // once the turn, which has taken its messages, has run and been settled.
-    let destinations =
-        reply_destinations(state, session_id, drained.turn.id, &drained.inputs).await;
+    let destinations = reply_destinations(state, session_id, &drained.inputs).await;
     let batch = Box::new(drained);
     let turn = batch.turn.clone();
     let attended = batch.attended;
@@ -473,9 +472,6 @@ async fn drain_claimed(
     let resume_from = turn_options
         .as_ref()
         .and_then(|options| options.resume_turns.first().copied());
-    let continues = turn_options
-        .clone()
-        .filter(swage_storage::QueuedTurnOptions::continues_work);
     let (output_schema, compaction_focus, retry_of) = match turn_options {
         Some(options) => (
             options.output_schema,
@@ -588,7 +584,7 @@ async fn drain_claimed(
         }
         // Asked again before the input's chats are attributed elsewhere.
         let targets = if crate::channel_gateway::goes_on(&input) {
-            crate::channel_gateway::reply_targets(state, session_id, turn.id, input.clone())
+            crate::channel_gateway::reply_targets(state, session_id, input.clone())
                 .await
                 .unwrap_or_else(|error| {
                     delivery_error.get_or_insert(error);
@@ -680,8 +676,7 @@ async fn drain_claimed(
     // A Stop of the conversation leaves its queue standing. This turn ended
     // with work stopped elsewhere, so what waits behind it goes on.
     if settled.state == TurnState::Cancelled
-        && let Some(options) = &continues
-        && state.storage.work_stopped(options).await?
+        && crate::resumption::stopped_with_its_work(state, settled.id).await?
     {
         spawn_drain(state.clone(), session_id);
     }
@@ -696,14 +691,13 @@ async fn drain_claimed(
 async fn reply_destinations(
     state: &AppState,
     session_id: Uuid,
-    turn_id: Uuid,
     inputs: &[QueuedTurnInput],
 ) -> Result<Vec<(Uuid, crate::channel_gateway::ReplyTargets)>, GatewayError> {
     let mut destinations = Vec::new();
     for input in inputs {
         destinations.push((
             input.id,
-            crate::channel_gateway::reply_targets(state, session_id, turn_id, input.into()).await?,
+            crate::channel_gateway::reply_targets(state, session_id, input.into()).await?,
         ));
     }
     Ok(destinations)

@@ -1060,11 +1060,22 @@ impl SecretStore for SqliteStorage {
                     .into_iter()
                     .find(|waiting| waiting.asks_for(&request.name))
             };
-            if let Some(waiting) = asked_already {
-                return Ok((waiting, false));
-            }
             let schedule_ids = serde_json::to_string(&request.schedule_ids)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            if let Some(waiting) = asked_already {
+                tx.execute(
+                    "UPDATE login_requests SET turn_id = ?2, schedule_ids_json = ?3 WHERE id = ?1",
+                    params![
+                        waiting.id.to_string(),
+                        request.turn_id.map(|turn| turn.to_string()),
+                        schedule_ids,
+                    ],
+                )?;
+                let taken_over =
+                    login_request(&tx, waiting.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                tx.commit()?;
+                return Ok((taken_over, false));
+            }
             tx.execute(
                 "INSERT INTO login_requests (
                     id, session_id, turn_id, agent_id, name, purpose, material_kind, username,

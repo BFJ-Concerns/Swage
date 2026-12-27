@@ -78,13 +78,11 @@ pub(crate) async fn ask(
                 login.name
             ));
         }
-    } else if let Some(login) = state
-        .storage
-        .list_secrets()
-        .await?
-        .iter()
-        .find(|login| is_login(login) && same_login_name(&login.name, &wanted.name))
-    {
+    } else if let Some(login) = state.storage.list_secrets().await?.iter().find(|login| {
+        is_login(login)
+            && same_login_name(&login.name, &wanted.name)
+            && admits(login, &wanted.agent_id)
+    }) {
         return invalid(format!(
             "a login called \"{}\" is stored but cannot be used as it stands; the person can \
              change that in Settings, under Logins",
@@ -99,10 +97,12 @@ pub(crate) async fn ask(
     let mut replaces = None;
     for request in waiting {
         if request.agent_id == wanted.agent_id && same_login_name(&request.name, &wanted.name) {
-            if request.turn_id == wanted.turn_id
-                || !crate::resumption::stopped(state, request.session_id, request.turn_id).await?
-            {
+            if request.turn_id == wanted.turn_id {
                 return Ok(request);
+            }
+            if !crate::resumption::stopped(state, request.session_id, request.turn_id).await? {
+                // The same box, which is then this turn's.
+                continue;
             }
             // Keep only one box. A stale window must never be able to
             // answer for different work under the old question's id.
@@ -112,13 +112,13 @@ pub(crate) async fn ask(
     wanted.schedule_ids =
         crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;
     let (request, new) = state.storage.create_login_request(wanted, replaces).await?;
-    if !new {
-        return Ok(request);
-    }
     state
         .storage
         .create_audit_event(NewAuditEvent::login_request(&request, None))
         .await?;
+    if !new {
+        return Ok(request);
+    }
     announce_session_updated(&state.broadcast, request.session_id);
     // The person can have added the login since it was looked for above, and
     // whatever settled the requests it met came too early for this one.
@@ -196,7 +196,7 @@ pub(crate) async fn store(
     })?;
     carry_on(state, &settled, &login.name).await;
     // Another conversation may be waiting for the same login.
-    settle_met(state).await?;
+    settle_others(state).await;
     Ok(settled)
 }
 
@@ -218,7 +218,7 @@ pub(crate) async fn allow(
             )
         })?;
     carry_on(state, &settled, &name).await;
-    settle_met(state).await?;
+    settle_others(state).await;
     Ok(settled)
 }
 
@@ -237,7 +237,7 @@ pub(crate) async fn decline(state: &AppState, id: Uuid) -> Result<LoginRequest, 
 /// Settle every request that a stored login now meets: one of its name that
 /// the agent that asked may use. Called whenever a login has been stored,
 /// opened to an agent or made usable again.
-pub(crate) async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
+async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
     let requests = state.storage.waiting_login_requests(None).await?;
     if requests.is_empty() {
         return Ok(());
@@ -255,6 +255,15 @@ pub(crate) async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
         }
     }
     Ok(())
+}
+
+/// [`settle_met`] once a login has been stored or opened to an agent, which
+/// stands whatever comes of the others: they are looked for again every so
+/// often ([`recover`]).
+pub(crate) async fn settle_others(state: &AppState) {
+    if let Err(error) = settle_met(state).await {
+        tracing::warn!(%error, "the other requests a login meets could not be settled yet");
+    }
 }
 
 async fn waiting(state: &AppState, id: Uuid) -> Result<LoginRequest, GatewayError> {

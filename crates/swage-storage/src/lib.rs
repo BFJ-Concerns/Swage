@@ -57,6 +57,7 @@ pub use model::{
     WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
+pub use sqlite::turn_queue::TURN_STOP_REQUESTED;
 pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};
 pub use store::{
     AgentDefinitionStore, AgentMessageStore, ApprovalStore, AttachmentStore, AuditStore,

@@ -934,7 +934,8 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
     /// Record that an agent asks for a login, in place of the request
     /// `replaces`. An agent that already waits for one of that name in the
-    /// same conversation has that request back, with `false`.
+    /// same conversation has that request back, with `false`, and it is then
+    /// the later turn's, whose Stop ends it and whose schedules hear of it.
     async fn create_login_request(
         &self,
         request: NewLoginRequest,
@@ -2376,6 +2377,11 @@ pub trait ChannelQueueStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// The inbox rows with these ids, in the order they arrived.
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
     /// Attribute presented inbox rows to `turn_id`: the failed turn a
     /// queued channel message refused at admission took, which presented
     /// it in place of the turn that drained it. Rows not presented are left
@@ -3422,6 +3428,12 @@ mod tests {
         async fn list_channel_messages_by_turn(
             &self,
             _: Uuid,
+        ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
+            unimplemented!()
+        }
+        async fn channel_messages(
+            &self,
+            _: &[Uuid],
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
             unimplemented!()
         }

@@ -688,8 +688,7 @@ pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSour
     )
 }
 
-/// Where the reply to `input`, answered by the turn `turn_id` of
-/// `conversation`, goes now.
+/// Where the reply to `input`, answered by a turn of `conversation`, goes now.
 ///
 /// The reply to a message itself goes to its chat whatever has become of the
 /// link. Work that went on after a wait or a restart asks again: a chat
@@ -697,7 +696,6 @@ pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSour
 pub(crate) async fn reply_targets(
     state: &AppState,
     conversation: Uuid,
-    turn_id: Uuid,
     input: swage_storage::turn_input_account::QueuedInputSource,
 ) -> Result<ReplyTargets, GatewayError> {
     let goes_on = goes_on(&input);
@@ -708,7 +706,7 @@ pub(crate) async fn reply_targets(
         .collect::<Result<Vec<ReplyDestination>, _>>()
         .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
     destinations.extend(
-        chats_answered(state, turn_id, &input.channel_message_ids)
+        chats_answered(state, &input.channel_message_ids)
             .await?
             .into_iter()
             .map(ReplyDestination::linked),
@@ -749,8 +747,9 @@ pub(crate) async fn reply_targets(
             // that chat's link.
             let own = origin.home_target();
             routing
-                .explicit_targets
+                .home_target
                 .into_iter()
+                .chain(routing.explicit_targets)
                 .filter(|target| *target != own)
                 .chain(
                     routing
@@ -780,20 +779,20 @@ pub(crate) async fn reply_targets(
     })
 }
 
-/// The chats whose messages, among `messages`, the turn `turn_id` answers.
+/// The chats that sent `messages`, whichever turn answers them: a restart hands
+/// them on to the turn that carries the work on.
 pub(crate) async fn chats_answered(
     state: &AppState,
-    turn_id: Uuid,
     messages: &[Uuid],
 ) -> Result<Vec<PendingChannelOrigin>, GatewayError> {
     let mut chats: Vec<PendingChannelOrigin> = Vec::new();
-    for row in state.storage.list_channel_messages_by_turn(turn_id).await? {
+    for row in state.storage.channel_messages(messages).await? {
         let chat = PendingChannelOrigin {
             integration: row.integration,
             account: row.account,
             conversation: row.conversation,
         };
-        if messages.contains(&row.id) && !chats.contains(&chat) {
+        if !chats.contains(&chat) {
             chats.push(chat);
         }
     }

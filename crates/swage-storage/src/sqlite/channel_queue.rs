@@ -255,6 +255,29 @@ impl ChannelQueueStore for SqliteStorage {
         .await
     }
 
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, integration, account, conversation, external_id, sender, content,
+                        state, discard_reason, turn_id, received_at, presented_at
+                 FROM channel_inbound_messages
+                 WHERE id IN ({})
+                 ORDER BY received_at ASC, rowid ASC",
+                vec!["?"; ids.len()].join(", ")
+            ))?;
+            stmt.query_map(rusqlite::params_from_iter(&ids), row_to_channel_message)?
+                .collect()
+        })
+        .await
+    }
+
     async fn present_channel_messages_on(
         &self,
         turn_id: Uuid,
