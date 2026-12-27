@@ -648,6 +648,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_page_shows_long_json_as_it_is_written() {
+        use std::fmt::Write;
+        use swage_agent::AgentEvent;
+
+        let store = store_masking(&["stored-key-1234", "Autumn's pears"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store, "model");
+        let turn = Uuid::new_v4();
+        let mut document = String::from("{\n");
+        for row in 0..200 {
+            writeln!(
+                document,
+                r#"  "row{row}": "50% + sales %20 and stored-key-public","#
+            )
+            .unwrap();
+        }
+        document.push_str(r#"  "last": "done"}"#);
+        let mut reply = String::new();
+        let mut reasoning = String::new();
+        let mut received = 0;
+        for bytes in document.as_bytes().chunks(4) {
+            let piece = std::str::from_utf8(bytes).unwrap();
+            received += piece.len();
+            for event in [
+                AgentEvent::Token {
+                    content: piece.into(),
+                },
+                AgentEvent::Reasoning {
+                    content: piece.into(),
+                },
+            ] {
+                assert!(live.show(turn, event).is_none());
+            }
+            while let Ok(event) = shown.try_recv() {
+                match event {
+                    ServerEvent::Reasoning { content } => reasoning += &content,
+                    ServerEvent::Token { content } => reply += &content,
+                    _ => panic!("unexpected event {event:?}"),
+                }
+            }
+            for text in [&reply, &reasoning] {
+                assert!(received - text.len() <= 16, "stalled at {received}");
+            }
+        }
+        assert_eq!(reply, document);
+        assert_eq!(reasoning, document);
+    }
+
     /// Reasoning and reply fragments reach the view as soon as they
     /// are safe, with matches held across the two independent streams.
     #[tokio::test]

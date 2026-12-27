@@ -42,8 +42,8 @@ impl LiveTurn {
             events,
             storage,
             model_name: model_name.to_owned(),
-            reply: StreamMasking::records(),
-            reasoning: StreamMasking::records(),
+            reply: StreamMasking::default(),
+            reasoning: StreamMasking::default(),
             previews: HashMap::new(),
             preview_bytes_left: DEFAULT_MAX_REPLAY_TOOL_BYTES,
         }

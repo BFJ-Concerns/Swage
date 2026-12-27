@@ -3,17 +3,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::json;
+use swage_client::websocket::GatewayTurnFollower;
 use swage_config::ResolvedConfig;
 use swage_core::{FinishReason, StreamChunk};
 use swage_gateway::{
     fixtures::ChannelProvider, server::build_router, state::AppState, tool::ToolDispatcher,
 };
 use swage_hook::{Hook, HookEvent, HookOutcome, HookRegistration, HookRegistry};
+use swage_protocol::client::{turn::SubmitTurnRequest, turn_follow::TurnFollowEvent};
 use swage_storage::SqliteStorage;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::support::{
     LiveTestGateway, journey, live_http_json, scratch_tempdir, ws_collect_through, ws_collect_until,
@@ -50,14 +51,14 @@ async fn a_reply_a_hook_rewrites_is_shown_as_written_and_then_as_recorded() {
     .await;
 }
 
-/// The reply opens like a document, which masking can only judge whole, and
-/// the value is cut across its pieces. Only the masked document can be sent.
+/// A view sees the safe prefix immediately. The settled record can
+/// quote the marker replacing the number to keep the document valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registered_secret_is_masked_before_the_view_or_record_gets_it() {
     assert_shown_then_recorded(
         &[
-            (r#"{"pin":7391"#, ""),
-            ("8264}", r#"{"pin":"[REDACTED_SECRET]"}"#),
+            (r#"{"pin":7391"#, r#"{"pin":"#),
+            ("8264}", "[REDACTED_SECRET]}"),
         ],
         Some("73918264"),
         None,
@@ -140,13 +141,25 @@ async fn assert_shown_then_recorded(
         let path = format!("/api/conversations/{id}");
         let url = format!("ws://{}{path}/ws", gateway.address);
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let (mut sink, mut stream) = socket.split();
+        let (_sink, mut stream) = socket.split();
+        ws_collect_until(&mut stream, "attached", Duration::from_secs(10)).await;
 
-        sink.send(Message::Text(
-            json!({"type": "send_message", "content": "Reply"})
-                .to_string()
-                .into(),
-        ))
+        // Follow the same turn from a second socket. A follower can be
+        // writing to a file, so it must get the document as a record.
+        let mut follower = GatewayTurnFollower::submit(
+            &format!("http://{}", gateway.address),
+            None,
+            SubmitTurnRequest {
+                conversation_id: id.parse().unwrap(),
+                thread_id: None,
+                message: "Reply".into(),
+                attachments: Vec::new(),
+                output_schema: None,
+                compaction_focus: None,
+                model: None,
+                retry_of: None,
+            },
+        )
         .await
         .unwrap();
         for &(content, expected) in chunks {
@@ -172,6 +185,16 @@ async fn assert_shown_then_recorded(
         );
         assert!(events.iter().all(|event| event["type"] != "token"));
         assert_eq!(events.last().unwrap()["message"]["content"], recorded);
+
+        let mut followed = String::new();
+        while let Some(event) = follower.next_event().await.unwrap() {
+            match event {
+                TurnFollowEvent::Token { content } => followed += &content,
+                TurnFollowEvent::Ended { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(followed, recorded);
 
         let (_, conversation) =
             live_http_json(gateway.address, reqwest::Method::GET, &path, None).await;

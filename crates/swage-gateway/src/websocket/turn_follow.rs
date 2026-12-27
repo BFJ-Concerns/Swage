@@ -68,10 +68,9 @@ impl TurnFollowers {
                 return;
             }
             ServerEvent::Error { code, .. } if code == "turn_record_lost" => {}
-            // Never sent on, so it takes no place among the waiting notices.
-            ServerEvent::Token { .. } if self.waits_for_the_record(turn_id) => return,
-            ServerEvent::Token { .. }
-            | ServerEvent::TurnComplete { .. }
+            // Page tokens are already masked as fragments. The follower
+            // gets its input directly from the turn, through token().
+            ServerEvent::TurnComplete { .. }
             | ServerEvent::ApprovalRequired { .. }
             | ServerEvent::ApprovalConfirmed { .. }
             | ServerEvent::ApprovalExpired { .. } => {}
@@ -80,12 +79,16 @@ impl TurnFollowers {
         self.notify(turn_id, FollowNotice::Event(Box::new(event.clone())));
     }
 
-    fn waits_for_the_record(&self, turn_id: Uuid) -> bool {
-        self.0
-            .lock()
-            .expect("turn followers poisoned")
-            .get(&turn_id)
-            .is_some_and(|follower| follower.reply == FollowedReply::MayBeReplaced)
+    pub(crate) fn token(&self, turn_id: Uuid, content: &str) {
+        // Only an active follower needs its own copy of each piece. A
+        // rewritten reply is sent only from the settled record.
+        self.notify_with(turn_id, |reply| {
+            (reply == FollowedReply::AsWritten).then(|| {
+                FollowNotice::Event(Box::new(ServerEvent::Token {
+                    content: content.to_owned(),
+                }))
+            })
+        });
     }
 
     pub(crate) fn started(&self, turn_id: Uuid, reply: FollowedReply) {
@@ -105,8 +108,13 @@ impl TurnFollowers {
     }
 
     fn notify(&self, turn_id: Uuid, notice: FollowNotice) {
+        self.notify_with(turn_id, |_| Some(notice));
+    }
+
+    fn notify_with(&self, turn_id: Uuid, make: impl FnOnce(FollowedReply) -> Option<FollowNotice>) {
         let mut followers = self.0.lock().expect("turn followers poisoned");
         if let Some(follower) = followers.get(&turn_id)
+            && let Some(notice) = make(follower.reply)
             && follower.notices.try_send(notice).is_err()
         {
             follower.overflow.cancel();
@@ -518,8 +526,7 @@ mod tests {
         let (_registration, mut notices) = Registration::open(&followers, id, overflow.clone());
         followers.started(id, FollowedReply::MayBeReplaced);
         for _ in 0..512 {
-            let content = "piece".into();
-            followers.relay(id, &ServerEvent::Token { content });
+            followers.token(id, "piece");
         }
         followers.finish(id);
         assert!(!overflow.is_cancelled());
