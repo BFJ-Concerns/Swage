@@ -2596,7 +2596,13 @@ async fn the_agents_browser_never_reaches_the_gateways_own_address() {
         .await
         .unwrap();
     let open = extract_ref_for_name(&popup.output, "Open").expect("open button");
-    turn.click(&open).await.expect("the page itself stays");
+    let error = turn
+        .click(&open)
+        .await
+        .expect_err("opening the gateway in a window is refused")
+        .to_string();
+    assert!(error.contains("Swage's own address"), "{error}");
+    assert_eq!(turn.snapshot().await.unwrap().url, popup.url);
 
     turn.navigate(&format!("{test_server}/script"))
         .await
