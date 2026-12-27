@@ -889,6 +889,36 @@ impl ScheduleStore for SqliteStorage {
     }
 }
 
+/// Deleting a conversation must not leave a surviving schedule stuck or
+/// erase its delivery history. Ordinary deliveries and those of schedules
+/// going away with the conversation still cascade with it.
+pub(super) fn before_conversations_deleted(
+    tx: &rusqlite::Transaction<'_>,
+    sessions: &str,
+    id: Uuid,
+    topic: Option<Uuid>,
+) -> rusqlite::Result<()> {
+    end_open_runs(
+        tx,
+        &format!("session_id IN ({sessions})"),
+        params![id.to_string()],
+        CONVERSATION_DELETED,
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE delivery_records SET session_id = NULL
+             WHERE session_id IN ({sessions})
+               AND run_id IN (
+                   SELECT r.id FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
+                   WHERE (s.session_id IS NULL OR s.session_id NOT IN ({sessions}))
+                     AND (?2 IS NULL OR s.topic_id IS NOT ?2)
+               )"
+        ),
+        params![id.to_string(), topic.map(|id| id.to_string())],
+    )?;
+    Ok(())
+}
+
 /// Why a run ended whose conversation was deleted from under it.
 pub(super) const CONVERSATION_DELETED: &str =
     "The conversation this run was working in was deleted.";
@@ -1634,6 +1664,47 @@ mod tests {
             ))
             .await
             .expect("a new run inserts once the slot is free");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_topic_keeps_only_deliveries_of_surviving_runs() {
+        use crate::store::DeliveryStore;
+        let (storage, topic_id, session_id) = make_storage_with_session().await;
+        let general = storage.general_scope().await.unwrap();
+        for topic in [general.id, topic_id] {
+            let schedule = storage
+                .create_schedule(fresh_schedule(topic))
+                .await
+                .unwrap();
+            let run = storage
+                .create_schedule_run(NewScheduleRun::pending(
+                    schedule.id,
+                    ScheduleRunTrigger::Manual,
+                    None,
+                ))
+                .await
+                .unwrap();
+            for run_id in [Some(run.id), None] {
+                storage
+                    .create_delivery_record(NewDeliveryRecord {
+                        session_id: Some(session_id),
+                        run_id,
+                        turn_id: None,
+                        target: serde_json::json!({"kind":"local_storage"}),
+                        content: topic.to_string(),
+                        status: "sent".into(),
+                        error: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        storage.delete(topic_id).await.unwrap();
+        let records = storage.list_delivery_records().await.unwrap();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].content, general.id.to_string());
+        assert_eq!(records[0].session_id, None);
+        assert!(records[0].run_id.is_some());
     }
 
     /// A schedule pointed elsewhere outlives the conversation its run was in,

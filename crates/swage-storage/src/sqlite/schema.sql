@@ -891,7 +891,8 @@ CREATE TRIGGER trg_schedule_runs_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            NEW.session_id,
+            -- A retry can finish a retained run after its conversation is gone.
+            (SELECT id FROM sessions WHERE id = NEW.session_id),
             'schedule_run',
             NEW.id,
             'state_transition',

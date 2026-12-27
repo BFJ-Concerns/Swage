@@ -1826,3 +1826,51 @@ async fn a_destination_edit_checks_what_was_read_both_before_and_after_validatio
     assert!(saved.routing.store_local_output);
     assert_eq!(saved.message, original.message);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() {
+    let fixture = fixture(2, |_| {}).await;
+    let state = &fixture.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut req = request("true", ScriptFollowUp::WakeAgent);
+    req.script = None;
+    req.routing = Some(to_address(format!("http://{address}/")));
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let first = fixture.run(id).await;
+    assert_eq!(first.state, ScheduleRunState::Failed);
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let app = axum::Router::new().route("/", axum::routing::post(|| async {}));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let second = fixture.run(id).await;
+    assert_eq!(second.state, ScheduleRunState::Completed);
+    for run in [&second, &first] {
+        assert!(
+            fixture
+                .storage
+                .delete_session(run.session_id.unwrap())
+                .await
+                .unwrap()
+        );
+        let listed = crate::schedule::get_schedule_wire(state, id).await.unwrap();
+        assert_eq!(listed.undelivered, None);
+        let records = fixture
+            .storage
+            .list_delivery_records_by_run(run.id)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].session_id, None);
+        assert_eq!(records[0].turn_id, None);
+    }
+    let resent = crate::schedule::send_run_again(state, id, first.id, RouteCaller::PERSON)
+        .await
+        .unwrap();
+    assert_eq!(resent.state, ScheduleRunState::Completed);
+    assert_eq!(resent.deliveries[0].status, wire::RunDeliveryStatus::Sent);
+    server.abort();
+}
