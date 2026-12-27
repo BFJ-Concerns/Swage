@@ -97,7 +97,11 @@
   let keysAwaitingReview = $state<Record<string, boolean>>({});
   function reviewKey(id: string, use: boolean): void {
     if (!settings || !saved) return;
-    if (!use) Object.assign(settings.providers[id], credential(saved.providers[id]));
+    if (!use) {
+      // Restoring only the key would send it to any address edited here.
+      Object.assign(settings.providers[id], connection(saved.providers[id]));
+      delete baseUrlDrafts[id];
+    }
     delete keysAwaitingReview[id];
   }
 
@@ -349,8 +353,24 @@
     };
   }
 
-  function holdKey(id: string): boolean {
-    return id in baseUrlDrafts || keysAwaitingReview[id] === true;
+  function connection(provider: Providers[string]) {
+    return {
+      protocol: provider.protocol,
+      base_url: provider.base_url,
+      adapter: provider.adapter,
+      api: provider.api,
+      ...credential(provider),
+    };
+  }
+
+  function connectionForSave(id: string, provider: Providers[string], last?: Providers[string]) {
+    if (keysAwaitingReview[id] && last) return connection(last);
+    const fields = connection(provider);
+    if (id in baseUrlDrafts) {
+      if (last) fields.base_url = last.base_url;
+      Object.assign(fields, credential(last));
+    }
+    return fields;
   }
 
   function providersForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["providers"] {
@@ -358,14 +378,10 @@
     for (const [id, provider] of Object.entries(current.providers)) {
       providers[id] = {
         display_name: provider.display_name,
-        protocol: provider.protocol,
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        base_url: holdKey(id) && last.providers[id] ? last.providers[id].base_url : provider.base_url,
-        ...credential(holdKey(id) ? last.providers[id] : provider),
+        ...connectionForSave(id, provider, last.providers[id]),
         command: provider.command,
-        adapter: provider.adapter,
         state_dir: provider.state_dir,
-        api: provider.api,
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
@@ -589,7 +605,9 @@
     const sentProviders = sentCopy.providers;
     // A withheld edit is still pending when this save comes back.
     for (const [id, provider] of Object.entries(sentProviders)) {
-      if (holdKey(id)) Object.assign(provider, credential(saved.providers[id]), { base_url: request.providers[id].base_url });
+      if (keysAwaitingReview[id] || id in baseUrlDrafts) {
+        Object.assign(provider, connectionForSave(id, provider, saved.providers[id]));
+      }
     }
     const sentRuntime = runtimeSections(sentCopy);
     for (const [section, sent] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {

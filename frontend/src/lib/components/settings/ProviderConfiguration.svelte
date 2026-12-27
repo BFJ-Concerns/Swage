@@ -350,7 +350,7 @@
             {#if reviewKey}
               <p class="setting-error" role="alert">The provider’s address changed elsewhere.
                 {#if (savedAddress ?? "") !== baseUrlText}The saved address is {savedAddress || "the provider’s own address"}.{/if}
-                Check the Base URL before saving your key change.</p>
+                Check the Base URL before saving your key change. Keeping the current key also keeps the saved address.</p>
               <div class="key-choices">
                 <button type="button" class="btn small" disabled={!!baseUrlError} onclick={() => reviewKey?.(true)}>Apply key change to this address</button>
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>Keep current key</button>

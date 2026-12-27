@@ -2849,6 +2849,44 @@ describe("SettingsPage", () => {
     });
   });
 
+  it.each(["paste", "selection"] as const)("discards both the local address and key on Keep current key after a %s", async source => {
+    const original = configuredProvider("environment");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    offerSavedKey();
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    type(url, "https://mine.example");
+    url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    changeKey(source);
+    const changed = configuredProvider("environment");
+    changed.providers.proxy.base_url = "https://theirs.example";
+    changed.providers.proxy.api_key_env = "THEIRS";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(changed);
+    revision.set(1);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
+    expect(document.body.textContent).toContain("https://theirs.example");
+    if (source === "selection") type(url, "unfinished");
+    buttonNamed("Keep current key").click();
+    await flushUi();
+    expect(url.value).toBe("https://theirs.example");
+    expect(document.body.textContent).toContain("THEIRS");
+    expect(document.querySelector<HTMLInputElement>("#provider-proxy-key")!.value).toBe("");
+    expect(saveState()).toBe("All changes saved");
+    await new Promise(resolve => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://theirs.example", api_key_env: "THEIRS",
+    });
+  });
+
   it("holds a pasted key through an unrelated save until the address is valid", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
