@@ -391,6 +391,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         [[provides.settings_sections]]
         name = "writing"
         label = "Writing"
+        varies_by = "model"
         [provides.settings_sections.fields.writer]
         label = "Writer model"
         default = ""
@@ -440,6 +441,15 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     assert_eq!(
         request("PUT", default, section(1, markdown(true))).await.0,
         StatusCode::OK
+    );
+    let count = fixture.storage.list_audit_events().await.unwrap().len();
+    assert_eq!(
+        request("PUT", default, section(1, markdown(true))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.storage.list_audit_events().await.unwrap().len(),
+        count
     );
     assert_eq!(
         dispatch(scoped("read")).await.unwrap().result["values"],
@@ -699,6 +709,29 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
             "revision": 1, "values": markdown(true), "overridden": false
         })
     );
+
+    // Two forms opened against the same inherited values. One chooses a
+    // writer, then the other edits only the note.
+    let key = "editor/settings/writing?key=fast-route";
+    let original = request("GET", key, Value::Null).await.1;
+    assert_eq!(original["overridden"], false);
+    let first = request("PUT", key, writer("base")).await.1;
+    let count = fixture.storage.list_audit_events().await.unwrap().len();
+    assert_eq!(request("PUT", key, writer("base")).await.0, StatusCode::OK);
+    assert_eq!(
+        fixture.storage.list_audit_events().await.unwrap().len(),
+        count
+    );
+    let mut second = section(1, json!({"note":"new note"}));
+    second["baseline"] = original;
+    let (status, merged) = request("PUT", key, second).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged["values"], json!({"writer":"base","note":"new note"}));
+    let mut clear = section(1, Value::Null);
+    clear["baseline"] = first;
+    assert_eq!(request("PUT", key, clear).await.0, StatusCode::CONFLICT);
+    state.plugins.load().await.unwrap();
+    assert_eq!(request("GET", key, Value::Null).await.1, merged);
 }
 
 #[tokio::test(flavor = "multi_thread")]

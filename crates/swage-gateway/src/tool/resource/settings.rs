@@ -48,17 +48,25 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         wrapper is a plugin's: every request the gateway sends a model provider passes through \
         each one in the list's order, the reply passes back in reverse, and a wrapper can \
         change or stop either. A conversation that runs in a maker's installed program, such as \
-        Codex, passes through none. `get_provider_wrappers` returns the list as `saved`, and as \
-        `offered` what the installed plugins have to add. `save_provider_wrappers` replaces the \
-        whole list, so send every entry that should stay, in order, each from `saved` or \
-        `offered` and with its `plugin`, `wrapper` and `revision` alone.\n\n\
-        A listed wrapper that cannot be used stops every provider call while the list is in \
-        force. A save refuses to add such a one, but an entry already saved stays when its \
-        plugin is updated or removed, and then carries a `problem` saying what is wrong. Put \
-        the revision `offered` gives in its place, or take it out, only as the person chooses, \
-        since taking it out lets calls go without what it was there to do. A `problem` beside `saved` \
-        instead means that the list's file could not be read, and a save then replaces \
-        whatever the file held.\n\n\
+        Codex, passes through none.\n\n\
+        Before changing the list, call `get_provider_wrappers`. It returns the list in `saved` \
+        and the choices for additions and updates in `offered`. If a top-level `problem` says \
+        Swage could not read the file, `saved` is `[]` even if the file holds wrappers. In \
+        that case tell the person what went wrong and that saving will overwrite the file. \
+        Save only if they choose to replace the unreadable file.\n\n\
+        `save_provider_wrappers` requires both arrays in `body`, even if `explain` marks \
+        `replaces` optional. In `replaces` send every entry from `saved` in its original order \
+        (`[]` if empty). In `wrappers` send the complete list in the order requests should \
+        pass through it, including every entry to keep. In both arrays send only `plugin`, \
+        `wrapper` and `revision` per entry. If the save is refused because the list changed, \
+        read it again. Use the fresh list for `replaces` and rebuild `wrappers` by applying \
+        only the requested change to it. If that would undo someone else's edit, ask the \
+        person which to keep before saving.\n\n\
+        A saved entry's `evidence` lists the sources the gateway reads for it. A `problem` on \
+        the entry means the wrapper cannot run, for instance after a plugin update, and \
+        blocks every provider call while in force. A save refuses to add such a wrapper but \
+        can keep one already saved. Only switch to an offered revision or remove the wrapper \
+        if the person chooses, since removing it lets calls go without what it was there to do.\n\n\
         Most changes apply to the next turn, and one to `display` at once. One that needs \
         the gateway restarted, as a changed list of wrappers does, says so in \
         `restart_required`, and until the restart the gateway goes on as it was; restart it \

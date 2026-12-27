@@ -78,6 +78,10 @@ function settleHeld(page: Window, heard?: StoredDisplayPreferences): StoredDispl
   return latest;
 }
 
+// A pending choice can hide a newer answer. Keep the answer underneath
+// it until the save settles, without retaining the whole settings document.
+const behindPending = new WeakMap<Window, Pick<SettingsResponse, "display" | "revision">>();
+
 /**
  * Hold and draw the choices in `answer` unless this page holds later ones,
  * which are drawn instead. `asked` is the revision the page held as the
@@ -91,12 +95,20 @@ function takeAnswer(answer: SettingsResponse, asked: SettingsRevision | null, pa
   const apart = revisionsApart(answer.revision, held.revision);
   if (apart === null && revisionsApart(held.revision, asked) !== 0) return false;
   const own = held.own ?? held.preferences;
+  const pending = behindPending.get(page);
+  const latest = apart === null || apart >= 0 ? answer
+    : pending && revisionsApart(pending.revision, held.revision) === 0 ? pending : null;
   let drawn = withUnanswered(held.preferences, page);
-  if (apart === null || apart >= 0) {
-    drawn = withUnanswered(withGatewayChoices(own, answer.display), page);
+  if (latest) {
+    if (unansweredByPage.get(page)?.size) {
+      behindPending.set(page, { display: latest.display, revision: latest.revision });
+    } else {
+      behindPending.delete(page);
+    }
+    drawn = withUnanswered(withGatewayChoices(own, latest.display), page);
     // Storing what is stored already would have every other tab draw again.
-    if (apart !== 0 || JSON.stringify(drawn) !== JSON.stringify(held.preferences)) {
-      hold({ preferences: drawn, own, revision: answer.revision }, page);
+    if (revisionsApart(latest.revision, held.revision) !== 0 || JSON.stringify(drawn) !== JSON.stringify(held.preferences)) {
+      hold({ preferences: drawn, own, revision: latest.revision }, page);
     }
   }
   announceDisplayPreferences(drawn, page);

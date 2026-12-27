@@ -290,6 +290,7 @@ pub struct PluginSlot {
 /// are attributed to the turn and default to the turn's model, and the
 /// turn's Stop ends its host calls. A hook also carries its variant location.
 struct TurnScope {
+    causes: Vec<Uuid>,
     location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
@@ -442,6 +443,11 @@ impl PluginSlot {
             lifetime,
             provider: provider.clone(),
             caller: CompletionCaller {
+                causes: self
+                    .turn_scope
+                    .as_ref()
+                    .map(|scope| scope.causes.clone())
+                    .unwrap_or_default(),
                 kind,
                 name: name.to_owned(),
                 turn_id,
@@ -457,6 +463,7 @@ impl PluginSlot {
     /// This slot as a step of `turn`, under its captured graph revision.
     pub(crate) fn serve_turn(&mut self, turn: &ServingTurn) {
         self.turn_scope = Some(Arc::new(TurnScope {
+            causes: Vec::new(),
             location: None,
             topic_id: Some(turn.topic_id),
             turn_id: Some(turn.turn_id),
@@ -1496,6 +1503,10 @@ pub(crate) async fn hooks_for_turn(
                 );
                 slot.use_provider(state, provider);
                 slot.turn_scope = Some(Arc::new(TurnScope {
+                    causes: swage_provider::attribution::current_purpose()
+                        .filter(|_| turn_id.is_none())
+                        .map(|purpose| purpose.causing_sessions().to_vec())
+                        .unwrap_or_default(),
                     location,
                     topic_id,
                     turn_id,

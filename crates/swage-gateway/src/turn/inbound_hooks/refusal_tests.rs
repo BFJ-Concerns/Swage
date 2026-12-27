@@ -153,9 +153,21 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     assert!(state.occupied_sessions().await.is_empty());
 }
 
+/// The client ids of the messages the views were told to give back.
+fn given_back(events: &[ServerEvent]) -> Vec<Uuid> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessageRefused { client_id, .. } => *client_id,
+            _ => None,
+        })
+        .collect()
+}
+
 /// A queued message a plugin refuses was already shown to the open views
-/// as sent; it is not kept, so they are told to drop it, and the
-/// conversation reads as a refused direct message's does.
+/// as sent; it is not kept, so they are told to drop it, the view that sent
+/// it is told to give it back, and the conversation reads as a refused direct
+/// message's does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
     let root = tempfile::tempdir().unwrap();
@@ -169,11 +181,12 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
     state
         .occupy_session(session.id, CancellationToken::new())
         .await;
+    let client_id = Uuid::new_v4();
     crate::turn_queue::queue_input(
         &state,
         session.id,
         thread.id,
-        TurnInput::text("the refused text"),
+        TurnInput::text("the refused text").with_client_id(Some(client_id)),
         None,
     )
     .await
@@ -201,6 +214,11 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
         .collect();
     assert_eq!(shown.len(), 1);
     assert_eq!(removed, shown, "the views drop the row they were shown");
+    assert_eq!(
+        given_back(&events),
+        [client_id],
+        "the view that sent it gives it back"
+    );
     let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
     let [account] = messages.as_slice() else {
         panic!("one account and no refused text: {messages:?}");
@@ -210,7 +228,8 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
 
 /// A queued message a plugin refuses goes alone: the messages queued
 /// beside it run as their turn, and the refused one leaves the account a
-/// refused direct message leaves, on a failed turn of its own.
+/// refused direct message leaves, on a failed turn of its own, and is given
+/// back to the view that sent it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
     let root = tempfile::tempdir().unwrap();
@@ -224,10 +243,21 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
     state
         .occupy_session(session.id, CancellationToken::new())
         .await;
-    for text in ["keep this", "the refused text", "and this"] {
-        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text), None)
-            .await
-            .expect("queued");
+    let refused_client = Uuid::new_v4();
+    for (text, client_id) in [
+        ("keep this", Uuid::new_v4()),
+        ("the refused text", refused_client),
+        ("and this", Uuid::new_v4()),
+    ] {
+        crate::turn_queue::queue_input(
+            &state,
+            session.id,
+            thread.id,
+            TurnInput::text(text).with_client_id(Some(client_id)),
+            None,
+        )
+        .await
+        .expect("queued");
     }
     state.vacate_session(session.id).await;
     let ran = crate::turn_queue::drain_queue(&state, session.id)
@@ -259,6 +289,11 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
         .flatten()
         .collect();
     assert_eq!(removed, [refused_id], "only the refused row is dropped");
+    assert_eq!(
+        given_back(&events),
+        [refused_client],
+        "only the refused message is given back"
+    );
     assert!(
         !events
             .iter()
@@ -746,7 +781,6 @@ async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_histor
                 session_id,
                 None,
                 TurnInput::text("cancel this request").with_client_id(Some(client_id)),
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
             )
             .await
         }
@@ -781,5 +815,132 @@ async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_histor
         !events
             .iter()
             .any(|event| matches!(event, ServerEvent::RequestRecorded { .. }))
+    );
+}
+
+struct PausingInboundAllow {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Hook for PausingInboundAllow {
+    fn name(&self) -> &str {
+        "pause-inbound-allow"
+    }
+
+    async fn execute(&self, event: &HookEvent) -> HookOutcome {
+        if matches!(event, HookEvent::BeforeInbound { .. }) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        HookOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_inbound_hook_emits_no_request_recorded_while_admitted_request_does() {
+    let (mut state, session_id) = make_state_with_session(vec![]).await;
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut hooks = HookRegistry::new();
+    hooks.register(HookRegistration::new(Arc::new(PausingInboundAllow {
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+    })));
+    state.hook_registry = Some(Arc::new(hooks));
+    let state = Arc::new(state);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            process_person_turn(
+                &state,
+                session_id,
+                None,
+                TurnInput::text("sent with picture before shutdown")
+                    .with_client_id(Some(client_id)),
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the inbound hook is waiting");
+    crate::shutdown::shutdown_active_turns(&state).await;
+    release.notify_one();
+    let _ = task.await.unwrap();
+
+    let conversation = crate::service::ConversationService::new(
+        Arc::clone(&state.storage),
+        Arc::clone(&state.topic_store),
+    )
+    .get_conversation(session_id)
+    .await
+    .unwrap();
+    assert!(
+        conversation.messages.is_empty(),
+        "an un-admitted turn interrupted by shutdown leaves no message row"
+    );
+    let captured: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        captured.iter().any(|event| matches!(
+            event,
+            ServerEvent::TurnStarted { client_id: Some(id), .. } if *id == client_id
+        )),
+        "TurnStarted arrived before admission finished"
+    );
+    assert!(
+        !captured
+            .iter()
+            .any(|event| matches!(event, ServerEvent::RequestRecorded { .. })),
+        "RequestRecorded must not be emitted before storage records the request"
+    );
+}
+
+#[tokio::test]
+async fn admitted_person_request_emits_request_recorded_before_reply_completes() {
+    let (state, session_id) = make_state_with_session(vec![
+        swage_core::StreamChunk::Delta {
+            content: "reply".into(),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: None,
+        },
+    ])
+    .await;
+    let state = Arc::new(state);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("admitted direct send").with_client_id(Some(client_id)),
+    )
+    .await
+    .unwrap();
+
+    let captured: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let recorded_pos = captured
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ServerEvent::RequestRecorded { message, .. } if message.client_id == Some(client_id)
+            )
+        })
+        .expect("RequestRecorded is emitted for an admitted person request");
+    let token_pos = captured
+        .iter()
+        .position(|event| matches!(event, ServerEvent::Token { .. }))
+        .expect("Token is emitted for the reply");
+    assert!(
+        recorded_pos < token_pos,
+        "RequestRecorded must precede reply streaming"
     );
 }

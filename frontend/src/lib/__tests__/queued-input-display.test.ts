@@ -379,17 +379,18 @@ describe("queued input display", () => {
 
   it("shows each held message only on its own thread", async () => {
     const { conversation, streaming } = await openConversation();
+    const queued = [["root-1", "Follow up on main"], ["branch-1", "Follow up on branch"]].map(
+      ([thread_id, content]) => ({ id: thread_id, thread_id, content, origin: "user" as const, queued_at: "2026-10-04T20:25:00Z" }),
+    );
     vi.mocked(api.getThread).mockResolvedValue({
       id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle",
+      queued,
       messages: [{ id: "ancestor", thread_id: "branch-1", role: "user", content: "Previous message", timestamp: "2026-10-04T20:24:00Z", turn_state: null, parts: [{ type: "text", text: "Previous message" }] }],
     });
     streaming.startTurn("First question");
     flushSync(() => {
-      for (const [thread_id, content] of [["root-1", "Follow up on main"], ["branch-1", "Follow up on branch"]]) {
-        streaming.handleServerEvent({
-          type: "message_queued", session_id: "conv-1",
-          queued: { id: thread_id, thread_id, content, origin: "user", queued_at: "2026-10-04T20:25:00Z" },
-        });
+      for (const input of queued) {
+        streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: input });
       }
     });
     const held = () => document.querySelector('[aria-label="Queued message"]')?.textContent;

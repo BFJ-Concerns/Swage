@@ -240,9 +240,9 @@ pub struct Topic {
     /// Filesystem-safe identifier used for a topic's directory under
     /// `~/.swage/topics/{slug}/`; the general scope's slug is `general`.
     pub slug: TopicSlug,
-    /// Operator-chosen labels. They narrow the surface library's catalogue
-    /// for the topic's sessions by default; they grant nothing and add
-    /// nothing on their own.
+    /// Operator-chosen labels. The surface library's entries carrying one
+    /// of them are listed first for the topic's sessions; they grant nothing
+    /// and add nothing on their own.
     pub tags: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -625,6 +625,8 @@ pub struct AuditEventFilter {
     pub involving_session: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
+    /// Literal, case-sensitive prefix, for every location in a namespace.
+    pub entity_id_prefix: Option<String>,
     pub event_kind: Option<String>,
     pub before: Option<AuditCursor>,
     pub limit: usize,
@@ -637,6 +639,7 @@ impl Default for AuditEventFilter {
             involving_session: None,
             entity_kind: None,
             entity_id: None,
+            entity_id_prefix: None,
             event_kind: None,
             before: None,
             limit: 100,
@@ -1361,6 +1364,32 @@ pub struct PromptCacheObservation {
     pub stated_lifetime_seconds: Option<u64>,
 }
 
+/// A session that also caused one completion. Look up these events by
+/// `(session_id, event_kind)` alone. This kind always names a completion,
+/// and filtering on `entity_kind` too can make SQLite scan every completion.
+/// Union their `entity_id` values with direct `model_calls.event_id` values
+/// before paging or summing. No other work of either session is shared.
+pub const MODEL_CALL_CAUSE_EVENT: &str = "model_call_cause";
+
+impl NewAuditEvent {
+    /// Kept beside the completion in the same transaction. The first
+    /// session already owns the completion and its single model_calls row.
+    /// Both foreign keys cascade on deletion, so a surviving cause must
+    /// take ownership before the owning session is deleted.
+    #[must_use]
+    pub fn model_call_cause(completion: Uuid, session: Uuid) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session),
+            entity_kind: "completion".into(),
+            entity_id: completion.to_string(),
+            event_kind: MODEL_CALL_CAUSE_EVENT.into(),
+            summary: "This conversation also caused the model call".into(),
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
 /// A read of the model calls the record holds, newest first: those recorded
 /// under any of `sessions`, or with `sessions` absent those recorded under
 /// no session. `before` is the cursor the previous page handed back, and
@@ -1412,10 +1441,10 @@ pub struct ModelCallRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCallTotals {
     pub calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// A page of model calls with the totals of every call the read covers.
@@ -1758,8 +1787,8 @@ pub struct LibraryEntry {
     /// What the surface does and when to use it — written when it was saved,
     /// and what an agent chooses by.
     pub description: String,
-    /// Catalogue labels; a topic's tags narrow the catalogue to entries
-    /// sharing one.
+    /// Catalogue labels; an agent in a topic is shown the entries sharing
+    /// one of the topic's tags first.
     pub tags: Vec<String>,
     /// The scope (topic or the general scope) the surface was saved from.
     /// Seeding into a session of this scope keeps the saved content; seeding
@@ -1807,6 +1836,26 @@ pub struct NewLibraryEntry {
     pub saved_from_surface_id: Option<Uuid>,
 }
 
+/// What to change of a library entry's place in the catalogue. Each part
+/// that is `Some` replaces the entry's, and a part left `None` stays as it
+/// is. The entry's modules are no part of this: what was saved stays saved.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryEntryChange {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+/// What came of a [`LibraryEntryChange`].
+#[derive(Debug, Clone)]
+pub struct LibraryEntryUpdate {
+    /// The entry as it now stands.
+    pub entry: LibraryEntry,
+    /// False where the entry already had everything asked for: nothing was
+    /// written then, and nothing recorded.
+    pub changed: bool,
+}
+
 /// A module's shape and content as the library keeps it.
 #[derive(Debug, Clone)]
 pub struct NewLibraryEntryModule {
@@ -1845,8 +1894,8 @@ pub enum QueuedInputAdmission {
     /// left and joins the model's history.
     Admitted(Vec<(Uuid, String)>),
     /// The input was refused before it reached the agent: the rows stay in
-    /// the transcript only, and lose the attachments admission may have
-    /// refused.
+    /// the transcript only, attachments included, for the person to send
+    /// again.
     Refused,
     /// An inbound hook vetoed the input: the rows are removed, as a vetoed
     /// direct message is never recorded.
@@ -1857,15 +1906,31 @@ pub enum QueuedInputAdmission {
     Unreached,
 }
 
+/// The rows that account for a sent message, read at one instant. A turn
+/// may return its input to the queue or remove it on refusal as it ends.
+pub struct ThreadSnapshot {
+    pub messages: Vec<Message>,
+    pub turns: Vec<Turn>,
+    pub queued: Vec<QueuedTurnInput>,
+}
+
 /// Transcript account of an inbound veto.
 pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
+
+/// A message an inbound veto removed from its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VetoedMessage {
+    pub id: Uuid,
+    /// The id the client that sent it knows it by, where it gave one.
+    pub client_id: Option<Uuid>,
+}
 
 /// What becomes of one queued message refused at admission while others
 /// queued beside it go on to their turn (`refuse_queued_message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueuedMessageRefusal {
-    /// The message stays in the transcript only, without the attachments
-    /// admission may have refused, as a refused direct message is kept.
+    /// The message stays in the transcript only, attachments included, as a
+    /// refused direct message is kept.
     Kept,
     /// An inbound hook vetoed the message: its row is removed, as a vetoed
     /// direct message is never recorded.
@@ -1879,6 +1944,8 @@ pub enum QueuedMessageRefusal {
 /// that the full conversation history can be reconstructed in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     pub id: Uuid,
     /// The submitting client's correlation ID, preserved on branch copies.
     pub client_id: Option<Uuid>,
@@ -2026,6 +2093,7 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
 /// fails it, saying why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnding {
+    Completed,
     Cancelled,
     Interrupted(String),
     ShutDown(String),
@@ -2036,6 +2104,7 @@ impl TurnEnding {
     /// The state the turn ends in.
     pub fn state(&self) -> TurnState {
         match self {
+            Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
             Self::Failed(_) => TurnState::Failed,
@@ -2045,7 +2114,7 @@ impl TurnEnding {
     /// Why the turn ended, where its ending says.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Cancelled => None,
+            Self::Completed | Self::Cancelled => None,
             Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
                 Some(reason)
             }
@@ -2459,6 +2528,39 @@ pub enum ScheduleKind {
     OneShot,
     Interval,
     Cron,
+}
+
+/// What keeps a schedule's runs from starting well, once whoever it delivers
+/// to has been sent word of it. Kept with the schedule so that the word is
+/// sent once for each time the trouble begins, however few runs are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTrouble {
+    /// Its script fails.
+    ScriptFailed,
+    /// The agent it runs as was deleted.
+    AgentMissing,
+}
+
+impl std::fmt::Display for ScheduleTrouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ScriptFailed => "script_failed",
+            Self::AgentMissing => "agent_missing",
+        })
+    }
+}
+
+impl FromStr for ScheduleTrouble {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "script_failed" => Ok(Self::ScriptFailed),
+            "agent_missing" => Ok(Self::AgentMissing),
+            other => Err(format!("unknown schedule trouble: {other}")),
+        }
+    }
 }
 
 impl std::fmt::Display for ScheduleKind {
@@ -2936,6 +3038,8 @@ pub struct UpdateSchedule {
     pub kind: Option<ScheduleKind>,
     pub expression: Option<String>,
     pub delivery_routing: Option<serde_json::Value>,
+    /// Match the routing read before validation, even if another field changed.
+    pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
@@ -3298,6 +3402,16 @@ pub struct WorkflowCatalogueScope {
     pub agent_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkflowNotice {
+    pub thread_id: Uuid,
+    pub run_id: Uuid,
+    pub state: String,
+    /// A notice of continuing work belongs to the cancelled turn. A later
+    /// ending stands on its own.
+    pub stopped_turn: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub id: Uuid,
@@ -3455,6 +3569,8 @@ pub struct WorkflowRunHoldRecord {
     pub answer_agent_id: Option<String>,
     pub answer_session_id: Option<Uuid>,
     pub answer_turn_id: Option<Uuid>,
+    /// What the answerer said beside the verdict, where they said anything.
+    pub answer_note: Option<String>,
     pub raised_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
 }
@@ -3494,11 +3610,15 @@ pub struct NewWorkflowRunHoldRejection {
     pub source_turn_id: Option<Uuid>,
 }
 
-/// Attribution for an answer, derived by the gateway from the answering
-/// session — never accepted as a parameter.
+/// An answer to a hold: the verdict, anything the answerer said beside it,
+/// and who answered. The attribution is derived by the gateway from the
+/// answering session — never accepted as a parameter.
 #[derive(Clone, Debug)]
 pub struct WorkflowRunHoldAnswer {
     pub verdict: String,
+    /// What the answerer said beside the verdict. It reaches the script with
+    /// the verdict and decides nothing about whether the answer is accepted.
+    pub note: Option<String>,
     pub surface: String,
     pub agent_id: Option<String>,
     pub session_id: Option<Uuid>,
@@ -3586,7 +3706,7 @@ pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
     /// The reply text sent to views since the previous recorded round, masked
-    /// as the recorded reply is. Views were sent it as the model wrote it.
+    /// as the recorded reply is. Views receive it with secrets masked.
     /// Empty when they were sent none; `None` when carried from a release
     /// that did not record delivery order.
     pub emitted_text: Option<String>,
@@ -4010,6 +4130,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             turn_id: Some(Uuid::new_v4()),
             agent_id: "agent-1".to_string(),
@@ -4038,6 +4159,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             origin: MessageOrigin::User,
             agent_id: "agent-1".to_string(),

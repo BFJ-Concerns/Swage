@@ -136,8 +136,8 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in this
-`allow` list stands for: the configuration's bundles are not read here, so
+`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in either
+`allow` or `deny` stands for: the configuration's bundles are not read here, so
 with `"bundles": {}` name each tool.
 
 Fields not shown
@@ -180,11 +180,11 @@ parameters and body schema and runs nothing.
 | `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | The questions in Activity's *Waiting on you*. See [Answering another conversation's question](#answering-another-conversations-question) |
-| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
+| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, the calling agent's id as `actor` and the calling session. Answering a run is `workflow_hold`'s and `run_event_post`'s in the agent's own topic, and `workflow_question`'s in any. |
 | `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | What a workflow run in any topic waits for. See [Answering a workflow run](#answering-a-workflow-run) |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
-| `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `local_sockets`, `egress_hosts`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. A topic's reading is asked for here, one scope at a time |
+| `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `local_sockets`, `egress_hosts`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. See [Editing security lists](#editing-security-lists) for the required `list_baseline` |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable`, `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`, `revoke_secret` without `secret_id`; enablement changes with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins, their enablement and secret grants, through `plugin::installation` and `PluginService::{remove, set_secret_binding}`; recorded as `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked` audit events against the session, not as `configuration_change`. `list` gives each plugin's declared `secrets` with `granted_secret_id`. An agent's grant is refused unless the secret is managed and owned by `agent`, checked in the transaction that writes it (`PluginStore::set_plugin_secret_grant`): a plugin's isolate reads what it is granted, and the agent may have installed it. `remove` and `revoke_secret` are `Act`; `install`, `enable` and `grant_secret` are `Admit`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
@@ -238,6 +238,26 @@ session it is filed under, and by the session acted from.
 
 Changes apply to turns that start after them; a session keeps a model or
 effort chosen for it.
+
+### Editing security lists
+
+Before a `security_settings` save, `read` the same installation or topic.
+For each of `local_sockets`, `egress_hosts` and `require_approval` you edit
+or reset, send two values under the same field name.
+
+- In `list_baseline`, copy the original array exactly from `overrides`,
+  including `[]`. Use `effective` only where that field is absent from
+  `overrides`. The installation's file may hold changes waiting for a restart.
+- At the top level, send that array with just the requested edits. Keep
+  approval objects intact, including `timeout` and `timeout_policy` unless
+  the person asked to change them. Use `[]` to remove the entries you read
+  or `null` to clear the override and inherit again.
+
+Swage applies the differences to the saved and running lists separately.
+If a conflict stops the save, nothing in that call was saved. Read the scope
+again. If the edit or reset would undo another editor's change, ask the
+person which to keep. Otherwise, rebuild the edit from the fresh reading,
+using its original arrays as the new baseline.
 
 ### Settings from an agent
 
@@ -871,7 +891,7 @@ The dispatcher unions the resolved turn's `deny` list with the install's
 current `deny` list. Changes saved in Settings apply to new turns.
 `check_permission` (`swage-tool/src/permission.rs`) evaluates in this order:
 
-1. **Deny wins.** A tool name or glob pattern matching the tool returns
+1. **Deny wins.** A tool name, bundle containing the tool or matching glob returns
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches a tool in
@@ -942,7 +962,7 @@ change before the agent has the tool:
 | `reason` | Withheld by | Changed in |
 |---|---|---|
 | `not_allowed` | The installation's `allow` | Settings → Tools, **Tool allow rules** |
-| `denied` | The installation's `deny`, by name or pattern | Settings → Tools, **Tool deny rules** |
+| `denied` | The installation's `deny`, by name, bundle or pattern | Settings → Tools, **Tool deny rules** |
 | `withheld_by_file` | `[tools]` in the topic's or the agent's `config.toml` | That file |
 | `installation_bundle` | Nothing: the name is an installation bundle, which a definition does not read | The definition, naming the tools one by one |
 
@@ -1003,8 +1023,8 @@ preventing a shared bundle label from smuggling a wider definition):
 
 ### Audit record
 
-`effective_tool_permissions_record` expands bundle labels in `allow` and
-`require_approval` and retains the names and patterns in `deny`.
+`effective_tool_permissions_record` expands bundle labels in all three lists
+and retains deny patterns.
 `ToolDispatcher::enforced_approvals` supplies both the record's
 `require_approval` list and the security record's approval list. It includes
 registered tools whose calls the turn reviews, with their timers, and
@@ -1713,9 +1733,10 @@ refused.
 
 Plugin packages add locations by their `variant_of` declarations:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
 the names of the plugins that share the function and, for a slot, the filler
-the turn graph names, which is its default. The same `enabled` and
+the turn graph names, which is its default. A web action also has the
+default `built_in`, which serves when the location is absent. The same `enabled` and
 `forced_variant` keys apply.
 
 `prompts.request_judge` is read from the install's settings alone; a topic's

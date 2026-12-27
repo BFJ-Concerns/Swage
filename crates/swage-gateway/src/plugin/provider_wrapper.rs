@@ -62,10 +62,10 @@
 //! `ProviderError::CallStopped`, whose text is the reason: a turn ends on
 //! it as it ends on a provider failure, with the reason shown in the
 //! conversation; `swage.complete` hands it to the plugin that asked as a
-//! `ProviderError`. The reason a wrapper gives for a stop is its own words
-//! and names no plugin; a placement that cannot be met says which wrapper
-//! and plugin it is and what is wrong, since the person who placed it is
-//! the one to mend it.
+//! `ProviderError`. The reason a wrapper gives for a stop is recorded in its
+//! own words, and the caller is told them after which wrapper and plugin gave
+//! it ([`described`]). A placement that cannot be met says the same and what
+//! is wrong, since the person who placed it is the one to mend it.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -815,7 +815,8 @@ impl CallWrapper for InstallCallWrapper {
                     wrapped.decided.push(event);
                 }
                 Ok((RequestDecision::Veto { reason }, _)) => {
-                    return Err(wrapped.stop_request(placed, reason).await);
+                    let stopped = wrapped.stop_request(placed, reason).await;
+                    return Err(said_by(&wrapper, stopped));
                 }
                 Ok((RequestDecision::Rewrite { body, headers }, _)) => {
                     let set = headers.clone();
@@ -935,6 +936,15 @@ fn described(wrapper: &ServingWrapper) -> String {
             "the wrapper '{}' of plugin '{}' placed around provider calls",
             wrapper.placed.wrapper, wrapper.placed.plugin
         ),
+    }
+}
+
+/// `stopped`, for the caller of a call `wrapper` chose to stop: its reason,
+/// after who gave it.
+fn said_by(wrapper: &ServingWrapper, stopped: CallStopped) -> CallStopped {
+    CallStopped {
+        reason: format!("{} said: {}", described(wrapper), stopped.reason),
+        ..stopped
     }
 }
 
@@ -1180,6 +1190,8 @@ struct RewrittenPart {
 struct ReadFailure {
     reason: String,
     termination: Option<Box<NewAuditEvent>>,
+    /// Whether the reason is the wrapper's own, for a call it chose to stop.
+    chosen: bool,
 }
 
 impl PluginReplyReader {
@@ -1194,6 +1206,7 @@ impl PluginReplyReader {
         let failed = |reason| ReadFailure {
             reason,
             termination: None,
+            chosen: false,
         };
         let host = wrapper_host(record, &self.wrapper).map_err(failed)?;
         let reply = ProviderCallReply {
@@ -1249,7 +1262,10 @@ impl PluginReplyReader {
             },
             Ok(ReplyDecision::Veto { reason }) => {
                 self.open = kind != ReplyPartKind::End;
-                Err(failed(reason))
+                Err(ReadFailure {
+                    chosen: true,
+                    ..failed(reason)
+                })
             }
             Err(error) => {
                 // A handler that failed ended its program, and with it all
@@ -1261,6 +1277,7 @@ impl PluginReplyReader {
                 Err(ReadFailure {
                     reason,
                     termination: termination.map(Box::new),
+                    chosen: false,
                 })
             }
         }
@@ -1380,9 +1397,14 @@ impl WrappedCallState {
                 let mut events = self.take_proposed_rewrites();
                 events.extend(failure.termination.into_iter().map(|event| *event));
                 let placed = self.readers[index].wrapper.placed.clone();
-                Err(record
+                let stopped = record
                     .stop(events, &placed, StoppedAt::Reply, failure.reason)
-                    .await)
+                    .await;
+                Err(if failure.chosen {
+                    said_by(&self.readers[index].wrapper, stopped)
+                } else {
+                    stopped
+                })
             }
         }
     }

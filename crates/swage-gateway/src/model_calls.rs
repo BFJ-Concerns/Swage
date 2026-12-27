@@ -13,10 +13,9 @@
 //! what it cost and how it ended. Asked for no session, it lists the calls
 //! that belong to none, so those can still be found.
 //!
-//! A call made outside any session is recorded under the session whose
-//! work set it going where one did ([`outside_a_session`]): a workflow
-//! run's wake check under the session that dispatched the run, a
-//! schedule's check under the conversation the schedule returns to.
+//! A call made outside any session belongs to every stored session
+//! that caused it ([`outside_a_session_for_any`]). A schedule check may
+//! belong to both the conversation that created it and the one that ran it.
 //!
 //! The list holds none of what a call was sent or returned, and is read
 //! without it: what it shows of a call is recorded beside the call's
@@ -33,7 +32,7 @@
 //! whole of what the session caused.
 
 use swage_core::GatewayError;
-use swage_protocol::client::runtime_settings::CachedInput;
+use swage_core::TokenUsage;
 use swage_protocol::hosting::{
     ModelCallCursor, ModelCallListResponse, ModelCallPurpose, ModelCallQuery, ModelCallSession,
     ModelCallTotals, ModelCallView, ProgramTurnCalls,
@@ -54,30 +53,45 @@ const MODEL_CALL_PAGE_DEFAULT: usize = 100;
 /// Microcents in a US dollar, the unit a provider reports a call's cost in.
 const MICROCENTS_PER_DOLLAR: f64 = 100_000_000.0;
 
-/// What a call made outside any session is for, named as the work of
-/// `session` where that session set it going and is still stored. A
-/// session that has since been deleted is not named: its record went with
-/// it, and a call recorded under it would be refused.
-pub(crate) async fn outside_a_session(
+/// What a call made outside any session is for, named as the work of the
+/// sessions in `candidates` that are still stored. Used where a call
+/// has a chain of sessions behind it — such as a fresh schedule's gate
+/// check — and an intermediate one may have been deleted.
+pub(crate) async fn outside_a_session_for_any(
     state: &AppState,
     purpose: ModelCallPurpose,
-    session: Option<Uuid>,
+    candidates: &[Uuid],
 ) -> MadeFor {
-    let stored = match session {
-        Some(session) => match state.storage.get_session(session).await {
-            Ok(found) => found.map(|found| found.id),
+    let mut stored = Vec::new();
+    for &session in candidates {
+        match state.storage.get_session(session).await {
+            Ok(Some(found)) => {
+                stored.push(found.id);
+            }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(
                     %session,
                     %error,
-                    "a model call is recorded under no session: its session could not be read"
+                    "a model call could not check its causing session"
                 );
-                None
             }
-        },
-        None => None,
-    };
+        }
+    }
     MadeFor::outside_a_session(purpose, stored)
+}
+
+/// Resolving a provider may ask a model about its capabilities before
+/// the turn or child that needs it exists. Give those checks the same
+/// causes as the work the caller is preparing.
+pub(crate) fn checking_for<F: std::future::Future>(
+    sessions: impl IntoIterator<Item = Uuid>,
+    resolve: F,
+) -> impl std::future::Future<Output = F::Output> {
+    swage_provider::attribution::made_for(
+        MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions),
+        resolve,
+    )
 }
 
 /// Record that a turn is about to run in `program`, an installed program
@@ -244,26 +258,27 @@ fn view(recorded: ModelCallRecord, pricing: &swage_config::PricingConfig) -> Mod
 /// rates. `None` where the provider reported no usage or the model has no
 /// price.
 fn cost_microcents(call: &NewModelCall, pricing: &swage_config::PricingConfig) -> Option<i64> {
-    if let Some(reported) = call
-        .cost_usd
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-    {
-        // Rounded to the microcent; a figure too large to hold is no figure.
+    let tokens = |count: Option<u64>| count.and_then(|value| u32::try_from(value).ok());
+    let usage = TokenUsage::reported(tokens(call.input_tokens), tokens(call.output_tokens))
+        .with_cache(
+            tokens(call.cache_read_tokens),
+            tokens(call.cache_write_tokens),
+            tokens(call.cache_write_long_tokens),
+        );
+    price(pricing, &call.model, &usage, call.cost_usd)
+}
+
+pub(crate) fn price(
+    pricing: &swage_config::PricingConfig,
+    model: &str,
+    usage: &TokenUsage,
+    cost_usd: Option<f64>,
+) -> Option<i64> {
+    if let Some(reported) = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0) {
         let microcents = (reported * MICROCENTS_PER_DOLLAR).round();
-        return (microcents <= i64::MAX as f64).then_some(microcents as i64);
+        return (microcents < i64::MAX as f64).then_some(microcents as i64);
     }
-    let tokens = |count: Option<u64>| count.map(|count| u32::try_from(count).unwrap_or(u32::MAX));
-    let (input, output) = tokens(call.input_tokens).zip(tokens(call.output_tokens))?;
-    pricing.compute_cost_with_cache(
-        &call.model,
-        input,
-        output,
-        CachedInput {
-            read: tokens(call.cache_read_tokens).unwrap_or(0),
-            written: tokens(call.cache_write_tokens).unwrap_or(0),
-            written_for_longer: tokens(call.cache_write_long_tokens).unwrap_or(0),
-        },
-    )
+    pricing.reported_cost(model, usage)
 }
 
 #[cfg(test)]
@@ -428,7 +443,9 @@ mod tests {
         assert_eq!(listed.calls[1].session_id, Some(delegated));
         assert_eq!(listed.calls[1].outcome, "asked for tools");
         assert_eq!(listed.totals.calls, 4);
-        assert_eq!(listed.totals.input_tokens, 170);
+        assert_eq!(listed.totals.input_tokens, Some(170));
+        assert_eq!(listed.totals.cache_read_tokens, None);
+        assert_eq!(listed.totals.cache_write_tokens, None);
         assert_eq!(listed.next_cursor, None);
 
         assert_eq!(listed.sessions[0].id, conversation);
@@ -486,6 +503,10 @@ mod tests {
             of_none.calls[0].purpose,
             Some(ModelCallPurpose::ScheduleCheck)
         );
+        assert_eq!(of_none.totals.input_tokens, None);
+        assert_eq!(of_none.totals.output_tokens, None);
+        assert_eq!(of_none.totals.cache_read_tokens, None);
+        assert_eq!(of_none.totals.cache_write_tokens, None);
         assert!(of_none.sessions.is_empty());
     }
 
@@ -533,6 +554,13 @@ mod tests {
         )
         .await;
 
+        record(
+            &storage,
+            "unknown-cache",
+            Some(conversation),
+            sized(1_000_000, 0, call("priced-model", None, "finished")),
+        )
+        .await;
         let listed = list(&state, of_session(conversation)).await.expect("list");
         let cost = |id: &str| {
             listed
@@ -543,6 +571,7 @@ mod tests {
                 .cost_microcents
         };
 
+        assert_eq!(cost("unknown-cache"), None);
         assert_eq!(cost("reported"), Some(50_000_000));
         // 100_000 uncached at 1_000_000, 900_000 read at 100_000, and
         // 500_000 out at 2_000_000 a million.
@@ -703,19 +732,32 @@ mod tests {
     async fn a_call_outside_a_session_names_only_a_session_that_is_stored() {
         let (state, storage, topic) = state().await;
         let conversation = open(&storage, topic, SessionOrigin::Direct).await;
+        let creator = open(&storage, topic, SessionOrigin::Direct).await;
+        let check = outside_a_session_for_any(
+            &state,
+            ModelCallPurpose::ScheduleCheck,
+            &[conversation, Uuid::new_v4(), creator, conversation],
+        )
+        .await;
+        assert_eq!(check.causing_sessions(), &[conversation, creator]);
         let purpose = ModelCallPurpose::WorkflowWakeCheck;
 
         assert_eq!(
-            outside_a_session(&state, purpose, Some(conversation)).await,
+            outside_a_session_for_any(&state, purpose, &[conversation]).await,
             MadeFor::outside_a_session(purpose, Some(conversation))
         );
         assert_eq!(
-            outside_a_session(&state, purpose, Some(Uuid::new_v4())).await,
+            outside_a_session_for_any(&state, purpose, &[Uuid::new_v4()]).await,
             MadeFor::outside_a_session(purpose, None)
         );
         assert_eq!(
-            outside_a_session(&state, purpose, None).await,
+            outside_a_session_for_any(&state, purpose, &[]).await,
             MadeFor::outside_a_session(purpose, None)
+        );
+        assert_eq!(
+            outside_a_session_for_any(&state, purpose, &[Uuid::new_v4(), conversation]).await,
+            MadeFor::outside_a_session(purpose, Some(conversation)),
+            "falls back to the first ancestor session still stored"
         );
     }
 }

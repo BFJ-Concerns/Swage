@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use super::delivery::DeliveryRoutingRequest;
+use super::delivery::{DeliveryRoutingRequest, DeliveryTarget};
 
 /// When a schedule fires.
 ///
@@ -162,11 +162,13 @@ pub struct ScheduleScript {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptFollowUp {
-    /// Wake the agent with what the script wrote, unless the last line it
-    /// wrote is `{"wakeAgent": false}`, which says there is nothing to do.
+    /// Continue to the check, if any, then wake the agent with the output
+    /// if the check allows it. A final `{"wakeAgent": false}` skips both.
     WakeAgent,
     /// The script is the whole job: what it wrote is delivered as it stands
-    /// and no model runs. A script that wrote nothing delivers nothing.
+    /// and no model runs. A script that wrote nothing delivers nothing, and
+    /// neither does one that ends with the line that says there is nothing
+    /// to do.
     DeliverOutput,
 }
 
@@ -188,7 +190,7 @@ pub enum ScheduleScriptUpdate {
 pub enum ScriptResult {
     /// It said there was nothing to do, so no agent was woken.
     NothingToDo,
-    /// It ended well and left the rest to the agent.
+    /// It finished successfully. A subsequent check can still skip the agent turn.
     WakeAgent,
     /// It ended well and was the whole job.
     Done,
@@ -241,6 +243,8 @@ pub enum ScheduleRunTrigger {
     Tick,
     /// An operator fired the schedule by hand.
     Manual,
+    /// An agent fired the schedule outside its timing.
+    Agent,
 }
 
 /// Lifecycle state of a recorded run.
@@ -253,8 +257,54 @@ pub enum ScheduleRunState {
     /// Completed successfully but produced no assistant text.
     CompletedEmpty,
     Failed,
+    /// Ended because its script was stopped before it finished, which is no
+    /// failure — see the run's `error_message` for who or what stopped it.
+    Stopped,
     /// Deliberately not executed — see the run's `skip_reason`.
     Skipped,
+}
+
+impl ScheduleRunState {
+    /// Whether a run in this state has ended.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+/// How an attempt to send something to a destination went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunDeliveryStatus {
+    Sent,
+    /// The destination accepted the message, but its receipt is incomplete.
+    /// It must not be retried.
+    MissingReceipt,
+    /// The destination takes deliveries and sends none, as the development
+    /// channels do.
+    NotSent,
+    Failed,
+}
+
+/// What became of a run's output, or of word that the run went wrong, at one
+/// destination: the latest attempt to send it there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct RunDelivery {
+    pub target: DeliveryTarget,
+    pub status: RunDeliveryStatus,
+    /// Why it was not sent, where it was not.
+    pub problem: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// The latest run of a schedule to have sent anything, where some of it did
+/// not arrive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct UndeliveredRun {
+    pub run_id: Uuid,
+    /// The destinations it did not reach.
+    pub deliveries: Vec<RunDelivery>,
 }
 
 /// Why a run was skipped rather than executed.
@@ -326,6 +376,7 @@ string_round_trip!(ScheduleStatus {
 string_round_trip!(ScheduleRunTrigger {
     Tick => "tick",
     Manual => "manual",
+    Agent => "agent",
 });
 
 string_round_trip!(ScheduleRunState {
@@ -334,6 +385,7 @@ string_round_trip!(ScheduleRunState {
     Completed => "completed",
     CompletedEmpty => "completed_empty",
     Failed => "failed",
+    Stopped => "stopped",
     Skipped => "skipped",
 });
 
@@ -390,6 +442,11 @@ pub struct UpdateScheduleRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub routing: Option<DeliveryRoutingRequest>,
+    /// When replacing routing, refuse the edit if the destinations changed
+    /// since the caller read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub expected_routing: Option<DeliveryRoutingRequest>,
     /// Set or clear the gate. Absent leaves the existing gate untouched.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
@@ -420,9 +477,17 @@ pub struct Schedule {
     pub gate_warnings: Vec<GateWarning>,
     pub script: Option<ScheduleScript>,
     /// The latest run of this schedule's script: when it ran, whether it
-    /// failed, and the opening of what it wrote. The run itself keeps the
-    /// whole.
+    /// failed, and the opening of what it wrote. A running script stays visible
+    /// even after removal. The run keeps the whole output.
     pub last_script_run: Option<ScriptRun>,
+    /// Whether the agent this schedule runs as no longer exists, so that no
+    /// run of it can start, including a repeat of a finished one-off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_missing: bool,
+    /// Failed deliveries to current destinations on the latest run that tried to send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered: Option<UndeliveredRun>,
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -452,6 +517,11 @@ pub struct ScheduleRun {
     pub script: Option<ScriptRun>,
     pub output_text: Option<String>,
     pub error_message: Option<String>,
+    /// Where the run's output, or word that it went wrong, was sent and
+    /// whether it arrived. Empty where the run sent nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub deliveries: Vec<RunDelivery>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,

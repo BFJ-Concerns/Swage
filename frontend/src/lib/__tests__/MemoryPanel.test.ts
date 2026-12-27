@@ -8,7 +8,7 @@ import type { Topic } from "../types";
 
 type MountedComponent = ReturnType<typeof mount>;
 
-const EMPTY_MEMORY = "Nothing is remembered yet. The curator writes memory pages from what you say in sessions.";
+const EMPTY_MEMORY = "No memory pages yet. The curator creates them from your sessions.";
 const TOPIC_ID = "7d0c6f3e-1111-4a2b-9c3d-000000000001";
 const SECOND_TOPIC_ID = "7d0c6f3e-1111-4a2b-9c3d-000000000002";
 const topics = [
@@ -84,19 +84,19 @@ function paragraphWithText(text: string) {
 
 function curatorSubmitButton() {
   const button = Array.from(document.querySelectorAll<HTMLButtonElement>('button[type="submit"]'))
-    .find((button) => button.textContent?.trim() === "Send to the curator");
-  if (!button) throw new Error('Missing "Send to the curator" button');
+    .find((button) => button.textContent?.trim() === "Update memory");
+  if (!button) throw new Error('Missing "Update memory" button');
   return button;
 }
 
 function enterInstruction(text: string, topicId?: string) {
   flushSync(() => {
     if (topicId !== undefined) {
-      const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Memory to instruct about"]')!;
+      const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Memory scope"]')!;
       scope.value = topicId;
       scope.dispatchEvent(new Event("change"));
     }
-    const input = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Instruction to the curator"]')!;
+    const input = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Memory update instruction"]')!;
     input.value = text;
     input.dispatchEvent(new Event("input"));
   });
@@ -379,7 +379,7 @@ describe("MemoryPanel", () => {
 
     enterInstruction("forget my birthday");
     await vi.waitFor(() => expect(paragraphWithText("Nothing matched.")).toBeDefined());
-    expect(paragraphWithText("No page changed.")).toBeDefined();
+    expect(paragraphWithText("No pages changed.")).toBeDefined();
 
     enterInstruction("forget my birthday");
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
@@ -545,7 +545,7 @@ describe("MemoryPanel", () => {
     await vi.waitFor(() => expect(findButtonContaining("topic/conventions")).toBeDefined());
     // An explicit topic choice predates opening the general page.
     flushSync(() => {
-      const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Memory to instruct about"]')!;
+      const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Memory scope"]')!;
       scope.value = TOPIC_ID;
       scope.dispatchEvent(new Event("change"));
       findButtonContaining("general/profile")!.click();

@@ -79,6 +79,9 @@ impl SwageError {
 // Provider errors
 // ---------------------------------------------------------------------------
 
+/// How [`ProviderError::Auth`] ends, after the provider it names.
+pub const KEY_REFUSED: &str = "refused the key it was sent, or wants one and was sent none";
+
 /// Errors from LLM provider interactions.
 #[derive(Debug, Clone, Serialize, Deserialize, Error)]
 pub enum ProviderError {
@@ -108,8 +111,13 @@ pub enum ProviderError {
     Network { provider: String, message: String },
 
     /// Authentication or authorisation failure (permanent).
-    #[error("authentication failed for provider {provider}")]
+    #[error("provider {provider} {KEY_REFUSED}")]
     Auth { provider: String },
+
+    /// No connection to the provider could be made, so nothing was sent
+    /// (transient). The text says which way it failed.
+    #[error("{0}")]
+    NotConnected(String),
 
     /// This machine could not make the HTTP client that calls the provider —
     /// no certificate store to verify it with, for instance (permanent: the
@@ -176,6 +184,7 @@ impl ProviderError {
                 | ProviderError::Overloaded { .. }
                 | ProviderError::Timeout { .. }
                 | ProviderError::Network { .. }
+                | ProviderError::NotConnected(_)
                 | ProviderError::StreamError(_)
                 | ProviderError::ProviderAnomaly(_)
         )

@@ -41,6 +41,9 @@ reqwest = { workspace = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 http = { workspace = true }
 thiserror = { workspace = true }
+# A layer over reqwest's connector that puts its failures into words.
+tower-layer = { workspace = true }
+tower-service = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false }
 tokio-util = { workspace = true }

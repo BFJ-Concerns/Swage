@@ -2,8 +2,8 @@
 
 pub mod branch_copy;
 mod context_report;
-pub use context_report::mask_context_report;
 pub(crate) use context_report::mask_context_report_changed;
+pub use context_report::{mask_context_report, mask_succession};
 mod message_attachments;
 pub use message_attachments::mask_message_attachments;
 
@@ -29,29 +29,30 @@ pub use model::{
     BackgroundJobState, ChannelInboundMessage, ChannelInboundMessageState, ChannelLink,
     ContextSnapshotRecord, CurationAssertion, CurationAssertionKind, DeliveryRecord,
     DrainedTurnQueue, ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict,
-    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, MaterialSourceKind, MaterialStatus, MaterialTitle, Message,
-    MessageHistory, MessageOrigin, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
-    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
-    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry,
-    NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision,
-    NewSchedule, NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
-    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
-    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
+    LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, Material, MaterialSourceKind,
+    MaterialStatus, MaterialTitle, Message, MessageHistory, MessageOrigin, ModuleSourceReplacement,
+    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
+    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
+    NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial,
+    NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun,
+    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
+    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
+    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     ObservationOrigin, OrientationCard, OrientationCardLifecycle, OrientationCardLifecycleKind,
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord,
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
     QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
     ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript,
-    ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
+    ScheduleStatus, ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord,
+    Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
     SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
     TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    VetoedMessage, WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowModelIdentity, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };

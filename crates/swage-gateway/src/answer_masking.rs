@@ -1,7 +1,6 @@
 //! Registered secret values masked out of what the gateway answers its
 //! clients with: every JSON answer under `/api/` and every frame of a
-//! conversation's socket but the model's words as it writes them, its reply
-//! and its reasoning ([`mask_server_event`]).
+//! conversation's socket. LiveTurn masks the model's words across pieces.
 //!
 //! Typed answers mask their content before serialisation. For other answers,
 //! a field named as a key (`secret_masking::is_key_field`) keeps its value when the store
@@ -21,6 +20,7 @@ use swage_protocol::client::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
         ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessagePart,
         MessageView, QueuedMessageView, RecentSessionsResponse, RecentSessionsSource,
+        ToolInvocation,
     },
     turn::{SubmitTurnResponse, TurnIsolationView, TurnListResponse, TurnPollResponse},
 };
@@ -53,6 +53,10 @@ pub(crate) fn mask_conversation_created(response: &mut ConversationResponse, sec
 
 pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secrets: &[String]) {
     mask_record_text(&mut response.agent_display_name, secrets);
+    if let Some(model) = response.inherited_model.as_mut() {
+        mask_record_text(&mut model.name, secrets);
+        mask_record_text(&mut model.key, secrets);
+    }
     if let Some(choice) = response.unmatched_model_choice.as_mut() {
         mask_record_text(choice, secrets);
     }
@@ -64,6 +68,9 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
 
 pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
     mask_messages(&mut response.messages, secrets);
+    for message in &mut response.queued {
+        mask_queued_message(message, secrets);
+    }
     if let Some(branch) = &mut response.branch {
         mask_conversation_branch(branch, secrets);
     }
@@ -97,6 +104,9 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
+    for notice in &mut message.step_failure_notices {
+        mask_record_text(notice, secrets);
+    }
     swage_storage::mask_message_attachments(&mut message.attachments, secrets);
     let mut text_part_count = 0usize;
     for part in &mut message.parts {
@@ -117,6 +127,7 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 mask_record_text(&mut call.tool, secrets);
                 mask_optional_text(&mut call.summary, secrets);
                 mask_payload(&mut call.arguments, secrets);
+                mask_admitted_call(&mut call.admitted_as, secrets);
                 mask_optional_payload(&mut call.result, secrets);
             }
         }
@@ -140,6 +151,13 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 message.parts.push(MessagePart::Text { text: joined });
             }
         }
+    }
+}
+
+fn mask_admitted_call(admitted_as: &mut Option<ToolInvocation>, secrets: &[String]) {
+    if let Some(call) = admitted_as {
+        mask_record_text(&mut call.tool, secrets);
+        mask_payload(&mut call.arguments, secrets);
     }
 }
 
@@ -295,6 +313,7 @@ mod tests {
             model_replay_truncated: Some(false),
         };
         let mut message = MessageView {
+            workflow_run_id: None,
             id: Uuid::new_v4(),
             position: 1,
             client_id: None,
@@ -318,13 +337,14 @@ mod tests {
                 },
             ],
             failure_message: None,
-            step_failure_notices: Vec::new(),
+            step_failure_notices: vec!["Skipped top-secret-value".into()],
             timestamp: chrono::Utc::now(),
         };
 
         mask_message(&mut message, &["top-secret-value".into()]);
 
         assert_eq!(message.content, "Prefix [REDACTED_SECRET] suffix.");
+        assert_eq!(message.step_failure_notices, ["Skipped [REDACTED_SECRET]"]);
         assert_eq!(message.parts.len(), 2);
         assert!(matches!(message.parts[0], MessagePart::ToolCall { .. }));
         assert!(matches!(

@@ -54,7 +54,7 @@ pub use dispatch::{DispatchContextComposition, validate_context_assembly_name};
 pub use effort::{EffortControl, ResolvedEffort, resolve_effort, served_effort_level};
 pub use error::{
     ApprovalTimeoutPolicy, DelegateCompletionMode, DelegationRequest, GatewayError, HookError,
-    LocationRequest, PausedCall, PermissionDeniedReason, ProviderError, QuestionTimer,
+    KEY_REFUSED, LocationRequest, PausedCall, PermissionDeniedReason, ProviderError, QuestionTimer,
     RuntimeError, SafetyError, SandboxError, SecretError, StorageError, SwageError, ToolError,
 };
 pub use journal_hash::{canonical_json_bytes, journal_args_hash};
@@ -74,7 +74,8 @@ pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_li
 pub use request::{
     CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,
     ProviderContentBlockWitness, ProviderResponseWitness, ReportedHeldText, RequestDeparture,
-    StreamChunk, TokenUsage, ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
+    StreamChunk, TokenCount, TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
+    UnusableSummary,
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{HeldSecretValue, REDACTED_SECRET, RegisteredSecretValues};

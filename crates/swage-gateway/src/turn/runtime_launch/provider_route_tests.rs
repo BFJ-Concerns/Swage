@@ -370,7 +370,7 @@ async fn spawn_route_capture_endpoint() -> (
                 .lock()
                 .unwrap()
                 .push((uri.path().to_string(), body));
-            (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+            (StatusCode::NOT_FOUND, "model not found")
         }
     };
     let app = Router::new()

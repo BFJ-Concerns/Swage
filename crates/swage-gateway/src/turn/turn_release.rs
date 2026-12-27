@@ -236,7 +236,7 @@ async fn release_recorded(
     ) {
         state.turn_followers.finish(turn_id);
     }
-    state.turn_event_deliveries.lock().await.remove(&turn_id);
+    forget_turn_events(state, turn_id).await;
     if relayed && let Some((code, mut message)) = error {
         if recorded == TurnState::Failed
             && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
@@ -300,6 +300,12 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     true
 }
 
+/// Keep no more of a turn whose events its session has been sent
+/// ([`flush_turn_events`]).
+pub(crate) async fn forget_turn_events(state: &AppState, turn_id: Uuid) {
+    state.turn_event_deliveries.lock().await.remove(&turn_id);
+}
+
 /// Fail the turn for `reason`, written with the failed state in one write
 /// (`fail_turn`) so that no reader finds the turn failed without why, and
 /// return the state the turn's row now holds. An acknowledged Stop still
@@ -324,6 +330,40 @@ pub(crate) async fn record_failed_state(
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
 
+/// Tell the session's views that a plugin refused messages they were shown
+/// as sent: each view drops the rows, and the one that sent a message, which
+/// keeps its own copy until the agent has the message, gives it back.
+async fn tell_messages_vetoed(
+    state: &AppState,
+    session_id: Uuid,
+    vetoed: &[swage_storage::VetoedMessage],
+) {
+    if vetoed.is_empty() {
+        return;
+    }
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::MessagesRemoved {
+                session_id,
+                message_ids: vetoed.iter().map(|message| message.id).collect(),
+            },
+        )
+        .await;
+    for client_id in vetoed.iter().filter_map(|message| message.client_id) {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::MessageRefused {
+                    client_id: Some(client_id),
+                    code: crate::websocket::error_codes::REQUEST_FAILED.to_string(),
+                    message: "A plugin refused your message, so it did not reach the agent. The conversation says why. You can change it and send it again.".to_string(),
+                },
+            )
+            .await;
+    }
+}
+
 /// Write the ending a turn was concluded with: a failure together with
 /// `reason`, any other ending as it is.
 async fn write_ending(
@@ -342,21 +382,11 @@ async fn write_ending(
                 .await;
             match failure {
                 Some(failure) if failure.inbound_veto => {
-                    let message_ids = state
+                    let vetoed = state
                         .storage
                         .fail_inbound_veto(turn_id, &failure.reason)
                         .await?;
-                    if !message_ids.is_empty() {
-                        state
-                            .send_to_session(
-                                session_id,
-                                &ServerEvent::MessagesRemoved {
-                                    session_id,
-                                    message_ids,
-                                },
-                            )
-                            .await;
-                    }
+                    tell_messages_vetoed(state, session_id, &vetoed).await;
                     Ok(())
                 }
                 failure => {
@@ -497,13 +527,13 @@ pub(super) async fn record_inbound_refusal(
 /// drained it goes on with the rest. It takes the failed turn of its own a
 /// direct message refused the same way would have had, carrying `refusal` as
 /// its explanation: a refused message stays in the transcript and its view is
-/// told what it became; a vetoed one is removed from the views, with the
-/// account a vetoed direct message leaves in its place. Answers the turn the
-/// message took, where it took one.
+/// told what it became; a vetoed one is removed from the views and given back
+/// to the one that sent it, with the account a vetoed direct message leaves in
+/// its place. Answers the turn the message took, where it took one.
 pub(super) async fn refuse_queued_message(
     state: &AppState,
     session_id: Uuid,
-    message_id: Uuid,
+    message: &swage_storage::Message,
     refusal: &super::InboundRefusal,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<Uuid>, GatewayError> {
@@ -517,7 +547,7 @@ pub(super) async fn refuse_queued_message(
         stop,
         state
             .storage
-            .refuse_queued_message(message_id, disposition, &explanation.to_string()),
+            .refuse_queued_message(message.id, disposition, &explanation.to_string()),
     )
     .await?
     else {
@@ -525,20 +555,16 @@ pub(super) async fn refuse_queued_message(
     };
     match disposition {
         swage_storage::QueuedMessageRefusal::Kept => {
-            if let Some(message) = state.storage.get_message(message_id).await? {
+            if let Some(message) = state.storage.get_message(message.id).await? {
                 announce_recorded_message(state, session_id, message).await?;
             }
         }
         swage_storage::QueuedMessageRefusal::Discarded => {
-            state
-                .send_to_session(
-                    session_id,
-                    &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
-                        session_id,
-                        message_ids: vec![message_id],
-                    },
-                )
-                .await;
+            let vetoed = swage_storage::VetoedMessage {
+                id: message.id,
+                client_id: message.client_id,
+            };
+            tell_messages_vetoed(state, session_id, &[vetoed]).await;
             announce_ending_rows(state, session_id, turn_id, false).await?;
         }
     }
@@ -549,7 +575,7 @@ pub(super) async fn refuse_queued_message(
 /// leaves reads after a reload, on a branch and in the API's poll as it did
 /// when it happened. A turn still open is failed;
 /// a failed turn keeps `error` as its explanation unless one was recorded
-/// already, and the text it was asked, `input`, when it ended before that
+/// already, and what it was asked, `input`, when it ended before that
 /// message was recorded — a turn refused at admission, say — as a message
 /// the conversation shows and the model's history leaves out. A cancelled
 /// input that never passed admission stays out of the transcript.
@@ -599,6 +625,58 @@ async fn settle_failed_turn_records(
     if turn.state == TurnState::Cancelled {
         return Ok(());
     }
+    keep_unadmitted_input(state, &turn, input).await?;
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        &error.to_string(),
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    Ok(())
+}
+
+/// A change of permissions can cancel the turn before the request was
+/// recorded. Keep it for the person to see what stopped, outside model history.
+pub(super) async fn record_permission_stop(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    input: Option<&super::TurnInput>,
+) {
+    let turn = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) if turn.state == TurnState::Cancelled => turn,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::error!(%error, %turn_id, "could not read the stopped turn");
+            return;
+        }
+    };
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        crate::permission_preset::STOPPED_BY_SWITCH,
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    if let Err(error) = keep_unadmitted_input(state, &turn, input).await {
+        tracing::error!(%error, %turn_id, "could not retain the stopped request");
+    }
+}
+
+async fn keep_unadmitted_input(
+    state: &AppState,
+    turn: &swage_storage::Turn,
+    input: Option<&super::TurnInput>,
+) -> Result<(), GatewayError> {
+    let turn_id = turn.id;
     if let Some(input) = input {
         let recorded = state
             .storage
@@ -607,9 +685,9 @@ async fn settle_failed_turn_records(
             .iter()
             .any(|message| message.turn_id == Some(turn_id));
         // The turn records an input it admitted itself, so one recorded here
-        // never passed admission or the inbound hooks: the person sees it,
-        // and the model's history never replays it. Its attachments are
-        // what admission may have refused, so only the text is kept.
+        // never passed admission or the inbound hooks: the person sees it
+        // whole, its attachments with it, and the model's history never
+        // replays it. A view forgets its own copy once this is announced.
         if !recorded {
             state
                 .storage
@@ -617,7 +695,7 @@ async fn settle_failed_turn_records(
                     swage_storage::model::AppendMessage {
                         client_id: input.client_id,
                         thread_id: turn.thread_id,
-                        attachments: Vec::new(),
+                        attachments: super::attachment_records(&input.attachments),
                         turn_id: Some(turn_id),
                         role: swage_core::Role::User,
                         origin: input.origin,
@@ -630,17 +708,6 @@ async fn settle_failed_turn_records(
                 .await?;
         }
     }
-    if let Some(reason) = super::projection::record_failure_explanation(
-        state,
-        session_id,
-        turn_id,
-        &error.to_string(),
-    )
-    .await
-    {
-        tracing::error!(%reason, %turn_id, "turn record integrity lost");
-    }
-    crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(())
 }
 

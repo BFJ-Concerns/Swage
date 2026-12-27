@@ -6,7 +6,7 @@
 //! a plugin has just begun to serve, or a model just switched on, is offered
 //! at the next read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use swage_config::ResolvedConfig;
@@ -38,7 +38,38 @@ pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, Ga
         };
         catalogues.push(OfferedCatalogue { catalogue, choices });
     }
-    Ok(SettingsChoicesResponse { catalogues })
+    let mut response = SettingsChoicesResponse {
+        catalogues,
+        ..Default::default()
+    };
+    let unavailable: Vec<_> = rule_tool_names(state)
+        .await?
+        .into_iter()
+        .filter(|name| !response.offers(SettingsCatalogue::Tool, name))
+        .collect();
+    if !unavailable.is_empty() {
+        response.unavailable_tool_names = Some(unavailable);
+    }
+    Ok(response)
+}
+
+/// Both the picker and a save protect names a tool may reclaim when
+/// enabled again. Read the saved manifests even for failed plugin loads.
+pub(super) async fn rule_tool_names(state: &AppState) -> Result<BTreeSet<String>, GatewayError> {
+    let mut names = state.tool_names();
+    if !state.active_config().runtime.tools.python_execute.enabled {
+        names.insert("python_execute".into());
+    }
+    for revision in state.storage.list_plugin_revisions().await? {
+        if let Some(tools) = revision.manifest["provides"]["tools"].as_array() {
+            names.extend(
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned)),
+            );
+        }
+    }
+    Ok(names)
 }
 
 /// The first sentence of a description written for a model, which by this
@@ -62,20 +93,46 @@ fn tools(state: &AppState) -> Vec<SettingsChoice> {
     let (named_only, built_in): (Vec<_>, Vec<_>) = names
         .into_iter()
         .partition(|name| swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(name));
-    let mut plugins = state.plugins.serving_tools();
-    plugins.sort_by(|a, b| (&a.plugin, &a.name).cmp(&(&b.plugin, &b.name)));
     own_tools(registry, built_in, "Built in")
         .chain(own_tools(
             registry,
             named_only,
             "Built in, offered only where named",
         ))
-        .chain(plugins.into_iter().map(|tool| {
-            SettingsChoice::named(tool.name)
-                .described(opening_sentence(&tool.description))
-                .grouped(format!("From the plugin {}", tool.plugin))
-        }))
+        .chain(
+            plugin_tools(state.plugins.serving_tools())
+                .into_iter()
+                .filter(|tool| registry.get(&tool.value).is_none()),
+        )
         .collect()
+}
+
+/// A rule names a tool once, even when different topics get it from
+/// different plugins. Keep all its providers and their descriptions searchable.
+fn plugin_tools(tools: Vec<crate::plugin::function::ServingTool>) -> Vec<SettingsChoice> {
+    let mut by_name = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for tool in tools {
+        by_name
+            .entry(tool.name)
+            .or_default()
+            .insert(tool.plugin, opening_sentence(&tool.description));
+    }
+    let mut choices: Vec<_> = by_name
+        .into_iter()
+        .map(|(name, sources)| {
+            let (plugins, descriptions): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
+            let kind = if plugins.len() == 1 {
+                "plugin"
+            } else {
+                "plugins"
+            };
+            SettingsChoice::named(name)
+                .described(descriptions.join(" "))
+                .grouped(format!("From the {kind} {}", listed(&plugins)))
+        })
+        .collect();
+    choices.sort_by(|a, b| a.group.cmp(&b.group));
+    choices
 }
 
 /// Those of Swage's own tools that `names` holds, under `group`.
@@ -240,6 +297,9 @@ fn voice_models(config: &ResolvedConfig) -> Vec<SettingsChoice> {
     let Ok((provider_id, provider)) = crate::startup::voice_provider(config) else {
         return Vec::new();
     };
+    if !crate::startup::serves_audio(&provider.protocol) {
+        return Vec::new();
+    }
     let Some(listing) = config.models.listings.for_provider(provider_id, provider) else {
         return Vec::new();
     };
@@ -280,6 +340,44 @@ fn image_reference_schemes() -> Vec<SettingsChoice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_tool_is_offered_once_under_both_plugins() {
+        let tool = |plugin: &str| crate::plugin::function::ServingTool {
+            name: "search".into(),
+            plugin: plugin.into(),
+            description: format!("Search {plugin}."),
+        };
+        let choices = plugin_tools(vec![tool("notes"), tool("books")]);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].value, "search");
+        assert_eq!(
+            choices[0].description.as_deref(),
+            Some("Search books. Search notes.")
+        );
+    }
+
+    #[test]
+    fn naming_a_non_audio_provider_offers_none_of_its_listing_for_voice() {
+        let mut config = ResolvedConfig::default();
+        config.runtime.voice.provider = Some("named".into());
+        for (protocol, expected) in [
+            (swage_config::Protocol::OpenAi, 1),
+            (swage_config::Protocol::Anthropic, 0),
+        ] {
+            let provider = swage_config::ProviderEndpointConfig {
+                protocol,
+                ..Default::default()
+            };
+            config.models.listings.follow(
+                "named",
+                &provider,
+                [("model".into(), swage_config::ListedCapabilities::default())],
+            );
+            config.providers.entries.insert("named".into(), provider);
+            assert_eq!(voice_models(&config).len(), expected);
+        }
+    }
 
     #[test]
     fn a_description_is_told_by_its_opening_sentence() {

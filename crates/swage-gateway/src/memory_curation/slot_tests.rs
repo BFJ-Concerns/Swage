@@ -86,7 +86,12 @@ async fn install_shipped(state: &AppState, root: &std::path::Path) {
 /// A curator plugin `name` with `script`, enabled, and a revision naming it
 /// as the curator slot's filler, every other slot the kernel's own. With
 /// `hook`, the same plugin also observes `turn_start`.
-async fn install_curator(state: &AppState, root: &std::path::Path, script: &str, hook: bool) {
+pub(super) async fn install_curator(
+    state: &AppState,
+    root: &std::path::Path,
+    script: &str,
+    hook: bool,
+) {
     let name = "worded-curator";
     let directory = root.join(name);
     std::fs::create_dir_all(&directory).unwrap();
@@ -98,7 +103,7 @@ async fn install_curator(state: &AppState, root: &std::path::Path, script: &str,
     std::fs::write(
         directory.join("plugin.toml"),
         format!(
-            "name = \"{name}\"\nversion = \"1\"\ndescription = \"Curates.\"\nscript = \"plugin.js\"\ngrants = [\"run_turn\"]\n[[provides.slots]]\nname = \"curator\"{hooks}"
+            "name = \"{name}\"\nversion = \"1\"\ndescription = \"Curates.\"\nscript = \"plugin.js\"\ngrants = [\"run_turn\", \"model\"]\n[[provides.slots]]\nname = \"curator\"{hooks}"
         ),
     )
     .unwrap();

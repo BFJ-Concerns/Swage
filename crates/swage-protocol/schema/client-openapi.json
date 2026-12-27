@@ -93,6 +93,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "note": {
+            "description": "Anything the answerer wants the script to read beside the verdict.\nIt plays no part in whether the answer is accepted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "verdict": {
             "type": "string"
           }
@@ -1683,12 +1690,20 @@
               "null"
             ]
           },
+          "problem": {
+            "description": "Why messages are not being read from the service, while they are not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "route_count": {
             "format": "uint",
             "minimum": 0,
             "type": "integer"
           },
           "status": {
+            "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
             "type": "string"
           }
         },
@@ -2245,7 +2260,7 @@
         "properties": {
           "old_servers": {
             "default": [],
-            "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+            "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Most old servers, including those with only TLS 1.0 or 1.1, need no line here: add one when an error says that Swage refused it as too old. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
             "items": {
               "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
               "type": "string"
@@ -2580,6 +2595,14 @@
             "description": "The agent definition the session runs under.",
             "type": "string"
           },
+          "arriving": {
+            "description": "The client ids of messages sent on a socket that the gateway had read\nand not finished taking in as this was read: one that neither\n`messages` nor `queued` shows yet may still come to be there.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -2598,6 +2621,16 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "inherited_model": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InheritedModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "last_activity": {
             "format": "date-time",
@@ -2646,6 +2679,14 @@
           },
           "unmatched_model_choice": {
             "description": "A previous release's model choice that could not be matched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "view": {
+            "description": "The view that held the conversation's socket as this was read, by the\nname it gave itself. What it has sent may not have been read yet.",
+            "format": "uuid",
             "type": [
               "string",
               "null"
@@ -2821,6 +2862,14 @@
               "string",
               "null"
             ]
+          },
+          "view": {
+            "description": "A name the view gives itself, the same on every socket it opens. The\nconversation's record names the view that holds its socket by it.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -2914,6 +2963,13 @@
           "messages": {
             "items": {
               "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          },
+          "queued": {
+            "description": "The session queue at the same instant as this thread's messages.",
+            "items": {
+              "$ref": "#/components/schemas/QueuedMessageView"
             },
             "type": "array"
           },
@@ -3786,6 +3842,13 @@
               "null"
             ]
           },
+          "several_tool_calls": {
+            "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "supports_tools": {
             "type": [
               "boolean",
@@ -4341,6 +4404,19 @@
             "type": "object"
           },
           {
+            "description": "Only an explicit request to disable reasoning is sent.",
+            "properties": {
+              "control": {
+                "const": "off_only",
+                "type": "string"
+              }
+            },
+            "required": [
+              "control"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The model has no effort control; every intent is omitted.",
             "properties": {
               "control": {
@@ -4363,7 +4439,7 @@
             "type": "boolean"
           },
           "levels": {
-            "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, a level outside the list is clamped to one in\nit, and an empty list means the model takes no effort setting.",
+            "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, other levels clamp to a supported reasoning\nlevel or are omitted if the list is empty or contains only `off`.",
             "items": {
               "$ref": "#/components/schemas/Effort"
             },
@@ -5193,6 +5269,32 @@
         ],
         "type": "object"
       },
+      "InheritedModel": {
+        "description": "The model a helper keeps until a message explicitly chooses one from\nits own catalogue. Its key may mean something else in that catalogue.",
+        "properties": {
+          "effort_choices": {
+            "$ref": "#/components/schemas/EffortChoices"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "effort_choices"
+        ],
+        "type": "object"
+      },
       "InstallPluginRequest": {
         "description": "Install a plugin package from a directory on the gateway's host. A\npackage already installed under its name becomes a new revision.",
         "properties": {
@@ -5435,6 +5537,11 @@
       "LibraryEntrySummary": {
         "description": "A library entry as the catalogue shows it: what it is, what it is for and\nhow it is labelled. Module content is not part of the catalogue.",
         "properties": {
+          "created_at": {
+            "description": "When the surface was saved as this entry: what tells two entries of\none name apart, and what a change to the entry's name, description\nor tags leaves as it was.",
+            "format": "date-time",
+            "type": "string"
+          },
           "description": {
             "type": "string"
           },
@@ -5464,6 +5571,7 @@
             "type": "array"
           },
           "updated_at": {
+            "description": "When the entry's name, description or tags last changed; the time\nit was saved, where none has.",
             "format": "date-time",
             "type": "string"
           }
@@ -5474,6 +5582,7 @@
           "description",
           "tags",
           "origin_topic_deleted",
+          "created_at",
           "updated_at"
         ],
         "type": "object"
@@ -5485,6 +5594,14 @@
               "$ref": "#/components/schemas/LibraryEntrySummary"
             },
             "type": "array"
+          },
+          "entries_not_shown": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5594,6 +5711,13 @@
           },
           "reasons": {
             "description": "Whether the model reasons at all. One that does not takes no\nreasoning a plugin's step supplies.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "several_tool_calls": {
+            "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
             "type": [
               "boolean",
               "null"
@@ -6227,6 +6351,14 @@
                 "type": "null"
               }
             ]
+          },
+          "workflow_run_id": {
+            "description": "The run a workflow notice links to, even if its starting call never returned.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6238,6 +6370,28 @@
           "content",
           "timestamp",
           "parts"
+        ],
+        "type": "object"
+      },
+      "ModelAnswer_EffortCapability": {
+        "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/EffortCapability",
+            "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found."
+          },
+          "source": {
+            "$ref": "#/components/schemas/CapabilitySource"
+          },
+          "why": {
+            "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer",
+          "source",
+          "why"
         ],
         "type": "object"
       },
@@ -6307,6 +6461,20 @@
             "$ref": "#/components/schemas/ModelAnswer_boolean",
             "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it."
           },
+          "effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswer_EffortCapability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The effort control a request can carry, where known."
+          },
+          "effort_change_costs_cache": {
+            "$ref": "#/components/schemas/ModelAnswer_boolean"
+          },
           "reads_images": {
             "$ref": "#/components/schemas/ModelAnswer_boolean"
           },
@@ -6319,7 +6487,7 @@
                 "type": "null"
               }
             ],
-            "description": "Whether the model makes several tool calls in one reply when it is\nlet; unset until a check has asked. A turn asks for one at a time\nwhatever this says."
+            "description": "Whether the model can make several tool calls when allowed, where known."
           },
           "supports_tools": {
             "$ref": "#/components/schemas/ModelAnswer_boolean"
@@ -6329,7 +6497,8 @@
           "accepts_supplied_reasoning",
           "drops_earlier_reasoning",
           "reads_images",
-          "supports_tools"
+          "supports_tools",
+          "effort_change_costs_cache"
         ],
         "type": "object"
       },
@@ -6405,6 +6574,13 @@
               }
             ],
             "description": "Whether the model's earlier reasoning is sent back to it, and how far;\nabsent, the provider's default applies (see [`ReasoningReplay`])."
+          },
+          "several_tool_calls": {
+            "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "short_replies": {
             "description": "Whether requests ask the model for short replies, in the form its\nprovider's API takes that preference (OpenAI's low verbosity);\nabsent, what is known of the model on its provider's endpoint\napplies.",
@@ -6525,6 +6701,13 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/GenerationPresetConfig"
             },
+            "type": "object"
+          },
+          "key_updates": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Stored key change times as read by the page, by provider.",
             "type": "object"
           },
           "light_model": {
@@ -7475,6 +7658,25 @@
         ],
         "type": "string"
       },
+      "PluginControlPreview": {
+        "description": "Browser controls offered by a package on disk, before installation.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "web_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedWebAction"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "web_actions"
+        ],
+        "type": "object"
+      },
       "PluginEnablementRequest": {
         "description": "Enable or disable a plugin for the install, or for one topic.",
         "properties": {
@@ -7543,6 +7745,19 @@
             "type": "object"
           }
         ]
+      },
+      "PluginListQuery": {
+        "description": "Include browser control settings for the topic shown in Settings.",
+        "properties": {
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "PluginListResponse": {
         "properties": {
@@ -7646,6 +7861,13 @@
           "tools": {
             "items": {
               "$ref": "#/components/schemas/ProvidedTool"
+            },
+            "type": "array"
+          },
+          "web_actions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ProvidedWebAction"
             },
             "type": "array"
           }
@@ -7865,7 +8087,7 @@
             "type": "null"
           }
         ],
-        "description": "All declared fields, or null to return a catalogue key to its default."
+        "description": "With a baseline, the fields edited. Without one, all declared fields.\nNull returns a catalogue key to its default."
       },
       "PluginSettingsQuery": {
         "additionalProperties": false,
@@ -8201,6 +8423,36 @@
         "required": [
           "name",
           "description"
+        ],
+        "type": "object"
+      },
+      "ProvidedWebAction": {
+        "description": "A browser control the package offers to replace. No executable code is included.",
+        "properties": {
+          "installation_choice": {
+            "description": "Installation settings for new choices, before topic and agent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "topic_choice": {
+            "description": "Effective setting for the requested topic, before agent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "label"
         ],
         "type": "object"
       },
@@ -8637,6 +8889,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_id": {
             "type": [
               "string",
@@ -8663,7 +8921,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Running totals for this response, which may overlap usage chunks."
           }
         },
         "required": [
@@ -8726,6 +8985,13 @@
           },
           "has_credential": {
             "type": "boolean"
+          },
+          "key_updated_at": {
+            "description": "When the stored key last changed, so a page can recognise a\nreplacement even when the reference stayed the same.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "plaintext_credentials": {
             "anyOf": [
@@ -9981,6 +10247,205 @@
         },
         "type": "object"
       },
+      "RunDelivery": {
+        "description": "What became of a run's output, or of word that the run went wrong, at one\ndestination: the latest attempt to send it there.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why it was not sent, where it was not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunDeliveryStatus"
+          },
+          "target": {
+            "$ref": "#/components/schemas/DeliveryTarget"
+          }
+        },
+        "required": [
+          "target",
+          "status",
+          "at"
+        ],
+        "type": "object"
+      },
+      "RunDeliveryStatus": {
+        "description": "How an attempt to send something to a destination went.",
+        "oneOf": [
+          {
+            "enum": [
+              "sent",
+              "failed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "missing_receipt",
+            "description": "The destination accepted the message, but its receipt is incomplete.\nIt must not be retried.",
+            "type": "string"
+          },
+          {
+            "const": "not_sent",
+            "description": "The destination takes deliveries and sends none, as the development\nchannels do.",
+            "type": "string"
+          }
+        ]
+      },
+      "RuntimeSettingsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "attachments": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttachmentsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "communication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommunicationConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "connections": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContextConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "hitl": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HitlConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "judge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JudgeConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "observability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObservabilityConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "pricing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PricingConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "sessions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToolConfigUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VoiceConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "type": "object"
+      },
       "SandboxConfig": {
         "additionalProperties": false,
         "properties": {
@@ -10050,6 +10515,17 @@
         "additionalProperties": false,
         "description": "Change the addressed section's values against the named revision.",
         "properties": {
+          "baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PluginSettingsSectionValues"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The reading the form edited. Unchanged fields follow the current section."
+          },
           "revision": {
             "format": "uint32",
             "minimum": 0,
@@ -10200,7 +10676,7 @@
       },
       "SaveSecuritySettingsRequest": {
         "additionalProperties": false,
-        "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. A supplied list replaces the scope's stored one.",
+        "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. Without a baseline a supplied list replaces the scope's stored one.",
         "properties": {
           "access_gate": {
             "anyOf": [
@@ -10221,6 +10697,17 @@
               "array",
               "null"
             ]
+          },
+          "list_baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecurityOverrides"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Original approval rules, sockets or hosts for lists edited on the page.\nOnly differences from the supplied lists are applied."
           },
           "local_sockets": {
             "items": {
@@ -10430,6 +10917,17 @@
             },
             "type": "object"
           },
+          "runtime_baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeSettingsUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The runtime sections as the caller read them before editing. With a\nsection here, the same section of the save changes only the settings\nit holds otherwise than this, and every other setting of the section\nstays as the gateway holds it. A section the save names and this\ndoes not is taken whole."
+          },
           "sessions": {
             "anyOf": [
               {
@@ -10498,6 +10996,10 @@
       "Schedule": {
         "description": "A schedule as returned by the API.",
         "properties": {
+          "agent_missing": {
+            "description": "Whether the agent this schedule runs as no longer exists, so that no\nrun of it can start, including a repeat of a finished one-off.",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -10543,7 +11045,7 @@
                 "type": "null"
               }
             ],
-            "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+            "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. A running script stays visible\neven after removal. The run keeps the whole output."
           },
           "message": {
             "type": "string"
@@ -10576,6 +11078,17 @@
           },
           "status": {
             "$ref": "#/components/schemas/ScheduleStatus"
+          },
+          "undelivered": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UndeliveredRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Failed deliveries to current destinations on the latest run that tried to send."
           },
           "updated_at": {
             "format": "date-time",
@@ -10689,6 +11202,13 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "deliveries": {
+            "description": "Where the run's output, or word that it went wrong, was sent and\nwhether it arrived. Empty where the run sent nothing.",
+            "items": {
+              "$ref": "#/components/schemas/RunDelivery"
+            },
+            "type": "array"
           },
           "error_message": {
             "type": [
@@ -10822,6 +11342,11 @@
             "type": "string"
           },
           {
+            "const": "stopped",
+            "description": "Ended because its script was stopped before it finished, which is no\nfailure — see the run's `error_message` for who or what stopped it.",
+            "type": "string"
+          },
+          {
             "const": "skipped",
             "description": "Deliberately not executed — see the run's `skip_reason`.",
             "type": "string"
@@ -10839,6 +11364,11 @@
           {
             "const": "manual",
             "description": "An operator fired the schedule by hand.",
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "description": "An agent fired the schedule outside its timing.",
             "type": "string"
           }
         ]
@@ -10995,12 +11525,12 @@
         "oneOf": [
           {
             "const": "wake_agent",
-            "description": "Wake the agent with what the script wrote, unless the last line it\nwrote is `{\"wakeAgent\": false}`, which says there is nothing to do.",
+            "description": "Continue to the check, if any, then wake the agent with the output\nif the check allows it. A final `{\"wakeAgent\": false}` skips both.",
             "type": "string"
           },
           {
             "const": "deliver_output",
-            "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+            "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing, and\nneither does one that ends with the line that says there is nothing\nto do.",
             "type": "string"
           }
         ]
@@ -11015,7 +11545,7 @@
           },
           {
             "const": "wake_agent",
-            "description": "It ended well and left the rest to the agent.",
+            "description": "It finished successfully. A subsequent check can still skip the agent turn.",
             "type": "string"
           },
           {
@@ -11593,7 +12123,7 @@
             "type": "object"
           },
           {
-            "description": "A piece of the running turn's reply text, as the model wrote it and in\nthe order it did. A registered secret in it is not masked. A replay may\ncarry several pieces as one.",
+            "description": "A piece of the running turn's reply, in order, with registered\nsecrets masked. A possible match can wait for the next piece.\nA replay may carry several pieces as one.",
             "properties": {
               "content": {
                 "type": "string"
@@ -11610,7 +12140,7 @@
             "type": "object"
           },
           {
-            "description": "A fragment of the model's readable reasoning, separate from the reply\nand, like it, as the model wrote it.",
+            "description": "A fragment of the model's readable reasoning, separate from the\nreply and with registered secrets masked.",
             "properties": {
               "content": {
                 "type": "string"
@@ -11632,6 +12162,15 @@
               "active": {
                 "type": "boolean"
               },
+              "began_ms_ago": {
+                "description": "How long ago the preparation began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "type": {
                 "const": "context_compaction",
                 "type": "string"
@@ -11646,6 +12185,15 @@
           {
             "description": "A proposed call, indexed within this provider attempt. Only\n`tool_start` means execution has begun.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the model began the call, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "index": {
                 "format": "uint32",
                 "minimum": 0,
@@ -11735,6 +12283,15 @@
             "description": "A tool call of the running turn has begun execution. The next\n`ToolEnd` carrying this `call_id` settles it.",
             "properties": {
               "arguments": true,
+              "began_ms_ago": {
+                "description": "How long ago the call began, in milliseconds, on a frame sent again\nin a replay of the running turn, so that a view opened part-way\nthrough a call counts its time from when it began. Absent on the\nframe sent as the call begins, which a view reads as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "call_id": {
                 "type": "string"
               },
@@ -11887,7 +12444,7 @@
             "type": "object"
           },
           {
-            "description": "The shared surface library changed: an entry was saved or removed.\nClients showing the catalogue refetch it — the event is the signal,\nnot the content.",
+            "description": "The shared surface library changed: an entry was saved, changed or\nremoved.\nClients showing the catalogue refetch it — the event is the signal,\nnot the content.",
             "properties": {
               "entry_id": {
                 "format": "uuid",
@@ -12069,7 +12626,7 @@
             "type": "object"
           },
           {
-            "description": "The saved request and its turn state. The view adopts it when the\nturn ends or when inbound hooks rewrite a queued request. Match by\nthe originating client ID if present, or by the saved message ID.",
+            "description": "The saved request and its turn state, sent as soon as the gateway\nholds the message and its attachments, again when its turn ends,\nand when inbound hooks rewrite a queued request.\nMatch by the originating client ID if present, or by the saved\nmessage ID.",
             "properties": {
               "message": {
                 "$ref": "#/components/schemas/MessageView"
@@ -12091,7 +12648,7 @@
             "type": "object"
           },
           {
-            "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+            "description": "Messages the conversation no longer holds: queued input that a plugin\nrefused, which is not kept, or that a stop returned to the queue. The\nviews showing them drop them. `message_refused` follows for a refused\none, and `queue_restored` for those returned.",
             "properties": {
               "message_ids": {
                 "items": {
@@ -12117,8 +12674,17 @@
             "type": "object"
           },
           {
-            "description": "The gateway assigned a turn to this submitted request. The turn's\nfirst frame, live and in a replay.",
+            "description": "A turn has begun, whoever or whatever started it. The turn's first\nframe, live and in a replay.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the turn began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "client_id": {
                 "description": "Correlates a WebSocket submission with its local request.",
                 "format": "uuid",
@@ -12150,6 +12716,15 @@
           {
             "description": "A batch of queued messages became a turn. The turn's first frame,\nlive and in a replay.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the turn began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "queued_ids": {
                 "items": {
                   "format": "uuid",
@@ -12594,7 +13169,7 @@
             "type": "object"
           },
           {
-            "description": "A message this client sent neither started a turn nor joined the\nqueue, and nothing of it was recorded: the view gives its text and\nattachments back to the composer and shows why. Any running turn\ncarries on.",
+            "description": "A message this client sent did not reach the agent, and the\nconversation does not hold it: it neither started a turn nor joined\nthe queue, or it waited there and a plugin refused it as its turn\nbegan. The view gives its text and attachments back to the composer\nand shows why, so it keeps its copy of a queued message until its turn\nanswers. Any running turn carries on.",
             "properties": {
               "client_id": {
                 "description": "The client id the message was sent with, when it carried one.",
@@ -13321,6 +13896,14 @@
             "additionalProperties": true,
             "description": "The settings to change, as a merge patch over the saved document.",
             "type": "object"
+          },
+          "expecting": {
+            "additionalProperties": true,
+            "description": "What the caller read of the settings the change was made for, in\nthe shape of the document and naming only those settings. With it,\nthe change is made only while the document still holds each as read:\nwhere one has been changed since, nothing is changed and the refusal\nnames it. A setting read as `null` is one the document did not hold.",
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [
@@ -13372,6 +13955,16 @@
               "$ref": "#/components/schemas/OfferedCatalogue"
             },
             "type": "array"
+          },
+          "unavailable_tool_names": {
+            "description": "Previously declared plugin tools absent from the picker. Their\nnames still have meaning in a rule when a bundle is renamed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -14519,8 +15112,19 @@
         ],
         "type": "string"
       },
+      "TokenCount": {
+        "description": "An independently reported token count within one provider call.",
+        "enum": [
+          "input",
+          "output",
+          "cache_read_input",
+          "cache_write_input",
+          "cache_write_long_input"
+        ],
+        "type": "string"
+      },
       "TokenUsage": {
-        "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nReported usage arrives in parts that are summed, so each count is the\npart's own.",
+        "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nEach count is independent. An omitted count says nothing about that\nquantity, while zero means the provider explicitly reported zero.\nStream usage chunks are increments. Witnesses, whole replies and\nattempt records hold totals for the same call.",
         "properties": {
           "cache_lifetime_renewed_by_reads": {
             "description": "Whether a read from the provider's cache restarts the lifetime of\nwhat it read, as the provider documents its cache: Anthropic's\ndoes, Gemini's explicit cache keeps the lifetime its write began.",
@@ -14568,18 +15172,28 @@
           "input_tokens": {
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "output_tokens": {
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retracted": {
+            "description": "Withdraw these earlier counts before applying this report. Each\nstays unknown until reported again, starting from a fresh total.",
+            "items": {
+              "$ref": "#/components/schemas/TokenCount"
+            },
+            "type": "array",
+            "uniqueItems": true
           }
         },
-        "required": [
-          "input_tokens",
-          "output_tokens"
-        ],
         "type": "object"
       },
       "ToolCallView": {
@@ -14700,7 +15314,7 @@
             "type": "object"
           },
           "deny": {
-            "description": "Tool names or patterns withheld even when allowed.",
+            "description": "Tool names, bundles or patterns withheld even when allowed.",
             "items": {
               "type": "string"
             },
@@ -14806,7 +15420,7 @@
             "type": "object"
           },
           "deny": {
-            "description": "Tool names or patterns withheld even when allowed.",
+            "description": "Tool names, bundles or patterns withheld even when allowed.",
             "items": {
               "type": "string"
             },
@@ -15150,7 +15764,7 @@
           },
           "tags": {
             "default": [],
-            "description": "Labels that narrow the surface library's catalogue for this topic's\nsessions. They grant nothing and add nothing on their own.",
+            "description": "Labels whose entries in the surface library are listed first for\nthis topic's sessions. They grant nothing and add nothing on their own.",
             "items": {
               "type": "string"
             },
@@ -15274,6 +15888,14 @@
       },
       "TurnContextResponse": {
         "properties": {
+          "cost_microcents": {
+            "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "execution_isolation": {
             "anyOf": [
               {
@@ -16142,6 +16764,57 @@
         ],
         "type": "object"
       },
+      "UndeliveredRun": {
+        "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive.",
+        "properties": {
+          "deliveries": {
+            "description": "The destinations it did not reach.",
+            "items": {
+              "$ref": "#/components/schemas/RunDelivery"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "deliveries"
+        ],
+        "type": "object"
+      },
+      "UpdateLibraryEntryRequest": {
+        "description": "Change a library entry's name, description or tags. A field left out\nstays as it is, and so do the modules the entry saved and every surface\nalready started from it.",
+        "properties": {
+          "description": {
+            "description": "The entry's new description, which cannot be blank. An agent later\nchooses the entry by it: say what the surface does and when to use\nit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The entry's new name, which cannot be blank.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "description": "The entry's whole list of tags, replacing the one it has: to add a\ntag, send those to keep along with it. Absent leaves the tags as they\nare; an empty list clears them. Each is trimmed and lower-cased, and\na repeated one is kept once. Agents in a topic with one of these tags\nare shown the entry ahead of those that carry none of the topic's.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateScheduleRequest": {
         "description": "Partially update a schedule.\n\nThe session policy is fixed at creation — delete and recreate to change\nwhere runs execute.",
         "properties": {
@@ -16152,6 +16825,17 @@
               "string",
               "null"
             ]
+          },
+          "expected_routing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryRoutingRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When replacing routing, refuse the edit if the destinations changed\nsince the caller read them."
           },
           "gate": {
             "anyOf": [
@@ -16243,7 +16927,17 @@
             ]
           },
           "tags": {
-            "description": "Replace the topic's tags — the labels that narrow the surface\nlibrary's catalogue for the topic's sessions. Absent leaves them as\nthey are; an empty list clears them.",
+            "description": "Replace the topic's tags — the labels whose entries in the surface\nlibrary are listed first for the topic's sessions. Absent leaves them\nas they are; an empty list clears them.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tags_baseline": {
+            "description": "When supplied with tags, apply only additions and removals since this reading.",
             "items": {
               "type": "string"
             },
@@ -16378,6 +17072,24 @@
         "x-settings-panel": "voice",
         "x-settings-save-route": "general"
       },
+      "WebActionModules": {
+        "description": "Replacements selected for this conversation, by web action name.\nAn absent name uses the built-in. A string is the selected base64\nWebAssembly module. A null entry means the action is unavailable.\nAction inputs and results stay in the browser.",
+        "properties": {
+          "modules": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "modules"
+        ],
+        "type": "object"
+      },
       "WorkerIsolation": {
         "description": "Runtime-managed isolation requested for a dispatched worker.",
         "enum": [
@@ -16425,6 +17137,13 @@
             ]
           },
           "provider_route": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "served_family": {
+            "description": "The vendor family of the model that answered, as the call recorded it\nwhen it settled. Absent where that model's name says no family and\nfor a call recorded before the family was kept.",
             "type": [
               "string",
               "null"
@@ -16906,7 +17625,9 @@
       "WorkflowDecisionEventPayload": {
         "properties": {
           "dispositions": {
-            "items": true,
+            "items": {
+              "$ref": "#/components/schemas/WorkflowFindingDisposition"
+            },
             "type": [
               "array",
               "null"
@@ -16964,6 +17685,38 @@
         "required": [
           "run_id",
           "entry"
+        ],
+        "type": "object"
+      },
+      "WorkflowFindingAction": {
+        "enum": [
+          "fix",
+          "contract-question",
+          "accept-with-note"
+        ],
+        "type": "string"
+      },
+      "WorkflowFindingDisposition": {
+        "properties": {
+          "disposition": {
+            "$ref": "#/components/schemas/WorkflowFindingAction"
+          },
+          "finding": {
+            "description": "Zero-based position in the decision's findings.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "finding",
+          "disposition"
         ],
         "type": "object"
       },
@@ -17278,6 +18031,13 @@
               },
               "output": true,
               "provider_route": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "served_family": {
+                "description": "The vendor family of the model that answered, where its name says\none.",
                 "type": [
                   "string",
                   "null"
@@ -17768,6 +18528,14 @@
               "kind": {
                 "const": "hold",
                 "type": "string"
+              },
+              "note": {
+                "default": null,
+                "description": "What the answerer said beside the verdict. Absent from a hold\nanswered before notes were kept.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "verdict": {
                 "type": [
@@ -18623,6 +19391,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "note": {
+            "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "raised_at": {
             "format": "date-time",
             "type": "string"
@@ -18817,6 +19592,23 @@
         "required": [
           "roles",
           "role_families"
+        ],
+        "type": "object"
+      },
+      "WorkflowRunStanding": {
+        "properties": {
+          "open_decisions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/WorkflowRunState"
+          }
+        },
+        "required": [
+          "state",
+          "open_decisions"
         ],
         "type": "object"
       },
@@ -19031,7 +19823,38 @@
               "null"
             ]
           },
+          "before_event_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "before_worker_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -20695,6 +21518,38 @@
         "summary": "List turns in a conversation thread, optionally filtered by state or agent."
       }
     },
+    "/api/conversations/{id}/web-actions": {
+      "post": {
+        "operationId": "select_web_actions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebActionModules"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Select and record web action replacements for this conversation."
+      }
+    },
     "/api/directories": {
       "get": {
         "operationId": "list_directories",
@@ -21130,7 +21985,17 @@
     "/api/plugins": {
       "get": {
         "operationId": "list_plugins",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "topic_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -21177,6 +22042,38 @@
           }
         },
         "summary": "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision."
+      }
+    },
+    "/api/plugins/package/controls": {
+      "post": {
+        "operationId": "preview_plugin_controls",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallPluginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginControlPreview"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the browser controls a plugin package offers without installing it."
       }
     },
     "/api/plugins/{name}": {
@@ -22609,7 +23506,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it."
+        "summary": "List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`."
       }
     },
     "/api/surface-library/{entry_id}": {
@@ -22665,6 +23562,46 @@
           }
         },
         "summary": "Read a library entry with its module rows."
+      },
+      "put": {
+        "operationId": "update_library_entry",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLibraryEntryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryEntryResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched."
       }
     },
     "/api/surfaces/{surface_id}": {
@@ -24239,6 +25176,38 @@
           }
         },
         "summary": "Resume an interrupted workflow run."
+      }
+    },
+    "/api/workflow-runs/{id}/standing": {
+      "get": {
+        "operationId": "get_workflow_run_standing",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunStanding"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the state and number of open decisions on a workflow run."
       }
     },
     "/api/workflow-scripts/{id}": {

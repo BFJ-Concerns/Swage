@@ -256,6 +256,10 @@ fn api_routes() -> Router<AppState> {
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
+            swage_protocol::client::routes::WORKFLOW_RUN_STANDING_PATH,
+            get(workflow::get_run_standing),
+        )
+        .route(
             swage_protocol::client::routes::WORKFLOW_RUN_PATH,
             get(workflow::get_run),
         )
@@ -371,6 +375,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::plugins::list_plugins).post(handlers::plugins::install_plugin),
         )
         .route(
+            "/api/plugins/package/controls",
+            post(handlers::plugins::preview_plugin_controls),
+        )
+        .route(
             "/api/plugins/{name}",
             delete(handlers::plugins::remove_plugin),
         )
@@ -386,6 +394,10 @@ fn api_routes() -> Router<AppState> {
             "/api/plugins/{name}/settings/{section}",
             get(handlers::plugins::get_plugin_settings_section)
                 .put(handlers::plugins::save_plugin_settings_section),
+        )
+        .route(
+            "/api/conversations/{id}/web-actions",
+            post(handlers::plugins::select_web_actions),
         )
         .route(
             "/api/conversations/{id}/reply-controls",
@@ -500,7 +512,9 @@ fn api_routes() -> Router<AppState> {
         .route("/api/surface-library", get(surface::list_library_handler))
         .route(
             "/api/surface-library/{entry_id}",
-            get(surface::get_library_entry_handler).delete(surface::delete_library_entry_handler),
+            get(surface::get_library_entry_handler)
+                .put(surface::update_library_entry_handler)
+                .delete(surface::delete_library_entry_handler),
         )
         .route(
             "/api/surfaces/{surface_id}/save",
@@ -691,6 +705,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/schedules/{id}/runs",
             get(handlers::schedules::list_schedule_runs),
+        )
+        .route(
+            "/api/schedules/{id}/runs/{run_id}/send",
+            post(handlers::schedules::send_schedule_run_again),
         )
         // Runtime presence and liveness.
         .route("/api/presence", get(handlers::devices::presence_snapshot))

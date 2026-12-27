@@ -1,9 +1,9 @@
 //! The turn's projection loop: every `AgentEvent` the agent emits, mapped
 //! to the client's `ServerEvent` and to the turn's durable record.
 //!
-//! The loop is the turn's audit seam. Each arm either forwards to the
-//! session's socket (gated by the connection's subscription where the event
-//! is observability rather than conversation), writes a record, or both;
+//! The loop is the turn's audit seam. What the turn is doing is shown to the
+//! session's views as it happens (live_turn.rs); each arm here writes a
+//! record, or tells the views what settled, or both;
 //! the persistence sites carry their durability class from
 //! record_durability.rs — reconstructive snapshots name their loss and
 //! escalate only when the loss itself cannot be recorded, the constitutive
@@ -13,8 +13,8 @@
 //! agent has settled.
 
 use super::{
-    AgentEvent, AppState, Arc, Mutex, ProviderSnapshotCapturePath, ServerEvent, SubscriptionState,
-    Uuid, WorkflowProviderRoundOutcome, WorkflowTurnObserver, apply_provider_snapshot_event, mpsc,
+    AgentEvent, AppState, LiveTurn, ProviderSnapshotCapturePath, ServerEvent, Uuid,
+    WorkflowProviderRoundOutcome, WorkflowTurnObserver, apply_provider_snapshot_event, mpsc,
     open_provider_round_record, record_durability, settle_provider_round_record,
 };
 use crate::lifecycle::ActivityTracker;
@@ -34,7 +34,6 @@ pub(super) struct TurnProjection<'a> {
     pub(super) report_json: &'a mut serde_json::Value,
     pub(super) assembly_report: &'a AssemblyReport,
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
-    pub(super) subscription: &'a Arc<Mutex<SubscriptionState>>,
     pub(super) activity_tracker: &'a ActivityTracker,
     pub(super) pricing_config: &'a PricingConfig,
     pub(super) model_name: &'a str,
@@ -95,6 +94,50 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
     }
 }
 
+/// Price the reply at each attempt's serving model, then include the
+/// other completions the turn asked for. An unknown charge anywhere
+/// leaves the whole turn unpriced.
+pub(super) fn compute_turn_cost(
+    turn_id: Uuid,
+    report_json: &serde_json::Value,
+    pricing_config: &PricingConfig,
+    fallback_model: Option<&str>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cached_input: swage_protocol::client::runtime_settings::CachedInput,
+) -> Option<i64> {
+    use serde::Deserialize;
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    // Read just the billing fields. An attempt also contains a copy of
+    // the entire request, which can be much larger than the reply.
+    let mut total = None;
+    if let Some(records) = report_json.get("provider_attempts") {
+        for record in records.as_array()? {
+            if ProviderAttemptOutcome::deserialize(record.get("outcome")?).ok()?
+                == ProviderAttemptOutcome::NotSent
+            {
+                continue;
+            }
+            // A partial sum would present an unreported attempt as free.
+            let usage = swage_core::TokenUsage::deserialize(record.get("usage")?).ok()?;
+            let cost = pricing_config.reported_cost(record.get("model_id")?.as_str()?, &usage)?;
+            total = Some(cost.checked_add(total.unwrap_or(0))?);
+        }
+    }
+    crate::completion_record::turn_cost::total(turn_id, pricing_config, total, || {
+        // Legacy aggregate counts cannot distinguish an omitted cache
+        // count from zero. Only rely on the counts we can establish.
+        let reported = |count| (count != 0).then_some(count);
+        let usage = swage_core::TokenUsage::reported(input_tokens, output_tokens).with_cache(
+            reported(cached_input.read),
+            reported(cached_input.written),
+            reported(cached_input.written_for_longer),
+        );
+        pricing_config.reported_cost(fallback_model?, &usage)
+    })
+}
+
 /// What the loop learned that the coordinator acts on after the agent
 /// settles.
 pub(super) struct ProjectedTurn {
@@ -139,7 +182,6 @@ pub(super) async fn project_agent_events<T>(
         report_json,
         assembly_report,
         ws_tx,
-        subscription,
         activity_tracker,
         pricing_config,
         model_name,
@@ -163,8 +205,7 @@ pub(super) async fn project_agent_events<T>(
     };
 
     let mut joined = None;
-    let mut arguments_by_call = std::collections::HashMap::new();
-    let mut preview_bytes_left = crate::state::DEFAULT_MAX_REPLAY_TOOL_BYTES;
+    let mut live = LiveTurn::new(ws_tx.clone(), state.storage.clone(), model_name);
     loop {
         let event = tokio::select! {
             biased;
@@ -178,57 +219,37 @@ pub(super) async fn project_agent_events<T>(
                 None => break,
             }
         };
-        // A discarded attempt must never leave a call showing as in progress.
-        if !arguments_by_call.is_empty()
-            && (matches!(
-                &event,
-                AgentEvent::ProviderRoundSettled { .. } | AgentEvent::ProviderRetryStarted { .. }
-            ) || matches!(&event, AgentEvent::ProviderAttempt { record, .. } if record.ended_at_ms.is_some()))
-        {
-            let _ = ws_tx.send(ServerEvent::ToolPreparationEnded);
-            arguments_by_call.clear();
-            preview_bytes_left = crate::state::DEFAULT_MAX_REPLAY_TOOL_BYTES;
+        if matches!(
+            &event,
+            AgentEvent::ToolPreparing { .. }
+                | AgentEvent::Reasoning { .. }
+                | AgentEvent::Token { .. }
+                | AgentEvent::ToolStart { .. }
+        ) {
+            activity_tracker.record_activity();
         }
+        let asks_or_answers = matches!(
+            &event,
+            AgentEvent::ApprovalRequired { .. }
+                | AgentEvent::ApprovalConfirmed { .. }
+                | AgentEvent::ApprovalExpired { .. }
+        );
+        // Followers must see the original pieces through their own
+        // record masker. The page may already have emitted half a JSON
+        // document before it recognises a number that needs quoting.
+        if let AgentEvent::Token { content } = &event {
+            state.turn_followers.token(prepared_turn_id, content);
+        }
+        let unshown = live.show(turn_id.unwrap_or(prepared_turn_id), event);
+        if asks_or_answers {
+            // A request waiting on the person, or its answer, changes what
+            // views of running work show for the session.
+            crate::service::announce_session_updated(&state.broadcast, session_id);
+        }
+        let Some(event) = unshown else {
+            continue;
+        };
         match event {
-            AgentEvent::ToolPreparing {
-                index,
-                name,
-                arguments,
-            } => {
-                activity_tracker.record_activity();
-                if let Some(tool) = name {
-                    let progress = ServerEvent::ToolPreparing { index, tool };
-                    if subscription.lock().await.should_deliver(&progress) {
-                        arguments_by_call
-                            .insert(index, swage_core::secret_masking::StreamMasking::default());
-                        let _ = ws_tx.send(progress);
-                    }
-                }
-                // Interleaved calls each hold their own possible secret suffix.
-                // Drop any tail at settlement. The complete, structured arguments
-                // travel with the execution event only if the tool actually runs.
-                if preview_bytes_left > 0
-                    && !arguments.is_empty()
-                    && let Some(mask) = arguments_by_call.get_mut(&index)
-                {
-                    let values = state.storage.registered_secret_values().current();
-                    let content = mask.push(&arguments, &values);
-                    let content = if content.len() > preview_bytes_left {
-                        preview_bytes_left = 0;
-                        "… [Preview truncated]".to_owned()
-                    } else {
-                        preview_bytes_left -= content.len();
-                        content
-                    };
-                    if !content.is_empty() {
-                        let _ = ws_tx.send(ServerEvent::ToolArguments {
-                            index,
-                            content,
-                            replace: false,
-                        });
-                    }
-                }
-            }
             AgentEvent::TurnStarted {
                 turn_id: started_id,
             } => {
@@ -282,22 +303,15 @@ pub(super) async fn project_agent_events<T>(
                 }
 
                 if !assembly_report.loaded_skills.is_empty() {
-                    let event = ServerEvent::SkillsLoaded {
+                    let _ = ws_tx.send(ServerEvent::SkillsLoaded {
                         turn_id: started_id,
                         names: assembly_report.loaded_skills.clone(),
-                    };
-                    if subscription.lock().await.should_deliver(&event) {
-                        let _ = ws_tx.send(event);
-                    }
+                    });
                 }
-                // Deliver the ContextAssembled event (subscription-gated).
-                let assembled_event = ServerEvent::ContextAssembled {
+                let _ = ws_tx.send(ServerEvent::ContextAssembled {
                     turn_id: started_id,
                     report: assembly_report.clone(),
-                };
-                if subscription.lock().await.should_deliver(&assembled_event) {
-                    let _ = ws_tx.send(assembled_event);
-                }
+                });
             }
             AgentEvent::CompactionApplied {
                 turn_id: snapshot_turn_id,
@@ -326,14 +340,6 @@ pub(super) async fn project_agent_events<T>(
                         ));
                     }
                 }
-            }
-            AgentEvent::Reasoning { content } => {
-                activity_tracker.record_activity();
-                let _ = ws_tx.send(ServerEvent::Reasoning { content });
-            }
-            AgentEvent::Token { content } => {
-                activity_tracker.record_activity();
-                let _ = ws_tx.send(ServerEvent::Token { content });
             }
             AgentEvent::ProviderRequestPrepared {
                 turn_id: snapshot_turn_id,
@@ -483,100 +489,6 @@ pub(super) async fn project_agent_events<T>(
                     }
                 }
             }
-            AgentEvent::ToolStart {
-                call_id,
-                tool_name,
-                arguments,
-                display_summary,
-            } => {
-                activity_tracker.record_activity();
-                let tool_start = ServerEvent::ToolStart {
-                    call_id,
-                    tool: tool_name,
-                    arguments,
-                    parent_call_id: None,
-                    summary: display_summary,
-                };
-                if subscription.lock().await.should_deliver(&tool_start) {
-                    let _ = ws_tx.send(tool_start);
-                }
-            }
-            AgentEvent::ToolEnd {
-                admitted_as,
-                execution,
-                call_id,
-                tool_name,
-                result,
-                status,
-                duration_ms,
-            } => {
-                let tool_end = ServerEvent::ToolEnd {
-                    admitted_as,
-                    execution,
-                    call_id,
-                    tool: tool_name,
-                    result,
-                    status,
-                    duration_ms: duration_ms.unwrap_or(0),
-                    truncated: false,
-                    total_bytes: None,
-                    parent_call_id: None,
-                };
-                if subscription.lock().await.should_deliver(&tool_end) {
-                    let _ = ws_tx.send(tool_end);
-                }
-            }
-            AgentEvent::OutputSchemaRetry {
-                turn_id,
-                attempt,
-                max_retries,
-                errors,
-            } => {
-                let _ = ws_tx.send(ServerEvent::OutputSchemaRetry {
-                    turn_id,
-                    attempt,
-                    max_retries,
-                    errors,
-                });
-            }
-            AgentEvent::ProviderRetryStarted {
-                turn_id,
-                attempt,
-                max_retries,
-                provider: _,
-                wait_ms,
-            } => {
-                // The client displays this field as the requested model. A retry
-                // decorator's identity can still name the provider's default.
-                let retry_event = ServerEvent::ProviderRetryStarted {
-                    turn_id,
-                    attempt,
-                    max_retries,
-                    provider: model_name.to_owned(),
-                    wait_ms,
-                };
-                if subscription.lock().await.should_deliver(&retry_event) {
-                    let _ = ws_tx.send(retry_event);
-                }
-            }
-            AgentEvent::ProviderRetrySettled {
-                turn_id,
-                attempt,
-                max_retries,
-                provider: _,
-                success,
-            } => {
-                let retry_event = ServerEvent::ProviderRetrySettled {
-                    turn_id,
-                    attempt,
-                    max_retries,
-                    provider: model_name.to_owned(),
-                    success,
-                };
-                if subscription.lock().await.should_deliver(&retry_event) {
-                    let _ = ws_tx.send(retry_event);
-                }
-            }
             AgentEvent::OutputSchemaFailed {
                 turn_id,
                 attempts,
@@ -619,31 +531,35 @@ pub(super) async fn project_agent_events<T>(
                     &mut record_integrity_lost,
                 )
                 .await;
-                // Estimate cost only when both token counts were reported.
-                // Input the provider's prompt cache served or wrote is
-                // priced at the model's cache prices where it has them.
-                let cost_microcents =
-                    input_tokens.zip(output_tokens).and_then(|(input, output)| {
-                        pricing_config.compute_cost_with_cache(
-                            model_name,
-                            input,
-                            output,
-                            cached_input,
-                        )
-                    });
+                let cost_microcents = compute_turn_cost(
+                    turn_id,
+                    report_json,
+                    pricing_config,
+                    Some(model_name),
+                    input_tokens,
+                    output_tokens,
+                    cached_input,
+                );
+                if let Some(cost) = cost_microcents
+                    && let Err(error) = state.storage.update_cost(turn_id, cost).await
+                {
+                    tracing::warn!(%session_id, %turn_id, %error, "failed to persist turn cost");
+                }
                 let input_unavailable_reason = input_tokens
                     .is_none()
                     .then_some("provider reported no input count");
                 let output_unavailable_reason = output_tokens
                     .is_none()
                     .then_some("provider reported no output count");
-                let cost_unavailable_reason = cost_microcents.is_none().then_some(
-                    if input_tokens.is_none() || output_tokens.is_none() {
+                let cost_unavailable_reason = cost_microcents.is_none().then(|| {
+                    if crate::completion_record::turn_cost::awaiting_hook_costs(turn_id) {
+                        "turn end hooks are still pending"
+                    } else if input_tokens.is_none() || output_tokens.is_none() {
                         "provider reported no cost and token usage is incomplete"
                     } else {
-                        "provider reported no cost and model pricing is unavailable"
-                    },
-                );
+                        "a call lacks usage or pricing needed to establish the turn cost"
+                    }
+                });
 
                 tracing::info!(
                     input_tokens,
@@ -678,23 +594,12 @@ pub(super) async fn project_agent_events<T>(
                     }
                 }
 
-                // Populate usage fields only for context-subscribed connections.
-                let (ws_input, ws_output, ws_cost) = if subscription
-                    .lock()
-                    .await
-                    .is_subscribed(crate::subscription::ObservabilityChannel::Context)
-                {
-                    (input_tokens, output_tokens, cost_microcents)
-                } else {
-                    (None, None, None)
-                };
-
                 let _ = ws_tx.send(ServerEvent::TurnComplete {
                     incomplete_reason,
                     turn_id,
-                    input_tokens: ws_input,
-                    output_tokens: ws_output,
-                    cost_microcents: ws_cost,
+                    input_tokens,
+                    output_tokens,
+                    cost_microcents,
                     structured_output: structured_output.clone(),
                 });
                 // The account follows the reply on the turn's own channel, so
@@ -772,42 +677,20 @@ pub(super) async fn project_agent_events<T>(
                 // performs the Failed transition after the agent settles.
                 record_integrity_lost.get_or_insert(reason);
             }
-            // Approval lifecycle events — route to the session-scoped ws_tx
-            // so only the client connected to this agent sees the event.
-            AgentEvent::DelegationStarted {
-                target_agent_id,
-                task: _,
-            } => {
-                // Tool-as-delegation started — emit as a delegation event.
-                // We use turn_id for parent_turn_id; child_turn_id is unknown
-                // at this point (the child turn hasn't been created yet).
-                let _ = ws_tx.send(ServerEvent::DelegationStarted {
-                    parent_turn_id: turn_id.unwrap_or(prepared_turn_id),
-                    child_turn_id: None,
-                    target_agent_id,
-                });
-            }
-            AgentEvent::DelegationCompleted {
-                incomplete_reason,
-                target_agent_id,
-                success,
-            } => {
-                let _ = ws_tx.send(ServerEvent::DelegationCompleted {
-                    incomplete_reason,
-                    parent_turn_id: turn_id.unwrap_or(prepared_turn_id),
-                    child_turn_id: None,
-                    target_agent_id,
-                    success,
-                });
-            }
-            event @ (AgentEvent::ApprovalRequired { .. }
+            // Shown above, and nothing of them is recorded here.
+            AgentEvent::ToolPreparing { .. }
+            | AgentEvent::Reasoning { .. }
+            | AgentEvent::Token { .. }
+            | AgentEvent::ToolStart { .. }
+            | AgentEvent::ToolEnd { .. }
+            | AgentEvent::OutputSchemaRetry { .. }
+            | AgentEvent::ProviderRetryStarted { .. }
+            | AgentEvent::ProviderRetrySettled { .. }
+            | AgentEvent::DelegationStarted { .. }
+            | AgentEvent::DelegationCompleted { .. }
+            | AgentEvent::ApprovalRequired { .. }
             | AgentEvent::ApprovalConfirmed { .. }
-            | AgentEvent::ApprovalExpired { .. }) => {
-                route_approval_agent_event(event, ws_tx);
-                // A request waiting on the person, or its answer, changes what
-                // views of running work show for the session.
-                crate::service::announce_session_updated(&state.broadcast, session_id);
-            }
+            | AgentEvent::ApprovalExpired { .. } => {}
         }
     }
     flush_pending_snapshot(
@@ -861,76 +744,6 @@ async fn flush_pending_snapshot(
                 "provider snapshot lost and the loss could not be recorded: {audit_error}"
             ));
         }
-    }
-}
-
-/// Forward an approval lifecycle `AgentEvent` to the WebSocket sender for
-/// this session.
-///
-/// Approval events are session-scoped: they go only to the client connected
-/// to the agent that raised the gate. Calling `state.broadcast.send` instead
-/// would deliver to every connected client — this function deliberately uses
-/// the per-turn `ws_tx` channel to preserve that isolation.
-///
-/// Returns `true` when the event was an approval variant and was forwarded;
-/// `false` for all other event types.
-pub(crate) fn route_approval_agent_event(
-    event: AgentEvent,
-    ws_tx: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-) -> bool {
-    match event {
-        AgentEvent::ApprovalRequired {
-            approval_id,
-            turn_id,
-            agent_id,
-            subject,
-            offered,
-            tool_name,
-            tool_arguments,
-            hook_name: _, // hook identity is internal — the approval UI doesn't need it
-            prompt,
-            context,
-            timeout_at,
-            timeout_policy,
-        } => {
-            let _ = ws_tx.send(ServerEvent::ApprovalRequired {
-                approval_id,
-                owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-                agent_id,
-                subject,
-                offered,
-                tool_name,
-                tool_arguments,
-                prompt,
-                context,
-                timeout_at,
-                timeout_policy: timeout_policy.to_string(),
-            });
-            true
-        }
-        AgentEvent::ApprovalConfirmed {
-            approval_id,
-            decision,
-            reason,
-        } => {
-            let _ = ws_tx.send(ServerEvent::ApprovalConfirmed {
-                approval_id,
-                decision: decision.to_string(),
-                reason,
-            });
-            true
-        }
-        AgentEvent::ApprovalExpired {
-            approval_id,
-            timeout_policy,
-        } => {
-            let _ = ws_tx.send(ServerEvent::ApprovalExpired {
-                approval_id,
-                timeout_policy: timeout_policy.to_string(),
-            });
-            true
-        }
-        _ => false,
     }
 }
 
@@ -994,8 +807,6 @@ pub(super) async fn record_failure_explanation(
     })
 }
 
-#[cfg(test)]
-mod approval_routing_tests;
 #[cfg(test)]
 mod completion_event_tests;
 #[cfg(test)]

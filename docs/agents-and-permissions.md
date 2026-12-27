@@ -160,8 +160,8 @@ A complete creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
-`deny`, and `bundles`. `bundles` says which tools a bundle name in this
-`allow` list stands for. The bundles in **Settings → Tools** are not read
+`deny`, and `bundles`. `bundles` says which tools a bundle name in either
+`allow` or `deny` stands for. The bundles in **Settings → Tools** are not read
 here, so with `"bundles": {}` name each tool. An explicit `require_approval`
 field is refused before saving, including an empty list. Set approval
 requirements in the config files. Optional fields not shown above are
@@ -280,7 +280,8 @@ the conversation it came from is deleted.
 `surface` lists and reads any conversation's surfaces and the surface library,
 and makes the changes the surface panel and the library make: create and
 rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, save a surface to the library and delete a library entry. A note
+delete notes, save a surface to the library, change a library entry's name,
+description or tags, and delete a library entry. A note
 it leaves or edits is recorded as that agent's.
 
 `workflow` lists a topic's saved workflows and reads one with its script, so
@@ -312,9 +313,12 @@ plugin it grants to. A plugin runs code outside the sandbox in every turn
 where it is enabled, so in a session that reviews actions the person is asked
 before each install, enablement or secret grant, even in a sandboxed turn. The
 question for an install or enablement says how the plugin runs, its grants,
-tools, hooks, placements and secrets. A disablement, a removal or taking a
-grant away is reviewed like any other action. See [Installing from a
-conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+tools, hooks, placements and secrets. It names the browser controls the
+plugin can replace and the setting for each in the requested scope. For
+the conversation’s topic it also shows any different choice configured
+for the conversation’s agent. A disablement,
+a removal or taking a grant away is reviewed like any other action. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, rotates, revokes, restores and checks them. The secrets an agent
@@ -668,7 +672,9 @@ Switch a session from the **Permissions** menu in the conversation's session
 bar. A switch to unrestricted waits on a question, shown by the same card as
 every other question and to every client the conversation is open in, until
 you answer it; "don't ask again" is remembered like any other answer. Each
-switch, and each refusal, is recorded in the audit trail. After a switch, a
+switch, and each refusal, is recorded in the audit trail. A switch to
+read-only, or away from unrestricted, stops the turn the conversation is
+running, and the conversation says that the change stopped it. After a switch, a
 browser page the session left open is held to the new preset: a site it
 opened under the old one is decided again, unless the browser's allowed
 sites or a remembered answer cover it. A process a plugin kept for the
@@ -772,16 +778,27 @@ it does, and each tool says what it does beside its name. The arrow keys move
 through the matches and Enter takes the one marked.
 
 A list also takes what no tool is called. Type it and choose the entry that
-adds it as typed: a `*` or a bundle's name in **Tool allow rules**, or a
-pattern such as `browser_*` in **Tool deny rules**. An entry that names no
+adds it as typed, or leave the field. Both lists take bundle names.
+Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
+**Tool deny rules**. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
-A bundle can be renamed, and **Tool allow rules** follow the new name. A
-bundle whose tools wait for your yes, because **Settings → Security** names
-it among the tools that ask first, keeps its name and cannot be removed here:
-that rule would not follow a new name, and its tools would stop asking. Take
-the bundle off that list first.
+When you rename a bundle, the allow and deny rules on this page follow
+the new name. A tool that shared the original name stays on the list under
+its own name, even if it is switched off. Swage checks both names against
+the rules for each topic and agent. If the rename would change which tools
+a rule covers, Swage leaves the settings alone and tells you which rule
+needs attention.
+
+Wait for **All changes saved** before reusing a name. If a rename fails,
+you can put the original name back on the bundle with its original tools.
+If you removed a bundle by mistake and the removal has yet to save, type
+its name under **Tool bundles** and choose **Restore saved bundle**.
+
+A bundle named in **Settings → Security** keeps its name until you change
+the approval rule there. To keep asking about the same tools while you
+rename the bundle, list them individually in the approval rule first.
 
 The other settings that name something the installation holds work the same
 way: the judge's model, the context assembly, the voice provider and its two
@@ -818,7 +835,7 @@ The dispatcher combines the turn's deny list with the install's current
 deny list. Changes saved in Settings apply to new turns. The dispatcher
 checks permissions in this order:
 
-1. **Deny list.** A tool name or glob pattern in `deny` rejects every
+1. **Deny list.** A tool name, bundle or glob pattern in `deny` rejects every
    matching call.
 2. **Allow gate.** The tool must appear in `allow`, either by direct name,
    the `"*"` wildcard, or through a named bundle that expands to include it.
@@ -892,8 +909,8 @@ Dispatch-bound intersection also handles approval requirements:
 ### Audit record
 
 After applying all bounds, the gateway records the effective `allow`,
-`deny` and `require_approval` lists. It expands bundle labels in `allow` and
-`require_approval` and retains the names and patterns in `deny`. The
+`deny` and `require_approval` lists. It expands bundle labels in all three lists
+and retains deny patterns. The
 `require_approval` list shows which calls the turn reviews under its
 session preset. It is empty under unrestricted or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
@@ -1592,10 +1609,11 @@ refused.
 
 Installed plugins add their own locations, named by what they share:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>` (see
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>` (see
 [plugins](interfaces-and-tooling.md#plugins)). Their variants are the names of
 the plugins that share the function and, for a slot, the filler the turn graph
-names. The same `enabled` and
+names. A web action also has the built-in choice `built_in`, which serves
+when the location is absent. The same `enabled` and
 `forced_variant` keys control them.
 
 The request judge is configured at install scope. Set

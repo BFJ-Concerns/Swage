@@ -418,6 +418,7 @@ async fn write_ending_until_written(
 
 /// Tell open views a run has ended, with the record as it now stands.
 pub(super) async fn announce_ending(state: &AppState, run_id: Uuid) {
+    crate::turn::deliver_workflow_arrivals(state, Some(run_id)).await;
     match state.storage.get_workflow_run(run_id).await {
         Ok(Some(record)) => match run_wire(record) {
             Ok(run) => {
@@ -545,6 +546,9 @@ async fn start_generation(
     let models = swage_workflow::RoleModels {
         keys: record.models.roles.clone(),
         families: record.models.role_families.clone(),
+        family_names: swage_context::working_norms::ModelFamily::names()
+            .map(str::to_owned)
+            .collect(),
     };
     // Composition is a top-level capability only: a child run (one carrying
     // parentage) gets no `workflow()`, which bounds nesting to one level.

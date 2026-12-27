@@ -95,6 +95,7 @@ pub async fn get_turn_context(
         .await
         .map_err(|e| ApiError::from(GatewayError::Storage(e)))?;
     let running = turn.as_ref().is_some_and(|turn| !turn.state.is_terminal());
+    let cost_microcents = turn.as_ref().and_then(|turn| turn.cost_microcents);
     let execution_isolation = turn
         .and_then(|turn| turn.execution_isolation)
         .map(isolation_view);
@@ -117,6 +118,7 @@ pub async fn get_turn_context(
                     report,
                     running,
                     execution_isolation,
+                    cost_microcents,
                 },
                 |response, secrets| {
                     swage_storage::mask_context_report(&mut response.report, secrets)
@@ -387,24 +389,12 @@ pub(crate) async fn accept_submission(
     let bg_state = state.clone();
     tokio::spawn(async move {
         let state = bg_state;
-        use crate::subscription::SubscriptionState;
-        use std::sync::Arc;
-        use tokio::sync::Mutex;
-
-        let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn_id).await;
-        let _ = events.send(crate::websocket::ServerEvent::TurnStarted {
-            turn_id,
-            thread_id,
-            client_id: None,
-        });
-        let subscription = Arc::new(Mutex::new(SubscriptionState::for_session_relay()));
         let result = crate::turn::process_turn_with_existing_turn_and_focus_and_model(
             &state,
             session_id,
             Some(thread_id),
             input,
-            events,
-            subscription,
+            None,
             output_schema,
             None,
             None,
@@ -503,6 +493,11 @@ pub(crate) async fn poll_submission(
         Some(turn) => {
             let settled = turn.state.is_terminal();
             let mut response = turn_poll_response(turn);
+            if response.state == TurnStateView::Cancelled
+                && let Some(reason) = crate::removal::stop_reason(state, turn_id).await?
+            {
+                response.failure_message = Some(reason);
+            }
             if settled {
                 response.serving_models = read_serving_models(state, turn_id).await;
             }
@@ -520,7 +515,16 @@ pub(crate) async fn poll_submission(
                 failure_message: Some(reason),
                 ..Default::default()
             },
-            None => return Err(ApiError::not_found("turn", turn_id)),
+            None => TurnPollResponse {
+                turn_id,
+                state: TurnStateView::Cancelled,
+                failure_message: Some(
+                    crate::removal::stop_reason(state, turn_id)
+                        .await?
+                        .ok_or_else(|| ApiError::not_found("turn", turn_id))?,
+                ),
+                ..Default::default()
+            },
         },
     };
 

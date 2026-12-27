@@ -28,7 +28,7 @@
   } = $props();
 
   const PAGE = 100;
-  const UNREADABLE = "The model calls could not be read.";
+  const UNREADABLE = "Could not load model calls.";
 
   let sessionField = $state("");
   // Whose calls are shown: a session's, or with null those of no session.
@@ -156,29 +156,29 @@
 
 <section class="model-calls" aria-label="Model calls">
   <p class="lead">
-    Every call to a model that a session caused: its own, and those of the agents, workflow runs and memory
-    passes it set going. With no session named, the calls that belong to no session.
+    Every model call caused by a session — including its delegated agents, workflow runs and memory
+    passes. Leave the session ID blank to view calls outside any session.
   </p>
-  <form class="filters" aria-label="Whose model calls" onsubmit={askFor}>
+  <form class="filters" aria-label="Filter model calls by session" onsubmit={askFor}>
     <label>
-      <span>Session id</span>
-      <input class="input mono" bind:value={sessionField} placeholder="Empty: calls of no session" spellcheck="false" />
+      <span>Session ID</span>
+      <input class="input mono" bind:value={sessionField} placeholder="Leave blank for calls outside a session" spellcheck="false" />
     </label>
-    <button type="submit" class="btn small">Show the calls</button>
+    <button type="submit" class="btn small">Show calls</button>
   </form>
 
   {#if errorMessage}
     <p class="notice error" role="alert"><span>{errorMessage}</span></p>
   {/if}
   {#if !loaded}
-    <p class="quiet" aria-live="polite">Reading the model calls…</p>
+    <p class="quiet" aria-live="polite">Loading model calls…</p>
   {:else if totals}
     <p class="whose">
       {#if scope}
         <span>Caused by session <span class="mono">{scope}</span></span>
-        <a href={conversationPath(scope)} onclick={follow}>Open the session</a>
+        <a href={conversationPath(scope)} onclick={follow}>Open session</a>
       {:else}
-        <span>Calls that belong to no session</span>
+        <span>Calls outside any session</span>
       {/if}
     </p>
     {#if programTurns.length > 0}
@@ -192,32 +192,40 @@
     {#if calls.length === 0}
       <p class="quiet">
         {#if !scope}
-          No model call belongs to no session.
+          No model calls outside a session.
         {:else if programTurns.length > 0}
-          Swage made no model call of its own for this session.
+          Swage made no direct model calls for this session.
         {:else}
-          This session has caused no model call.
+          No model calls for this session.
         {/if}
       </p>
     {:else}
-      <p class="totals" aria-label="What the calls came to">
+      {@const totalCached = cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}
+      <p class="totals" aria-label="Call totals">
         <span>{tokenCount(totals.calls)} {totals.calls === 1 ? "call" : "calls"}</span>
-        <span>{tokenCount(totals.input_tokens)} tokens in</span>
-        <span>{tokenCount(totals.output_tokens)} out</span>
-        <span>{cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}</span>
+        {#if totals.input_tokens != null || totals.output_tokens != null || totalCached}
+          <span>Reported usage only</span>
+        {/if}
+        {#if totals.input_tokens != null || totals.output_tokens != null}
+          <span>{totals.input_tokens != null ? `${tokenCount(totals.input_tokens)} tokens in` : "Tokens in not reported"}</span>
+          <span>{totals.output_tokens != null ? `${tokenCount(totals.output_tokens)} out` : "out not reported"}</span>
+        {:else}
+          <span>Tokens not reported</span>
+        {/if}
+        <span>{totalCached ?? "Cache not reported"}</span>
       </p>
       <div class="prose-tables calls-table">
         <table>
           <thead>
             <tr>
               <th scope="col">When</th>
-              <th scope="col">Whose work</th>
-              <th scope="col">What for</th>
+              <th scope="col">Session</th>
+              <th scope="col">Purpose</th>
               <th scope="col">Model</th>
               <th scope="col">Tokens</th>
               <th scope="col">Prompt cache</th>
               <th scope="col">Cost</th>
-              <th scope="col">How it ended</th>
+              <th scope="col">Outcome</th>
               <th scope="col">Record</th>
             </tr>
           </thead>
@@ -242,8 +250,12 @@
                 <td class:unsaid={!call.purpose}>{purposeWords(call.purpose)}</td>
                 <td class="mono">{call.model}</td>
                 <td>
-                  {#if call.input_tokens != null || call.output_tokens != null}
-                    {tokenCount(call.input_tokens ?? 0)} in, {tokenCount(call.output_tokens ?? 0)} out
+                  {#if call.input_tokens != null && call.output_tokens != null}
+                    {tokenCount(call.input_tokens)} in, {tokenCount(call.output_tokens)} out
+                  {:else if call.input_tokens != null}
+                    {tokenCount(call.input_tokens)} in, out not reported
+                  {:else if call.output_tokens != null}
+                    in not reported, {tokenCount(call.output_tokens)} out
                   {:else}
                     <span class="unsaid">Not reported</span>
                   {/if}
@@ -263,7 +275,7 @@
                 <td>{call.outcome}</td>
                 <td>
                   <button type="button" class="text-btn" aria-expanded={Boolean(opened)} onclick={() => void toggleRecorded(call)}>
-                    {opened ? "Close" : "Everything sent"}
+                    {opened ? "Close" : "View record"}
                   </button>
                 </td>
               </tr>
@@ -271,9 +283,9 @@
                 <tr class="recorded">
                   <td colspan="9">
                     {#if opened.state === "reading"}
-                      <p class="quiet" aria-live="polite">Reading the call's record…</p>
+                      <p class="quiet" aria-live="polite">Loading call record…</p>
                     {:else if opened.state === "failed"}
-                      <p class="notice error" role="alert"><span>The call's record could not be read.</span></p>
+                      <p class="notice error" role="alert"><span>Could not load call record.</span></p>
                     {:else}
                       <pre>{opened.text}</pre>
                     {/if}

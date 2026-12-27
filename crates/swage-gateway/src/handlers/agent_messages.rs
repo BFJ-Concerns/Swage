@@ -282,20 +282,11 @@ async fn execute_external_delegate_message(
         &state.tool_names(),
     );
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
+    let cause = delegation_handler.cause.clone();
 
     let active_workspace_attachment_id = sender_session
         .as_ref()
         .and_then(|session| session.active_workspace_attachment_id);
-    let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
-        &state,
-        delegate_msg.recipient_agent_id.clone(),
-        &target_resolved,
-        None,
-        &topic,
-        sender_turn_id.unwrap_or_else(Uuid::new_v4),
-        active_workspace_attachment_id,
-    )
-    .await;
     let mut session_metadata = serde_json::json!({});
     if let Some(sender) = &sender_session {
         crate::session_lineage::keep_what_opens(&state, sender.id, &work, &mut session_metadata)
@@ -303,12 +294,16 @@ async fn execute_external_delegate_message(
     }
     session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
         serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
-    target_agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
-        &state.config_root,
-        &topic.location(),
-        delegate_msg.id,
+    let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
+        &state,
+        delegate_msg.recipient_agent_id.clone(),
+        &target_resolved,
         Some(&session_metadata),
-    ));
+        &topic,
+        delegate_msg.id,
+        active_workspace_attachment_id,
+    )
+    .await;
     target_agent_config.approval_prompts_enabled = false;
     let target_context_transfer_config = target_resolved
         .runtime
@@ -317,11 +312,9 @@ async fn execute_external_delegate_message(
         .clone();
     let composition = crate::turn::DispatchContextComposition::from_payload(&delegate_msg.payload)
         .map_err(|error| ApiError::validation(error.to_string()))?;
-    // Delegated activity must not reach the parent WebSocket. Shared assembly
-    // still emits ContextAssembled into this silent channel; the stored child-
-    // turn snapshot is the delegated assembly's audit record.
-    let (silent_ws_tx, silent_ws_rx) = tokio::sync::mpsc::unbounded_channel();
-    drop(silent_ws_rx);
+    // What the child does is shown in its own conversation, not in its
+    // parent's.
+    let (child_events, child_events_rx) = tokio::sync::mpsc::unbounded_channel();
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
@@ -333,7 +326,7 @@ async fn execute_external_delegate_message(
             session_metadata: None,
             topic_id: Some(topic_id),
             active_workspace_attachment_id: None,
-            ws_tx: silent_ws_tx.clone(),
+            ws_tx: child_events.clone(),
             session_id: None,
             turn_id: sender_turn_id,
             call_hook: None,
@@ -356,7 +349,11 @@ async fn execute_external_delegate_message(
     // Served by the provider the target agent's catalogue entry names, as a
     // delegation from a conversation is: two entries may share an upstream
     // model id on two providers.
-    let provider = crate::startup::conversation_completion_provider(&state, &target_resolved).await;
+    let provider = crate::model_calls::checking_for(
+        work.sessions.iter().copied(),
+        crate::startup::conversation_completion_provider(&state, &target_resolved),
+    )
+    .await;
     let effort = match settled.effort {
         Some(requested) => Some(crate::turn::resolve_turn_effort(
             &target_resolved,
@@ -380,7 +377,11 @@ async fn execute_external_delegate_message(
 
     let stopped = tokio_util::sync::CancellationToken::new();
     let executor = DelegationExecutor {
-        admission: Some(crate::turn::admit_delegation(state.clone(), work.clone())),
+        admission: Some(crate::turn::admit_delegation(
+            state.clone(),
+            work.clone(),
+            cause.clone(),
+        )),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
         provider,
@@ -401,7 +402,7 @@ async fn execute_external_delegate_message(
             target_resolved.clone(),
             delegate_msg.recipient_agent_id.clone(),
             tool_root,
-            silent_ws_tx,
+            child_events.clone(),
             crate::turn::effective_tool_permissions_record(
                 dispatcher_build.dispatcher.permissions(),
                 &dispatcher_build.dispatcher.enforced_approvals(),
@@ -417,6 +418,7 @@ async fn execute_external_delegate_message(
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
+            crate::turn::LiveTurn::new(child_events, state.storage.clone(), &selection.model_id),
         )),
         interruption: Some(Arc::clone(&state.turn_interruption)),
         stopped: Some(stopped.clone()),
@@ -454,6 +456,8 @@ async fn execute_external_delegate_message(
         cancel,
         withdrawal,
         stopped,
+        cause,
+        child_events_rx,
         started_rx,
         None,
         Box::pin(execution),

@@ -8,6 +8,7 @@
   import type { AccessGateMode } from "../../protocol/AccessGateMode";
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
+  import { choiceValues, type SettingsChoicesResponse } from "../../settings-choices";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
@@ -18,16 +19,34 @@
   import { listed } from "../../utils/listed";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
-  let { topicId = null, onSaved, onNavigate }: {
+  let { topicId = null, settingsRevision = 0, choices, bundles, onSaved, onNavigate }: {
     topicId?: string | null;
+    settingsRevision?: number;
+    choices?: SettingsChoicesResponse | null;
+    bundles?: Record<string, string[]>;
     onSaved?: () => void | Promise<void>;
     onNavigate?: (path: string) => void;
   } = $props();
   let security = $state<SecuritySettingsResponse | null>(null);
+  const offeredTools = $derived(choiceValues(choices, "tool"));
   let sandbox = $state("inherit");
   let network = $state("inherit");
   let approvalMode = $state("inherit");
   let approvals = $state<RequireApprovalEntry[]>([]);
+  // Keep the reading behind each draft even when another control refreshes.
+  let approvalBaseline: RequireApprovalEntry[] = [];
+  let typingTimeout = false;
+  function approvalEdits(): RequireApprovalEntry[] {
+    // Clearing a timeout can leave a detailed rule equivalent to the
+    // original bare tool name. Keep the original representation.
+    const originals = new Map(approvalBaseline.map(entry => [typeof entry === "string" ? entry : entry.tool, entry]));
+    return approvals.map(entry => {
+      if (typeof entry === "string" || entry.timeout != null || entry.timeout_policy != null) return entry;
+      const original = originals.get(entry.tool);
+      return typeof original === "string" ? original : entry;
+    });
+  }
+  const reachBaseline: Record<ReachList, string[]> = { local_sockets: [], egress_hosts: [] };
   let access = $state("inherit");
   let presetDefault = $state("inherit");
   // Each list names what a sandboxed command may reach, one entry to a line;
@@ -39,7 +58,13 @@
   let loadError = $state<string | null>(null);
   let saveError = $state<string | null>(null);
   let notice = $state("");
-  const edited = new Set<keyof SaveSecuritySettingsRequest>();
+  type Control = Exclude<keyof SaveSecuritySettingsRequest, "list_baseline">;
+  // A refresh can show newer overrides beside a draft. Compare each
+  // control with the value it showed when editing began.
+  const edited = new Map<Control, string>();
+  function beginEdit(field: Control): void {
+    if (!edited.has(field)) edited.set(field, JSON.stringify(security?.overrides[field] ?? null));
+  }
   const NETWORK_LABELS: Record<SandboxNetwork, string> = {
     open: "Open, as the host reaches it",
     none: "None",
@@ -69,6 +94,7 @@
   function show(asked: number, value: SecuritySettingsResponse): void {
     if (!newer(asked)) return;
     shownAsked = asked;
+    changes(true);
     security = value;
     loadError = null;
     showControls(value);
@@ -79,12 +105,14 @@
     if (!edited.has("sandbox_network")) network = own.sandbox_network ?? "inherit";
     if (!edited.has("require_approval")) {
       approvalMode = own.require_approval == null ? "inherit" : "own";
-      approvals = own.require_approval ?? value.effective.require_approval;
+      approvalBaseline = own.require_approval ?? value.effective.require_approval;
+      approvals = approvalBaseline;
     }
     for (const field of ["local_sockets", "egress_hosts"] as const) {
       if (edited.has(field)) continue;
       reachMode[field] = own[field] == null ? "inherit" : "own";
-      reachLines[field] = (own[field] ?? value.effective[field]).join("\n");
+      reachBaseline[field] = own[field] ?? value.effective[field];
+      reachLines[field] = reachBaseline[field].join("\n");
     }
     if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
     if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
@@ -147,21 +175,44 @@
       } else show(saved.asked, saved.value);
     });
     subscribed = true;
-    void reload();
-    void readTopicsOwnChecks();
     return unsubscribe;
   });
-  async function save(): Promise<void> {
-    busy = true; saveError = null; notice = "";
+  // A topic's reading includes the tools and bundles in its own scope.
+  // Keep the panel mounted so a new reading preserves controls being edited.
+  $effect(() => {
+    void settingsRevision;
+    void reload();
+    void readTopicsOwnChecks();
+  });
+  function changes(refreshing = false): SaveSecuritySettingsRequest {
     const overrides: SaveSecuritySettingsRequest = {};
     if (edited.has("sandbox_enabled")) overrides.sandbox_enabled = sandbox === "inherit" ? null : sandbox === "on";
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
-    if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
+    if (edited.has("require_approval")) {
+      overrides.require_approval = approvalMode === "inherit" ? null : approvalEdits();
+    }
     for (const field of ["local_sockets", "egress_hosts"] as const) {
-      if (edited.has(field)) overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
+      if (!edited.has(field)) continue;
+      overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
     }
     if (edited.has("permission_preset")) overrides.permission_preset = presetDefault === "inherit" ? null : presetDefault as PermissionPreset;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
+    for (const [field, original] of edited) {
+      if (JSON.stringify(overrides[field]) === original) {
+        delete overrides[field];
+        // A timeout being typed is taken only on change.
+        if (!refreshing || field !== "require_approval" || !typingTimeout) edited.delete(field);
+      }
+    }
+    if ("require_approval" in overrides) overrides.list_baseline = { require_approval: approvalBaseline };
+    for (const field of ["local_sockets", "egress_hosts"] as const) {
+      if (field in overrides) (overrides.list_baseline ??= {})[field] = reachBaseline[field];
+    }
+    return overrides;
+  }
+  async function save(): Promise<void> {
+    busy = true; saveError = null; notice = "";
+    const overrides = changes();
     try {
       const before = latestSecurityRequest();
       const value = await (topicId ? saveTopicSecuritySettings(topicId, overrides) : saveInstallSecuritySettings(overrides));
@@ -188,12 +239,12 @@
   <div class="setting" class:stacked={reachMode[field] === "own"}>
     <div class="setting-text"><label for={`security-${field}`}>{labels[field]}</label><small id={`security-${field}-hint`}>{hint}</small></div>
     <div class="setting-control stack">
-      <select id={`security-${field}`} class="input" aria-label={`${labels[field]} for ${scopeLabel}`} aria-describedby={`security-${field}-hint`} bind:value={reachMode[field]} onchange={() => edited.add(field)}>
+      <select id={`security-${field}`} class="input" aria-label={`${labels[field]} for ${scopeLabel}`} aria-describedby={`security-${field}-hint`} bind:value={reachMode[field]} onchange={() => beginEdit(field)}>
         <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (none)"}</option>
         <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
       </select>
       {#if reachMode[field] === "own"}
-        <textarea class="input mono" rows="3" spellcheck="false" aria-label={`${labels[field]}, one to a line`} aria-describedby={`security-${field}-hint`} placeholder={example} bind:value={reachLines[field]} oninput={() => edited.add(field)}></textarea>
+        <textarea class="input mono" rows="3" spellcheck="false" aria-label={`${labels[field]}, one to a line`} aria-describedby={`security-${field}-hint`} placeholder={example} bind:value={reachLines[field]} oninput={() => beginEdit(field)}></textarea>
       {/if}
     </div>
   </div>
@@ -246,7 +297,7 @@
         <div class="setting">
           <label class="setting-text" for="security-preset">{labels.permission_preset}</label>
           <div class="setting-control">
-            <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
+            <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => beginEdit("permission_preset")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
               {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
                 <option {value}>{label}</option>
@@ -257,7 +308,7 @@
         <div class="setting">
           <label class="setting-text" for="security-sandbox">{labels.sandbox_enabled}</label>
           <div class="setting-control">
-            <select id="security-sandbox" class="input" aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => edited.add("sandbox_enabled")}>
+            <select id="security-sandbox" class="input" aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => beginEdit("sandbox_enabled")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
               <option value="on">On</option><option value="off">Off (relaxed)</option>
             </select>
@@ -266,7 +317,7 @@
         <div class="setting">
           <label class="setting-text" for="security-network">{labels.sandbox_network}</label>
           <div class="setting-control">
-            <select id="security-network" class="input" aria-label={`Sandbox network for ${scopeLabel}`} bind:value={network} onchange={() => edited.add("sandbox_network")}>
+            <select id="security-network" class="input" aria-label={`Sandbox network for ${scopeLabel}`} bind:value={network} onchange={() => beginEdit("sandbox_network")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
               <option value="open">{NETWORK_LABELS.open}</option><option value="none">{NETWORK_LABELS.none}</option>
               {#if network === "proxy"}<option value="proxy">{NETWORK_LABELS.proxy}</option>{/if}
@@ -280,12 +331,12 @@
         <div class="setting" class:stacked={approvalMode === "own"}>
           <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
           <div class="setting-control stack">
-            <select id="security-approvals" class="input" aria-label={`Approval prompts for ${scopeLabel}`} bind:value={approvalMode} onchange={() => edited.add("require_approval")}>
+            <select id="security-approvals" class="input" aria-label={`Approval prompts for ${scopeLabel}`} bind:value={approvalMode} onchange={() => beginEdit("require_approval")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
               <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
             </select>
             {#if approvalMode === "own"}
-              <ApprovalToolPicker tools={security.available_tools} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
+              <ApprovalToolPicker tools={offeredTools ?? security.available_tools} bundles={Object.keys(bundles ?? {})} entries={approvals} onTyping={(typing) => { typingTimeout = typing; if (typing) beginEdit("require_approval"); }} onChange={(entries) => { approvals = entries; beginEdit("require_approval"); }} />
             {/if}
           </div>
         </div>
@@ -293,7 +344,7 @@
           <div class="setting">
             <label class="setting-text" for="security-access">{labels.access_gate}</label>
             <div class="setting-control">
-              <select id="security-access" class="input" aria-label="Access gate for the install" bind:value={access} onchange={() => edited.add("access_gate")}>
+              <select id="security-access" class="input" aria-label="Access gate for the install" bind:value={access} onchange={() => beginEdit("access_gate")}>
                 <option value="inherit">Use shipped default</option><option value="token">Require token</option>
                 <option value="warn">Warn (relaxed)</option><option value="off">Off (relaxed)</option>
               </select>

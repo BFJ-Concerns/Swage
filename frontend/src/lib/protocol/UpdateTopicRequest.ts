@@ -2,8 +2,12 @@
 
 export type UpdateTopicRequest = { name?: string | null, description?: string | null,
 /**
- * Replace the topic's tags — the labels that narrow the surface
- * library's catalogue for the topic's sessions. Absent leaves them as
- * they are; an empty list clears them.
+ * Replace the topic's tags — the labels whose entries in the surface
+ * library are listed first for the topic's sessions. Absent leaves them
+ * as they are; an empty list clears them.
  */
-tags?: Array<string> | null, };
+tags?: Array<string> | null,
+/**
+ * When supplied with tags, apply only additions and removals since this reading.
+ */
+tags_baseline?: Array<string> | null, };

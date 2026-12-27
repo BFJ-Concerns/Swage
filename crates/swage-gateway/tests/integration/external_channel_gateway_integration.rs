@@ -755,7 +755,7 @@ async fn invalid_webhook_target_is_rejected() {
         body["message"]
             .as_str()
             .unwrap()
-            .contains("invalid webhook target URL")
+            .contains("is not a web address")
     );
 }
 
@@ -803,7 +803,7 @@ async fn unavailable_webhook_target_fails_explicitly() {
         body["message"]
             .as_str()
             .unwrap()
-            .contains("webhook delivery failed")
+            .contains("the web address")
     );
 }
 

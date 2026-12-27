@@ -7,8 +7,8 @@ import type { WorkspaceAttachmentResponse } from "./WorkspaceAttachmentResponse"
  */
 export type TopicResponse = { id: string, name: string, description: string, slug: string,
 /**
- * Labels that narrow the surface library's catalogue for this topic's
- * sessions. They grant nothing and add nothing on their own.
+ * Labels whose entries in the surface library are listed first for
+ * this topic's sessions. They grant nothing and add nothing on their own.
  */
 tags?: Array<string>,
 /**

@@ -87,6 +87,7 @@ fn hold_answer_value(hold: &WorkflowRunHoldRecord) -> Value {
         "hold_id": hold.id,
         "content": hold.content,
         "verdict": hold.verdict,
+        "note": hold.answer_note,
         "answered_by": {
             "surface": hold.answer_surface, "agent_id": hold.answer_agent_id,
             "session_id": hold.answer_session_id, "turn_id": hold.answer_turn_id,
@@ -150,6 +151,7 @@ fn project_hold(
             _ => WorkflowRunHoldState::Open,
         },
         verdict: hold.verdict,
+        note: hold.answer_note,
         answered_by: hold.answer_surface.map(|surface| WorkflowRunEventSource {
             surface,
             agent_id: hold.answer_agent_id,
@@ -245,6 +247,7 @@ pub async fn answer_hold(
                     "hold_id": response.hold.id,
                     "content": response.hold.content,
                     "verdict": verdict,
+                    "note": response.hold.note,
                 }),
             },
         )
@@ -256,7 +259,8 @@ pub async fn answer_hold(
 
 /// Settle a hold with a verdict, attributed to whoever offered it. An
 /// answer outside the hold's set is recorded and refused with feedback
-/// rather than reaching the script.
+/// rather than reaching the script. A note given with the verdict is kept
+/// with it and reaches the script beside it; an empty one is no note.
 ///
 /// `caller_topic` is the topic the answerer is confined to; a hold on a run
 /// in any other topic is not theirs to settle and reads as absent, exactly
@@ -303,6 +307,12 @@ pub(crate) async fn answer_run_hold(
         )));
     }
     let verdict = request.verdict.trim().to_owned();
+    let note = request
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .map(str::to_owned);
     if !hold.verdicts.iter().any(|accepted| accepted == &verdict) {
         let feedback = format!(
             "'{verdict}' is not one of this hold's accepted verdicts ({}). The hold is still open; answer it with one of them.",
@@ -342,6 +352,7 @@ pub(crate) async fn answer_run_hold(
             hold.id,
             WorkflowRunHoldAnswer {
                 verdict,
+                note,
                 surface: source.surface.into(),
                 agent_id: source.agent_id,
                 session_id: source.session_id,
