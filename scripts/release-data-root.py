@@ -83,11 +83,11 @@ if args[-1] == "status":
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai",
                       "apiProvider": "firstParty"}))
     sys.exit()
-sys.stdin.read()
+asked = sys.stdin.read()
 began = "--resume" not in args
 conversation = str(uuid.uuid4()) if began else args[args.index("--resume") + 1]
 with Path(__file__).with_suffix(".ran").open("a") as ran:
-    print(conversation, file=ran)
+    print(json.dumps([conversation, asked]), file=ran)
 for said in (
     {"type": "system", "subtype": "init", "session_id": conversation,
      "mcp_servers": [{"name": "session", "status": "connected"}]},
@@ -119,12 +119,12 @@ for line in sys.stdin:
         result = {"protocolVersion": 1}
     elif asked["method"] in ("session/new", "session/resume"):
         conversation = asked["params"].get("sessionId") or str(uuid.uuid4())
-        with Path(__file__).with_suffix(".ran").open("a") as ran:
-            print(conversation, file=ran)
         result = {"sessionId": conversation}
     elif asked["method"] == "session/set_config_option":
         result = {"configOptions": [{"id": "model", "currentValue": "stand-in"}]}
     elif asked["method"] == "session/prompt":
+        with Path(__file__).with_suffix(".ran").open("a") as ran:
+            print(json.dumps([conversation, json.dumps(asked["params"])]), file=ran)
         say({"method": "session/update", "params": {"update": {
             "sessionUpdate": "agent_message_chunk", "messageId": "m1",
             "content": {"type": "text", "text": "@ANSWER@"}}}})
@@ -575,30 +575,41 @@ def install_programs(work):
 
 
 def upgrade_programs(work, old, new):
-    """Whether each program that keeps a conversation itself goes on in it.
-    Nothing can bring one back that was begun again."""
+    """Whether each program that keeps a conversation itself goes on in it,
+    and is told of a change made as Swage was upgraded to what it was told of
+    before. Nothing can bring a conversation back that was begun again."""
     install_programs(work)
+    guidance = work / "root" / "AGENTS.md"
+    guidance.write_text("Release on Mondays.\n")
     conversations = {}
     with Gateway(old, work) as gateway:
         for name in PROGRAMS:
             topic = gateway.call("POST", "/api/topics", {"name": name})["id"]
             conversations[name] = gateway.call(
                 "POST", f"/api/topics/{topic}/sessions", {})["id"]
-            for _ in range(2):
-                take_turn(gateway, conversations[name], model=f"{name}/stand-in")
+            take_turn(gateway, conversations[name], model=f"{name}/stand-in")
+        guidance.write_text("Release on Tuesdays.\n")
+        for name, conversation in conversations.items():
+            take_turn(gateway, conversation, model=f"{name}/stand-in")
+    guidance.write_text("Release on Wednesdays.\n")
     with Gateway(new, work) as gateway:
         for name, conversation in conversations.items():
             take_turn(gateway, conversation, model=f"{name}/stand-in")
     lost = []
     for name in PROGRAMS:
-        first, second, after = (work / f"{name}.ran").read_text().split()
-        if first != second:
-            raise Failed(f"the earlier release itself began {name}'s conversation again")
-        print(f"  {'found' if after == first else 'LOST '}  the conversation {name} keeps")
-        if after != first:
+        ran = (work / f"{name}.ran").read_text().splitlines()
+        (first, _), (second, told), (after, told_after) = map(json.loads, ran)
+        if first != second or "Tuesdays" not in told:
+            raise Failed(f"the earlier release did not go on in {name}'s conversation, "
+                         "telling it of a change")
+        kept = after == first and "Wednesdays" in told_after
+        print(f"  {'found' if kept else 'LOST '}  the conversation {name} keeps, "
+              "told of the latest change")
+        if not kept:
             lost.append(name)
     if lost:
-        raise Failed("the upgrade began a program's own conversation again")
+        raise Failed("the upgrade began a program's own conversation again, or left it "
+                     "with instructions that have changed")
 
 
 def record(work, swage, directory):

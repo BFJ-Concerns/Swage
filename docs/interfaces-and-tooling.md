@@ -1795,8 +1795,9 @@ agent works from there, and its reply becomes the turn's reply.
   session's folders are the same, and the conversation has not [opened
   afresh](agents-and-permissions.md#what-a-conversation-opens-with). A change
   of model or of the tools, as when a new version of Swage brings some, opens
-  it afresh too, but there the program still goes on, unless it was told of
-  an earlier change to its instructions and they have changed again. Codex
+  it afresh too, but there the program still goes on. If it was told of an
+  earlier change to its instructions and they have changed again since, your
+  message tells it so. Codex
   also starts a new one when the session's tools or permissions
   change and after Swage restarts. A program
   with no conversation to go on with is handed the whole of yours, with the

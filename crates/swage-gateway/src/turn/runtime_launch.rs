@@ -217,7 +217,7 @@ pub(crate) fn requested_effort(
 
 /// The maker's program the selected model's turns run in, and the provider
 /// entry that names it.
-fn installed_program(
+pub(super) fn installed_program(
     config: &swage_config::ResolvedConfig,
 ) -> Option<(&str, &swage_config::ProviderEndpointConfig, Program)> {
     let model = config.models.default_model()?;

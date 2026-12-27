@@ -1872,10 +1872,13 @@ settles it for ordinary and delegated turns alike.
   record is masked. Such a turn also clears the thread's kept
   program conversation, so a program that holds the conversation itself is
   handed it anew. So does any other turn that opens afresh, but for one that
-  does so for `model` or `tools`: there the program goes on, and
-  `SentOpening::still_held` keeps the notes and texts sent before, which it
-  still holds, to be checked for secrets as the rest is. It does not go on
-  where it was told of a change and what it was last told no longer holds.
+  does so for `model`, `tools` or `assembly`, or for a note a token budget cut:
+  there the same provider's program goes on. `SentOpening::still_held` keeps
+  the notes and texts sent before, which it still holds, to be checked for
+  secrets as the rest is. A note in its own conversation outlasts the opening
+  it was told under, so `SentOpening::told_before` keeps which parts it was
+  told of, and the turn tells it those that say something else by now. It does
+  not go on where the assembly now leaves such a part out.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:
@@ -1888,9 +1891,10 @@ settles it for ordinary and delegated turns alike.
   elements out meets one the opening did not have; `taken_away` and `secret`,
   as above; `unrecoverable`, the record could not be read back, or not checked
   for stored secrets.
-- A turn that opens afresh tells of one thing: each skill a `skill_activate`
-  call in the history loaded that the session no longer has. The call's result
-  is still in the conversation, and the note that withdrew the skill is not.
+- Where no program goes on, a turn that opens afresh tells of one thing: each
+  skill a `skill_activate` call in the history loaded that the session no
+  longer has. The call's result is still in the conversation, and the note
+  that withdrew the skill is not.
 - An element the program left out of the opening (`SentOpening::left_out`) is
   handed to it as it stands on each turn, and no change to it is told.
 - An element that returns no `opening_text` is built for each turn: memory,
