@@ -2,7 +2,7 @@
   One settings section a plugin declares: each field drawn by the type of
   its declared default, or as a choice from what the installation offers
   where it names a catalogue, read from the gateway
-  for the revision serving and saved back as the whole section against that
+  for the revision serving and saved as field edits against that
   revision. A save the gateway refuses — a value outside the declaration, or
   a revision that no longer serves — says why and keeps the edits. An edit
   made while a save is in flight is kept rather than replaced by the values
@@ -35,8 +35,9 @@
   let storedValues = $state<Record<string, PluginSettingValue>>({});
   let overridden = $state<boolean | undefined>();
   // Only the fields the person edited, shown over the values last read.
-  let draft = $state<Record<string, PluginSettingValue> | null>(null);
-  const values = $derived(draft ? { ...storedValues, ...draft } : storedValues);
+  const originals = new Map<string, PluginSettingValue>();
+  let draft = $state<Record<string, PluginSettingValue>>({});
+  const values = $derived({ ...storedValues, ...draft });
   let loading = $state(true);
   let saving = $state(false);
   let loadError = $state<string | null>(null);
@@ -67,7 +68,8 @@
       loadError = null;
       saved = false;
       revision = null;
-      draft = null;
+      draft = {};
+      originals.clear();
     }
     void getPluginSettingsSection(name, requested, key)
       .then((loaded) => {
@@ -98,9 +100,19 @@
   });
 
   function setValue(field: string, value: PluginSettingValue) {
-    draft = { ...draft, [field]: value };
+    if (!originals.has(field)) originals.set(field, storedValues[field]);
+    draft[field] = value;
+    // While a save is pending, returning to the old value can be a new
+    // edit against the submitted value. Settle it when the answer arrives.
+    if (!saving) dropReverted(field);
     edits += 1;
     saved = false;
+  }
+
+  function dropReverted(field: string): void {
+    if (draft[field] !== originals.get(field)) return;
+    delete draft[field];
+    originals.delete(field);
   }
 
   /** What a field chosen from `catalogue` holds nothing as: the plugin's own fallback. */
@@ -135,7 +147,7 @@
     let reread = overtaken;
     try {
       const stored = await savePluginSettingsSection(
-        plugin, section.name, { revision, baseline, values: inherit ? null : sent }, catalogueKey,
+        plugin, section.name, { revision, baseline, values: inherit ? null : { ...draft } }, catalogueKey,
       );
       if (target[0] !== plugin || target[1] !== section.name || target[2] !== catalogueKey) return;
       reread = loadGeneration !== generation;
@@ -144,13 +156,14 @@
       storedValues = { ...stored.values };
       overridden = stored.overridden ?? undefined;
       onsave?.();
-      if (edits === submitted) {
-        draft = null;
-        saved = true;
-      } else {
-        draft = Object.fromEntries(Object.entries(draft ?? {}).filter(([key, value]) => sent[key] !== value));
+      originals.clear();
+      for (const [field, value] of Object.entries(draft)) {
+        if (sent[field] === value || storedValues[field] === value) delete draft[field];
+        else originals.set(field, storedValues[field]);
       }
+      saved = edits === submitted;
     } catch (err: unknown) {
+      for (const field of originals.keys()) dropReverted(field);
       error = err instanceof Error ? err.message : "Could not save plugin settings.";
       reread &&= loadGeneration === generation;
     } finally {

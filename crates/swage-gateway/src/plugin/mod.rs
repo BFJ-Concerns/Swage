@@ -1482,7 +1482,10 @@ mod tests {
                 Values {
                     baseline: Some(read),
                     revision: 1,
-                    values: Set(values(Value::Text("c.md".into()), Value::Boolean(false))),
+                    values: Set(BTreeMap::from([(
+                        "path".into(),
+                        Value::Text("c.md".into()),
+                    )])),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )

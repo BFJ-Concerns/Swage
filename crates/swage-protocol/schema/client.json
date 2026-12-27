@@ -7931,7 +7931,7 @@
           "type": "null"
         }
       ],
-      "description": "All declared fields, or null to return a catalogue key to its default."
+      "description": "With a baseline, the fields edited. Without one, all declared fields.\nNull returns a catalogue key to its default."
     },
     "PluginSettingsQuery": {
       "additionalProperties": false,

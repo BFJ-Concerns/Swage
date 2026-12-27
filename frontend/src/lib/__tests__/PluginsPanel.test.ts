@@ -661,12 +661,54 @@ describe("PluginsPanel", () => {
       values: { destination: "journal.md", heading: true, limit: 25 },
     });
 
+    heading.click();
+    heading.click();
+    destination.value = "temporary";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
+    destination.value = "journal.md";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
     limit.value = "0";
     limit.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
     form.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     await vi.waitFor(() => expect(form.querySelector('[role="alert"]')?.textContent).toContain("now at revision 3"));
     expect(destination.value).toBe("journal.md");
+    expect(JSON.parse(String(requests.at(-1)?.init?.body)).values).toEqual({ limit: 0 });
+  });
+
+  it("keeps a return to the old plugin value made after submitting a change", async () => {
+    const notes = plugin("notes", { provides: { tools: [], settings_sections: [{
+      name: "notes", label: "Notes", fields: { file: { label: "File", default: "a" } },
+    }] } });
+    let finish!: () => void;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [notes] });
+      if (init?.method !== "PUT") return jsonResponse({ revision: 1, values: { file: "a" } });
+      const { values } = JSON.parse(String(init.body));
+      writes.push(values);
+      if (writes.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+      return jsonResponse({ revision: 1, values });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Notes"]')!;
+    await vi.waitFor(() => expect(form()?.querySelector("input")?.value).toBe("a"));
+    const field = form().querySelector("input")!;
+    const change = (value: string) => {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    const save = form().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    change("b");
+    save.click();
+    await vi.waitFor(() => expect(writes).toEqual([{ file: "b" }]));
+    change("a");
+    finish();
+    await vi.waitFor(() => expect(save.disabled).toBe(false));
+    expect(field.value).toBe("a");
+    save.click();
+    await vi.waitFor(() => expect(writes).toEqual([{ file: "b" }, { file: "a" }]));
   });
 
   it("keeps settings edits in progress when the plugin's enablement changes", async () => {
@@ -727,7 +769,7 @@ describe("PluginsPanel", () => {
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
         saves.push(body);
-        values = body.values;
+        values = { ...values, ...body.values };
       }
       return jsonResponse({ revision: 1, values });
     });
@@ -742,7 +784,7 @@ describe("PluginsPanel", () => {
     const save = async (key: string) => {
       const baseline = { revision: 1, values };
       form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, baseline, values: { writer: key, note: "keep" } }));
+      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, baseline, values: { writer: key } }));
       await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision"));
     };
     await vi.waitFor(() => expect(field()).toBeInstanceOf(HTMLInputElement));
@@ -915,7 +957,7 @@ describe("PluginsPanel", () => {
       if (init?.method === "PUT") {
         const { values } = JSON.parse(String(init.body));
         if (key === null) Object.assign(defaults, values);
-        else override = values;
+        else override = { ...override, ...values };
       }
       return key === null
         ? jsonResponse({ revision: 1, values: defaults })
@@ -939,13 +981,16 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(input("slow+route", "Width")?.value).toBe("narrow"));
     expect(input("slow+route", "Mode")!.value).toBe("thorough");
     type("slow+route", "Mode", "careful");
+    type("slow+route", "Width", "temporary");
+    type("slow+route", "Width", "narrow");
     type("Default", "Width", "wide");
     submit("Default");
     await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wide"));
     expect(input("slow+route", "Mode")!.value).toBe("careful");
 
     submit("slow+route");
-    await vi.waitFor(() => expect(override).toEqual({ mode: "careful", width: "wide" }));
+    await vi.waitFor(() => expect(override).toEqual({ mode: "careful" }));
+    expect(input("slow+route", "Width")!.value).toBe("wide");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
       expect.objectContaining({ method: "PUT" }));
   });
@@ -972,7 +1017,7 @@ describe("PluginsPanel", () => {
         const { values } = JSON.parse(String(init.body));
         if (key === null) Object.assign(defaults, values);
         else if (saveRefusal) return refused(saveRefusal, 422);
-        else override = values;
+        else override = { ...override, ...values };
         return key === null ? jsonResponse({ revision: 1, values: defaults }) : resolved();
       }
       if (key === null) return jsonResponse({ revision: 1, values: defaults });
@@ -1046,7 +1091,8 @@ describe("PluginsPanel", () => {
     submit("slow+route");
     await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
     expect(alerts()).toEqual([]);
-    expect(override).toEqual({ mode: "brief", width: "wider" });
+    expect(override).toEqual({ mode: "brief" });
+    expect(input("slow+route", "Width")!.value).toBe("widest");
   });
 
 });

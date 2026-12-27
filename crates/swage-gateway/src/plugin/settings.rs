@@ -130,7 +130,7 @@ fn target<'a>(
     Ok(Some((dimension, key)))
 }
 
-/// A save includes every field. A field chosen from a catalogue is checked
+/// Validate every field after applying edits. A field chosen from a catalogue is checked
 /// against it only where the save changes the choice, so a choice that is
 /// no longer offered does not prevent edits to other settings.
 fn validate_settings(
@@ -291,11 +291,13 @@ impl PluginService {
                     ));
                 }
                 if let Some(values) = &mut values {
-                    for (name, value) in values.iter_mut() {
-                        if baseline.values.get(name) == Some(value)
-                            && let Some(latest) = current.values.get(name)
+                    // The form supplies its edits. Older callers can
+                    // also include fields unchanged from the reading.
+                    for (name, latest) in &current.values {
+                        if !values.contains_key(name)
+                            || values.get(name) == baseline.values.get(name)
                         {
-                            value.clone_from(latest);
+                            values.insert(name.clone(), latest.clone());
                         }
                     }
                 }
@@ -321,7 +323,7 @@ impl PluginService {
                 (plugin.saved_settings.resolve(declared, None), "defaults")
             } else {
                 return Err(PluginServiceError::Refused(
-                    "Supply all fields to save the section defaults. Only a catalogue override can be cleared.".into(),
+                    "Supply values to save the section defaults. Only a catalogue override can be cleared.".into(),
                 ));
             };
             let result = PluginSettingsSectionValues {

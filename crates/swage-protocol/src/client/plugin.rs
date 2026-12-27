@@ -169,7 +169,8 @@ pub struct PluginSettingsSectionValues {
     pub overridden: Option<bool>,
 }
 
-/// All declared fields, or null to return a catalogue key to its default.
+/// With a baseline, the fields edited. Without one, all declared fields.
+/// Null returns a catalogue key to its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(untagged)]
 pub enum PluginSettingsEdit {

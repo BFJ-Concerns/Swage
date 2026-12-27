@@ -722,8 +722,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         fixture.storage.list_audit_events().await.unwrap().len(),
         count
     );
-    let mut second = section(1, original["values"].clone());
-    second["values"]["note"] = json!("new note");
+    let mut second = section(1, json!({"note":"new note"}));
     second["baseline"] = original;
     let (status, merged) = request("PUT", key, second).await;
     assert_eq!(status, StatusCode::OK, "{merged}");
