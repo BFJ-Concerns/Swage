@@ -139,9 +139,10 @@ pub(super) trait Worker: Send + Sync {
         std::future::pending().await
     }
 
-    /// What is left to tell of the turn's work now that the turn is ending:
-    /// what the program has said and nobody has heard yet, and what it began
-    /// and has not ended, as far as that got.
+    /// What is left to tell of the work now that a round has failed or been
+    /// stopped, or the turn is ending otherwise: what the program has said
+    /// and nobody has heard yet, its reply and usage included, and what it
+    /// began and has not ended, as far as that got.
     async fn rest(&self) -> Vec<Heard> {
         Vec::new()
     }

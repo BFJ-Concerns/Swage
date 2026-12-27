@@ -1038,10 +1038,6 @@ impl Work<'_> {
                 outcome = Err(Ended::Turn(error));
             }
         }
-        // A call cut off took what it had been counted at.
-        if let Some(usage) = now.in_hand.take() {
-            now.count(self.state, request, usage).await;
-        }
         // What is still being served is seen to its end: heard out where the
         // round completed, and stopped where the turn is ending, which it is
         // once a program has failed with anything of it taken up.
@@ -1055,6 +1051,27 @@ impl Work<'_> {
         }
         closing.cancel();
         let rest = if served { Ok(()) } else { serving.await };
+        // What the program still tells of a round that is over, the last of
+        // its reply and what its model took included, is the round's.
+        if outcome.is_err() {
+            for heard in self.worker.rest().await {
+                let kept = now.hear(
+                    self.state,
+                    request,
+                    heard,
+                    &mut attempt,
+                    conversation,
+                    reply,
+                );
+                if let Err(error) = kept.await {
+                    tracing::warn!(%error, "failed to record what a program did as its turn ended");
+                }
+            }
+        }
+        // A call cut off took what it had been counted at.
+        if let Some(usage) = now.in_hand.take() {
+            now.count(self.state, request, usage).await;
+        }
         let calls = taken_up.calls.load(Ordering::Relaxed);
         // The program tells of no call of the session's tools.
         if calls > 0 && !now.contributed {

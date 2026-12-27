@@ -46,6 +46,9 @@ struct Account {
     client: Option<AppServerClient>,
     /// The turn Codex has been asked to start and has not answered for.
     starting: Option<Starting>,
+    /// The turn last asked for, once Codex has named it. The rest work for
+    /// it, or did for one before it.
+    asked_for: Option<String>,
     /// Whether a stop has given up waiting for that answer.
     given_up: bool,
     /// What Codex said of the commands on each thread once it was asked to
@@ -195,6 +198,7 @@ impl CodexTurns {
         let (turns, client, thread_id) = (self.clone(), client.clone(), thread_id.to_owned());
         let mut account = self.account();
         account.client = Some(client.clone());
+        account.asked_for = None;
         let starting = async move {
             let answer = client.request_until_answered("turn/start", params).await;
             let started = match answer {
@@ -212,6 +216,7 @@ impl CodexTurns {
                 account.starting = None;
                 if let Ok(id) = &started {
                     account.add(&thread_id, id);
+                    account.asked_for = Some(id.clone());
                 }
                 std::mem::take(&mut account.given_up)
             };
@@ -260,6 +265,36 @@ impl CodexTurns {
         turn_id(params)
             .and_then(|id| account.turns.get(id))
             .is_some_and(|turn| params["threadId"] == turn.thread_id.as_str())
+    }
+
+    /// Whether `params` is about the turn Codex was last asked to start, and
+    /// not one that works for it.
+    pub(super) fn is_asked_for(&self, params: &Value) -> bool {
+        self.include(params) && self.account().asked_for.as_deref() == turn_id(params)
+    }
+
+    /// Take the turn `started` tells of for the one Codex was asked to start
+    /// on `thread_id` and has not answered for, where it is on that thread.
+    /// Codex runs one turn on a thread at a time, so it can be no other.
+    pub(super) fn take_for_asked(&self, thread_id: &str, started: &ServerEvent) {
+        let params = &started.params;
+        let mut account = self.account();
+        if started.method == "turn/started"
+            && account.starting.is_some()
+            && params["threadId"] == thread_id
+            && let Some(turn_id) = turn_id(params)
+        {
+            account.add(thread_id, turn_id);
+            account.asked_for = Some(turn_id.to_owned());
+        }
+    }
+
+    /// Whether any of these turns has yet to end or be asked to, or may have
+    /// begun.
+    pub(super) fn any_at_work(&self) -> bool {
+        let account = self.account();
+        let mut turns = account.turns.values();
+        account.starting.is_some() || turns.any(|turn| turn.stands == Stands::Running)
     }
 
     /// Whether Codex has still to be asked to stop any of these turns, or the

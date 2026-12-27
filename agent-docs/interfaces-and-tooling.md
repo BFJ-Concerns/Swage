@@ -1525,7 +1525,16 @@ on a thread Codex has loaded. In its terms:
   started, and what they did joins the record.
 - A Stop is heard while Codex is being started, and until the turn is recorded
   as completed: one accepted while the end of a reply waits on Codex ends the
-  turn as cancelled, with its reply.
+  turn as cancelled, with its reply. The reply is written before the turn
+  counts as completed, so a turn whose reply cannot be written fails.
+- The ending of a turn cut short waits up to two seconds for Codex to stop.
+  What Codex says meanwhile joins the turn: the last of its reply, its usage,
+  and items first heard of then. A gateway that is shutting down does not
+  wait. Where Codex has yet to answer `turn/start` then, what it has told of a
+  turn on the thread is taken for that turn's, and
+  `may_have_started_a_turn` is recorded at once.
+- Codex's error output goes to the gateway's debug log with stored secrets
+  masked. Of a line on its output that is no JSON, only the length is logged.
 
 What Codex may do without a request is `Confinement`
 (`installed_program/codex/confinement.rs`), sent as `config` and a permission profile named

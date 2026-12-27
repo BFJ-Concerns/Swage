@@ -135,6 +135,8 @@ struct Scripted {
     answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
     /// Stop the turn once a question is open that nobody answers.
     stops_at_an_open_question: bool,
+    /// Stop the turn this long after it began.
+    stops_after: Option<std::time::Duration>,
     /// Whether it is the gateway shutting down that stops it: it settles how
     /// the turn ends, and stops it before it has said why.
     shuts_down: bool,
@@ -240,6 +242,7 @@ impl Scripted {
             step_failures: None,
             answers: Vec::new(),
             stops_at_an_open_question: false,
+            stops_after: None,
             shuts_down: false,
             refuses_writes: false,
             grants_change_at_a_question: false,
@@ -399,6 +402,13 @@ impl Scripted {
                 cancellation.cancel();
             }
         };
+        if let Some(after) = self.stops_after {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                stop().await;
+            });
+        }
         let grants_change = self.grants_change_at_a_question;
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
@@ -3937,6 +3947,133 @@ async fn a_turn_whose_reply_could_not_be_written_is_not_settled_as_completed() {
     assert_eq!(turn.state, TurnState::Failed);
 }
 
+/// What Codex says between being asked to stop and having stopped is the
+/// turn's too: the last of its reply, what its model took, and a command
+/// nobody had heard of until then.
+#[tokio::test]
+async fn what_codex_tells_as_it_stops_is_kept() {
+    let says = |delta: &str| json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"m","delta":delta}});
+    let count = json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+        "total":{"totalTokens":78},"last":{"inputTokens":70,"outputTokens":8}
+    }}});
+    let mut stopping = interrupted();
+    stopping["send"].as_array_mut().unwrap().splice(
+        0..0,
+        [
+            says(" a reply"),
+            started_command("make"),
+            count.clone(),
+            count,
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+                "turn":{"id":"fake-turn","status":"interrupted","error":null}
+            }}),
+        ],
+    );
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(300)),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([says("half")]),
+            {"anyOrder":[
+                stopping,
+                commands_stopped("fake-thread"),
+                commands_stopped("fake-thread"),
+            ]},
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    let turn = ran.turn().await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+    assert_eq!((turn.input_tokens, turn.output_tokens), (Some(70), Some(8)));
+    let (call, _) = one_command(&ran).await;
+    assert_eq!(
+        call.status.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+}
+
+/// As it interrupts a turn, Codex gives the thread's last count again, under
+/// that turn's name even where the count is an earlier turn's.
+#[tokio::test]
+async fn a_stopped_turn_is_not_given_the_tokens_of_the_turn_before() {
+    let probe =
+        Scripted::new(json!({"steps":[opening(), turn_sending(successful_turn_notifications())]}))
+            .run()
+            .await;
+    let db = probe.storage.db.lock().await;
+    let kept = db.program_conversations.values().next().cloned().unwrap();
+    drop(db);
+    let mut stopping = interrupted();
+    stopping["send"].as_array_mut().unwrap().insert(
+        0,
+        json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"tokenUsage":{
+            "total":{"totalTokens":1100},"last":{"inputTokens":1000,"outputTokens":100}
+        }}}),
+    );
+    let ran = Scripted {
+        kept_thread: Some((kept.id, kept.setup)),
+        stops_after: Some(std::time::Duration::from_millis(300)),
+        ..Scripted::new(json!({"steps":[
+            {
+                "receive":{"method":"thread/resume"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            turn_sending([]),
+            {"anyOrder":[
+                stopping,
+                commands_stopped("fake-thread"),
+                commands_stopped("fake-thread"),
+            ]},
+        ]}))
+    }
+    .run()
+    .await;
+    let turn = ran.turn().await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!((turn.input_tokens, turn.output_tokens), (None, None));
+}
+
+/// A gateway that shuts down may be gone before Codex says that it began the
+/// turn it was asked for. What it has told of one by then is that turn's, and
+/// the record says that it may go on.
+#[tokio::test]
+async fn a_turn_codex_was_slow_to_say_it_began_is_on_the_record_of_a_shutdown() {
+    let started =
+        |method: &str, params: Value| json!({"jsonrpc":"2.0","method":method,"params":params});
+    let on = |mut params: Value| {
+        params["threadId"] = "fake-thread".into();
+        params["turnId"] = "late-turn".into();
+        params
+    };
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(300)),
+        shuts_down: true,
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            {"receive":{"method":"turn/start"},"send":[
+                started("turn/started", json!({"threadId":"fake-thread","turn":{"id":"late-turn"}})),
+                started("item/agentMessage/delta", on(json!({"itemId":"m","delta":"so far"}))),
+                started("item/started", on(json!({"item":{
+                    "id":"make","type":"commandExecution","command":"make","status":"inProgress"
+                }}))),
+                {"wait_ms":700},
+            ]},
+        ]}))
+    }
+    .run()
+    .await;
+    let turn = ran.turn().await;
+    assert_eq!(turn.state, TurnState::Interrupted);
+    assert_eq!(turn.assistant_response.as_deref(), Some("so far"));
+    let (call, _) = one_command(&ran).await;
+    assert!(call.result.unwrap().contains("may still be running"));
+    let kept = ran.recorded("installed_program_not_stopped").await;
+    assert_eq!(kept[0]["may_have_started_a_turn"], true, "{kept:?}");
+}
+
 /// Codex may say that it began a turn, and what that turn started, only once
 /// the turn it was for has ended. It is all stopped then, and the record says
 /// what was done.
@@ -3999,6 +4136,8 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         events: client.subscribe_thread("fake-thread"),
         work: Work::default(),
         held: Vec::new(),
+        said: None,
+        total: None,
     };
     drop(turns.start(&client, "fake-thread", json!({})));
     let goes_on = stop_all(&turns, Some(&mut thread), &mut Vec::new()).await;

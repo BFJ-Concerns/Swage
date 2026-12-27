@@ -54,13 +54,12 @@ pub(super) fn cut_off(piece: &Piece, ended: Option<Heard>, stopped: bool) -> Hea
     if piece.is_bare_call() {
         return noted(piece);
     }
-    let said = ended.is_some();
-    let mut told = ended.unwrap_or_else(|| over(piece));
+    if let Some(ended) = ended {
+        return ended_as_stopped(ended, stopped);
+    }
+    let mut told = over(piece);
     if let Heard::Did { end, .. } = &mut told {
-        if said && !(stopped && end.execution.outcome == ToolOutcome::Failed) {
-            // It was done or declined before it could be stopped, or failed
-            // where nothing says that it was stopped.
-        } else if stopped {
+        if stopped {
             end.execution = ToolExecution::cancelled(true);
         } else {
             end.execution = NOT_KNOWN;
@@ -70,6 +69,20 @@ pub(super) fn cut_off(piece: &Piece, ended: Option<Heard>, stopped: bool) -> Hea
         }
     }
     told
+}
+
+/// `ended` as Codex told of it while its turn was being stopped. What failed
+/// is taken for stopped where Codex says that it stopped its thread. Anything
+/// else was done or declined before it could be, or failed where nothing says
+/// that it was stopped.
+pub(super) fn ended_as_stopped(mut ended: Heard, stopped: bool) -> Heard {
+    if stopped
+        && let Heard::Did { end, .. } = &mut ended
+        && end.execution.outcome == ToolOutcome::Failed
+    {
+        end.execution = ToolExecution::cancelled(true);
+    }
+    ended
 }
 
 /// How something ended that Codex did not say it had stopped.
