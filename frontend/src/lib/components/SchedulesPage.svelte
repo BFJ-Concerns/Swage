@@ -34,6 +34,7 @@
   import {
     agentMissingWords,
     atItsScript,
+    canSendAgain,
     deliveryWords,
     destinationWords,
     INTERVAL_UNITS,
@@ -1092,17 +1093,17 @@
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {@const target = delivery.target}
-                    <p class="run-check" class:failed={delivery.status === "failed" || delivery.status === "missing_receipt"}>
+                    <p class="run-check" class:failed={canSendAgain(delivery)}>
                       {deliveryWords(delivery, runAddresses)}
                       {#if !currentTargets.some((item) => targetKey(item) === targetKey(target))}
                         Removed from this schedule.
-                        {#if delivery.status === "failed"}Send again will still send here.{/if}
+                        {#if canSendAgain(delivery)}Send again will still send here.{/if}
                       {:else if target.kind === "webhook" && currentAddresses.indexOf(target.url) !== runAddresses.indexOf(target.url)}
                         Now web address {currentAddresses.indexOf(target.url) + 1} on the schedule.
                       {/if}
                     </p>
                   {/each}
-                  {#if run.deliveries?.some(({ status }) => status === "failed")}
+                  {#if run.state !== "pending" && run.state !== "running" && run.deliveries?.some(canSendAgain)}
                     <div>{@render sendAgainControl(schedule, run.id)}</div>
                   {/if}
                   {#if run.script?.result === "wake_agent" && run.session_id}

@@ -310,20 +310,23 @@ CREATE TABLE channel_cursors (
     PRIMARY KEY (integration, account)
 );
 
--- Latest outcome when a run's delivery could not be logged. Only a
--- failed send keeps a message for retry. An external acceptance without
--- a receipt must never cause the same message to be sent twice.
-CREATE TABLE schedule_delivery_gaps (
-    id TEXT NOT NULL,
-    run_id TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
-    target_json TEXT NOT NULL,
-    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
-    content TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('failed', 'missing_receipt')),
-    error TEXT,
-    delivered_at TEXT NOT NULL,
-    PRIMARY KEY (run_id, target_json)
+-- What each destination of a schedule's run has received, written before
+-- each message goes out and again once it is answered. A row left at
+-- 'sending' by a stopped gateway may have arrived. `received_bytes` counts
+-- the start of `content` that is known to have arrived.
+CREATE TABLE schedule_deliveries (
+    run_id         TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
+    position       INTEGER NOT NULL,
+    session_id     TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id        TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    target_json    TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN (
+                       'waiting', 'sending', 'sent', 'not_sent', 'failed', 'uncertain')),
+    error          TEXT,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (run_id, position)
 );
 
 CREATE TABLE delivery_records (
@@ -333,7 +336,7 @@ CREATE TABLE delivery_records (
     turn_id      TEXT REFERENCES turns(id) ON DELETE SET NULL,
     target_json  TEXT NOT NULL,
     content      TEXT NOT NULL,
-    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'not_sent', 'not_delivered')),
+    status       TEXT NOT NULL CHECK (status IN ('sent', 'failed', 'uncertain', 'not_sent', 'not_delivered')),
     error        TEXT,
     delivered_at TEXT NOT NULL
 );

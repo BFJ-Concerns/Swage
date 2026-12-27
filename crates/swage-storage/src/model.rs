@@ -523,6 +523,46 @@ pub struct DeliveryRecord {
     pub delivered_at: DateTime<Utc>,
 }
 
+/// What one destination of a schedule's run has received so far.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleDelivery {
+    pub run_id: Uuid,
+    /// The destination's place in the order the run sends in.
+    pub position: u32,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub target: serde_json::Value,
+    pub content: String,
+    /// How many bytes from the start of `content` are known to have arrived.
+    pub received_bytes: usize,
+    pub status: RunDeliveryStatus,
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ScheduleDelivery {
+    /// Whether it is certain that some of the message has yet to arrive.
+    pub fn is_unsent(&self) -> bool {
+        matches!(
+            self.status,
+            RunDeliveryStatus::Waiting | RunDeliveryStatus::Failed
+        )
+    }
+}
+
+/// What a schedule's run is about to send, and where.
+#[derive(Debug, Clone)]
+pub struct NewScheduleDeliveries {
+    pub run_id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub targets: Vec<serde_json::Value>,
+    pub content: String,
+    /// Whether `content` is what the run's work produced, which the run then
+    /// keeps, and not word that it went wrong.
+    pub is_output: bool,
+}
+
 /// Durable inbound channel message state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelInboundMessageState {
@@ -2512,6 +2552,7 @@ pub fn plugin_settings_audit_state(
 
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
+use swage_protocol::client::schedule::RunDeliveryStatus;
 pub use swage_protocol::client::schedule::{
     GateConfig, GateDecision, GateObservation, GateVerdict, ScheduleCreator, ScheduleRunState,
     ScheduleRunTrigger, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun,

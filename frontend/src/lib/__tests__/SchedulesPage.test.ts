@@ -1167,7 +1167,7 @@ describe("SchedulesPage", () => {
     }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
       { ...RUN, id: "gap", state: "failed", deliveries: [
-        { target: removed, status: "missing_receipt", at: RUN.created_at }, failed,
+        { target: removed, status: "uncertain", problem: "it did not answer in time", at: RUN.created_at }, failed,
       ] },
       { ...RUN, state: "failed", error_message: "Web address 2 refused the message.", deliveries: [
         { target: removed, status: "sent", at: RUN.created_at }, failed,
@@ -1184,7 +1184,7 @@ describe("SchedulesPage", () => {
     expect(run.textContent).toContain("Web address 2 refused the message.");
     expect(run.textContent).toContain("Sent to hooks.example (web address 1)");
     expect(run.textContent).not.toContain("Send again will still send here");
-    expect(gap.textContent).toContain("hooks.example (web address 1) accepted the message");
+    expect(gap.textContent).toContain("May have reached hooks.example (web address 1): it did not answer in time.");
     for (const row of [run, gap]) {
       expect(row.textContent).toContain("Removed from this schedule.");
       expect(row.textContent).toContain("Could not be sent to hooks.example (web address 2)");

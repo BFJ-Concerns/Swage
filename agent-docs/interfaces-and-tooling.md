@@ -2012,15 +2012,31 @@ target kinds:
 alongside any explicit targets, so the output is always retained locally
 when set.
 
-`ScheduleRun.deliveries` gives the latest attempt at each destination of a run
-(`RunDelivery`: `target`, `status` one of `sent`, `not_sent` and `failed`,
-`problem`, `at`), read from the run's delivery records. `Schedule.undelivered`
-names the latest run that tried to send anything if delivery still failed
-at a destination on the current schedule. A run keeps its original targets.
-`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content again to
-each destination whose latest attempt failed and answers with the run. It
-answers `delivery_failed` where one still could not be reached, and
-`validation_error` where nothing is waiting. A run that failed only because its
+`ScheduleRun.deliveries` gives what each destination of a run has received
+(`RunDelivery`: `target`, `status`, `problem`, `at`, and `partly_received` where
+a long Telegram message stopped part-way). One row for each destination is
+written to `schedule_deliveries` with the content before anything is sent, and
+kept as the sending goes (`schedule/delivery.rs`). `status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | Not sent yet |
+| `sending` | On its way |
+| `sent` | Received |
+| `not_sent` | The destination takes no messages |
+| `failed` | Refused, or never reached |
+| `uncertain` | Sent with no answer to say whether it arrived: the connection broke or timed out, a proxy answered 504, or the gateway stopped first |
+
+`Schedule.undelivered` names the latest run that tried to send anything if a
+destination on the current schedule is `waiting`, `failed` or `uncertain`. A run
+keeps its original targets.
+`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content to
+each `waiting` or `failed` destination, going on from the last part received,
+and answers with the run. An `uncertain` destination is sent to only by a
+request made when nothing else is left. It
+answers `delivery_failed` where one still lacks the output or may, and
+`validation_error` where nothing is left to send. Stopping the agent that asked
+lets the destination in hand finish and begins no other. A run that failed only because its
 output could not be sent becomes `completed` once all of it has arrived. The
 `schedule` tool's `list` answers with `linked_chats`, each with a `target` that
 can be given in `routing` as it stands.
@@ -3414,7 +3430,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
