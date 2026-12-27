@@ -656,6 +656,10 @@ impl AuditStore for SqliteStorage {
                     values.push(Box::new(session_id.to_string()));
                 }
             }
+            if let Some(turn_id) = filter.turn_id {
+                predicates.push("json_extract(metadata_json, '$.turn_id') = ?");
+                values.push(Box::new(turn_id.to_string()));
+            }
             if let Some(entity_kind) = filter.entity_kind {
                 predicates.push("entity_kind = ?");
                 values.push(Box::new(entity_kind));
@@ -950,6 +954,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&by_entity_and_session), vec!["e2"], "filters combine");
+
+        let turn_id = uuid::Uuid::new_v4();
+        for (id, turn) in [("t1", turn_id), ("t2", uuid::Uuid::new_v4())] {
+            storage
+                .create_audit_event(NewAuditEvent {
+                    metadata: serde_json::json!({ "turn_id": turn }),
+                    ..event(id, None, "plugin", "guard", "of_a_turn")
+                })
+                .await
+                .unwrap();
+        }
+        let by_turn = storage
+            .list_audit_events_filtered(AuditEventFilter {
+                turn_id: Some(turn_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids(&by_turn), vec!["t1"]);
+        let plan = storage
+            .with_conn(|conn| {
+                conn.query_row(
+                    "EXPLAIN QUERY PLAN SELECT id FROM audit_events
+                     WHERE json_extract(metadata_json, '$.turn_id') = 'x' AND event_kind = 'y'",
+                    [],
+                    |row| row.get::<_, String>(3),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(plan.contains("idx_audit_events_turn"), "{plan}");
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM audit_events WHERE event_kind = 'of_a_turn'",
+                    [],
+                )
+            })
+            .await
+            .unwrap();
 
         let first_page = storage
             .list_audit_events_filtered(AuditEventFilter {

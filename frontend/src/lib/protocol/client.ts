@@ -28,6 +28,7 @@ import type { ConversationEffortResponse } from "./ConversationEffortResponse";
 import type { ConversationListResponse } from "./ConversationListResponse";
 import type { ConversationModelResponse } from "./ConversationModelResponse";
 import type { ConversationResponse } from "./ConversationResponse";
+import type { ConversationSearchResponse } from "./ConversationSearchResponse";
 import type { ConversationThreadDetail } from "./ConversationThreadDetail";
 import type { CreateChannelLinkCodeRequest } from "./CreateChannelLinkCodeRequest";
 import type { CreateConversationBranchRequest } from "./CreateConversationBranchRequest";
@@ -295,6 +296,15 @@ export async function createConversation(body?: CreateConversationRequest): Prom
   return request<ConversationResponse>("POST", `/api/conversations`, body);
 }
 
+/** Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Each match shows a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the next page, pass `next_cursor` as `query.cursor`. */
+export async function searchConversations(text: string, cursor?: string | null): Promise<ConversationSearchResponse> {
+  const query = new URLSearchParams();
+  query.set("text", text);
+  if (cursor != null) query.set("cursor", cursor);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<ConversationSearchResponse>("GET", `/api/conversations/search${suffix}`);
+}
+
 /** The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead. */
 export async function listRecentSessions(topicId?: string | null, archived?: boolean): Promise<RecentSessionsResponse> {
   const query = new URLSearchParams();
@@ -364,9 +374,12 @@ export async function createConversationBranch(id: string, body: CreateConversat
   return request<ConversationBranchResponse>("POST", `/api/conversations/${encodeURIComponent(id)}/branches`, body);
 }
 
-/** Read one thread with its messages and, for a branch, its lineage. */
-export async function getThread(id: string): Promise<ConversationThreadDetail> {
-  return request<ConversationThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}`);
+/** Read the whole thread and its branch lineage with `thread_id` as `path.id`. To read just a search match and nearby messages, also pass its `message_id` as `query.around_message_id`. */
+export async function getThread(id: string, aroundMessageId?: string | null): Promise<ConversationThreadDetail> {
+  const query = new URLSearchParams();
+  if (aroundMessageId != null) query.set("around_message_id", aroundMessageId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<ConversationThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${suffix}`);
 }
 
 /** Abandon a branch: it keeps its history and lineage but takes no further turns. */

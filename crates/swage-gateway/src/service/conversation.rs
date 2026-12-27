@@ -1,3 +1,5 @@
+mod search;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
