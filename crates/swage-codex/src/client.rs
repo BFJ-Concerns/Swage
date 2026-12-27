@@ -385,7 +385,8 @@ impl AppServerClient {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                    tracing::warn!(frame = %line, "ignoring malformed app-server frame");
+                    // It may hold a key: nothing says what was printed.
+                    tracing::warn!(length = line.len(), "ignoring malformed app-server frame");
                     continue;
                 };
                 if let Some(id) = frame.get("id").and_then(Value::as_u64)

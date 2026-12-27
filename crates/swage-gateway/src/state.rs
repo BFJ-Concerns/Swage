@@ -742,7 +742,10 @@ impl AppState {
             config_root.clone(),
             storage.registered_secret_values(),
         ));
-        let codex_supervisor = AppServerSupervisor::new(codex_app_server(&config, &config_root));
+        let codex_supervisor = AppServerSupervisor::new(
+            codex_app_server(&config, &config_root),
+            storage.registered_secret_values(),
+        );
         let worktree_root = config_root.join(crate::worktree::WORKTREES_DIR);
         let plugins = Arc::new(crate::plugin::PluginService::new(
             storage.clone(),

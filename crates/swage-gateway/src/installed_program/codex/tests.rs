@@ -306,7 +306,10 @@ impl Scripted {
             config.providers.entries.insert("codex".into(), provider);
             drop(config);
             let wanted = codex_app_server(&state.active_config(), &state.config_root);
-            state.codex_supervisor = swage_codex::AppServerSupervisor::new(wanted);
+            state.codex_supervisor = swage_codex::AppServerSupervisor::new(
+                wanted,
+                state.storage.registered_secret_values(),
+            );
         }
         let scenario = self.scenario;
         let mut server = tokio::spawn(async move {

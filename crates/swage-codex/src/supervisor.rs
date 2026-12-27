@@ -1,6 +1,7 @@
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
+use swage_core::RegisteredSecretValues;
 use swage_sandbox::ChildProcessManager;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, broadcast};
@@ -87,17 +88,20 @@ pub struct AppServerSupervisor {
     config: std::sync::RwLock<AppServerConfig>,
     state: Mutex<SupervisorState>,
     events: broadcast::Sender<RuntimeEvent>,
+    /// What is kept out of the log of the program's error output.
+    secrets: RegisteredSecretValues,
     /// The gateway is shutting down, and nothing is waited for any more.
     stopping: CancellationToken,
 }
 
 impl AppServerSupervisor {
-    pub fn new(config: AppServerConfig) -> Arc<Self> {
+    pub fn new(config: AppServerConfig, secrets: RegisteredSecretValues) -> Arc<Self> {
         let (events, _) = broadcast::channel(32);
         Arc::new(Self {
             config: std::sync::RwLock::new(config),
             state: Mutex::new(SupervisorState::default()),
             events,
+            secrets,
             stopping: CancellationToken::new(),
         })
     }
@@ -178,7 +182,7 @@ impl AppServerSupervisor {
     /// without launching a platform process merely to join two duplex streams.
     #[doc(hidden)]
     pub fn with_client(config: AppServerConfig, client: AppServerClient) -> Arc<Self> {
-        let supervisor = Self::new(config);
+        let supervisor = Self::new(config, RegisteredSecretValues::default());
         if let Ok(mut state) = supervisor.state.try_lock() {
             state.running = Some(RunningServer {
                 process: None,
@@ -280,9 +284,11 @@ impl AppServerSupervisor {
         if let Some(stderr) = process.take_stderr() {
             // A long-lived child must have every pipe drained; otherwise a
             // verbose CLI can fill the kernel buffer and stall unrelated RPCs.
+            let secrets = self.secrets.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                while let Ok(Some(mut line)) = lines.next_line().await {
+                    secrets.mask(&mut line);
                     tracing::debug!(message = %line, "Codex App Server stderr");
                 }
             });
