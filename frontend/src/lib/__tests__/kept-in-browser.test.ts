@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { saveInline } from "./fixtures/inline-picture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { forgetDraftsForTest, keepDrafts, prepareRescue } from "../stores/drafts";
@@ -287,26 +288,29 @@ describe("what the browser keeps for a person", () => {
     attachments: [{ kind: "image_url", url: `data:image/png;base64,${"C".repeat(5_600_000)}` }],
   };
 
-  it.each(["draft", "send"])("keeps an inline picture in the original %s if only its reference fits", async (from) => {
+  it.each([
+    ["draft", "none"], ["draft", "grouped"], ["draft", "standalone"],
+    ["send", "none"], ["send", "grouped"], ["send", "standalone"],
+  ] as const)("keeps an inline picture in the original %s if only its reference fits (pending update = %s)", async (from, update) => {
     const shelf = (await openShelf("this install"))!;
     const draft = [{ id: "photo", name: "photo.png", url: oversized.attachments[0].url }];
     const source = from === "draft" ? "draft-pictures:conv-1" : "sent:big";
     const destination = from === "draft" ? "sent:big" : "draft-pictures:conv-1";
     const original = from === "draft" ? draft : oversized;
     const moved = from === "draft" ? oversized : draft;
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("swage-kept");
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-    db.transaction("kept", "readwrite").objectStore("kept").put(original, source);
-    db.close();
+    await saveInline(source, original);
     expect(await shelf.get(source)).toEqual(original);
     const move = () => shelf.together!(() => {
       shelf.put(destination, moved);
       shelf.remove(source);
     });
-    await withNoRoom(async () => expect(await move()).toBe(false));
+    await withNoRoom(async () => {
+      // Move immediately, before the preceding write can commit or fail.
+      if (update === "grouped") shelf.together!(() => shelf.put(source, original));
+      if (update === "standalone") shelf.put(source, original);
+      expect(await move()).toBe(false);
+      expect(await move()).toBe(false);
+    });
     const reopened = (await openShelf("this install"))!;
     expect(await reopened.get(source)).toEqual(original);
     expect(await reopened.get(destination)).toBeUndefined();
@@ -376,6 +380,26 @@ describe("what the browser keeps for a person", () => {
     } finally {
       database.close();
     }
+  });
+
+  it("waits for every picture when only one of two was staged on the first save", async () => {
+    const shelf = (await openShelf("this install"))!;
+    const small = { kind: "image_url", url: "data:image/png;base64,AAAA" };
+    const both = { ...oversized, attachments: [small, ...oversized.attachments] };
+    const move = () => shelf.together!(() => {
+      shelf.put("draft-pictures:conv-1", both.attachments);
+      shelf.remove("sent:big");
+    });
+    await withNoRoom(async () => {
+      shelf.put("sent:big", both);
+      expect(await move()).toBe(false);
+    });
+    const reopened = (await openShelf("this install"))!;
+    expect(await reopened.get("sent:big")).toMatchObject({ attachments: [small], left_out: ["attachments"] });
+    expect(await reopened.get("draft-pictures:conv-1")).toBeUndefined();
+    await move();
+    expect(await reopened.get("draft-pictures:conv-1")).toEqual(both.attachments);
+    expect(await reopened.get("sent:big")).toBeUndefined();
   });
 
   it("retries a picture still in memory on a later change once there is room", async () => {

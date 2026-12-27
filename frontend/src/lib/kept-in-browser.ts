@@ -305,16 +305,23 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       if (!asked.length) return;
       if (!owned) return Promise.resolve(false);
       const final = new Map(asked.map((op) => [op.key, op]));
-      const { pack, added, reused, released, undo } = pictures.change([...final.keys()]);
+      const { pack, added, reused, released, undo, replacing } = pictures.change([...final.keys()]);
       const ops = [...final.values()].map((op) =>
         op.type === "put" ? { ...op, value: pack(op.key, op.value) } : op);
       // A picture saved inline by an earlier release has no separate
       // record yet. Stage its bytes with the move or wait for the whole
       // transaction. A standalone first save can still keep just the words.
-      const images = Array.from(added, ([key, value]) => ({ type: "put" as const, key, value }));
-      const { settles, staged } = setDown(together ? [...ops, ...images] : ops);
-      if (staged && !together) {
-        for (const image of images) settles.set(image.key, setDown([image]).settles.get(image.key)!);
+      const images = Array.from(added, ([ref, value]) => ({ type: "put" as const, key: ref.key, value, ref }));
+      const whole = together || replacing;
+      const { settles, staged } = setDown(whole ? [...ops, ...images] : ops);
+      if (staged && whole) {
+        for (const ref of added.keys()) ref.saved = true;
+      } else if (staged) {
+        for (const image of images) {
+          const saved = setDown([image]);
+          settles.set(image.key, saved.settles.get(image.key)!);
+          image.ref.saved = saved.staged;
+        }
       }
       ops.push(...images);
       for (const ref of reused.keys()) {
@@ -342,8 +349,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
             return;
           }
           applied = true;
-          // A previous write might never have saved a new picture. Try
-          // its bytes again if the owner changes once space is available.
+          // A picture saved in localStorage may still need writing to
+          // IndexedDB before we can clear its pending copy.
           for (const [ref, url] of reused) {
             const existing = store.getKey(ref);
             existing.onsuccess = () => {
@@ -358,6 +365,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         const committed = done(transaction).then(() => {
           for (const [key, tokens] of settles) clearPending(key, tokens);
           if (!applied) return false;
+          for (const ref of added.keys()) ref.saved = true;
           for (const key of final.keys()) channel?.postMessage({ keptFor, key });
           if (released.size) void releasePictures();
           return true;

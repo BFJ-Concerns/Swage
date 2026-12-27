@@ -8,6 +8,7 @@ import messageInputSource from "../components/MessageInput.svelte?raw";
 import MessageInput from "../components/MessageInput.svelte";
 import { forgetSessionEffort } from "../stores/session-effort";
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { saveInline } from "./fixtures/inline-picture";
 import { openShelf } from "../kept-in-browser";
 import { get } from "svelte/store";
 import {
@@ -1286,7 +1287,7 @@ describe("MessageInput", () => {
     return {} as IDBRequest;
   }
 
-  async function savedComposer(action: string, connected: boolean, creating: boolean, content: string) {
+  async function savedComposer(action: string, connected: boolean, creating: boolean, content?: string) {
     localStorage.clear();
     vi.stubGlobal("indexedDB", new IDBFactory());
     // A simulated reload replaces the page and all its listeners.
@@ -1296,8 +1297,10 @@ describe("MessageInput", () => {
     const url = "data:image/png;base64," + "B".repeat(5_500_000);
     const source = creating ? UNSTARTED_SESSION : "conv-1";
     let active = creating ? null : "conv-1";
-    appendToDraft(source, content, [{ name: "map.png", url }]);
-    await shelf.entries();
+    if (content !== undefined) {
+      appendToDraft(source, content, [{ name: "map.png", url }]);
+      await shelf.entries();
+    }
     const sendMessage = vi.fn<NonNullable<StreamingStoreOptions["connectionStore"]>["sendMessage"]>(() => connected);
     const append = vi.fn();
     const stopTurn = vi.fn(async () => {});
@@ -1330,6 +1333,48 @@ describe("MessageInput", () => {
     flushSync();
     return { input, base, source, shelf, url, sendMessage, append, stopTurn };
   }
+
+  it.each(["idle record", "live refusal"])("keeps an inline picture when automatic restore fails (%s)", async (event) => {
+    const { input, base, shelf, sendMessage } = await savedComposer("Send", true, false);
+    const url = "data:image/png;base64," + "B".repeat(8_000);
+    const original: KeptSend = {
+      client_id: "big", conversation_id: "conv-1", thread_id: null, content: "Look at this",
+      timestamp: "2026-12-26T00:00:00Z", state: "waiting", attachments: [{ kind: "image_url", url }],
+    };
+    await saveInline("sent:big", original);
+    base.takeUpKeptSends([await shelf.get("sent:big") as KeptSend]);
+    localStorage.setItem("full", "D".repeat(4_995_000));
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      if (event === "idle record") {
+        base.reconcileWaitingSends("conv-1", null, [], [], base.sendsLookedFor("conv-1", null));
+      } else {
+        base.handleServerEvent({
+          type: "message_refused", client_id: "big", code: "request_failed", message: "Refused.",
+        }, "conv-1");
+      }
+      flushSync();
+      await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      const reopened = (await openShelf("this install"))!;
+      expect(await reopened.entries()).toEqual(new Map([["sent:big", original]]));
+      expect(document.body.textContent).toContain("could not save this draft");
+      expect(textarea().value).toBe("");
+
+      put.mockRestore();
+      flushSync(() => button("Add to draft")!.click());
+      await vi.waitFor(() => expect(textarea().value).toBe(original.content));
+      expect(await reopened.get("sent:big")).toBeUndefined();
+      expect(await reopened.get("draft-pictures:conv-1")).toEqual([expect.objectContaining({ url })]);
+      expect(sendMessage).not.toHaveBeenCalled();
+    } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
 
   it.each(["Send", "Queue"])("Stop takes back %s during a slow browser write", async (action) => {
     const { input, shelf, url, sendMessage, append, stopTurn } =
