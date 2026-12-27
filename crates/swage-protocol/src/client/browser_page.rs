@@ -195,6 +195,9 @@ pub struct BrowserPageOption {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct BrowserPageDialog {
+    /// Tells this message from any other of the page's, for the answer to
+    /// name it by.
+    pub id: u32,
     pub kind: BrowserPageDialogKind,
     pub message: String,
     /// What the page suggests as the answer, for a `prompt`.
@@ -214,10 +217,26 @@ pub enum BrowserPageDialogKind {
     Leaving,
 }
 
-/// Do things on a page, in order: `POST /api/browser-pages/{id}/input`.
+/// Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The
+/// first that cannot be done ends them, and the answer says how far they got.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 pub struct BrowserPageInputRequest {
     pub inputs: Vec<BrowserPageInput>,
+}
+
+/// How far the inputs of a [`BrowserPageInputRequest`] got, so that only what
+/// the page did not take is done again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct BrowserPageInputResponse {
+    /// How many of them the page took whole, from the first.
+    pub done: u32,
+    /// Where the one after those is a `text`, how many of its characters the
+    /// page took, counted as Unicode code points.
+    pub typed: u32,
+    /// Why the rest were not carried out, in words for the person. Absent
+    /// where all of them were.
+    pub stopped: Option<String>,
 }
 
 /// One thing the person does on a page.
@@ -256,9 +275,11 @@ pub enum BrowserPageInput {
         #[ts(optional, as = "Option<_>")]
         meta: bool,
     },
-    /// Type where the page's cursor is.
+    /// Type where the page's cursor is, or in the field `into` names, which
+    /// is given the cursor first where it has lost it.
     Text {
         text: String,
+        into: Option<String>,
     },
     /// Use a link, a button or a checkbox.
     Press {
@@ -282,8 +303,10 @@ pub enum BrowserPageInput {
     Reload,
     /// Close the window the page opened, back to the page.
     ClosePopup,
-    /// Answer the message the page is showing.
+    /// Answer the message named `id`. One that has closed takes no answer, and
+    /// neither does the one that came after it.
     AnswerDialog {
+        id: u32,
         accept: bool,
         /// The line of text a `prompt` asks for.
         text: Option<String>,
@@ -340,8 +363,10 @@ impl std::fmt::Debug for BrowserPageInput {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
 pub struct CloseBrowserPageRequest {
     /// Whether they did what they opened the page for. The conversation's
-    /// agent then has the page back as it stands. Otherwise the page closes
-    /// and the agent is told that it was not done.
+    /// agent then has the page back as it stands, unless the website is
+    /// showing a message or a window of its own, which has to be dealt with
+    /// first. Otherwise the page closes and the agent is told that it was not
+    /// done.
     pub finished: bool,
 }
 
@@ -356,7 +381,10 @@ mod tests {
         let typed = "correct-horse-battery";
         let request = BrowserPageInputRequest {
             inputs: vec![
-                BrowserPageInput::Text { text: typed.into() },
+                BrowserPageInput::Text {
+                    text: typed.into(),
+                    into: None,
+                },
                 BrowserPageInput::Fill {
                     reference: "1-a-2".into(),
                     text: typed.into(),
@@ -369,6 +397,7 @@ mod tests {
                     meta: false,
                 },
                 BrowserPageInput::AnswerDialog {
+                    id: 1,
                     accept: true,
                     text: Some(typed.into()),
                 },

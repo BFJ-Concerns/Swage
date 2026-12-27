@@ -75,15 +75,18 @@
   // The choices in the order the list shows them, which the arrow keys follow.
   const shown = $derived(groups.flatMap(({ members }) => members.map(({ choice }) => choice)));
   const count = $derived(shown.length + (other === null ? 0 : 1));
-  const marked = $derived.by(() => {
-    if (cursor === null && other !== null) return shown.length;
-    if (cursor != null) return Math.max(0, shown.findIndex(choice => choice.value === cursor));
-    if (typed !== null) return 0;
-    return Math.max(0, shown.findIndex(choice =>
-      selectedValue === undefined ? choiceLabel(choice) === text : choice.value === selectedValue));
-  });
+  const marked = $derived(cursor === null ? (other === null ? -1 : shown.length)
+    : shown.findIndex(choice => choice.value === cursor));
+
+  // Choose a starting value only on user input. A refresh may leave
+  // nothing marked until the person moves the cursor again.
+  function markInitial(): void {
+    const saved = typed === null && shown.find(choice =>
+      selectedValue === undefined ? choiceLabel(choice) === text : choice.value === selectedValue);
+    cursor = (saved || shown[0])?.value ?? (other === null ? undefined : null);
+  }
   const optionId = (index: number) => `${id}-choice-${index}`;
-  const markedId = $derived(open && count > 0 ? optionId(marked) : undefined);
+  const markedId = $derived(open && marked >= 0 ? optionId(marked) : undefined);
 
   $effect(() => {
     const target = markedId;
@@ -95,7 +98,7 @@
   function unfold(): void {
     if (open) return;
     open = true;
-    cursor = undefined;
+    markInitial();
   }
 
   let field = $state<HTMLInputElement>();
@@ -143,14 +146,16 @@
       if (!open) {
         unfold();
       } else if (count > 0) {
-        const index = (marked + (event.key === "ArrowDown" ? 1 : count - 1)) % count;
+        const down = event.key === "ArrowDown";
+        const index = marked < 0 ? (down ? 0 : count - 1) : (marked + (down ? 1 : count - 1)) % count;
         cursor = shown[index]?.value ?? null;
       }
     } else if (event.key === "Enter") {
       // Enter in a field of a form would otherwise submit the form.
       if (!open && typed === null) return;
       event.preventDefault();
-      if (open && count > 0) takeMarked();
+      if (open && marked < 0 && cursor !== undefined) return;
+      if (open && marked >= 0) takeMarked();
       else takeTyped();
     } else if (event.key === "Escape") {
       if (!open && typed === null) return;
@@ -183,7 +188,7 @@
     {placeholder}
     {disabled}
     value={typed ?? text}
-    oninput={(event) => { typed = event.currentTarget.value; open = true; cursor = undefined; }}
+    oninput={(event) => { typed = event.currentTarget.value; open = true; markInitial(); }}
     onclick={unfold}
     onchange={() => { if (takeOnLeave) takeTyped(); }}
     onblur={() => { open = false; if (!takeOnLeave && typed?.trim() === "") typed = null; }}

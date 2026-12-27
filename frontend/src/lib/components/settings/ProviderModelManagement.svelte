@@ -485,7 +485,7 @@
                 <ul class="other-names" aria-labelledby={`${modelKey}-other-names`}>
                   {#each others as other (other)}
                     <li>
-                      <input type="text" class="input" aria-label={`Another name for ${modelKey}`} value={other} onchange={(event) => setOtherName(modelKey, model, other, event.currentTarget.value)} autocomplete="off" />
+                      <input type="text" class="input" data-taken-on-leave data-model={modelKey} aria-label={`Another name for ${modelKey}`} value={other} onchange={(event) => setOtherName(modelKey, model, other, event.currentTarget.value)} autocomplete="off" />
                       <button type="button" class="btn small quiet" aria-label={`Remove the name ${other} from ${modelKey}`} onclick={() => setOtherName(modelKey, model, other, "")}>Remove</button>
                     </li>
                   {/each}

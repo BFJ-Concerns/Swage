@@ -1689,8 +1689,8 @@ fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
             continue;
         }
         let Some(current) = merged.get_mut(id) else {
-            return Err(ApiError::validation(format!(
-                "{entity} '{id}' was removed while Settings was open. Reopen Settings to edit the current catalogue."
+            return Err(ApiError::conflict(format!(
+                "{entity} '{id}' was removed while Settings was open. Check your draft against the current catalogue."
             )));
         };
         let (Value::Object(before), Value::Object(after), Value::Object(mut fields)) =
@@ -1707,8 +1707,8 @@ fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
     for (id, row) in draft {
         if !baseline.contains_key(&id) {
             if merged.contains_key(&id) {
-                return Err(ApiError::validation(format!(
-                    "{entity} '{id}' was added while Settings was open. Reopen Settings to edit the current catalogue."
+                return Err(ApiError::conflict(format!(
+                    "{entity} '{id}' was added while Settings was open. Check your draft against the current catalogue."
                 )));
             }
             merged.insert(id, row);
@@ -5027,6 +5027,22 @@ model_id = "two"
             generation_presets: stale.generation_presets.clone(),
         });
         stale
+    }
+
+    #[test]
+    fn missing_and_new_catalogue_rows_ask_the_page_to_refresh() {
+        let model = succession_settings_request(None).models["kept"].clone();
+        let original = HashMap::from([("kept".to_owned(), model.clone())]);
+        let mut changed = original.clone();
+        changed.get_mut("kept").unwrap().aliases.push("mine".into());
+        for (read, live) in [
+            (original.clone(), HashMap::new()),
+            (HashMap::new(), original),
+        ] {
+            let error = apply_catalogue_edits("Model", read, changed.clone(), &live).unwrap_err();
+            assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+            assert!(error.message().contains("kept"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
