@@ -6,6 +6,11 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
         add(value.replace('\'', r"'\''"));
         add(value.replace('\'', r#"'"'"'"#));
     }
+    // Git's --sq-quote and command traces break out of single quotes
+    // for both apostrophes and exclamation marks in the same word.
+    if value.contains('!') {
+        add(value.replace('\'', r"'\''").replace('!', r"'\!'"));
+    }
     if value.chars().any(|ch| ch.is_ascii_control()) {
         add(adjacent_quotes(value, false));
     }

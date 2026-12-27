@@ -446,3 +446,33 @@ fn public_repeated_members_keep_their_original_spelling() {
     assert_eq!(record, input);
     check_streams(input, &values, |shown| shown == input);
 }
+
+#[test]
+fn git_shell_quoting_keeps_only_the_outer_quotes() {
+    for (secret, quoted) in [
+        ("blue!pears", r"'blue'\!'pears'"),
+        ("Autumn's pears!", r"'Autumn'\''s pears'\!''"),
+        ("!start", r"''\!'start'"),
+        ("!!'!!", r"''\!''\!''\'''\!''\!''"),
+        ("one\\!two", r"'one\'\!'two'"),
+        ("café!bleu", r"'café'\!'bleu'"),
+    ] {
+        let values = [secret.to_owned()];
+        let trace = format!("trace: git show {quoted} --");
+        let masked = "trace: git show '[REDACTED_SECRET]' --";
+        let json = |line: &str| serde_json::json!({"trace":line}).to_string();
+        for (input, expected) in [
+            (trace.clone(), masked.to_owned()),
+            (json(&trace), json(masked)),
+        ] {
+            let mut record = input.clone();
+            assert!(mask_record_text(&mut record, &values), "{input}");
+            assert_eq!(record, expected);
+            check_streams(&input, &values, |shown| shown == expected);
+        }
+    }
+    let values = ["blue!pears".to_owned()];
+    let public = r"'blue'\!'peaches'";
+    assert!(!mask_record_text(&mut public.to_owned(), &values));
+    check_streams(public, &values, |shown| shown == public);
+}
