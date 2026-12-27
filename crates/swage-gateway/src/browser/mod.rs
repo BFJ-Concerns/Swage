@@ -2095,6 +2095,14 @@ impl BrowserTurn {
         open: &MessageBox,
         tool: &str,
     ) -> Result<(), ToolError> {
+        // Site decisions only apply to web addresses. A box whose site
+        // Chromium could not identify must never pass unchecked.
+        if destination_of(&open.url).is_none() {
+            return Err(ToolError::ExecutionFailed {
+                name: tool.to_owned(),
+                message: "the site that opened the message box could not be identified".into(),
+            });
+        }
         if let Some(stopped) = self.site_hop(page).decide(&open.url).await {
             return Err(stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page)));
         }

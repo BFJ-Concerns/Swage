@@ -14,10 +14,11 @@ use std::time::Duration;
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
-    DialogType, EventFrameDetached, EventFrameNavigated, EventJavascriptDialogOpening, FrameId,
-    GetFrameTreeParams, HandleJavaScriptDialogParams,
+    CreateIsolatedWorldParams, DialogType, EventFrameDetached, EventFrameNavigated,
+    EventJavascriptDialogOpening, FrameId, HandleJavaScriptDialogParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
+use chromiumoxide::cdp::js_protocol::runtime::EventExecutionContextCreated;
 use chromiumoxide::error::CdpError;
 use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
@@ -65,7 +66,7 @@ struct Seen {
     document: Option<LoaderId>,
     /// The page and each window that is listened to.
     windows: HashMap<TargetId, Listened>,
-    /// Chromium tells the origin when the frame loads. A dialog can
+    /// Chromium tells the origin when it creates a context. A dialog can
     /// block any attempt to ask the frame for it afterwards.
     sites: HashMap<FrameId, String>,
 }
@@ -93,6 +94,9 @@ impl MessageBoxes {
     async fn listen_to(self: &Arc<Self>, page: &Page) -> Result<(), CdpError> {
         let mut navigated = page.event_listener::<EventFrameNavigated>().await?;
         let mut detached = page.event_listener::<EventFrameDetached>().await?;
+        let mut contexts = page
+            .event_listener::<EventExecutionContextCreated>()
+            .await?;
         let mut opening = page
             .event_listener::<EventJavascriptDialogOpening>()
             .await?;
@@ -109,6 +113,7 @@ impl MessageBoxes {
                         biased;
                         Some(event) = navigated.next() => Happened::Navigated(event),
                         Some(event) = detached.next() => Happened::Detached(event),
+                        Some(event) = contexts.next() => Happened::Context(event),
                         Some(event) = opening.next() => Happened::Opened(event),
                         else => Happened::Closed,
                     };
@@ -120,6 +125,7 @@ impl MessageBoxes {
                         Happened::Detached(event) => {
                             boxes.seen().sites.remove(&event.frame_id);
                         }
+                        Happened::Context(event) => boxes.created_context(&event),
                         Happened::Opened(event) => boxes.show(&window, &event),
                         Happened::Closed => {
                             boxes.close_on(&window);
@@ -152,6 +158,8 @@ impl MessageBoxes {
         if let Some(origin) = super::destination_of(&frame.security_origin) {
             seen.sites.insert(frame.id.clone(), origin.site);
         } else if !inherits_site(&frame.url) {
+            // The initial about:blank navigation can follow creation of
+            // its context and has no security origin of its own.
             seen.sites.remove(&frame.id);
         }
         if frame.parent_id.is_none() {
@@ -164,16 +172,29 @@ impl MessageBoxes {
         }
     }
 
+    // An empty window need never navigate. Chromium reports its inherited
+    // origin on the context even when its creator runs in a separate process.
+    fn created_context(&self, event: &EventExecutionContextCreated) {
+        let context = &event.context;
+        let Some(aux) = &context.aux_data else { return };
+        if aux["isDefault"] != true && context.name != WINDOW_WORLD {
+            return;
+        }
+        if let Some(id) = aux["frameId"].as_str() {
+            let mut seen = self.seen();
+            if let Some(origin) = super::destination_of(&context.origin) {
+                seen.sites.insert(FrameId::new(id), origin.site);
+            } else {
+                seen.sites.remove(id);
+            }
+        }
+    }
+
     fn show(&self, window: &TargetId, event: &EventJavascriptDialogOpening) {
         let (number, document, url) = {
             let mut seen = self.seen();
             seen.boxes += 1;
-            let site = if inherits_site(&event.url) {
-                // An initial empty frame can ask before any navigation.
-                seen.sites
-                    .get(&event.frame_id)
-                    .or_else(|| seen.sites.get(window.as_ref()))
-            } else if event.url.starts_with("blob:") {
+            let site = if inherits_site(&event.url) || event.url.starts_with("blob:") {
                 seen.sites.get(&event.frame_id)
             } else {
                 None
@@ -294,6 +315,7 @@ fn inherits_site(url: &str) -> bool {
 }
 
 enum Happened {
+    Context(Arc<EventExecutionContextCreated>),
     Detached(Arc<EventFrameDetached>),
     Navigated(Arc<EventFrameNavigated>),
     Opened(Arc<EventJavascriptDialogOpening>),
@@ -309,6 +331,8 @@ pub(super) struct ListenedPages(Arc<Mutex<HashMap<TargetId, Weak<MessageBoxes>>>
 /// goes on unheard, rather than not at all.
 const WINDOW_HELD: Duration = Duration::from_secs(5);
 
+const WINDOW_WORLD: &str = "swage-window-origin";
+
 impl ListenedPages {
     /// Listen for the boxes of `page` and of the windows it opens.
     pub(super) async fn listen(&self, page: &Page) -> Result<Arc<MessageBoxes>, CdpError> {
@@ -323,19 +347,8 @@ impl ListenedPages {
         pages.insert(page.clone(), Arc::downgrade(boxes));
     }
 
-    pub(super) fn opened(&self, opener: &TargetId, frame: Option<&FrameId>, window: &TargetId) {
+    pub(super) fn opened(&self, opener: &TargetId, window: &TargetId) {
         if let Some(boxes) = self.of(opener) {
-            // Capture the creator now. An empty window need never navigate,
-            // and its opener can have moved by the time a box opens.
-            let mut seen = boxes.seen();
-            if let Some(site) = frame
-                .and_then(|id| seen.sites.get(id))
-                .or_else(|| seen.sites.get(opener.as_ref()))
-                .cloned()
-            {
-                seen.sites.insert(FrameId::new(window.as_ref()), site);
-            }
-            drop(seen);
             self.keep(window, &boxes);
         }
     }
@@ -397,9 +410,12 @@ impl ListenedPages {
             }
         };
         boxes.listen_to(&page).await?;
-        // The client takes a page's requests in order, so it is listening
-        // once it has answered one.
-        page.execute(GetFrameTreeParams::default()).await.map(drop)
+        // The default context may predate the listener. Ask Chromium for
+        // one of our own before releasing the window, so even its first
+        // question has an origin. The window runs no script for this.
+        let mut world = CreateIsolatedWorldParams::new(FrameId::new(window.window.as_ref()));
+        world.world_name = Some(WINDOW_WORLD.to_owned());
+        page.execute(world).await.map(drop)
     }
 }
 

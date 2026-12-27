@@ -354,10 +354,24 @@ impl CrossSiteFixture {
                     Html(format!(
                         r#"<button onclick="open('http://localhost:{port}/question', 'other', 'width=400,height=300')">Open question</button>
                             <button onclick="open('http://localhost:{port}/inline', 'other', 'width=400,height=300')">Open inline</button>
+                            <button onclick="open('http://localhost:{port}/empty-frame', 'other', 'width=400,height=300')">Open empty frame</button>
                             <a target="_blank" rel="noopener" href="http://localhost:{port}/question">Open apart</a>"#
                     ))
                 }),
             )
+            .route("/with-widget", get(move || async move {
+                Html(format!(r#"<iframe width="300" height="250" src="http://localhost:{port}/widget"
+                    onload="document.querySelector('h1').textContent='Ready'"></iframe><h1>Loading</h1>"#))
+            }))
+            .route("/widget", get(|| async {
+                Html(r#"<button style="width:240px;height:180px" onclick="fetch('/hold-input').then(() => {
+                    const w = open('', '_blank', 'width=400,height=300');
+                    w.prompt('Widget asks?');
+                })">Ask</button>"#)
+            }))
+            .route("/empty-frame", get(|| async {
+                Html(r#"<iframe></iframe><script>setTimeout(() => frames[0].alert('We use cookies.'), 600)</script>"#)
+            }))
             .route("/inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
             }))
@@ -1772,7 +1786,11 @@ async fn a_window_is_named_and_checked_again_when_answered() {
     let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
     config.allow_hosts.push("localhost".into());
     let host = FixtureBrowser::new(config);
-    for (button, path) in [("Open question", "/question"), ("Open inline", "")] {
+    for (button, path) in [
+        ("Open question", "/question"),
+        ("Open inline", ""),
+        ("Open empty frame", ""),
+    ] {
         let turn = host.turn("question");
         let page = turn
             .navigate(&fixture.url("/opens-question"))
@@ -1813,6 +1831,99 @@ async fn a_window_is_named_and_checked_again_when_answered() {
         assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
     }
     host.shutdown().await;
+}
+
+/// A frame Chromium runs separately can open a window with no address
+/// of its own, including after the person has handed the page back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let pages = TakenPages::start(&binary).await;
+    let site = format!("http://localhost:{}", fixture.port);
+    for hand_back in [false, true] {
+        let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap().to_owned();
+        let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+        agent.navigate(&fixture.url("/with-widget")).await.unwrap();
+        let (_, taken) = send_json(
+            &pages.router,
+            "/api/browser-pages",
+            json!({"session_id":session}),
+        )
+        .await;
+        let page = taken["id"].as_str().unwrap();
+        view_until(&pages.router, page, |v| {
+            part(v, "heading", "Ready").is_some()
+        })
+        .await;
+        act(
+            &pages.router,
+            page,
+            json!([
+                {"kind":"pointer","phase":"down","x":100,"y":100},
+                {"kind":"pointer","phase":"up","x":100,"y":100}
+            ]),
+        )
+        .await;
+        if !hand_back {
+            fixture.release_input.notify_one();
+            let view = view_until(&pages.router, page, |v| v["dialog"].is_object()).await;
+            assert_eq!(view["dialog"]["message"], "Widget asks?");
+            assert_eq!(view["address"], site);
+            let (_, listed) = http(&pages.router, "GET", "/api/browser-pages").await;
+            assert_eq!(listed["pages"][0]["site"], site);
+            act(&pages.router, page, answer_box(&view)).await;
+            close_page(&pages.router, page, false).await;
+            continue;
+        }
+
+        assert_eq!(
+            close_page(&pages.router, page, true).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let mut settings = pages.browser.clone();
+        settings.allow_hosts.retain(|host| host != "localhost");
+        let restricted = BrowserTurn::new(pages.host.clone(), session.clone(), &settings);
+        let (asker, asked) = answer_sites(Err("refused here".into()));
+        let _hold = pages.host.hold_sites(&session, asker, true, unrestricted());
+        fixture.release_input.notify_one();
+        let error = soon("checking the widget's question", async {
+            loop {
+                match restricted.snapshot().await {
+                    Ok(view) => assert!(!view.output.contains("Widget asks?"), "{}", view.output),
+                    Err(error) => break error,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(error.to_string().contains("refused here"), "{error}");
+        assert_eq!(
+            asked.lock().unwrap().pop(),
+            Some(("localhost".into(), site.clone()))
+        );
+
+        let question = agent.snapshot().await.unwrap();
+        assert_eq!(question.url, site);
+        let error = restricted
+            .type_text(&box_field(&question.output), "Ada", true, true)
+            .await
+            .expect_err("typing and submitting are refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        let ok = extract_ref_for_name(&question.output, "OK").unwrap();
+        let error = restricted
+            .click(&ok)
+            .await
+            .expect_err("the answer is refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        let (_, audit) = agent.click(&ok).await.expect("still there to answer");
+        assert_eq!(audit.url_before.as_deref(), Some(site.as_str()));
+    }
+    pages.host.shutdown().await;
 }
 
 /// An agent is told of each kind of message box a website opens and answers
