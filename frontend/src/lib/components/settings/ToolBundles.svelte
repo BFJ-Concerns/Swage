@@ -14,7 +14,7 @@
     bundles: Record<string, string[]>;
     /** A failed or pending save still owns the names in the last reading. */
     savedName: (name: string) => string | undefined;
-    savedBundles?: Record<string, string[]>;
+    savedBundles: Record<string, string[]>;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
     toolNames: ReadonlySet<string>;
@@ -32,7 +32,7 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, savedName, savedBundles = {}, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedName, savedBundles, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
