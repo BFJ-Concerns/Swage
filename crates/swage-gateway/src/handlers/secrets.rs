@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use swage_protocol::hosting::{
     AllowStoredLoginRequest, LoginRequest, LoginRequestListResponse, LoginRequestQuery,
-    StoreRequestedLoginRequest,
+    SECRET_VERSION_HEADER, SEPARATE_LOGIN_HEADER, StoreRequestedLoginRequest,
 };
 
 use crate::{
@@ -65,7 +65,7 @@ pub async fn create_secret(
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
-    if headers.contains_key("x-swage-separate-login") {
+    if headers.contains_key(SEPARATE_LOGIN_HEADER) {
         let created = secrets.add_separate_login(req).await?;
         return Ok((StatusCode::CREATED, saved(&state, created)));
     }
@@ -107,7 +107,7 @@ pub async fn change_secret(
 ) -> Result<Json<SecretResponse>, ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
     let version = headers
-        .get("x-swage-secret-version")
+        .get(SECRET_VERSION_HEADER)
         .map(|header| {
             header
                 .to_str()

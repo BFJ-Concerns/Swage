@@ -6219,7 +6219,7 @@
         "properties": {
           "read_command": {
             "default": "",
-            "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. It must fail or print nothing where there is no such entry.",
+            "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. Where there is no such entry it must succeed and print nothing, unless all three commands use SWAGE_LOGIN_ID, when it may fail as well: a locked store fails too, and Swage cannot tell the two apart.",
             "title": "Command that reads a login",
             "type": "string",
             "x-input-label": "Read a login with",
@@ -6241,7 +6241,7 @@
           },
           "save_command": {
             "default": "",
-            "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+            "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there, and saves a new one only where it can tell that nothing would be written over. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
             "title": "Command that saves a login",
             "type": "string",
             "x-input-label": "Save a login with",
@@ -11005,7 +11005,7 @@
       "RotateSecretRequest": {
         "properties": {
           "external_reference": {
-            "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it.",
+            "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it, and it is refused for a login that was saved in\nthe person's own password store, which stays there.",
             "type": [
               "string",
               "null"
@@ -11015,7 +11015,7 @@
             "description": "Replaces the notes kept with the secret; left out, they stay."
           },
           "value": {
-            "description": "The new value, for a `managed` secret.",
+            "description": "The new value, for a `managed` secret and for a login that was saved in\nthe person's own password store. That login's value is saved there\nagain, in an entry of its own, and the secret is read from it.",
             "type": [
               "string",
               "null"
@@ -12475,7 +12475,7 @@
             "$ref": "#/components/schemas/ManagedSecretEncryptionDiagnostics"
           },
           "problems": {
-            "description": "The active secrets among them that need the person's attention.",
+            "description": "The active secrets among them that need the person's attention, and what\nmay be left in the person's own password store.",
             "items": {
               "$ref": "#/components/schemas/SecretProblem"
             },
@@ -12535,7 +12535,7 @@
           },
           {
             "const": "left_in_own_store",
-            "description": "It was kept only until a time that has come, and nothing can use it,\nbut its value is still in the person's own password store: the\ncommands that work the store have changed since it was saved there.",
+            "description": "A value is left in the person's own password store, or may be. Either a\nlogin's time has come and the commands that work the store have changed\nsince it was saved, so it was not removed. Or the login was removed,\nreplaced or not saved to the end, and its entry could not be seen to\ngo; `secret_id` is then the notice's own, and removing that clears the\nnotice.",
             "type": "string"
           }
         ]
@@ -23878,7 +23878,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host."
+        "summary": "Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused."
       }
     },
     "/api/secrets/generate": {
@@ -24014,7 +24014,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these."
+        "summary": "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused."
       }
     },
     "/api/secrets/{id}/restore": {
@@ -24120,7 +24120,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on."
+        "summary": "Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there."
       }
     },
     "/api/secrets/{id}/validate": {

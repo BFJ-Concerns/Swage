@@ -3401,7 +3401,7 @@
     "RotateSecretRequest": {
       "properties": {
         "external_reference": {
-          "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it.",
+          "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it, and it is refused for a login that was saved in\nthe person's own password store, which stays there.",
           "type": [
             "string",
             "null"
@@ -3411,7 +3411,7 @@
           "description": "Replaces the notes kept with the secret; left out, they stay."
         },
         "value": {
-          "description": "The new value, for a `managed` secret.",
+          "description": "The new value, for a `managed` secret and for a login that was saved in\nthe person's own password store. That login's value is saved there\nagain, in an entry of its own, and the secret is read from it.",
           "type": [
             "string",
             "null"
@@ -4417,7 +4417,7 @@
           "$ref": "#/$defs/ManagedSecretEncryptionDiagnostics"
         },
         "problems": {
-          "description": "The active secrets among them that need the person's attention.",
+          "description": "The active secrets among them that need the person's attention, and what\nmay be left in the person's own password store.",
           "items": {
             "$ref": "#/$defs/SecretProblem"
           },
@@ -4477,7 +4477,7 @@
         },
         {
           "const": "left_in_own_store",
-          "description": "It was kept only until a time that has come, and nothing can use it,\nbut its value is still in the person's own password store: the\ncommands that work the store have changed since it was saved there.",
+          "description": "A value is left in the person's own password store, or may be. Either a\nlogin's time has come and the commands that work the store have changed\nsince it was saved, so it was not removed. Or the login was removed,\nreplaced or not saved to the end, and its entry could not be seen to\ngo; `secret_id` is then the notice's own, and removing that clears the\nnotice.",
           "type": "string"
         }
       ]
