@@ -1578,7 +1578,7 @@
           "type": "array"
         },
         "sessions": {
-          "description": "The sessions the calls were made in, the asked-about session first\nand then each session its work set going, whether or not this page\nholds a call of it. Empty for the calls of no session.",
+          "description": "The sessions the calls are recorded under: the asked-about session\nfirst, then each session its work set going, whether or not this page\nholds a call of it, and then any other that a call on this page is\nrecorded under, the asked-about session having shared in causing it.\nEmpty for the calls of no session.",
           "items": {
             "$ref": "#/$defs/ModelCallSession"
           },
@@ -1682,7 +1682,7 @@
       "type": "object"
     },
     "ModelCallSession": {
-      "description": "A session some of the listed calls were made in.",
+      "description": "A session some of the listed calls are recorded under.",
       "properties": {
         "agent_id": {
           "type": "string"

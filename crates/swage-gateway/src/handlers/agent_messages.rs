@@ -242,7 +242,10 @@ async fn execute_external_delegate_message(
         (target_resolved, browser, settled)
     };
     let work = match &sender_session {
-        Some(sender) => crate::work_behind::of_session(&state, sender.id).await?,
+        Some(sender) => {
+            let asker = sender_turn_id.map(crate::work_behind::Asker::Turn);
+            crate::work_behind::of_request(&state, sender.id, asker).await?
+        }
         None => crate::work_behind::Behind::NOTHING,
     };
     target_resolved.permission_preset = crate::permission_preset::for_session_opened_by(
@@ -350,7 +353,7 @@ async fn execute_external_delegate_message(
     // delegation from a conversation is: two entries may share an upstream
     // model id on two providers.
     let provider = crate::model_calls::checking_for(
-        work.sessions.iter().copied(),
+        work.requested().iter().copied(),
         crate::startup::conversation_completion_provider(&state, &target_resolved),
     )
     .await;

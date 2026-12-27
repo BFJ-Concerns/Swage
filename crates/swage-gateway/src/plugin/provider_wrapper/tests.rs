@@ -911,6 +911,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         policy: None,
         turn_id: None,
         agent_id: "assistant".into(),
+        reply_control: None,
     });
     let both = [sealed.clone(), attested.clone()];
     let blind = save(&state, request(&both), agent.config_change())

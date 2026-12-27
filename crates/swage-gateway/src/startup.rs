@@ -2767,6 +2767,7 @@ mod tests {
             agent_id: "default".into(),
             policy: None,
             turn_id: Some(uuid::Uuid::new_v4()),
+            reply_control: None,
         };
 
         // The store is busy, so the restart waits to read the turn that asked.

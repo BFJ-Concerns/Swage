@@ -1099,7 +1099,7 @@ async fn coordinate_turn(
         tokio::select! {
             () = provider_withdrawal.cancelled() => {}
             () = heap_future::build(|| {
-                crate::settings::model_check::prepare_selected_model(state, &mut config, Some(std::iter::once(session_id).chain(behind.sessions.iter().copied()).collect()))
+                crate::settings::model_check::prepare_selected_model(state, &mut config, Some(std::iter::once(session_id).chain(behind.requested().iter().copied()).collect()))
             }) => {}
         }
     }

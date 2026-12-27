@@ -183,6 +183,16 @@ pub async fn list(
             limit,
         })
         .await?;
+    // A call several sessions caused is recorded under one of them, which
+    // need not be the session asked about or one its work set going.
+    let mut sessions = sessions.unwrap_or_default();
+    for owner in page.calls.iter().filter_map(|call| call.session_id) {
+        if !sessions.iter().any(|session| session.id == owner)
+            && let Some(owner) = state.storage.get_session(owner).await?
+        {
+            sessions.push(owner);
+        }
+    }
     let next_cursor = (page.calls.len() == limit)
         .then(|| {
             page.calls.last().map(|call| ModelCallCursor {
@@ -199,7 +209,6 @@ pub async fn list(
             .map(|call| view(call, &pricing))
             .collect(),
         sessions: sessions
-            .unwrap_or_default()
             .into_iter()
             .map(|session| ModelCallSession {
                 id: session.id,

@@ -706,7 +706,7 @@ pub struct ModelCallView {
     pub duration_ms: Option<u64>,
 }
 
-/// A session some of the listed calls were made in.
+/// A session some of the listed calls are recorded under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCallSession {
@@ -795,9 +795,11 @@ pub struct ModelCallCursor {
 #[ts(optional_fields = nullable)]
 pub struct ModelCallListResponse {
     pub calls: Vec<ModelCallView>,
-    /// The sessions the calls were made in, the asked-about session first
-    /// and then each session its work set going, whether or not this page
-    /// holds a call of it. Empty for the calls of no session.
+    /// The sessions the calls are recorded under: the asked-about session
+    /// first, then each session its work set going, whether or not this page
+    /// holds a call of it, and then any other that a call on this page is
+    /// recorded under, the asked-about session having shared in causing it.
+    /// Empty for the calls of no session.
     pub sessions: Vec<ModelCallSession>,
     /// Every call the request covers, on this page or not.
     pub totals: ModelCallTotals,

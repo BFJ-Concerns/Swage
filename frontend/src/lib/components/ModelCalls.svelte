@@ -96,6 +96,8 @@
       const page = await fetchModelCalls({ sessionId: scope ?? undefined, before: nextCursor, limit: PAGE });
       if (request !== asked) return;
       calls = [...calls, ...page.calls];
+      // An older call can be recorded under a session no newer one was.
+      sessions = [...sessions, ...page.sessions.filter((session) => !sessionsById.has(session.id))];
       totals = page.totals;
       programTurns = page.program_turns;
       nextCursor = page.next_cursor ?? null;

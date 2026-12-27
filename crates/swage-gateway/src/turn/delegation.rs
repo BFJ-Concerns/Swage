@@ -1775,9 +1775,13 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
-        let work = crate::work_behind::of_session(&self.state, sender_session_id)
-            .await
-            .map_err(work_unread)?;
+        let work = crate::work_behind::of_request(
+            &self.state,
+            sender_session_id,
+            Some(crate::work_behind::Asker::Turn(sender_turn_id)),
+        )
+        .await
+        .map_err(work_unread)?;
         // A child is held to the preset its sender runs under. A continued
         // one keeps its own session's within that, or whatever that says
         // where the person has switched it since. Its configuration and its
@@ -1876,7 +1880,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         tokio::select! {
             () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
             () = crate::settings::model_check::prepare_selected_model(
-                &self.state, &mut target_resolved, Some(work.sessions.clone()),
+                &self.state, &mut target_resolved, Some(work.requested().to_vec()),
             ) => {}
         }
         let child_provider =
