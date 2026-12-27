@@ -1,0 +1,161 @@
+use super::*;
+
+fn check_splits(input: &str, values: &[String], expected: &str) {
+    for cut in input
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain([input.len()])
+    {
+        let (left, right) = input.split_at(cut);
+        for mut stream in [StreamMasking::records(), StreamMasking::default()] {
+            let mut output = stream.push(left, values);
+            output += &stream.push(right, values);
+            output += &stream.finish(values);
+            assert_eq!(output, expected, "split at {cut} in {input}");
+        }
+    }
+}
+
+#[test]
+fn a_shorter_match_does_not_destroy_a_longer_one() {
+    let values = [
+        r#"outer{"a":1}tail"#.into(),
+        r#"{"a":1}"#.into(),
+        "outer".into(),
+    ];
+    let input = r#"begin outer{"a":1}tail done"#;
+    let expected = "begin [REDACTED_SECRET] done";
+    let mut text = input.to_owned();
+    mask_record_text(&mut text, &values);
+    assert_eq!(text, expected);
+    check_splits(input, &values, expected);
+}
+
+#[test]
+fn form_decoding_can_precede_another_percent_pass() {
+    check_encoded("two words+more!", "two+words%2Bmore%2521");
+}
+
+#[test]
+fn decoding_continues_after_a_json_string() {
+    check_encoded("pass/word", r#"%22pass%5Cu00252Fword%22"#);
+}
+
+#[test]
+fn a_document_with_encoded_fields_is_still_a_document_secret() {
+    let value = r#"{"name":"two words"}"#;
+    let input = r#"{"name":"two%20words"}"#;
+    let values = [value.to_owned()];
+    let mut record = serde_json::json!({"nested":{"name":"two%20words"},"visible":7});
+    assert!(mask_json_strings(&mut record, &values));
+    assert_eq!(
+        record,
+        serde_json::json!({"nested":REDACTED_SECRET,"visible":7})
+    );
+    let mut text = input.to_owned();
+    assert!(mask_record_text(&mut text, &values));
+    assert_eq!(text, serde_json::json!(REDACTED_SECRET).to_string());
+}
+
+#[test]
+fn encoded_json_is_recognised_in_streams() {
+    check_encoded(
+        r#"{"name":"two words"}"#,
+        "%7B%22name%22%3A%22two%20words%22%7D",
+    );
+}
+
+#[test]
+fn escaped_reformatted_documents_in_prose_are_recognised() {
+    let values = [r#"{"name":"two words"}"#.to_owned()];
+    let input = r#"before { \"name\": \"two words\" } after"#;
+    let mut text = input.to_owned();
+    assert!(mask_record_text(&mut text, &values));
+    assert_eq!(text, "before [REDACTED_SECRET] after");
+    check_splits(input, &values, &text);
+}
+
+fn check_encoded(value: &str, input: &str) {
+    let values = [value.to_owned()];
+    let mut text = input.to_owned();
+    assert!(mask_record_text(&mut text, &values), "{input}");
+    assert_eq!(text, REDACTED_SECRET);
+    check_splits(input, &values, REDACTED_SECRET);
+}
+
+#[test]
+fn the_same_record_is_safe_one_character_at_a_time() {
+    for (value, input) in [
+        ("two words+more!", "two+words%2Bmore%2521"),
+        ("pass/word", r#"%22pass%5Cu00252Fword%22"#),
+        (
+            r#"{"name":"two words"}"#,
+            "%7B%22name%22%3A%22two%20words%22%7D",
+        ),
+        (
+            r#"{"name":"two words"}"#,
+            r#"before { \"name\": \"two words\" } after"#,
+        ),
+        ("password", r#"note={"k":"%255Cu0070assword"}"#),
+    ] {
+        let values = [value.to_owned()];
+        let mut stream = StreamMasking::records();
+        let mut shown = String::new();
+        for ch in input.chars() {
+            shown.push_str(&stream.push(&ch.to_string(), &values));
+        }
+        shown.push_str(&stream.finish(&values));
+        assert!(shown.contains(REDACTED_SECRET), "{input}: {shown}");
+    }
+}
+
+#[test]
+fn repeated_documents_keep_each_public_gap() {
+    let mut input = "result [1,2] ".repeat(20_000);
+    assert!(mask_record_text(&mut input, &["[1,2]".into()]));
+    assert_eq!(input, "result [REDACTED_SECRET] ".repeat(20_000));
+}
+
+#[test]
+fn a_prefix_before_a_document_does_not_hide_its_structure() {
+    let values = ["sample".into(), "73918264".into()];
+    for parts in [["s", "[7391", "8264]"], ["s", "", "[73918264]"]] {
+        let mut stream = StreamMasking::records();
+        let mut output = String::new();
+        for part in parts {
+            output += &stream.push(part, &values);
+        }
+        output += &stream.finish(&values);
+        assert_eq!(output, r#"s["[REDACTED_SECRET]"]"#);
+    }
+}
+
+#[test]
+fn encoded_fields_also_match_on_the_answer_path() {
+    let values = [r#"{"name":"two words"}"#.to_owned()];
+    let mut answer = serde_json::json!({"nested":{"na%6De":"two+words"},"visible":7});
+    assert!(mask_answer(&mut answer, &values, &HashSet::new()));
+    assert_eq!(
+        answer,
+        serde_json::json!({"nested":REDACTED_SECRET,"visible":7})
+    );
+}
+
+#[test]
+fn a_url_pass_can_activate_a_json_escape_in_a_structured_field() {
+    for secret in [r#"{"name":"pass/word"}"#, "pass/word"] {
+        let mut record = serde_json::json!({"nested":{"name":"pass%5C/word"},"public":7});
+        assert!(mask_json_strings(&mut record, &[secret.to_owned()]));
+        assert_eq!(record["public"], 7);
+        assert!(!record.to_string().contains("pass"));
+    }
+}
+
+#[test]
+fn a_decoded_key_cannot_count_for_two_distinct_fields() {
+    let mut record = serde_json::json!({"a b":1,"a+b":1});
+    assert!(!mask_json_strings(
+        &mut record,
+        &[r#"{"a b":1,"other":2}"#.to_owned()]
+    ));
+}

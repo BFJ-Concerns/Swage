@@ -84,7 +84,10 @@ pub(super) fn literal_forms(values: &[String]) -> Vec<Cow<'_, str>> {
 
 /// The longest suffix that could still grow into a registered value.
 pub(super) fn unfinished_literal(text: &str, forms: &[Cow<'_, str>]) -> usize {
-    for (start, _) in text.char_indices() {
+    let longest = forms.first().map_or(0, |form| form.len());
+    let from = text.ceil_char_boundary(text.len().saturating_sub(longest.saturating_sub(1)));
+    for (index, _) in text[from..].char_indices() {
+        let start = from + index;
         let ending = &text[start..];
         if forms
             .iter()
@@ -94,4 +97,49 @@ pub(super) fn unfinished_literal(text: &str, forms: &[Cow<'_, str>]) -> usize {
         }
     }
     text.len()
+}
+
+/// An escaped JSON fragment in prose may lack the outer pair of quotes.
+/// Supply the delimiters for serde and map any matching document back to
+/// the original spelling. An ordinary quote ends one such fragment.
+pub(super) fn escaped_documents(
+    text: &str,
+    documents: &[serde_json::Value],
+    spans: &mut Vec<Range<usize>>,
+) {
+    if !text.contains(r#"\""#) || !text.contains(['{', '[']) {
+        return;
+    }
+    let mut base = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let quoted = format!("\"{body}\"");
+        let mut from = 0;
+        while from < body.len() {
+            let Candidate::Complete { source, value } = json::<String>(&quoted, from) else {
+                break;
+            };
+            from = source.end - 1;
+            if !value.contains(['{', '[']) || !quoted[source.clone()].contains('\\') {
+                continue;
+            }
+            let mut characters = json_characters(&quoted, source, &value).peekable();
+            for span in super::document_spans(&value, documents) {
+                while characters
+                    .next_if(|(offset, _)| *offset < span.start)
+                    .is_some()
+                {}
+                let Some((_, first)) = characters.peek() else {
+                    break;
+                };
+                let start = first.start;
+                let mut end = start;
+                while let Some((_, range)) = characters.next_if(|(offset, _)| *offset < span.end) {
+                    end = range.end;
+                }
+                spans.push(base + start - 1..base + end - 1);
+            }
+        }
+        base += line.len();
+    }
 }

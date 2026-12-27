@@ -311,63 +311,135 @@ impl RecordMask {
 /// its own syntax becomes the marker string whole. It is written out again
 /// only when something was replaced, so no record is left holding the value
 /// and none is left unparsable. Any other text is masked as text, in the
-/// value's plain form, JSON, URL percent encoding and form encoding.
+/// value's plain form, JSON, URL percent encoding and form
+/// encoding. A match needing URL decoding withholds the field as a whole,
+/// as does a field still encoded after the decoding limit.
 pub fn mask_record_text(text: &mut String, values: &[String]) -> bool {
     mask_record_text_with_reason(text, values) != RecordMask::Unchanged
 }
 
 /// Mask record text, distinguishing a match from a fail-closed decode limit.
 pub fn mask_record_text_with_reason(text: &mut String, values: &[String]) -> RecordMask {
-    if values.is_empty() {
-        return RecordMask::Unchanged;
-    }
-    let documents = registered_documents(values);
-    let trimmed = text.trim_start();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(mut document) = serde_json::from_str::<serde_json::Value>(text)
-    {
-        let changed = mask_document(&mut document, values, &documents);
-        if holds_any_form(&document.to_string(), values) {
-            *text = serde_json::Value::String(REDACTED_SECRET.to_owned()).to_string();
-            return RecordMask::Secret;
-        }
-        if changed != RecordMask::Unchanged {
-            *text = document.to_string();
-        }
-        return changed;
-    }
-    let forms = literal_forms(values);
-    let encoded = encoded_secret(text, &forms, &documents);
-    if encoded == RecordMask::Secret {
-        *text = REDACTED_SECRET.to_owned();
-        return RecordMask::Secret;
-    }
-    if encoded == RecordMask::DecodeLimit {
-        let found = holds_any_form(text, values) || embedded_document(text, &documents).is_some();
-        *text = REDACTED_SECRET.to_owned();
-        return if found {
-            RecordMask::Secret
-        } else {
-            RecordMask::DecodeLimit
-        };
-    }
-    let mut offset = 0;
-    while let Some(span) = embedded_document(&text[offset..], &documents) {
-        text.replace_range(offset + span.start..offset + span.end, REDACTED_SECRET);
-        offset += span.start + REDACTED_SECRET.len();
-    }
-    if mask_text(text, &forms) || offset != 0 {
-        RecordMask::Secret
-    } else {
-        RecordMask::Unchanged
-    }
+    Matcher::new(values).record(text)
 }
 
-/// Try every JSON object or array start, including one inside another
-/// format such as the query in an address. The parser supplies the value's
-/// end and handles whitespace, key order and JSON escapes.
-fn embedded_document(text: &str, secrets: &[serde_json::Value]) -> Option<std::ops::Range<usize>> {
-    document_spans(text, secrets).next()
+/// Reuse the same spellings and parsed documents across an entire answer.
+struct Matcher<'a> {
+    values: &'a [String],
+    search: std::cell::OnceCell<Option<aho_corasick::AhoCorasick>>,
+    scanned: std::cell::Cell<usize>,
+    forms: Vec<Cow<'a, str>>,
+    documents: Vec<serde_json::Value>,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(values: &'a [String]) -> Self {
+        Self {
+            values,
+            search: Default::default(),
+            scanned: Default::default(),
+            forms: literal_forms(values),
+            documents: registered_documents(values),
+        }
+    }
+
+    /// A short token costs less to search directly. Build one index
+    /// when repeated scans across the fields would exceed 64 KiB. If
+    /// the patterns exceed the index size limit, keep searching directly.
+    fn any_match(
+        &self,
+        text: &str,
+        mut accept: impl FnMut(std::ops::Range<usize>) -> bool,
+    ) -> bool {
+        let scans = self
+            .scanned
+            .get()
+            .saturating_add(text.len().saturating_mul(self.forms.len()));
+        self.scanned.set(scans);
+        if scans >= 64 * 1024
+            && let Some(search) = self.search.get_or_init(|| {
+                aho_corasick::AhoCorasick::new(self.forms.iter().map(|form| form.as_bytes())).ok()
+            })
+        {
+            return search
+                .find_overlapping_iter(text)
+                .any(|m| accept(m.range()));
+        }
+        self.forms.iter().any(|form| {
+            let mut offset = 0;
+            while let Some(start) = text[offset..].find(form.as_ref()) {
+                let found = offset + start;
+                if accept(found..found + form.len()) {
+                    return true;
+                }
+                offset = found + form.chars().next().expect("nonempty spelling").len_utf8();
+            }
+            false
+        })
+    }
+
+    fn record(&self, text: &mut String) -> RecordMask {
+        if self.values.is_empty() || text.is_empty() {
+            return RecordMask::Unchanged;
+        }
+        let documents = &self.documents;
+
+        let trimmed = text.trim_start();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(mut document) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            let changed = self.document(&mut document);
+            if self.holds(&document.to_string()) {
+                *text = serde_json::Value::String(REDACTED_SECRET.to_owned()).to_string();
+                return RecordMask::Secret;
+            }
+            if changed != RecordMask::Unchanged {
+                *text = document.to_string();
+            }
+            return changed;
+        }
+        let encoded = encoded_secret(text, self, 0);
+        if encoded == RecordMask::Secret {
+            *text = REDACTED_SECRET.to_owned();
+            return RecordMask::Secret;
+        }
+        if encoded == RecordMask::DecodeLimit {
+            let found = self.holds(text) || document_spans(text, documents).next().is_some();
+            *text = REDACTED_SECRET.to_owned();
+            return if found {
+                RecordMask::Secret
+            } else {
+                RecordMask::DecodeLimit
+            };
+        }
+        let mut spans: Vec<_> = document_spans(text, documents).collect();
+        if !documents.is_empty() {
+            recognise::escaped_documents(text, documents, &mut spans);
+        }
+        self.any_match(text, |span| {
+            spans.push(span);
+            false
+        });
+        if spans.is_empty() {
+            return RecordMask::Unchanged;
+        }
+        // Decide every match against the original text. A shorter replacement
+        // could otherwise destroy the evidence for the longer one. Copy each
+        // public passage once, even when there are thousands of matches.
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut output = String::with_capacity(text.len());
+        let mut copied = 0;
+        for span in spans {
+            if span.start >= copied {
+                output.push_str(&text[copied..span.start]);
+                output.push_str(REDACTED_SECRET);
+            }
+            copied = copied.max(span.end);
+        }
+        output.push_str(&text[copied..]);
+        *text = output;
+        RecordMask::Secret
+    }
 }
 
 fn document_spans<'a>(text: &'a str, secrets: &'a [serde_json::Value]) -> DocumentSpans<'a> {
@@ -674,15 +746,27 @@ fn touches_change(changed: &[usize], span: std::ops::Range<usize>) -> bool {
 fn decoded_layer_matches(
     text: &str,
     changed: &[usize],
-    forms: &[Cow<'_, str>],
-    documents: &[serde_json::Value],
-) -> bool {
-    if matches_at_changed_bytes(text, changed, forms, documents) {
-        return true;
+    matcher: &Matcher,
+    depth: usize,
+) -> RecordMask {
+    if matches_at_changed_bytes(text, changed, matcher) {
+        return RecordMask::Secret;
     }
     if !text.contains('\\') {
-        return false;
+        return RecordMask::Unchanged;
     }
+    // In a structured record serde has already removed a field's
+    // delimiters. A URL pass can turn its contents back into a JSON escape.
+    let quoted;
+    let shifted;
+    let (text, changed) = if !text.contains('"') {
+        quoted = format!("\"{text}\"");
+        shifted = changed.iter().map(|offset| offset + 1).collect::<Vec<_>>();
+        (quoted.as_str(), shifted.as_slice())
+    } else {
+        (text, changed)
+    };
+    let mut result = RecordMask::Unchanged;
     let mut cursor = 0;
     while let Some(rel) = text[cursor..].find('"') {
         let start = cursor + rel;
@@ -721,8 +805,14 @@ fn decoded_layer_matches(
                 activated = Some(span.start + 1);
             }
         }
-        if !offsets.is_empty() && decoded_layer_matches(&decoded, &offsets, forms, documents) {
-            return true;
+        if !offsets.is_empty() {
+            result = result.merge(decoded_layer_matches(&decoded, &offsets, matcher, depth));
+            if depth < MAX_LAYERS {
+                result = result.merge(encoded_secret(&decoded, matcher, depth + 1));
+            }
+            if result == RecordMask::Secret {
+                return result;
+            }
         }
         // A quote introduced by decoding can itself open a string. Only
         // its first occurrence matters, since later ones open suffixes.
@@ -730,67 +820,96 @@ fn decoded_layer_matches(
             cursor = quote;
         }
     }
-    false
+    result
 }
 
-fn matches_at_changed_bytes(
-    text: &str,
-    changed: &[usize],
-    forms: &[Cow<'_, str>],
-    documents: &[serde_json::Value],
-) -> bool {
+fn matches_at_changed_bytes(text: &str, changed: &[usize], matcher: &Matcher) -> bool {
     if changed.is_empty() {
         return false;
     }
-    forms.iter().map(AsRef::as_ref).any(|form| {
-        let mut remaining = text;
-        let mut offset = 0;
-        while let Some(start) = remaining.find(form) {
-            let found = offset + start;
-            if touches_change(changed, found..found + form.len()) {
-                return true;
-            }
-            let advance = start + form.chars().next().expect("nonempty form").len_utf8();
-            offset += advance;
-            remaining = &remaining[advance..];
-        }
-        false
-    }) || document_spans(text, documents).any(|span| touches_change(changed, span))
+    matcher.any_match(text, |span| touches_change(changed, span))
+        || document_spans(text, &matcher.documents).any(|span| touches_change(changed, span))
 }
 
-fn encoded_secret(
-    text: &str,
-    forms: &[Cow<'_, str>],
-    documents: &[serde_json::Value],
-) -> RecordMask {
-    if !text.contains(['%', '+']) {
-        return RecordMask::Unchanged;
+const MAX_LAYERS: usize = 8;
+
+/// Keep the percent and form interpretations separate: a literal plus
+/// may be a space while one uncovered later still means a plus.
+fn decoded_layers(text: &str) -> impl Iterator<Item = (String, Vec<usize>)> + '_ {
+    [false, true].into_iter().filter_map(move |form| {
+        text.contains(if form { '+' } else { '%' })
+            .then(|| decode_layer(text, form))
+            .flatten()
+    })
+}
+
+fn encoded_secret(text: &str, matcher: &Matcher, depth: usize) -> RecordMask {
+    let mut result = RecordMask::Unchanged;
+    for (decoded, changed) in decoded_layers(text) {
+        let found = decoded_layer_matches(&decoded, &changed, matcher, depth);
+        if found == RecordMask::Secret {
+            return found;
+        }
+        if depth == MAX_LAYERS {
+            if text.contains('%') && decode_layer(text, false).is_some() {
+                result = RecordMask::DecodeLimit;
+            }
+            continue;
+        }
+        result = result
+            .merge(found)
+            .merge(encoded_secret(&decoded, matcher, depth + 1));
+        if result == RecordMask::Secret {
+            break;
+        }
     }
-    let mut layer = Cow::Borrowed(text);
-    for depth in 0..=8 {
-        // A plus uncovered by the last percent pass can still be a form
-        // separator. Check form spelling before advancing the percent layer.
-        if layer.contains('+')
-            && let Some((form, changed)) = decode_layer(&layer, true)
-            && decoded_layer_matches(&form, &changed, forms, documents)
-        {
-            return RecordMask::Secret;
+    result
+}
+
+/// A structured secret may arrive with just its keys or strings encoded.
+/// Compare leaves so that URL escapes for quotes stay inside their field.
+fn equivalent(value: &serde_json::Value, secret: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (value, secret) {
+        (Value::String(left), Value::String(right)) => same_text(left, right, 0),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(a, b)| equivalent(a, b))
         }
-        if !layer.contains('%') {
-            return RecordMask::Unchanged;
+        (Value::Object(left), Value::Object(right)) => {
+            if left.len() != right.len() {
+                return false;
+            }
+            let mut decoded_keys = HashSet::new();
+            left.iter().all(|(key, item)| {
+                if let Some(other) = right.get(key) {
+                    return equivalent(item, other);
+                }
+                key.contains(['%', '+'])
+                    && right.iter().any(|(name, other)| {
+                        !left.contains_key(name)
+                            && same_text(key, name, 0)
+                            && equivalent(item, other)
+                            && decoded_keys.insert(name)
+                    })
+            })
         }
-        let Some((decoded, changed)) = decode_layer(&layer, false) else {
-            return RecordMask::Unchanged;
-        };
-        if decoded_layer_matches(&decoded, &changed, forms, documents) {
-            return RecordMask::Secret;
-        }
-        if depth == 8 {
-            return RecordMask::DecodeLimit;
-        }
-        layer = Cow::Owned(decoded);
+        _ => value == secret,
     }
-    unreachable!("the final decoding pass returns");
+}
+
+fn same_text(text: &str, secret: &str, depth: usize) -> bool {
+    if text == secret {
+        return true;
+    }
+    if depth > MAX_LAYERS {
+        return false;
+    }
+    decoded_layers(text).any(|(next, _)| {
+        same_text(&next, secret, depth + 1)
+            || (next.contains('\\')
+                && serde_json::from_str::<String>(&format!("\"{next}\""))
+                    .is_ok_and(|decoded| same_text(&decoded, secret, depth + 1)))
+    })
 }
 
 /// Mask every value in the strings of a JSON document, keys included. A
@@ -798,7 +917,7 @@ fn encoded_secret(
 /// of the document equal to a registered value that is itself a JSON object
 /// or array becomes the marker.
 pub fn mask_json_strings(value: &mut serde_json::Value, values: &[String]) -> bool {
-    mask_document(value, values, &registered_documents(values)) != RecordMask::Unchanged
+    Matcher::new(values).document(value) != RecordMask::Unchanged
 }
 
 /// The registered values that are JSON objects or arrays, decoded, so a
@@ -830,29 +949,27 @@ pub fn is_key_field(name: &str) -> bool {
 /// their fields are never candidates.
 pub fn answer_key_candidates(answer: &serde_json::Value, values: &[String]) -> Vec<String> {
     let mut found = Vec::new();
-    collect_key_candidates(answer, values, &mut found);
+    collect_key_candidates(answer, &Matcher::new(values), &mut found);
     found.sort_unstable();
     found.dedup();
     found
 }
 
-fn collect_key_candidates(value: &serde_json::Value, values: &[String], found: &mut Vec<String>) {
+fn collect_key_candidates(value: &serde_json::Value, matcher: &Matcher, found: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, item) in map {
                 match item {
-                    serde_json::Value::String(text)
-                        if is_key_field(key) && holds_any_form(text, values) =>
-                    {
+                    serde_json::Value::String(text) if is_key_field(key) && matcher.holds(text) => {
                         found.push(text.clone());
                     }
-                    item => collect_key_candidates(item, values, found),
+                    item => collect_key_candidates(item, matcher, found),
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_key_candidates(item, values, found);
+                collect_key_candidates(item, matcher, found);
             }
         }
         _ => {}
@@ -871,9 +988,14 @@ pub fn mask_answer(
     if values.is_empty() {
         return false;
     }
-    let documents = registered_documents(values);
-    let changed = mask_answer_part(answer, values, &documents, keys);
-    if holds_any_form(&without_keys(answer, keys).to_string(), values) {
+    let matcher = Matcher::new(values);
+    let changed = mask_answer_part(answer, &matcher, keys);
+    let serialised = if keys.is_empty() {
+        answer.to_string()
+    } else {
+        without_keys(answer, keys).to_string()
+    };
+    if matcher.holds(&serialised) {
         *answer = serde_json::Value::String(REDACTED_SECRET.to_owned());
         return true;
     }
@@ -882,12 +1004,12 @@ pub fn mask_answer(
 
 fn mask_answer_part(
     value: &mut serde_json::Value,
-    values: &[String],
-    documents: &[serde_json::Value],
+    matcher: &Matcher,
     keys: &HashSet<String>,
 ) -> bool {
-    if documents.contains(value) {
-        return mask_document(value, values, documents) != RecordMask::Unchanged;
+    if matcher.matches_document(value) {
+        *value = serde_json::Value::String(REDACTED_SECRET.into());
+        return true;
     }
     let mut replaced = false;
     match value {
@@ -895,18 +1017,18 @@ fn mask_answer_part(
             let entries = std::mem::take(map);
             for (mut key, mut item) in entries {
                 if !is_kept_key(&key, &item, keys) {
-                    replaced |= mask_record_text(&mut key, values);
-                    replaced |= mask_answer_part(&mut item, values, documents, keys);
+                    replaced |= matcher.record(&mut key) != RecordMask::Unchanged;
+                    replaced |= mask_answer_part(&mut item, matcher, keys);
                 }
                 map.insert(key, item);
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                replaced |= mask_answer_part(item, values, documents, keys);
+                replaced |= mask_answer_part(item, matcher, keys);
             }
         }
-        other => replaced = mask_document(other, values, documents) != RecordMask::Unchanged,
+        other => replaced = matcher.document(other) != RecordMask::Unchanged,
     }
     replaced
 }
@@ -933,54 +1055,62 @@ fn without_keys(value: &serde_json::Value, keys: &HashSet<String>) -> serde_json
     }
 }
 
-/// Whether `text` holds any value, plain or escaped, outside the markers
-/// already in it.
-fn holds_any_form(text: &str, values: &[String]) -> bool {
-    literal_forms(values).iter().any(|form| {
-        if form.contains(REDACTED_SECRET) {
-            text.contains(form.as_ref())
-        } else {
-            text.split(REDACTED_SECRET)
-                .any(|part| part.contains(form.as_ref()))
-        }
-    })
-}
+impl Matcher<'_> {
+    /// Whether `text` holds any value, plain or escaped, outside the markers
+    /// already in it.
+    fn holds(&self, text: &str) -> bool {
+        self.forms
+            .iter()
+            .any(|form| form.contains(REDACTED_SECRET) && text.contains(form.as_ref()))
+            || text
+                .split(REDACTED_SECRET)
+                .any(|part| self.any_match(part, |_| true))
+    }
 
-fn mask_document(
-    value: &mut serde_json::Value,
-    values: &[String],
-    documents: &[serde_json::Value],
-) -> RecordMask {
-    if (value.is_object() || value.is_array()) && documents.contains(value) {
-        *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
-        return RecordMask::Secret;
+    fn matches_document(&self, value: &serde_json::Value) -> bool {
+        (value.is_object() || value.is_array())
+            && self
+                .documents
+                .iter()
+                .any(|secret| equivalent(value, secret))
     }
-    let mut replaced = RecordMask::Unchanged;
-    match value {
-        serde_json::Value::String(text) => return mask_record_text_with_reason(text, values),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                replaced = replaced.merge(mask_document(item, values, documents));
-            }
+
+    fn document(&self, value: &mut serde_json::Value) -> RecordMask {
+        if self.matches_document(value) {
+            *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
+            return RecordMask::Secret;
         }
-        serde_json::Value::Object(map) => {
-            let entries = std::mem::take(map);
-            for (mut key, mut item) in entries {
-                replaced = replaced.merge(mask_record_text_with_reason(&mut key, values));
-                replaced = replaced.merge(mask_document(&mut item, values, documents));
-                map.insert(key, item);
+        let mut replaced = RecordMask::Unchanged;
+        match value {
+            serde_json::Value::String(text) => return self.record(text),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    replaced = replaced.merge(self.document(item));
+                }
             }
-        }
-        serde_json::Value::Number(number) => {
-            let digits = number.to_string();
-            if values.iter().any(|value| digits.contains(value.as_str())) {
-                *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
-                return RecordMask::Secret;
+            serde_json::Value::Object(map) => {
+                let entries = std::mem::take(map);
+                for (mut key, mut item) in entries {
+                    replaced = replaced.merge(self.record(&mut key));
+                    replaced = replaced.merge(self.document(&mut item));
+                    map.insert(key, item);
+                }
             }
+            serde_json::Value::Number(number) => {
+                let digits = number.to_string();
+                if self
+                    .values
+                    .iter()
+                    .any(|value| digits.contains(value.as_str()))
+                {
+                    *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
+                    return RecordMask::Secret;
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
         }
-        serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        replaced
     }
-    replaced
 }
 
 #[cfg(test)]
@@ -1177,7 +1307,7 @@ mod tests {
             assert!(set.mask(&mut text), "{record} holds {value}");
             let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed, expected, "{record}");
-            assert!(!holds_any_form(&text, &[value.to_string()]));
+            assert!(!Matcher::new(&[value.to_string()]).holds(&text));
         }
     }
 
@@ -1563,3 +1693,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage;
