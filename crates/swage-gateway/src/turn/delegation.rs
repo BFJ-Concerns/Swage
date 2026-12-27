@@ -1011,7 +1011,9 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 *input_tokens,
                 *output_tokens,
                 *cached_input,
-            ) {
+            )
+            .await
+            {
                 self.state
                     .storage
                     .update_cost(*turn_id, swage_storage::TurnCost::whole(cost))

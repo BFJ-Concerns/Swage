@@ -98,7 +98,7 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
 /// Price the reply at each attempt's serving model, then include the
 /// other completions the turn asked for. An unknown charge anywhere
 /// leaves the whole turn without a total.
-pub(super) fn compute_turn_cost(
+pub(super) async fn compute_turn_cost(
     turn_id: Uuid,
     report_json: &serde_json::Value,
     pricing_config: &PricingConfig,
@@ -127,6 +127,7 @@ pub(super) fn compute_turn_cost(
         None => (None, unrecorded()),
     };
     crate::completion_record::turn_cost::completed(turn_id, pricing_config, attempts, unrecorded)
+        .await
 }
 
 /// What the reply's recorded attempts cost together, where every one that
@@ -551,7 +552,8 @@ pub(super) async fn project_agent_events<T>(
                     input_tokens,
                     output_tokens,
                     cached_input,
-                );
+                )
+                .await;
                 if let Some(cost) = cost_microcents
                     && let Err(error) = state
                         .storage

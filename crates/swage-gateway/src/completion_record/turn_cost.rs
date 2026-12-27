@@ -19,6 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use swage_config::PricingConfig;
 use swage_protocol::hosting::ModelCallPurpose;
 use swage_storage::{TurnCost, store::Storage};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
 use super::CompletionAccount;
@@ -48,15 +49,17 @@ impl Charge {
 }
 
 /// One call of the turn, which stays unpriced until it has ended.
-#[derive(Clone)]
 struct Listed {
     reply_round: bool,
     charge: Arc<OnceLock<Charge>>,
+    /// Cancelled once nothing more is to be done to record the call.
+    recorded: CancellationToken,
 }
 
-/// A call in flight, holding its turn's account open.
+/// A call in flight, holding its turn's account open until it is on record.
 pub(super) struct Call {
     charge: Arc<OnceLock<Charge>>,
+    _recorded: DropGuard,
     _account: Arc<Account>,
 }
 
@@ -138,6 +141,15 @@ impl Figures {
                 })
                 .chain(reply),
         )
+    }
+
+    /// The calls that have ended and are still being recorded.
+    fn being_recorded(&self) -> Vec<CancellationToken> {
+        self.calls
+            .iter()
+            .filter(|call| call.charge.get().is_some())
+            .map(|call| call.recorded.clone())
+            .collect()
     }
 }
 
@@ -239,6 +251,7 @@ impl TurnCosts {
 pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
     let account = account(completion.attribution?.turn_id?)?;
     let charge = Arc::default();
+    let recorded = CancellationToken::new();
     account.figures().calls.push(Listed {
         reply_round: completion.streamed
             && completion
@@ -246,9 +259,11 @@ pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
                 .as_ref()
                 .is_some_and(|made_for| made_for.purpose == ModelCallPurpose::Reply),
         charge: Arc::clone(&charge),
+        recorded: recorded.clone(),
     });
     Some(Call {
         charge,
+        _recorded: recorded.drop_guard(),
         _account: account,
     })
 }
@@ -297,11 +312,17 @@ pub(crate) fn pending(turn: Uuid) -> bool {
     turns().contains_key(&turn)
 }
 
+/// How long a finished turn waits for its last calls to be recorded before
+/// it goes on without announcing its cost.
+const RECORDING_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The turn's reply is complete. `attempts` is its cost by its recorded
 /// attempts where all of them can be priced, and `unrecorded` its cost where
 /// no call of it is on record. Returns the turn's total where nothing more
-/// can be charged and all of it is known.
-pub(crate) fn completed(
+/// can be charged, all of it is known and the calls it is the sum of are on
+/// record. Where there is none to return yet, the turn's cost is written as
+/// its account closes.
+pub(crate) async fn completed(
     turn: Uuid,
     prices: &PricingConfig,
     attempts: Option<i64>,
@@ -313,20 +334,28 @@ pub(crate) fn completed(
         unrecorded: unrecorded.map_or(UnrecordedReply::Unpriced, UnrecordedReply::Cost),
         ..Figures::default()
     };
-    let cost = match account(turn) {
-        Some(account) => {
-            let mut figures = account.figures();
-            figures.prices = reply.prices;
-            figures.attempts = reply.attempts;
-            figures.unrecorded = reply.unrecorded;
-            if figures.more_to_come {
-                return None;
-            }
-            figures.cost()
-        }
-        None => reply.cost(),
+    let Some(account) = account(turn) else {
+        return reply.cost().total();
     };
-    cost.total()
+    let (total, being_recorded) = {
+        let mut figures = account.figures();
+        figures.prices = reply.prices;
+        figures.attempts = reply.attempts;
+        figures.unrecorded = reply.unrecorded;
+        if figures.more_to_come {
+            return None;
+        }
+        (figures.cost().total()?, figures.being_recorded())
+    };
+    let recorded = async {
+        for call in &being_recorded {
+            call.cancelled().await;
+        }
+    };
+    tokio::time::timeout(RECORDING_ALLOWANCE, recorded)
+        .await
+        .ok()
+        .map(|()| total)
 }
 
 /// Settle the turns the gateway stopped under before their cost was

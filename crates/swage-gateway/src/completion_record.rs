@@ -735,10 +735,13 @@ impl PromptCacheAccount {
 impl CompletionRecorder {
     async fn record(
         &self,
-        account: CompletionAccount,
+        mut account: CompletionAccount,
         duration_ms: u64,
         prompt_cache: Option<PromptCacheAccount>,
     ) {
+        // Held until the call is on record, so that no turn's cost settles
+        // ahead of the calls it is the sum of.
+        let _charge = account.charge.take();
         let secret_values = crate::turn::registered_secret_values(&self.secret_manager)
             .await
             .inspect_err(|error| {
@@ -1507,7 +1510,10 @@ mod tests {
                         provider.stream(request(None))
                     })
                     .await;
-                    assert_eq!(turn_cost::completed(turn, &prices, None, Some(12)), None);
+                    assert_eq!(
+                        turn_cost::completed(turn, &prices, None, Some(12)).await,
+                        None
+                    );
                     while stream.next().await.is_some() {}
                 },
             )
@@ -1515,19 +1521,66 @@ mod tests {
         // Four 40 + 8 calls. The streamed reply is counted once, whether
         // its price came from attempts or from the completion itself.
         assert_eq!(
-            turn_cost::completed(turn, &prices, Some(16), None),
+            turn_cost::completed(turn, &prices, Some(16), None).await,
             Some(208)
         );
-        assert_eq!(turn_cost::completed(turn, &prices, None, None), Some(208));
         assert_eq!(
-            turn_cost::completed(Uuid::new_v4(), &prices, Some(16), None),
+            turn_cost::completed(turn, &prices, None, None).await,
+            Some(208)
+        );
+        assert_eq!(
+            turn_cost::completed(Uuid::new_v4(), &prices, Some(16), None).await,
             Some(16)
         );
         assert_eq!(
-            turn_cost::completed(turn, &Default::default(), Some(16), None),
+            turn_cost::completed(turn, &Default::default(), Some(16), None).await,
             None
         );
         completions(&storage, 5).await;
+    }
+
+    /// Once a turn's total is told, the calls it is the sum of can be read:
+    /// the figure never runs ahead of the record it is checked against.
+    #[tokio::test]
+    async fn a_turns_total_is_told_only_once_its_calls_are_on_record() {
+        // On one thread, the call's record is written only as this test
+        // waits for something.
+        let storage: Arc<dyn Storage> = Arc::new(crate::test_support::MockStorage::new());
+        let provider = RecordingProvider::new(
+            Arc::new(CutOffProvider::default()),
+            Arc::clone(&storage),
+            SecretManager::new(Arc::clone(&storage)),
+        );
+        let turn = Uuid::new_v4();
+        let mut prices = swage_config::PricingConfig::default();
+        prices.models.insert(
+            "fixture-model".into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+        let _costs = turn_cost::TurnCosts::open(storage.clone(), prices.clone(), turn);
+        let attribution = CompletionAttribution {
+            session_id: Uuid::new_v4(),
+            turn_id: Some(turn),
+        };
+        COMPLETION_ATTRIBUTION
+            .scope(attribution, provider.complete(request(None)))
+            .await
+            .unwrap();
+
+        let total = turn_cost::completed(turn, &prices, Some(16), None).await;
+        let on_record = storage
+            .list_audit_events_filtered(AuditEventFilter {
+                event_kind: Some("completion".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, Some(40 + 8 + 16));
+        assert_eq!(on_record.len(), 1);
     }
 
     /// A streamed call names the purpose set around the code that asked
