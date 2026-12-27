@@ -24,15 +24,15 @@ use crate::model::{
     PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
     QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
-    ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
-    SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
-    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
-    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
-    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord,
-    TurnState, UpdateSchedule, VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session,
+    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
+    SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
+    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
+    TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, VetoedMessage,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -399,16 +399,44 @@ pub trait ChannelLinkStore: Send + Sync {
     ) -> Result<bool, StorageError>;
 }
 
+/// Explain what remains unsent, or return None if everything arrived.
+pub type DeliveryProblem = fn(Vec<DeliveryRecord>) -> Option<String>;
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,
+    ) -> Result<DeliveryRecord, StorageError> {
+        self.record_delivery_attempt(delivery, None).await
+    }
+    /// When retrying a run that failed only on delivery, settle its state
+    /// and explanation in the same transaction as each new attempt.
+    async fn record_delivery_attempt(
+        &self,
+        delivery: NewDeliveryRecord,
+        problem: Option<DeliveryProblem>,
     ) -> Result<DeliveryRecord, StorageError>;
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError>;
     async fn list_delivery_records_by_session(
         &self,
         session_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of one schedule run, oldest first.
+    async fn list_delivery_records_by_run(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of every run kept of a schedule, oldest first.
+    async fn list_delivery_records_by_schedule(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of the schedule's latest run to have sent anything or
+    /// tried to, oldest first.
+    async fn list_latest_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
     ) -> Result<Vec<DeliveryRecord>, StorageError>;
 }
 
@@ -2068,6 +2096,35 @@ pub trait ScheduleStore: Send + Sync {
         update: ScheduleRunUpdate,
     ) -> Result<(), StorageError>;
 
+    /// A topic definition this schedule used was deleted. A global
+    /// namesake cannot stand in for it.
+    async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    /// Whether this problem has already been reported since it began.
+    async fn schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<bool, StorageError>;
+
+    /// Associate a notice with its run before attempting delivery.
+    async fn begin_schedule_notice(
+        &self,
+        run_id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError>;
+
+    /// Count delivery or retry only for a notice whose trouble persists.
+    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError>;
+
+    /// Record that `trouble` is over, so that word is sent if it begins
+    /// again. Another trouble told since is left.
+    async fn clear_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError>;
+
     /// Reap terminal schedule-run rows outside the configured local history
     /// window. Pending and running rows are always retained.
     async fn prune_schedule_runs(
@@ -3064,9 +3121,10 @@ mod tests {
 
     #[async_trait]
     impl DeliveryStore for StubStorage {
-        async fn create_delivery_record(
+        async fn record_delivery_attempt(
             &self,
             _: NewDeliveryRecord,
+            _: Option<crate::store::DeliveryProblem>,
         ) -> Result<DeliveryRecord, StorageError> {
             unimplemented!()
         }
@@ -3074,6 +3132,24 @@ mod tests {
             unimplemented!()
         }
         async fn list_delivery_records_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_delivery_records_by_run(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_delivery_records_by_schedule(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_latest_schedule_deliveries(
             &self,
             _: Uuid,
         ) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -4490,6 +4566,33 @@ mod tests {
             &self,
             _: Uuid,
             _: ScheduleRunUpdate,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_trouble_told(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn record_schedule_notice_sent(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn begin_schedule_notice(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn clear_schedule_trouble_told(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

@@ -2,8 +2,8 @@
 
 pub mod branch_copy;
 mod context_report;
-pub use context_report::mask_context_report;
 pub(crate) use context_report::mask_context_report_changed;
+pub use context_report::{mask_context_report, mask_succession};
 mod message_attachments;
 pub use message_attachments::mask_message_attachments;
 
@@ -45,8 +45,8 @@ pub use model::{
     ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
     QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleCreator, ScheduleKind,
     ScheduleRun, ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript,
-    ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord, Session,
-    SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
+    ScheduleStatus, ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun, SecretRecord,
+    Session, SessionActivity, SessionDispatchBounds, SessionListing, SessionOrigin, SessionPolicy,
     SessionRuntime, SessionTurnActivity, SessionVariable, SkipReason, SourceCapture,
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,

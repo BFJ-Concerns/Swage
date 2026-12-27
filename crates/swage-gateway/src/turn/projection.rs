@@ -234,6 +234,12 @@ pub(super) async fn project_agent_events<T>(
                 | AgentEvent::ApprovalConfirmed { .. }
                 | AgentEvent::ApprovalExpired { .. }
         );
+        // Followers must see the original pieces through their own
+        // record masker. The page may already have emitted half a JSON
+        // document before it recognises a number that needs quoting.
+        if let AgentEvent::Token { content } = &event {
+            state.turn_followers.token(prepared_turn_id, content);
+        }
         let unshown = live.show(turn_id.unwrap_or(prepared_turn_id), event);
         if asks_or_answers {
             // A request waiting on the person, or its answer, changes what

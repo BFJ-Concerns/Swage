@@ -408,11 +408,13 @@ person's yes, the script does not run and `problem` says so. With no workspace, 
 id, and the session it opens in the one named by its own.
 
 Exit status 0 with a last output line of `{"wakeAgent": false}` is
-`nothing_to_do` (run `skipped`, `skip_reason` `script`). Any other exit
+`nothing_to_do` (run `skipped`, `skip_reason` `script`) for either `then`; a
+line whose object has other keys is ordinary output. Any other exit
 status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
 `failed`, except `stopped`, for a script ended by hand, by the gateway
 stopping, by its schedule being deleted or by its session's permissions
-narrowing. Both of those fail the run.
+narrowing. `failed` fails the run and `stopped` ends it as `stopped`. A script
+whose schedule was deleted while it ran sends nothing and wakes nobody.
 
 `POST /api/schedules/{id}/script/stop` ends the script the schedule is running
 through `AppState.running_scripts`, answers `202` with the run, and refuses
@@ -437,8 +439,21 @@ starts and again as it ends; the run stays `pending` in between.
 `stopped`. An ending also writes a `script_ended` audit event on the
 `schedule_run`. `Schedule.last_script_run` is the newest of them, its output
 cut to an opening. A failure notice goes to the schedule's delivery targets
-for the first `failed` result after one that was not, `stopped` left out of
-the count.
+once, until the script works again. `schedule_notices_sent` keeps a record
+for each unresolved problem (`ScheduleTrouble`), independent of which runs
+are still kept.
+
+### A schedule whose agent is gone
+
+`refuse_missing_agent` (`schedule.rs`) looks for the agent a run would use as the
+run begins and again after its gate. Where no agent has that id, the run fails
+before a session opens, with an `error_message` that names the agent and what to
+do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
+Creating a schedule for an agent that does not exist answers `validation_error`.
+`Schedule.agent_missing` says so on a list, including for a finished one-off
+that can be run again. Deleting an agent definition answers with
+`schedules_without_agent`, the schedules that ran as it; the
+`agent_definition` tool gives them as `schedules_that_no_longer_run`.
 
 ### Prompt cache
 
@@ -1997,6 +2012,19 @@ target kinds:
 alongside any explicit targets, so the output is always retained locally
 when set.
 
+`ScheduleRun.deliveries` gives the latest attempt at each destination of a run
+(`RunDelivery`: `target`, `status` one of `sent`, `not_sent` and `failed`,
+`problem`, `at`), read from the run's delivery records. `Schedule.undelivered`
+names the latest run that tried to send anything if delivery still failed
+at a destination on the current schedule. A run keeps its original targets.
+`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content again to
+each destination whose latest attempt failed and answers with the run. It
+answers `delivery_failed` where one still could not be reached, and
+`validation_error` where nothing is waiting. A run that failed only because its
+output could not be sent becomes `completed` once all of it has arrived. The
+`schedule` tool's `list` answers with `linked_chats`, each with a `target` that
+can be given in `routing` as it stands.
+
 For a schedule's HTTP request, set `routing.deliver_to_origin: false`
 when supplying a routing object. `DeliveryRoutingRequest` defaults it to
 `true`; schedules have no origin, so target resolution otherwise fails
@@ -2007,18 +2035,21 @@ the field is omitted.
 
 When a schedule run produces no output delivery, the channel gateway
 records a no-delivery entry (`channel_gateway::record_no_delivery`) with target `{"kind": "no_delivery"}`, status
-`"not_delivered"`, and the reason as the error field. Four outcomes
+`"not_delivered"`, and the reason as the error field. These outcomes
 produce this record:
 
 | Outcome | Run state | Reason recorded |
 |---|---|---|
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
 | Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
+| Script skip | `skipped` (`skip_reason: script`) | "the schedule's script found nothing to do" |
+| Script wrote nothing to send | `completed_empty` | "the schedule's script wrote nothing to send" |
+| Script stopped | `stopped` | Who or what stopped it |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 | Conversation or topic deleted under the run | `failed` (`error_message` set) | "The conversation this run was working in was deleted." (`swage-storage::sqlite::schedule::end_open_runs`, in the deletion's own transaction) |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
-first two. A run that fails after delivery has already been attempted does
+first three. A run that fails after delivery has already been attempted does
 not receive a no-delivery record — `delivery_attempted` on the failure
 controls this (`schedule.rs`).
 
@@ -3383,7 +3414,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped` or `failed` where it never began; `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring

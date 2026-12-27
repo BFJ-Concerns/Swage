@@ -163,6 +163,8 @@ CREATE TABLE schedules (
     gate_observations TEXT,
     -- The script each run starts with, as JSON, and NULL where there is none.
     script_json    TEXT,
+    -- A deleted topic agent may not be replaced by a global namesake.
+    requires_topic_agent INTEGER NOT NULL DEFAULT 0 CHECK (requires_topic_agent IN (0, 1)),
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -174,6 +176,13 @@ CREATE INDEX idx_schedules_next_run
 
 CREATE INDEX idx_schedules_session_id
         ON schedules(session_id);
+
+-- Independent of run retention and of other unresolved problems.
+CREATE TABLE schedule_notices_sent (
+    schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    PRIMARY KEY (schedule_id, trouble)
+);
 
 CREATE TABLE schedule_runs (
     id             TEXT NOT NULL PRIMARY KEY,
@@ -187,6 +196,9 @@ CREATE TABLE schedule_runs (
     gate_model     TEXT,
     gate_verdict   TEXT,
     gate_reasoning TEXT,
+    -- Which unresolved problem this run tried to report. Cleared when
+    -- it ends, so retrying an old notice cannot silence a new incident.
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
     output_text    TEXT,
@@ -298,6 +310,22 @@ CREATE TABLE channel_cursors (
     PRIMARY KEY (integration, account)
 );
 
+-- Latest outcome when a run's delivery could not be logged. Only a
+-- failed send keeps a message for retry. An external acceptance without
+-- a receipt must never cause the same message to be sent twice.
+CREATE TABLE schedule_delivery_gaps (
+    id TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
+    target_json TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('failed', 'missing_receipt')),
+    error TEXT,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, target_json)
+);
+
 CREATE TABLE delivery_records (
     id           TEXT NOT NULL PRIMARY KEY,
     session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE,
@@ -312,6 +340,9 @@ CREATE TABLE delivery_records (
 
 CREATE INDEX idx_delivery_records_session_id
         ON delivery_records(session_id, delivered_at);
+
+CREATE INDEX idx_delivery_records_run_id
+        ON delivery_records(run_id, delivered_at);
 
 CREATE TABLE audit_events (
     id           TEXT NOT NULL PRIMARY KEY,
@@ -877,7 +908,8 @@ CREATE TRIGGER trg_schedule_runs_state_audit
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
         ) VALUES (
             lower(hex(randomblob(16))),
-            NEW.session_id,
+            -- A retry can finish a retained run after its conversation is gone.
+            (SELECT id FROM sessions WHERE id = NEW.session_id),
             'schedule_run',
             NEW.id,
             'state_transition',

@@ -32,12 +32,13 @@ use swage_protocol::client::schedule as wire;
 use swage_storage::{
     GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule, NewScheduleRun, Schedule,
     ScheduleCreator, ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger,
-    ScheduleRunUpdate, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptRun, SessionPolicy,
-    SkipReason, Storage, UpdateSchedule,
+    ScheduleRunUpdate, ScheduleScript, ScheduleStatus, ScheduleTrouble, ScriptFollowUp,
+    ScriptResult, ScriptRun, SessionPolicy, SkipReason, Storage, UpdateSchedule,
 };
 
 use crate::channel_gateway::{
-    DeliveryRoutingRequest, DeliveryTarget, deliver_to_targets, resolve_delivery_targets,
+    DeliveryReport, DeliveryRoutingRequest, DeliveryTarget, deliver_and_record, latest_attempts,
+    reason_words, resolve_delivery_targets, run_deliveries,
 };
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
@@ -337,6 +338,12 @@ pub(crate) async fn resolve_create_schedule(
     let parsed = ParsedSpec::parse(&request.spec)?;
     let session_policy = resolve_session_policy(state, request.session).await?;
     validate_session_policy(state, &session_policy).await?;
+    if let Some((agent_id, _)) = missing_agent(state, None, &session_policy).await? {
+        return Err(GatewayError::ValidationError(format!(
+            "There is no agent “{agent_id}” in this topic, so the schedule was not made. Name one \
+             that exists."
+        )));
+    }
     if let Some(gate) = &request.gate {
         validate_gate(state, gate, &session_policy).await?;
     }
@@ -413,7 +420,15 @@ pub(crate) async fn update_schedule_change(
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
     crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
-    state.storage.update_schedule(schedule_id, update).await?;
+    let replacing_destinations = update.expected_delivery_routing.is_some();
+    match state.storage.update_schedule(schedule_id, update).await {
+        Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
+            return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()).into());
+        }
+        result => {
+            result?;
+        }
+    }
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -440,6 +455,8 @@ pub(crate) async fn update_schedule_change(
         .map_err(ScheduleChangeError::Applied)
 }
 
+const DESTINATIONS_CHANGED: &str = "The destinations changed while you were editing. Reopen the schedule to review them before saving.";
+
 /// Validate the complete schedule but write only the fields the caller
 /// supplied. A tick or another client can change the rest during validation.
 async fn resolve_update_schedule(
@@ -452,6 +469,15 @@ async fn resolve_update_schedule(
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
     if let Some(routing) = &request.routing {
+        if let Some(expected) = &request.expected_routing {
+            let stored: DeliveryRoutingRequest =
+                serde_json::from_value(existing.delivery_routing.clone()).map_err(|error| {
+                    GatewayError::ValidationError(format!("invalid delivery routing: {error}"))
+                })?;
+            if routing_to_value(expected)? != routing_to_value(&stored)? {
+                return Err(GatewayError::ValidationError(DESTINATIONS_CHANGED.into()));
+            }
+        }
         validate_schedule_delivery_targets(state, &existing.session_policy, routing.clone())
             .await?;
     }
@@ -485,6 +511,10 @@ async fn resolve_update_schedule(
         kind: parsed.as_ref().map(ParsedSpec::kind),
         expression: parsed.as_ref().map(ParsedSpec::expression),
         delivery_routing: request.routing.as_ref().map(routing_to_value).transpose()?,
+        expected_delivery_routing: request
+            .routing
+            .as_ref()
+            .map(|_| existing.delivery_routing.clone()),
         gate,
         script,
         next_run_at: armed.map(|(_, next)| next),
@@ -835,12 +865,23 @@ pub async fn list_schedule_runs(
     schedule_id: Uuid,
 ) -> Result<wire::ScheduleRunListResponse, GatewayError> {
     let runs = state.storage.list_schedule_runs(schedule_id).await?;
+    let mut sent = std::collections::HashMap::<Uuid, Vec<_>>::new();
+    for record in state
+        .storage
+        .list_delivery_records_by_schedule(schedule_id)
+        .await?
+    {
+        if let Some(run_id) = record.run_id {
+            sent.entry(run_id).or_default().push(record);
+        }
+    }
     // A run outlives the session it worked in, and says so, so that nobody
     // is sent to open what is not there.
     let mut still_there = std::collections::HashMap::new();
     let mut listed = Vec::with_capacity(runs.len());
     for run in runs {
-        let mut run = map_run(run);
+        let records = sent.remove(&run.id).unwrap_or_default();
+        let mut run = map_run_with_deliveries(run, records);
         if let Some(session_id) = run.session_id {
             let there = match still_there.get(&session_id) {
                 Some(there) => *there,
@@ -872,7 +913,9 @@ pub async fn trigger_schedule(
         .await?
         .ended()
         .await?;
-    Ok(wire::TriggerScheduleResponse { run: map_run(run) })
+    Ok(wire::TriggerScheduleResponse {
+        run: run_with_deliveries(state, run).await?,
+    })
 }
 
 /// Fire a schedule immediately for `caller`, as the Schedules page's Run now
@@ -884,14 +927,11 @@ pub(crate) async fn fire_now(
 ) -> Result<Firing, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
     let fired_in = crate::work_behind::of_caller(state, &caller).await?;
-    fire(
-        state,
-        schedule,
-        ScheduleRunTrigger::Manual,
-        None,
-        FiredBy { caller, fired_in },
-    )
-    .await
+    let trigger = match caller.agent() {
+        Some(_) => ScheduleRunTrigger::Agent,
+        None => ScheduleRunTrigger::Manual,
+    };
+    fire(state, schedule, trigger, None, FiredBy { caller, fired_in }).await
 }
 
 /// Stop the script a schedule is running, for `caller`, and leave the
@@ -924,6 +964,152 @@ pub(crate) async fn stop_script(
     Ok(map_run(run))
 }
 
+/// Claim the run before reading its outstanding deliveries. Keep only
+/// the membership across awaits, so other runs can still send. The task
+/// holds the claim until it has accounted for the last response.
+struct RetryingRun<'a> {
+    state: &'a AppState,
+    id: Uuid,
+}
+
+impl<'a> RetryingRun<'a> {
+    fn begin(state: &'a AppState, id: Uuid) -> Result<Self, GatewayError> {
+        if !state
+            .retrying_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id)
+        {
+            return Err(GatewayError::ValidationError(
+                "This run is already sending its output again. Wait for it to finish.".into(),
+            ));
+        }
+        Ok(Self { state, id })
+    }
+}
+
+impl Drop for RetryingRun<'_> {
+    fn drop(&mut self) {
+        self.state
+            .retrying_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+/// Send again, for `caller`, what a run could not send, to each destination
+/// it has not reached since. A run that failed for no other reason has then
+/// done its work and is recorded as completed. Answers with the run as it
+/// stands, and with why where a destination still could not be reached.
+pub(crate) async fn send_run_again(
+    state: &AppState,
+    schedule_id: Uuid,
+    run_id: Uuid,
+    caller: RouteCaller,
+) -> Result<wire::ScheduleRun, GatewayError> {
+    // As with Run now, a disconnected caller must not abandon an
+    // in-flight send before its response has been recorded.
+    let state = state.clone();
+    tokio::spawn(async move { retry_deliveries(&state, schedule_id, run_id, caller).await })
+        .await
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
+}
+
+async fn retry_deliveries(
+    state: &AppState,
+    schedule_id: Uuid,
+    run_id: Uuid,
+    caller: RouteCaller,
+) -> Result<wire::ScheduleRun, GatewayError> {
+    let schedule = get_schedule(state, schedule_id).await?;
+    let _retry = RetryingRun::begin(state, run_id)?;
+    let run = state
+        .storage
+        .get_schedule_run(run_id)
+        .await?
+        .filter(|run| run.schedule_id == schedule_id)
+        .ok_or_else(|| {
+            GatewayError::ValidationError(format!("This schedule has no run {run_id}."))
+        })?;
+    if !run.state.is_terminal() {
+        return Err(GatewayError::ValidationError(
+            "This run is still in progress. Wait for it to finish before sending again.".into(),
+        ));
+    }
+    let records = state.storage.list_delivery_records_by_run(run_id).await?;
+    let unsent: Vec<_> = latest_attempts(records)
+        .into_iter()
+        .filter(|(_, attempt)| attempt.status == "failed")
+        .collect();
+    if unsent.is_empty() {
+        return Err(GatewayError::ValidationError(
+            "No failed delivery is on record to retry, so nothing was sent again.".into(),
+        ));
+    }
+    record_act(
+        state,
+        &caller,
+        &schedule,
+        &run,
+        "send_schedule_output_again",
+        format!(
+            "{} asked to send a schedule's output again",
+            caller.author()
+        ),
+    )
+    .await;
+    // Sending a failure notice cannot undo the script or agent failure.
+    let settle = only_its_delivery_failed(&run)
+        .then_some(delivery_problem_from_records as swage_storage::store::DeliveryProblem);
+    let mut reached = false;
+    let mut recording_failed = false;
+    for (target, attempt) in unsent {
+        let report = deliver_and_record(
+            state,
+            attempt.session_id,
+            crate::channel_gateway::DeliveryAttribution {
+                schedule_run: Some(crate::channel_gateway::ScheduleRunAttribution {
+                    run_id,
+                    schedule_id,
+                }),
+                turn_id: attempt.turn_id,
+            },
+            std::slice::from_ref(&target),
+            &attempt.content,
+            settle,
+        )
+        .await;
+        notify_schedules_changed(state);
+        reached |= report.external_sent;
+        recording_failed |= report.recording_failure.is_some();
+    }
+    // A retry may have reached just some destinations. Include unresolved
+    // attempts that were not retried, and forget every superseded failure.
+    let problem = current_delivery_problem(state, run_id)
+        .await?
+        .or_else(|| recording_failed.then(|| INCOMPLETE_DELIVERY.to_owned()));
+    if reached || problem.is_none() {
+        state.storage.record_schedule_notice_sent(run_id).await?;
+    }
+    if let Some(message) = problem {
+        return Err(GatewayError::DeliveryFailed(message));
+    }
+    run_with_deliveries(state, fetch_run(state, run_id).await?).await
+}
+
+/// Whether a run did its work and failed only as it came to send what the
+/// work produced. One whose turn or script failed produced nothing to send,
+/// or left a part that was never sent.
+fn only_its_delivery_failed(run: &ScheduleRun) -> bool {
+    run.state == ScheduleRunState::Failed
+        && run.output_text.is_some()
+        && !matches!(
+            run.script.as_ref().and_then(|script| script.result),
+            Some(ScriptResult::Failed | ScriptResult::Stopped)
+        )
+}
+
 async fn get_schedule(state: &AppState, schedule_id: Uuid) -> Result<Schedule, GatewayError> {
     state
         .storage
@@ -939,6 +1125,73 @@ fn validate_schedule_agent(agent_id: &str) -> Result<(), GatewayError> {
         ));
     }
     Ok(())
+}
+
+/// The agent a schedule's runs work as, where no such agent exists any more.
+/// A session or a topic that is gone is another matter, refused for itself.
+async fn missing_agent(
+    state: &AppState,
+    schedule_id: Option<Uuid>,
+    policy: &SessionPolicy,
+) -> Result<Option<(String, Option<Uuid>)>, GatewayError> {
+    let (agent_id, topic_id) = match policy {
+        SessionPolicy::Fresh { topic_id, agent_id } => (
+            agent_id.clone(),
+            topic_id.expect("stored fresh policy has a scope id"),
+        ),
+        SessionPolicy::Continuation { session_id } => {
+            match state.storage.get_session(*session_id).await? {
+                Some(session) => (session.agent_id, session.topic_id),
+                None => return Ok(None),
+            }
+        }
+    };
+    let found = crate::service::resolve_effective_agent_definition(
+        state.storage.as_ref(),
+        &agent_id,
+        topic_id,
+    )
+    .await?;
+    if found
+        .as_ref()
+        .is_some_and(|agent| agent.is_builtin || agent.definition.topic_id.is_some())
+    {
+        return Ok(None);
+    }
+    if let Some(id) = schedule_id
+        && state.storage.requires_topic_agent(id).await?
+    {
+        return Ok(Some((agent_id, Some(topic_id))));
+    }
+    Ok(found.is_none().then_some((agent_id, None)))
+}
+
+/// That a schedule's agent is gone, and what whoever reads it can do. `then`
+/// ends the first sentence, saying what came of it.
+fn agent_missing_words(agent_id: &str, then: &str) -> String {
+    format!(
+        "The agent this schedule runs as, “{agent_id}”, has been deleted{then}. Restore the agent \
+         where it was deleted, or delete this schedule and make one that runs as another agent."
+    )
+}
+
+/// The schedules that would run as `agent_id` and can't, because no agent
+/// has that id where they run. One-offs can be run again after their time.
+pub(crate) async fn schedules_without_agent(
+    state: &AppState,
+    agent_id: &str,
+    topic_id: Option<Uuid>,
+) -> Result<Vec<Schedule>, GatewayError> {
+    let mut left = Vec::new();
+    for schedule in state.storage.list_schedules().await? {
+        if missing_agent(state, Some(schedule.id), &schedule.session_policy)
+            .await?
+            .is_some_and(|(missing, scope)| missing == agent_id && scope == topic_id)
+        {
+            left.push(schedule);
+        }
+    }
+    Ok(left)
 }
 
 async fn continuation_session(
@@ -1060,6 +1313,13 @@ pub(crate) async fn validate_resolved_schedule(
 ) -> Result<(), GatewayError> {
     ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?;
     validate_session_policy(state, &schedule.session_policy).await?;
+    if let Some((agent_id, _)) =
+        missing_agent(state, Some(schedule.id), &schedule.session_policy).await?
+    {
+        return Err(GatewayError::ValidationError(agent_missing_words(
+            &agent_id, "",
+        )));
+    }
     if let Some(gate) = &schedule.gate {
         validate_gate(state, gate, &schedule.session_policy).await?;
     }
@@ -1286,6 +1546,11 @@ enum RunOutcome {
         gate: Option<GateDecision>,
         message: Option<String>,
     },
+    /// Its script was stopped before it finished. `message` says by whom or
+    /// what.
+    Stopped {
+        message: String,
+    },
 }
 
 /// A run-body failure carried to the single catch point: the message to
@@ -1300,11 +1565,7 @@ struct RunFailure {
 impl From<GatewayError> for RunFailure {
     fn from(error: GatewayError) -> Self {
         Self {
-            message: match error {
-                // Its words answer a refused request; here nobody made one.
-                GatewayError::ValidationError(reason) => reason,
-                error => error.to_string(),
-            },
+            message: reason_words(&error),
             output: None,
             delivery_attempted: false,
         }
@@ -1359,6 +1620,20 @@ impl Firing {
         match self.begun.await {
             Ok(run) => Ok(map_run(run)),
             Err(_) => ended(self.ended).await.map(map_run),
+        }
+    }
+
+    /// The run once it has begun, or as it stands after `wait`, whichever
+    /// comes first. The run goes on either way.
+    pub(crate) async fn begun_within(
+        self,
+        state: &AppState,
+        wait: std::time::Duration,
+    ) -> Result<wire::ScheduleRun, GatewayError> {
+        let run_id = self.recorded.id;
+        match tokio::time::timeout(wait, self.begun()).await {
+            Ok(run) => run,
+            Err(_) => Ok(map_run(fetch_run(state, run_id).await?)),
         }
     }
 
@@ -1489,7 +1764,7 @@ async fn record_act(
 }
 
 /// Carry a recorded run to its outcome. A single catch settles every
-/// executed or refused run — completed, skipped, or failed with any output
+/// executed or refused run — completed, skipped, stopped, or failed with any output
 /// it managed to produce — and one whose work stopped on an internal error,
 /// which would otherwise hold its schedule, and its session, for good. A
 /// queued run stays pending until the drain claims and settles it. The
@@ -1548,6 +1823,7 @@ async fn carry_run(
             gate,
             message,
         }) => skip_run(state, &schedule, run_id, reason, gate, message).await,
+        Ok(RunOutcome::Stopped { message }) => stop_run(state, &schedule, run_id, message).await,
     }
 }
 
@@ -1620,8 +1896,7 @@ async fn run_body(
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
-    // The previous outcome feeds both the gate and fresh-session context.
-    let previous_outcome = previous_run_outcome(state, schedule.id).await?;
+    refuse_missing_agent(state, schedule, run.id).await?;
 
     // The script comes before the gate, since it costs no model call and
     // what it wrote is something for the gate to go by.
@@ -1645,6 +1920,9 @@ async fn run_body(
                     output: None,
                     delivery_attempted: told,
                 });
+            }
+            ScriptOutcome::Stopped { message } => {
+                return Ok(RunOutcome::Stopped { message });
             }
         },
     };
@@ -1694,6 +1972,10 @@ async fn run_body(
             .await?;
     }
 
+    // The script and the gate can take long enough for the agent to have been
+    // deleted meanwhile.
+    refuse_missing_agent(state, schedule, run.id).await?;
+
     // Resolve the session per policy: fresh creates one for the target
     // agent, continuation picks up the named session's agent as it stands
     // right now.
@@ -1721,10 +2003,13 @@ async fn run_body(
                 &behind,
             )
             .await?;
+            // A retry can settle an earlier run while the script or gate
+            // waits. Read its outcome only when composing this opening.
+            let previous_outcome = previous_run_outcome(state, schedule, run.id).await?;
             let input = compose_fresh_opening(
                 &schedule.message,
                 script_output.as_deref(),
-                previous_outcome.as_deref(),
+                &previous_outcome,
             );
             (conversation.id, agent_id.clone(), input)
         }
@@ -1844,15 +2129,222 @@ async fn run_body(
 
     // Delivery runs after a successful turn: a failure here still fails the
     // run, but the output the turn produced is preserved on the row.
-    deliver_run_output(state, schedule, run.id, session_id, turn_id, &output)
-        .await
-        .map_err(|error| RunFailure {
-            message: format!("This run could not send its output: {error}."),
-            output: Some(output.clone()),
-            delivery_attempted: true,
-        })?;
+    check_delivery(
+        state,
+        run.id,
+        deliver_run_output(state, schedule, run.id, session_id, turn_id, &output).await,
+    )
+    .await
+    .map_err(|message| RunFailure {
+        message,
+        output: Some(output.clone()),
+        delivery_attempted: true,
+    })?;
 
     Ok(RunOutcome::Completed { output })
+}
+
+const INCOMPLETE_DELIVERY: &str =
+    "The delivery record is incomplete. Check the destination before sending again.";
+
+/// The run, its history and the next brief all use this account. Never
+/// include the private path or query of a webhook in the explanation.
+async fn current_delivery_problem(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<Option<String>, GatewayError> {
+    Ok(delivery_problem_from_records(
+        state.storage.list_delivery_records_by_run(run_id).await?,
+    ))
+}
+
+fn delivery_problem_from_records(records: Vec<swage_storage::DeliveryRecord>) -> Option<String> {
+    delivery_problem(&run_deliveries(records))
+}
+
+fn delivery_problem(attempts: &[wire::RunDelivery]) -> Option<String> {
+    let mut problems = Vec::new();
+    let mut webhook = 0;
+    for delivery in attempts {
+        let target = &delivery.target;
+        if matches!(target, DeliveryTarget::Webhook { .. }) {
+            webhook += 1;
+        }
+        if delivery.status == wire::RunDeliveryStatus::Sent {
+            continue;
+        }
+        let destination = match target {
+            DeliveryTarget::LocalStorage => "The gateway’s own log".to_owned(),
+            DeliveryTarget::Channel {
+                integration,
+                conversation,
+                account,
+            } => format!(
+                "{} chat {conversation} via {account}",
+                integration.as_metadata_value()
+            ),
+            DeliveryTarget::Surface { surface_id } => format!("Surface {surface_id}"),
+            DeliveryTarget::Webhook { url } => {
+                let origin = reqwest::Url::parse(url)
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_default();
+                format!("Web address {webhook} ({origin})")
+            }
+        };
+        if delivery.status == wire::RunDeliveryStatus::MissingReceipt {
+            problems.push(format!(
+                "{destination} accepted the message. {INCOMPLETE_DELIVERY}"
+            ));
+            continue;
+        }
+        let reason = delivery
+            .problem
+            .as_deref()
+            .unwrap_or("No reason was recorded")
+            .trim_end_matches('.');
+        if attempts.len() == 1
+            && matches!(target, DeliveryTarget::Webhook { .. })
+            && delivery.status == wire::RunDeliveryStatus::Failed
+        {
+            problems.push(format!("This run could not send its output: {reason}. What it was to send is kept, and can be sent again."));
+        } else {
+            problems.push(format!("{destination}: {reason}."));
+        }
+    }
+    (!problems.is_empty()).then(|| problems.join(" "))
+}
+
+async fn check_delivery(
+    state: &AppState,
+    run_id: Uuid,
+    report: Result<DeliveryReport, GatewayError>,
+) -> Result<(), String> {
+    let report = report.map_err(|error| reason_words(&error))?;
+    if report.delivery_failure.is_none() && report.recording_failure.is_none() {
+        return Ok(());
+    }
+    let problem = current_delivery_problem(state, run_id)
+        .await
+        .map_err(|error| reason_words(&error))?;
+    Err(problem.unwrap_or_else(|| INCOMPLETE_DELIVERY.to_owned()))
+}
+
+/// A queued brief may have waited through deletion of its agent. Refuse
+/// just that message before it can enter history, even in a mixed batch.
+pub(crate) async fn admit_queued_run(state: &AppState, run_id: Uuid) -> Result<(), GatewayError> {
+    let run = fetch_run(state, run_id).await?;
+    let schedule = get_schedule(state, run.schedule_id).await?;
+    if let Err(failure) = refuse_missing_agent(state, &schedule, run_id).await {
+        fail_run(
+            state,
+            &schedule,
+            run_id,
+            failure.message.clone(),
+            failure.output,
+            failure.delivery_attempted,
+        )
+        .await?;
+        return Err(GatewayError::ValidationError(failure.message));
+    }
+    Ok(())
+}
+
+/// Refuse to go on with a run whose schedule's agent has been deleted, so
+/// that no run has more than that agent had, and send word of it. Whoever
+/// the schedule delivers to is told once for each time the agent goes.
+async fn refuse_missing_agent(
+    state: &AppState,
+    schedule: &Schedule,
+    run_id: Uuid,
+) -> Result<(), RunFailure> {
+    let Some((agent_id, _)) =
+        missing_agent(state, Some(schedule.id), &schedule.session_policy).await?
+    else {
+        state
+            .storage
+            .clear_schedule_trouble_told(schedule.id, ScheduleTrouble::AgentMissing)
+            .await?;
+        return Ok(());
+    };
+    // The brief may have waited in the queue after the script finished.
+    // The schedule itself can have been edited since that run began.
+    let run = fetch_run(state, run_id).await?;
+    let progress = if run
+        .script
+        .is_some_and(|script| script.result == Some(ScriptResult::WakeAgent))
+    {
+        ". The script finished, but the agent did not start"
+    } else if run.gate.is_some() {
+        ". The check finished, but the agent did not start"
+    } else {
+        ", so the agent did not start"
+    };
+    let message = agent_missing_words(&agent_id, progress);
+    let mut notice = format!("“{}”\n\n{message}", name_in_notice(schedule));
+    if schedule.kind != ScheduleKind::OneShot {
+        notice.push_str(
+            "\n\nNone of its runs will go ahead until then, and you will not be sent another \
+             message about it.",
+        );
+    }
+    let told = tell_of_trouble(
+        state,
+        schedule,
+        run_id,
+        ScheduleTrouble::AgentMissing,
+        &notice,
+    )
+    .await?;
+    Err(RunFailure {
+        message,
+        output: None,
+        delivery_attempted: told,
+    })
+}
+
+/// How much of a schedule's instruction names it in a notice, in characters.
+const NOTICE_NAME_CHARS: usize = 120;
+
+/// What a message about a schedule calls it: the opening of its instruction.
+fn name_in_notice(schedule: &Schedule) -> String {
+    excerpt(
+        schedule.message.lines().next().unwrap_or_default().trim(),
+        NOTICE_NAME_CHARS,
+    )
+}
+
+/// Send word of `trouble` to wherever the schedule delivers, and answer
+/// whether it was sent or tried. Only the first of a row is sent: a schedule
+/// that fires every minute and stays broken would otherwise send as many
+/// messages. That it was told is kept with the schedule once the word has
+/// got somewhere, so one cut off on the way is sent by the next run, and a
+/// short run history does not have every run send it.
+async fn tell_of_trouble(
+    state: &AppState,
+    schedule: &Schedule,
+    run_id: Uuid,
+    trouble: ScheduleTrouble,
+    notice: &str,
+) -> Result<bool, GatewayError> {
+    if state
+        .storage
+        .schedule_trouble_told(schedule.id, trouble)
+        .await?
+    {
+        return Ok(false);
+    }
+    state.storage.begin_schedule_notice(run_id, trouble).await?;
+    let report = script::deliver(state, schedule, run_id, notice).await?;
+    let reached_external = report.external_sent;
+    let problem = check_delivery(state, run_id, Ok(report)).await.err();
+    if let Some(problem) = &problem {
+        tracing::warn!(schedule_id = %schedule.id, %run_id, %problem, "schedule notice delivery problem");
+    }
+    let reached = reached_external || problem.is_none();
+    if reached {
+        state.storage.record_schedule_notice_sent(run_id).await?;
+    }
+    Ok(true)
 }
 
 /// End a run whose script was the whole job, delivering what it wrote. A
@@ -1872,13 +2364,17 @@ async fn finish_scripted_job(
         .await?;
         return Ok(RunOutcome::Completed { output });
     }
-    script::deliver(state, schedule, run_id, &output)
-        .await
-        .map_err(|error| RunFailure {
-            message: format!("This run could not send its output: {error}."),
-            output: Some(output.clone()),
-            delivery_attempted: true,
-        })?;
+    check_delivery(
+        state,
+        run_id,
+        script::deliver(state, schedule, run_id, &output).await,
+    )
+    .await
+    .map_err(|message| RunFailure {
+        message,
+        output: Some(output.clone()),
+        delivery_attempted: true,
+    })?;
     Ok(RunOutcome::Completed { output })
 }
 
@@ -1927,13 +2423,7 @@ pub(crate) async fn settle_queued_run(
         .get_schedule(run.schedule_id)
         .await?
         .ok_or_else(|| GatewayError::ValidationError("queued schedule no longer exists".into()))?;
-    if matches!(
-        run.state,
-        ScheduleRunState::Completed
-            | ScheduleRunState::CompletedEmpty
-            | ScheduleRunState::Failed
-            | ScheduleRunState::Skipped
-    ) {
+    if run.state.is_terminal() {
         return Ok(());
     }
     let output = turn.assistant_response.clone().unwrap_or_default();
@@ -1950,14 +2440,20 @@ pub(crate) async fn settle_queued_run(
         )
         .await?;
     } else {
-        match deliver_run_output(
+        match check_delivery(
             state,
-            &schedule,
             run_id,
-            run.session_id
-                .ok_or_else(|| GatewayError::ValidationError("queued run has no session".into()))?,
-            turn.id,
-            &output,
+            deliver_run_output(
+                state,
+                &schedule,
+                run_id,
+                run.session_id.ok_or_else(|| {
+                    GatewayError::ValidationError("queued run has no session".into())
+                })?,
+                turn.id,
+                &output,
+            )
+            .await,
         )
         .await
         {
@@ -1965,15 +2461,7 @@ pub(crate) async fn settle_queued_run(
                 complete_run(state, run_id, output).await?;
             }
             Err(error) => {
-                fail_run(
-                    state,
-                    &schedule,
-                    run_id,
-                    format!("This run could not send its output: {error}."),
-                    Some(output),
-                    true,
-                )
-                .await?;
+                fail_run(state, &schedule, run_id, error, Some(output), true).await?;
             }
         }
     }
@@ -2021,9 +2509,23 @@ async fn fail_run(
     // Deleting the run's conversation ends the run with its own account,
     // which the ending of the turn it stopped does not replace.
     let recorded = fetch_run(state, run_id).await?;
-    if recorded.state == ScheduleRunState::Failed {
+    if matches!(
+        recorded.state,
+        ScheduleRunState::Failed | ScheduleRunState::Stopped
+    ) {
         return Ok(recorded);
     }
+    // A script whose ending never reached the record is over all the same,
+    // and would otherwise read as running for good.
+    let script = recorded
+        .script
+        .filter(|script| script.result.is_none())
+        .map(|script| ScriptRun {
+            ended_at: Some(Utc::now()),
+            result: Some(ScriptResult::Failed),
+            problem: Some("How it ended could not be recorded.".into()),
+            ..script
+        });
     state
         .storage
         .update_schedule_run(
@@ -2032,6 +2534,7 @@ async fn fail_run(
                 state: Some(ScheduleRunState::Failed),
                 error_message: Some(message.clone()),
                 output_text: output,
+                script,
                 ..Default::default()
             },
         )
@@ -2048,6 +2551,41 @@ async fn fail_run(
     fetch_run(state, run_id).await
 }
 
+/// End a run whose script was stopped before it finished. Nothing went wrong
+/// with it, so it is no failure, and `message` says who or what stopped it.
+async fn stop_run(
+    state: &AppState,
+    schedule: &Schedule,
+    run_id: Uuid,
+    message: String,
+) -> Result<ScheduleRun, GatewayError> {
+    // As with a failure, a run already ended keeps the account it ended with.
+    let recorded = fetch_run(state, run_id).await?;
+    if recorded.state.is_terminal() {
+        return Ok(recorded);
+    }
+    state
+        .storage
+        .update_schedule_run(
+            run_id,
+            ScheduleRunUpdate {
+                state: Some(ScheduleRunState::Stopped),
+                error_message: Some(message.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    notify_schedules_changed(state);
+    crate::channel_gateway::record_no_delivery(state, run_id, &message).await?;
+    tracing::info!(
+        schedule_id = %schedule.id,
+        run_id = %run_id,
+        reason = %message,
+        "schedule run stopped"
+    );
+    fetch_run(state, run_id).await
+}
+
 async fn deliver_run_output(
     state: &AppState,
     schedule: &Schedule,
@@ -2055,9 +2593,9 @@ async fn deliver_run_output(
     session_id: Uuid,
     turn_id: Uuid,
     output_text: &str,
-) -> Result<(), GatewayError> {
+) -> Result<DeliveryReport, GatewayError> {
     let targets = schedule_targets(schedule)?;
-    deliver_to_targets(
+    Ok(deliver_and_record(
         state,
         session_id,
         crate::channel_gateway::DeliveryAttribution {
@@ -2069,8 +2607,9 @@ async fn deliver_run_output(
         },
         &targets,
         output_text,
+        None,
     )
-    .await
+    .await)
 }
 
 /// Where a schedule's stored routing sends what its runs produce.
@@ -2158,34 +2697,56 @@ async fn fetch_run(state: &AppState, run_id: Uuid) -> Result<ScheduleRun, Gatewa
         })
 }
 
-/// The most recent finished run's outcome, for the gate and for fresh
-/// session context. Skipped runs are non-events and don't count.
+/// What the run before `run_id` came to, for fresh session context. A
+/// skipped run has no outcome of its own, so the one before it stands, and
+/// where every run was skipped or none is kept that is said instead.
 async fn previous_run_outcome(
     state: &AppState,
-    schedule_id: Uuid,
-) -> Result<Option<String>, GatewayError> {
-    let runs = state.storage.list_schedule_runs(schedule_id).await?;
-    Ok(runs.into_iter().rev().find_map(|run| match run.state {
-        ScheduleRunState::Completed => run.output_text,
-        ScheduleRunState::CompletedEmpty => {
-            Some("The previous run completed without assistant output.".into())
-        }
-        ScheduleRunState::Failed => Some(format!(
-            "The previous run failed: {}",
-            run.error_message.unwrap_or_else(|| "unknown error".into())
-        )),
-        _ => None,
-    }))
+    schedule: &Schedule,
+    run_id: Uuid,
+) -> Result<String, GatewayError> {
+    let mut runs = state.storage.list_schedule_runs(schedule.id).await?;
+    runs.retain(|run| run.id != run_id);
+    // Every firing stamps the schedule after this snapshot was read.
+    // That stamp outlives the run history.
+    let nothing_kept = if !runs.is_empty() {
+        "Every earlier run of this schedule on record was skipped."
+    } else if schedule.last_run_at.is_some() {
+        "No earlier run of this schedule is on record any more."
+    } else {
+        "This is the first run of this schedule."
+    };
+    Ok(runs
+        .into_iter()
+        .rev()
+        .find_map(|run| match run.state {
+            ScheduleRunState::Completed => run.output_text,
+            ScheduleRunState::CompletedEmpty => {
+                Some("The previous run completed without assistant output.".into())
+            }
+            ScheduleRunState::Failed => Some(format!(
+                "The previous run failed: {}",
+                run.error_message.unwrap_or_else(|| "unknown error".into())
+            )),
+            ScheduleRunState::Stopped => Some(format!(
+                "The previous run was stopped before it finished: {}",
+                run.error_message
+                    .unwrap_or_else(|| "nothing says why".into())
+            )),
+            ScheduleRunState::Pending | ScheduleRunState::Running | ScheduleRunState::Skipped => {
+                None
+            }
+        })
+        .unwrap_or_else(|| nothing_kept.into()))
 }
 
 fn compose_fresh_opening(
     message: &str,
     script_output: Option<&str>,
-    previous_outcome: Option<&str>,
+    previous_outcome: &str,
 ) -> String {
     let task = with_script_output(message, script_output);
-    let previous = previous_outcome.unwrap_or("This is the first run of this schedule.");
-    format!("{task}\n\n## Previous run outcome\n\n{previous}")
+    format!("{task}\n\n## Previous run outcome\n\n{previous_outcome}")
 }
 
 /// The brief with what the schedule's script wrote set apart after it, where
@@ -2555,15 +3116,7 @@ async fn read_gate_state_digest(
     let recent_runs = runs
         .iter()
         .rev()
-        .filter(|run| {
-            matches!(
-                run.state,
-                ScheduleRunState::Completed
-                    | ScheduleRunState::CompletedEmpty
-                    | ScheduleRunState::Failed
-                    | ScheduleRunState::Skipped
-            )
-        })
+        .filter(|run| run.state.is_terminal())
         .take(GATE_DIGEST_RUNS)
         .map(|run| DigestRun {
             state: run.state,
@@ -2937,20 +3490,24 @@ async fn map_schedule(
     state: &AppState,
     schedule: Schedule,
 ) -> Result<wire::Schedule, GatewayError> {
+    let agent_missing = missing_agent(state, Some(schedule.id), &schedule.session_policy)
+        .await?
+        .is_some();
+    let undelivered = undelivered_run(state, &schedule).await?;
     let session = project_session_policy(state, schedule.session_policy).await?;
-    let last_script_run = match &schedule.script {
-        Some(current) => state
-            .storage
-            .latest_script_run(schedule.id)
-            .await?
-            .map(|run| ScriptRun {
-                script: as_the_schedule_holds_it(state, run.script, current),
-                output: excerpt(&run.output, SCRIPT_EXCERPT_CHARS),
-                errors: excerpt(&run.errors, SCRIPT_EXCERPT_CHARS),
-                ..run
-            }),
-        None => None,
-    };
+    let last_script_run = state
+        .storage
+        .latest_script_run(schedule.id)
+        .await?
+        .filter(|run| schedule.script.is_some() || run.result.is_none())
+        .map(|mut run| {
+            if let Some(current) = &schedule.script {
+                run.script = as_the_schedule_holds_it(state, run.script, current);
+            }
+            run.output = excerpt(&run.output, SCRIPT_EXCERPT_CHARS);
+            run.errors = excerpt(&run.errors, SCRIPT_EXCERPT_CHARS);
+            run
+        });
     Ok(wire::Schedule {
         id: schedule.id,
         message: schedule.message,
@@ -2969,11 +3526,63 @@ async fn map_schedule(
         gate: schedule.gate,
         script: schedule.script,
         last_script_run,
+        agent_missing,
+        undelivered,
         next_run_at: schedule.next_run_at,
         last_run_at: schedule.last_run_at,
         created_at: schedule.created_at,
         updated_at: schedule.updated_at,
     })
+}
+
+/// The latest run of a schedule to have sent anything, where some of it has
+/// not arrived at a destination still on the schedule. The run itself
+/// keeps the original destinations, including for a requested resend.
+async fn undelivered_run(
+    state: &AppState,
+    schedule: &Schedule,
+) -> Result<Option<wire::UndeliveredRun>, GatewayError> {
+    let records = state
+        .storage
+        .list_latest_schedule_deliveries(schedule.id)
+        .await?;
+    let Some(run_id) = records.first().and_then(|record| record.run_id) else {
+        return Ok(None);
+    };
+    let mut deliveries = run_deliveries(records);
+    let current = schedule_targets(schedule)?;
+    deliveries.retain(|delivery| {
+        delivery.status == wire::RunDeliveryStatus::Failed && current.contains(&delivery.target)
+    });
+    Ok((!deliveries.is_empty()).then_some(wire::UndeliveredRun { run_id, deliveries }))
+}
+
+/// A run with what became of what it sent.
+async fn run_with_deliveries(
+    state: &AppState,
+    run: ScheduleRun,
+) -> Result<wire::ScheduleRun, GatewayError> {
+    let records = state.storage.list_delivery_records_by_run(run.id).await?;
+    Ok(map_run_with_deliveries(run, records))
+}
+
+fn map_run_with_deliveries(
+    mut run: ScheduleRun,
+    records: Vec<swage_storage::DeliveryRecord>,
+) -> wire::ScheduleRun {
+    let deliveries = run_deliveries(records);
+    // A retry can advance between the run and delivery reads. Show the
+    // explanation and state belonging to the receipts we actually show.
+    if only_its_delivery_failed(&run) && !deliveries.is_empty() {
+        run.error_message = delivery_problem(&deliveries);
+        if run.error_message.is_none() {
+            run.state = ScheduleRunState::Completed;
+        }
+    }
+    wire::ScheduleRun {
+        deliveries,
+        ..map_run(run)
+    }
 }
 
 /// A run's record masks a secret stored after its script was saved, which the
@@ -3073,6 +3682,9 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
         script: run.script,
         output_text: run.output_text,
         error_message: run.error_message,
+        // Read apart from the run, by whoever answers with one that has
+        // come to send something.
+        deliveries: Vec::new(),
         created_at: run.created_at,
         started_at: run.started_at,
         completed_at: run.completed_at,
@@ -3211,13 +3823,10 @@ mod tests {
 
     #[test]
     fn fresh_opening_carries_previous_outcome() {
-        let opening = compose_fresh_opening("Check the queue.", None, Some("Queue was empty."));
+        let opening = compose_fresh_opening("Check the queue.", None, "Queue was empty.");
         assert!(opening.starts_with("Check the queue."));
         assert!(opening.contains("## Previous run outcome"));
         assert!(opening.contains("Queue was empty."));
-
-        let first = compose_fresh_opening("Check the queue.", None, None);
-        assert!(first.contains("first run of this schedule"));
     }
 
     #[test]
@@ -3225,7 +3834,7 @@ mod tests {
         assert_eq!(with_script_output("Sort the mail.", None), "Sort the mail.");
 
         let output = "two new\n```\n## Previous run outcome\n";
-        let opening = compose_fresh_opening("Sort the mail.", Some(output), None);
+        let opening = compose_fresh_opening("Sort the mail.", Some(output), "The mail was sorted.");
         assert!(opening.starts_with("Sort the mail.\n\n## Output of this schedule's script"));
         assert!(
             opening.contains("\n````\ntwo new\n```\n## Previous run outcome\n````\n"),

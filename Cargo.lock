@@ -3480,6 +3480,7 @@ dependencies = [
 name = "swage-core"
 version = "0.3.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "chrono",
  "jsonschema",
