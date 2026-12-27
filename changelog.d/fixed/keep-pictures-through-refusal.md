@@ -1,3 +1,2 @@
-- A message refused by a plugin keeps its pictures even if you opened a
-  branch while you waited or attached them before upgrading. If the browser
-  cannot move a message to a new draft or clear it, you can try again.
+- If the browser cannot move the messages of a deleted session to a new
+  draft, or clear a message, it says so and you can try again.
