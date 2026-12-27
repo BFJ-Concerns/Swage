@@ -27,6 +27,7 @@
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
+    heldProviders: ReadonlySet<string>;
     keysAwaitingReview: Record<string, "address" | "key">;
     onreviewkey: (id: string, use: boolean) => void;
     // Unfinished or invalid Base URL text, held by the page.
@@ -49,7 +50,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
-    keysAwaitingReview, onreviewkey,
+    heldProviders, keysAwaitingReview, onreviewkey,
     baseUrlDrafts = $bindable({}),
     gatewayRun,
     readings = 0,
@@ -242,7 +243,7 @@
     const provider = settings.providers[id];
     const saved = savedProviders[id];
     if (!provider) return false;
-    if (provider.api_key?.trim()) return true;
+    if (heldProviders.has(id) || keysAwaitingReview[id] || provider.api_key?.trim()) return true;
     if (saved) return discoveryFields(provider) !== discoveryFields(saved);
     return Boolean(provider.api_key_secret_ref || provider.api_key_env || endpointHasCredentials(provider.base_url));
   }
@@ -611,7 +612,7 @@
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        savedProvider={savedProviders[id]} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
+        savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
         {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

@@ -2436,6 +2436,151 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
   });
 
+  it.each(["refresh", "save reply"])("keeps a deleted model's name in a draft through a %s", async via => {
+    const initial = configuredProvider("stored");
+    const id = "proxy:MixedCase-Model";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(id);
+    const live = configuredProvider("stored");
+    live.models = {};
+    live.default_model = "";
+    const save = vi.mocked(settingsApi.saveSettings);
+    let release!: (value: SettingsResponse) => void;
+    if (via === "save reply") {
+      save.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+      await waitForSaveCall();
+      live.providers.proxy.api = "responses";
+      save.mockClear();
+    }
+    type(nameField(id), "My draft");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    if (via === "refresh") revision.set(1);
+    else release(live);
+    await flushUi();
+    expect(document.body.textContent).toContain(`Model “${id}” was removed`);
+    expect(nameField(id).value).toBe("My draft");
+    expect(save).not.toHaveBeenCalled();
+    buttonNamed("Restore model").click();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].models[id].aliases).toEqual(["My draft"]);
+  });
+
+  it("keeps the model editor when the provider and its models disappear together", async () => {
+    const id = "proxy:MixedCase-Model";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(configuredProvider("stored")).mockResolvedValue(emptySettings());
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(id);
+    type(nameField(id), "My draft");
+    revision.set(1);
+    await flushUi();
+    expect(nameField(id).value).toBe("My draft");
+    expect(buttonNamed("Restore model").disabled).toBe(true);
+    expect(document.body.textContent).toContain("Save provider “proxy” first");
+    buttonNamed("Discard provider and model drafts").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("was removed elsewhere");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("deletes only my draft when another preset has taken its name", async () => {
+    const live = emptySettings();
+    live.generation_presets["preset-1"] = { max_tokens: 73, temperature: null, stop_sequences: [] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(emptySettings()).mockResolvedValue(live);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "generation", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    flushSync(() => buttonNamed("+ New").click());
+    revision.set(1);
+    await flushUi();
+    expect(document.body.textContent).toContain("Preset “preset-1” was added");
+    buttonNamed("Delete").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("was added elsewhere");
+    buttonNamed("preset-1").click();
+    await flushUi();
+    expect(document.querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe("73");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it.each(["removed", "added"])("keeps a preset draft when its ID was %s elsewhere, even through a further save", async change => {
+    const initial = emptySettings();
+    const live = emptySettings();
+    const preset = { max_tokens: 73, temperature: null, stop_sequences: [] };
+    (change === "removed" ? initial : live).generation_presets["preset-1"] = preset;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial).mockResolvedValue(live);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "generation", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    if (change === "added") flushSync(() => buttonNamed("+ New").click());
+    const tokens = () => document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    type(tokens(), "512");
+    revision.set(1);
+    await flushUi();
+    expect(document.body.textContent).toContain(`Preset “preset-1” was ${change}`);
+    expect(tokens().value).toBe("512");
+    buttonNamed("+ New").click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.generation_presets["preset-1"]?.max_tokens).toBe(change === "added" ? 73 : undefined);
+    expect(sent.generation_presets["preset-2"]).toBeTruthy();
+    await flushUi();
+    buttonNamed("preset-1").click();
+    await flushUi();
+    expect(tokens().value).toBe("512");
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    if (change === "added") expect(tokens().value).toBe("73");
+    else expect(document.body.textContent).not.toContain("preset-1");
+  });
+
+  it("keeps a tool addition visible without recreating a bundle renamed elsewhere", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["shell"] };
+    const live = emptySettings();
+    live.tools.bundles = { renamed: ["shell"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial).mockResolvedValue(live);
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
+      { value: "file_read", description: "Read a file." },
+    ] }] });
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "tools", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    pick("Add to Tools in reading", "file_read");
+    revision.set(1);
+    await flushUi();
+    expect(document.body.textContent).toContain("Bundle “reading” was removed");
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    pick("Add to Tools in renamed", "file_read");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ renamed: ["shell", "file_read"] });
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')).toBeNull();
+  });
+
   it("keeps the effort control with the edited levels through a refresh", async () => {
     const initial = configuredProvider("stored");
     const key = "proxy:MixedCase-Model";
@@ -2901,6 +3046,14 @@ describe("SettingsPage", () => {
 
   it("keeps the selected key behind a paste when an unfinished address saves the new provider without a key", async () => {
     offerSavedKey();
+    const store = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce(async payload => {
+      const answer = await store(payload);
+      // The gateway can return null for a draft's omitted adapter.
+      answer.providers.openrouter.adapter = null;
+      answer.providers.openrouter.api = null;
+      return answer;
+    });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     buttonContaining("Add provider").click();
@@ -2915,6 +3068,7 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     await flushUi();
     const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).toHaveBeenCalledTimes(1);
     expect(save.mock.calls[0][0].providers.openrouter.api_key_secret_ref).toBeFalsy();
     expect(save.mock.calls[0][0].providers.openrouter.api_key).toBeFalsy();
     expect(key.value).toBe("temporary");
@@ -2927,6 +3081,50 @@ describe("SettingsPage", () => {
     const sent = save.mock.calls[0][0].providers.openrouter;
     expect(sent.api_key_secret_ref).toBe("secret:chosen");
     expect(sent.api_key).toBeFalsy();
+  });
+
+  it.each(["discard", "restore"])("holds a paste when a provider disappears during key review until I %s", async action => {
+    const original = configuredProvider("environment");
+    const changed = structuredClone(original);
+    changed.providers.proxy.base_url = "https://changed.example";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(original).mockResolvedValueOnce(changed).mockResolvedValue(emptySettings());
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(key, "temporary");
+    revision.set(1);
+    await flushUi();
+    expect(buttonNamed("Keep current key")).toBeTruthy();
+    revision.set(2);
+    await flushUi();
+    expect(document.body.textContent).toContain("Provider “proxy” was removed");
+    expect(descriptionOf(key)).toContain("This provider was removed and uses no key.");
+    expect(document.body.textContent).not.toContain("Keep current key");
+    expect(key.value).toBe("temporary");
+    expect(document.body.textContent).not.toContain("temporary");
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(1000);
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).not.toHaveBeenCalled();
+    if (action === "discard") {
+      buttonNamed("Discard my draft").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(document.querySelector("#provider-proxy-key")).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      buttonNamed("Restore provider").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(save).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("https://changed.example");
+      buttonNamed("Apply key change to this address").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(save.mock.calls[0][0].providers.proxy).toMatchObject({ api_key: "temporary", base_url: "https://changed.example" });
+    }
   });
 
   it.each(["cancel", "save"])("keeps the first key choice on a new provider separate from a paste across tabs (%s)", async action => {
