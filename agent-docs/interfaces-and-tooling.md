@@ -3794,8 +3794,9 @@ and the note says the install will be refused. The tool raises no
 let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, secrets and target scope beneath an install or
-enable question. A removal's note names the plugin and what is cleared, a
+tools, hooks, placements, browser controls offered and their settings in the
+requested scope, secrets and target scope beneath an install or enable question.
+A removal's note names the plugin and what is cleared, a
 grant's the plugin and the secret; a revocation has none.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway

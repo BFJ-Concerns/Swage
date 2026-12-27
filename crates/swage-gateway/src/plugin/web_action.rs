@@ -6,13 +6,94 @@ use std::collections::BTreeSet;
 use swage_config::model::ExperimentationConfig;
 use swage_core::GatewayError;
 use swage_plugin::manifest::WEB_ACTION_NAMESPACE;
-use swage_protocol::client::plugin::WebActionModules;
+use swage_protocol::client::plugin::{ProvidedWebAction, WebActionModules};
 use swage_storage::AuditEventFilter;
 use uuid::Uuid;
 
 use super::PluginService;
 use super::function::{Function, FunctionKind, FunctionSelection, ScopedFunctions};
 use crate::state::AppState;
+
+pub(crate) fn offers(manifest: &swage_plugin::PluginManifest) -> Vec<ProvidedWebAction> {
+    manifest
+        .provides
+        .web_actions
+        .keys()
+        .map(|name| ProvidedWebAction {
+            name: name.clone(),
+            label: match name.as_str() {
+                "copy_message" => "Copy message".into(),
+                "download_transcript" => "Download transcript".into(),
+                other => other.replace('_', " "),
+            },
+            installation_choice: None,
+            topic_choice: None,
+        })
+        .collect()
+}
+
+/// Read the same layers as a new conversation, without drawing or recording
+/// a choice. A missing or unreadable topic must not inherit a misleading answer.
+pub(crate) struct ControlSettings {
+    installation: ExperimentationConfig,
+    topic: Option<ExperimentationConfig>,
+}
+
+impl ControlSettings {
+    pub(crate) async fn read(
+        state: &AppState,
+        topic_id: Option<Uuid>,
+        agent: Option<&str>,
+    ) -> Self {
+        let config = state.active_config();
+        let topic = if let Some(id) = topic_id {
+            match state.topic_store.get(id).await {
+                Ok(Some(topic)) => swage_config::overlay_scope_configuration(
+                    config.clone(),
+                    &state.config_root,
+                    &topic.location(),
+                    agent,
+                )
+                .ok()
+                .map(|resolved| resolved.experimentation),
+                Ok(None) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+        Self {
+            installation: config.experimentation,
+            topic,
+        }
+    }
+
+    pub(crate) fn topic_choice(&self, name: &str) -> Option<String> {
+        self.topic
+            .as_ref()
+            .map(|config| choice(config, &FunctionKind::WebAction.location(name)))
+    }
+
+    pub(crate) fn describe(&self, actions: &mut [ProvidedWebAction]) {
+        for action in actions {
+            let location = FunctionKind::WebAction.location(&action.name);
+            action.installation_choice = Some(choice(&self.installation, &location));
+            action.topic_choice = self.topic_choice(&action.name);
+        }
+    }
+}
+
+fn choice(config: &ExperimentationConfig, location: &str) -> String {
+    let selection = if config.locations.contains_key(location) && config.is_enabled_for(location) {
+        config.forced_variant_for(location)
+    } else {
+        Some(super::function::BUILT_IN)
+    };
+    match selection {
+        Some(super::function::BUILT_IN) => "Swage’s built-in control".into(),
+        Some(plugin) => format!("plugin {plugin}"),
+        None => "a draw between Swage and enabled plugins for each conversation".into(),
+    }
+}
 
 pub(crate) async fn for_session(
     state: &AppState,
