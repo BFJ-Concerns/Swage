@@ -15,21 +15,47 @@ use crate::state::AppState;
 
 type Bundles = BTreeMap<String, Vec<String>>;
 
-/// Membership edits merge, but deleting a key (also how a rename starts)
-/// would erase a concurrent edit. Check before either merge loses the evidence.
+/// The draft gives us the resulting table. A name present on both
+/// sides may have been reused, even in a swap where no key disappears.
+/// Independent membership edits can still merge in place.
+fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
+    let mut names: BTreeSet<_> = read
+        .keys()
+        .chain(edited.keys())
+        .filter(|name| read.get(*name) != edited.get(*name))
+        .cloned()
+        .collect();
+    if read.keys().eq(edited.keys()) {
+        // With no name added or removed, a rename can only have moved
+        // tools between existing names. Check for that in both directions.
+        let removed: BTreeSet<_> = names
+            .iter()
+            .flat_map(|name| {
+                read[name]
+                    .iter()
+                    .filter(|tool| !edited[name].contains(tool))
+            })
+            .collect();
+        let moved = names.iter().any(|name| {
+            edited[name]
+                .iter()
+                .any(|tool| removed.contains(tool) && !read[name].contains(tool))
+        });
+        if !moved {
+            names.clear();
+        }
+    }
+    names
+}
+
+/// Check before either merge loses the evidence of a concurrent change.
 pub(super) fn check_bundle_edits(
     read: &Bundles,
     edited: &Bundles,
     held: &Bundles,
 ) -> Result<(), ApiError> {
-    if read.keys().all(|name| edited.contains_key(name)) {
-        return Ok(());
-    }
-    // A concurrent addition under the destination name would merge
-    // two independent bundles into one.
-    for name in read.keys().chain(edited.keys()) {
-        if read.contains_key(name) != edited.contains_key(name) && read.get(name) != held.get(name)
-        {
+    for name in affected_bundles(read, edited) {
+        if read.get(&name) != held.get(&name) {
             return Err(ApiError::conflict(format!(
                 "Bundle '{name}' changed elsewhere. Nothing was saved. Reload Settings and check its tools before renaming or removing it."
             )));
@@ -57,21 +83,11 @@ pub(super) async fn check_tool_rules(
             )));
         }
     }
-    if before
-        .bundles
-        .keys()
-        .all(|name| next.bundles.contains_key(name))
-    {
+    let names = affected_bundles(&before.bundles, &next.bundles);
+    if names.is_empty() {
         return Ok(None);
     }
     check_bundle_edits(&before.bundles, &next.bundles, &file.bundles)?;
-    let names: BTreeSet<_> = before
-        .bundles
-        .keys()
-        .chain(next.bundles.keys())
-        .filter(|name| before.bundles.contains_key(*name) != next.bundles.contains_key(*name))
-        .cloned()
-        .collect();
     let catalogue = state.plugins.hold_installs().await;
     let tools = choices::rule_tool_names(state).await?;
     let root = &state.config_root;
@@ -148,10 +164,18 @@ fn check_scope(
     // Only the affected rules are moving. Keep literal members even
     // when their tools are unavailable, and count a label as a tool in
     // its own right when the installation knows that tool.
+    // When only adding bundles, a new grant for a new name is an
+    // explicit choice. Existing rules still need protection if a draft
+    // restored the old name and kept the destination as well.
+    let additions_only = names.iter().all(|name| !before.bundles.contains_key(name));
     let affected = |rules: &Rules| {
         let mut rules = rules.clone();
-        rules.allow.retain(|name| names.contains(name));
-        rules.deny.retain(|name| names.contains(name));
+        rules.allow.retain(|name| {
+            names.contains(name) && (!additions_only || before.allow.contains(name))
+        });
+        rules
+            .deny
+            .retain(|name| names.contains(name) && (!additions_only || before.deny.contains(name)));
         crate::turn::expanded_permissions(&rules, &rules, tools)
     };
     let prior = affected(before);

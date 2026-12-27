@@ -276,3 +276,211 @@ async fn pending_member_is_not_lost_to_a_rename() {
     )
     .await;
 }
+
+const TWO_BUNDLES: &str = "[tools.bundles]\nreading=['file_read']\nwriting=['file_edit']\n";
+
+// The page keeps its original reading and the unsaved draft after a refusal.
+fn bundle_draft(state: &AppState, bundles: &[(&str, &[&str])]) -> SaveSettingsRequest {
+    let mut request = succession_settings_request(None);
+    let mut tools = state.active_config().runtime.tools;
+    request.runtime_baseline =
+        Some(serde_json::from_value(json!({"tools":tools_update(tools.clone())})).unwrap());
+    tools.permissions.bundles = bundles
+        .iter()
+        .map(|(name, members)| {
+            (
+                (*name).to_owned(),
+                members.iter().map(|tool| (*tool).to_owned()).collect(),
+            )
+        })
+        .collect();
+    request.runtime.tools = Some(tools_save(tools));
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_rename_cannot_reuse_a_name_a_scope_still_needs() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let topic = home.path().join("topics/orchard");
+    for dir in [
+        topic.clone(),
+        topic.join("agents/coder"),
+        ScopeLocation::General.agent_dir(home.path(), "coder"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        for list in ["deny", "allow", "require_approval"] {
+            std::fs::write(&file, format!("[tools]\n{list}=['reading']")).unwrap();
+            let first = bundle_draft(
+                &state,
+                &[("looking", &["file_read"]), ("writing", &["file_edit"])],
+            );
+            refused(&state, first, list, "reading").await;
+            let second = bundle_draft(
+                &state,
+                &[("looking", &["file_read"]), ("reading", &["file_edit"])],
+            );
+            refused(&state, second, list, "reading").await;
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreating_a_renamed_bundle_cannot_empty_a_topic_denial() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(topic.join("config.toml"), "[tools]\ndeny=['reading']").unwrap();
+    let edit = bundle_draft(
+        &state,
+        &[
+            ("looking", &["file_read"]),
+            ("reading", &[]),
+            ("writing", &["file_edit"]),
+        ],
+    );
+    refused(&state, edit, "deny", "reading").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swapping_names_cannot_redirect_a_pending_approval() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    std::fs::write(
+        global_config_path(home.path()),
+        format!("[tools]\nrequire_approval=['reading']\n{TWO_BUNDLES}"),
+    )
+    .unwrap();
+    let edit = bundle_draft(
+        &state,
+        &[("reading", &["file_edit"]), ("writing", &["file_read"])],
+    );
+    refused(&state, edit, "require_approval", "reading").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reusing_a_name_does_not_hide_a_concurrent_membership_change() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let edit = bundle_draft(
+        &state,
+        &[("looking", &["file_read"]), ("reading", &["file_edit"])],
+    );
+    std::fs::write(
+        global_config_path(home.path()),
+        TWO_BUNDLES.replace("'file_read'", "'file_read', 'url_fetch'"),
+    )
+    .unwrap();
+    refused(&state, edit, "reading", "changed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_edit_can_still_change_a_bundle_used_in_a_topic() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(topic.join("config.toml"), "[tools]\ndeny=['reading']").unwrap();
+    let edit = bundle_draft(
+        &state,
+        &[("reading", &["url_fetch"]), ("writing", &["file_edit"])],
+    );
+    let saved = save_settings(&state, edit).await.unwrap();
+    assert_eq!(
+        saved.runtime.tools.permissions.bundles["reading"],
+        ["url_fetch"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_the_old_bundle_does_not_let_the_destination_take_over_an_agent_rule() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let dir = ScopeLocation::General.agent_dir(home.path(), "coder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "[tools]\nallow=['looking']").unwrap();
+    let edit = bundle_draft(
+        &state,
+        &[
+            ("reading", &["file_read"]),
+            ("writing", &["file_edit"]),
+            ("looking", &["file_read"]),
+        ],
+    );
+    refused(&state, edit, "allow", "looking").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_bundle_can_be_added_to_a_new_allow_rule_in_the_same_save() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let mut edit = bundle_draft(
+        &state,
+        &[
+            ("reading", &["file_read"]),
+            ("writing", &["file_edit"]),
+            ("looking", &["url_fetch"]),
+        ],
+    );
+    edit.runtime.tools.as_mut().unwrap().permissions.allow = vec!["looking".into()];
+    let saved = save_settings(&state, edit).await.unwrap();
+    assert_eq!(saved.runtime.tools.permissions.allow, ["looking"]);
+    assert_eq!(
+        saved.runtime.tools.permissions.bundles["looking"],
+        ["url_fetch"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_definition_can_keep_the_rule_unchanged_through_two_renames() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(
+        topic.join("config.toml"),
+        "[tools]\ndeny=['reading']\n[tools.bundles]\nreading=['shell']",
+    )
+    .unwrap();
+    let edit = bundle_draft(
+        &state,
+        &[("looking", &["file_read"]), ("reading", &["file_edit"])],
+    );
+    let saved = save_settings(&state, edit).await.unwrap();
+    assert_eq!(
+        saved.runtime.tools.permissions.bundles["reading"],
+        ["file_edit"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_edits_to_two_membership_lists_still_save_together() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, TWO_BUNDLES);
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(
+        topic.join("config.toml"),
+        "[tools]\ndeny=['reading']\nallow=['writing']",
+    )
+    .unwrap();
+    let edit = bundle_draft(
+        &state,
+        &[
+            ("reading", &["url_fetch"]),
+            ("writing", &["file_edit", "shell"]),
+        ],
+    );
+    let saved = save_settings(&state, edit).await.unwrap();
+    assert_eq!(
+        saved.runtime.tools.permissions.bundles["reading"],
+        ["url_fetch"]
+    );
+    assert_eq!(
+        saved.runtime.tools.permissions.bundles["writing"],
+        ["file_edit", "shell"]
+    );
+}

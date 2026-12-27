@@ -202,6 +202,13 @@ function pick(label: string, typed: string): void {
   flushSync();
 }
 
+function renameBundle(from: string, to: string): void {
+  const field = document.querySelector<HTMLInputElement>(`input[aria-label="Name of the bundle ${from}"]`)!;
+  field.value = to;
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+}
+
 // Start a tool bundle under the name given.
 function addBundle(name: string): void {
   keyIn(document.querySelector<HTMLInputElement>('input[aria-label="Name for a new bundle"]')!, name);
@@ -3119,6 +3126,72 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const [sent] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(sent.runtime_baseline?.tools?.bundles).toEqual({ reading: ["file_read"] });
+  });
+
+  it.each(["rename", "add"])("keeps the saved name after a refused bundle rename on a second %s", async (action) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Change the topic deny rule for reading first."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    const name = (bundle: string) => document.querySelector<HTMLInputElement>(`input[aria-label="Name of the bundle ${bundle}"]`);
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("Change the topic deny rule for reading first.");
+    if (action === "rename") renameBundle("writing", "reading");
+    else {
+      const field = document.querySelector<HTMLInputElement>('input[aria-label="Name for a new bundle"]')!;
+      keyIn(field, "reading");
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+    }
+    expect(name("reading")).toBeNull();
+    expect(name("writing")?.value).toBe("writing");
+    expect(document.body.textContent).toContain("reading is still a saved bundle");
+    expect(document.body.textContent).not.toContain("Restore saved bundle reading");
+    // The original rename can be undone without reloading Settings.
+    renameBundle("looking", "reading");
+    await flushUi();
+    expect(name("reading")?.value).toBe("reading");
+    expect(document.body.textContent).toContain("All changes saved");
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a bundle name only after the rename saves", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    renameBundle("writing", "reading");
+    expect(document.body.textContent).toContain("reading is still a saved bundle");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("reading is still a saved bundle");
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], writing: ["file_edit"] });
+    save.mockClear();
+    renameBundle("writing", "reading");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], reading: ["file_edit"] });
+  });
+
+  it("restores the saved tools when undoing a pending bundle removal", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle reading"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
   });
 
   it("keeps a renamed bundle in the allow rules under its new name", async () => {

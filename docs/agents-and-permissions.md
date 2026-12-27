@@ -787,6 +787,11 @@ the rules for each topic and agent. If the rename would change which tools
 a rule covers, Swage leaves the settings alone and tells you which rule
 needs attention.
 
+Wait for **All changes saved** before reusing a name. If a rename fails,
+you can put the original name back on the bundle with its original tools.
+If you removed a bundle by mistake and the removal has yet to save, type
+its name under **Tool bundles** and choose **Restore saved bundle**.
+
 A bundle named in **Settings → Security** keeps its name until you change
 the approval rule there. To keep asking about the same tools while you
 rename the bundle, list them individually in the approval rule first.
