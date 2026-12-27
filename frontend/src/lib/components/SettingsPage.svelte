@@ -369,6 +369,10 @@
     if (id in baseUrlDrafts) {
       if (last) fields.base_url = last.base_url;
       Object.assign(fields, credential(last));
+    } else if (fields.api_key && fields.api_key_secret_ref !== last?.api_key_secret_ref) {
+      // A new provider can keep a selection behind a paste for cancellation.
+      // Never ask the gateway to replace that selected key with the paste.
+      fields.api_key_secret_ref = null;
     }
     return fields;
   }

@@ -2814,6 +2814,83 @@ describe("SettingsPage", () => {
     else choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
   }
 
+  it.each(["environment", "selected", "shared", "own", "refreshed"] as const)("restores the %s key when cancelling a paste after leaving Providers", async source => {
+    const original = configuredProvider(source === "environment" || source === "refreshed" ? "environment" : "stored");
+    if (source === "shared") original.providers.second = { ...original.providers.proxy, display_name: "Second proxy" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{
+      id: "existing", name: "Saved credential", reference: "secret:existing", material_kind: "provider_key",
+      owner_kind: "provider", backend_kind: "managed", scope_kind: "global",
+      metadata: source === "selected" ? {} : { provider_id: "proxy" },
+      status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
+    }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    const tab = writable<"tools" | "providers">("providers");
+    const active = fromStore(tab);
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      get tab() { return active.current; }, get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const url = () => document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    const key = () => document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(url(), "next.example");
+    type(key(), "temporary");
+    tab.set("tools");
+    await flushUi();
+    expect(key()).toBeNull();
+    const current = source === "refreshed" ? configuredProvider("stored") : original;
+    if (source === "refreshed") {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(current);
+      revision.set(1);
+      await flushUi();
+    }
+    tab.set("providers");
+    await flushUi();
+    await openProvider();
+    expect(key().value).toBe("temporary");
+    type(key(), "");
+    type(url(), original.providers.proxy.base_url!);
+    await flushUi();
+    if (source === "refreshed") buttonNamed("Use this key at this address").click();
+    await openProvider();
+    // Make a separate edit so the submitted credential is observable even
+    // when cancelling the paste left nothing else to save.
+    type(url(), "https://proxy.example/v2");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
+    expect(sent.api_key ?? "").toBe("");
+    expect(sent.api_key_env).toBe(current.providers.proxy.api_key_env);
+    expect(sent.api_key_secret_ref).toBe(current.providers.proxy.api_key_secret_ref);
+  });
+
+  it.each(["cancel", "save"])("keeps the first key choice on a new provider separate from a paste across tabs (%s)", async action => {
+    offerSavedKey();
+    const tab = writable<"tools" | "providers">("providers");
+    const active = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return active.current; } } });
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining("OpenRouter").click();
+    await flushUi();
+    choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
+    const key = () => document.querySelector<HTMLInputElement>("#provider-openrouter-key")!;
+    type(key(), "temporary");
+    tab.set("tools");
+    await flushUi();
+    tab.set("providers");
+    await flushUi();
+    await openProvider("openrouter");
+    expect(key().value).toBe("temporary");
+    if (action === "cancel") type(key(), "");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.openrouter;
+    expect(sent.api_key_secret_ref).toBe(action === "cancel" ? "secret:chosen" : null);
+    expect(sent.api_key ?? "").toBe(action === "cancel" ? "" : "temporary");
+  });
+
   it.each(["selection", "paste"] as const)("distinguishes the current key from a %s waiting for a valid address", async source => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
     offerSavedKey();

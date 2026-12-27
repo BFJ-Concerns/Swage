@@ -197,13 +197,6 @@
     if (savedProvider?.api_key_env) return `This provider's key is read from the environment variable ${savedProvider.api_key_env}.`;
     return "This provider has no key yet.";
   });
-  // The key in use when a pasted key began to take its place, where that
-  // key is not this provider's own: emptying the field puts it back.
-  let replaced = $state<{ reference: string | null; env: string | null } | null>(null);
-  $effect(() => {
-    if (!provider.api_key) untrack(() => { replaced = null; });
-  });
-
   // Whether a pasted key replaces the key in use: only this provider's own,
   // and only while no other provider uses it, so that a key pasted for one
   // provider never changes the key another sends.
@@ -219,7 +212,7 @@
     ? "A new key can be pasted once saved keys finish loading."
     : !provider.api_key_secret_ref && !provider.api_key_env
       ? "Paste the key from your provider's account."
-      : replaceable || replaced
+      : replaceable
         ? "Paste a new key to replace it."
         : selectedSecret || provider.api_key_env
           ? "Paste a key to store one for this provider in its place; the key in use now stays where it is kept."
@@ -241,15 +234,17 @@
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
-    if (text && !replaced && hasKeyChoice && !replaceable) {
-      // A key this provider does not hold for itself alone is left as it
-      // is: the pasted one is stored as this provider's own.
-      replaced = { reference: provider.api_key_secret_ref ?? null, env: provider.api_key_env ?? null };
+    // The saved row follows refreshes and survives leaving this tab. A
+    // new provider instead keeps its first choice on the page's draft row.
+    if (!text && provider.api_key && savedProvider) {
+      provider.api_key_secret_ref = savedProvider.api_key_secret_ref;
+      provider.api_key_env = savedProvider.api_key_env;
+      provider.api_key = savedProvider.api_key;
+      return;
+    }
+    if (text && !provider.api_key && savedProvider && !replaceable) {
       provider.api_key_secret_ref = null;
       provider.api_key_env = null;
-    } else if (!text && replaced) {
-      provider.api_key_secret_ref = replaced.reference;
-      provider.api_key_env = replaced.env;
     }
     provider.api_key = text;
   }
