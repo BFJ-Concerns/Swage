@@ -211,8 +211,13 @@
 
   function sendAgain(schedule: Schedule, runId: string): Promise<void> {
     return act(schedule, async () => {
-      await sendScheduleRunAgain(schedule.id, runId);
-      if (openRunsId === schedule.id) await readRuns(schedule.id);
+      try {
+        await sendScheduleRunAgain(schedule.id, runId);
+      } catch (err) {
+        // A failed retry may still have reached some destinations.
+        await loadSchedules();
+        throw err;
+      }
       return "Sent again, and this time it arrived.";
     });
   }

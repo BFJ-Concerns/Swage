@@ -1181,6 +1181,44 @@ describe("SchedulesPage", () => {
     expect(buttonIn(item, "Send again")).toBeUndefined();
   });
 
+  it("refreshes the card and open history when a retry reaches only one destination", async () => {
+    const first = { kind: "webhook", url: "https://first.example/report" } as const;
+    const second = { kind: "webhook", url: "https://second.example/report" } as const;
+    const routing = { deliver_to_origin: false, explicit_targets: [first, second], store_local_output: false };
+    const failed = { target: first, status: "failed", problem: "Unavailable", at: RUN.created_at } as const;
+    const before = [failed, { ...failed, target: second }];
+    const words = "second.example refused the message with status 429.";
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, routing, undelivered: { run_id: RUN.id, deliveries: before } }],
+    });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, state: "failed", error_message: "Both refused the message.", deliveries: before }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Review destinations")!.click();
+    await flushUi();
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
+      const missed = { ...failed, target: second, problem: "Status 429" };
+      vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+        schedules: [{ ...SCHEDULE, routing, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
+      });
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+        runs: [{ ...RUN, state: "failed", error_message: words, deliveries: [{ ...failed, status: "sent" }, missed] }],
+      });
+      throw new Error(words);
+    });
+    buttonIn(item, "Send again")!.click();
+    await flushUi();
+    expect(item.querySelector(".run-outcome")?.textContent).toBe(words);
+    expect(item.querySelector(".notice.error")?.textContent).not.toContain("first.example");
+    expect(item.querySelector(".notice.error")?.textContent).toContain("second.example");
+    expect(item.textContent).toContain("Sent to first.example");
+    expect(item.textContent).not.toContain("Both refused");
+    expect(document.body.textContent).not.toContain("this time it arrived");
+  });
+
   it("says that a schedule's agent was deleted and what to do", async () => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, agent_missing: true }] });
     render();
