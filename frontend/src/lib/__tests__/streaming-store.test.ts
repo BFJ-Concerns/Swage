@@ -2469,7 +2469,7 @@ describe("a sent message, until the gateway answers for it", () => {
     conversationStore.appendOptimisticUserMessage.mockClear();
     store.reconcileWaitingSends("conv-1", "branch-1", [], []);
     store.reconcileWaitingSends("conv-1", null, [{
-      id: "request-1", client_id: clientId, role: "user", content: "Sent while connecting",
+      id: "request-1", turn_id: "turn-1", client_id: clientId, role: "user", content: "Sent while connecting",
       timestamp: "2026-12-25T00:00:00Z", turn_state: "pending",
     }], []);
     expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
@@ -2830,6 +2830,18 @@ describe("a sent message, until the gateway answers for it", () => {
       expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
     },
   );
+
+  it("keeps the original through a branch copy made before admission", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    const copy = { ...recordedRow(clientId), thread_id: "branch", turn_id: null, turn_state: null };
+    store.reconcileWaitingSends("conv-1", "branch", [copy], [], store.sendsLookedFor("conv-1", "branch"));
+    expect(kept.get(clientId)?.attachments).toEqual([image]);
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "A plugin refused this.",
+    }, "conv-1");
+    expect(store.streamFor("conv-1").refusedSends[0]?.attachments).toEqual([image]);
+  });
 
   it("is held again, and not given back, where a stop returns it to the queue", () => {
     const { store, kept, clientId, drain } = heldFollowUp();

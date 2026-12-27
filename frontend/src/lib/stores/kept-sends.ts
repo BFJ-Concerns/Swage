@@ -267,7 +267,7 @@ export interface KeptSendsLedger {
    * When `rescue` is provided, unsent/given-back sends are handed to it
    * before being forgotten.
    */
-  conversationDeleted(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
+  conversationDeleted(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => () => void): boolean | Promise<boolean>;
   /**
    * Take up sends kept by this browser that a page now gone left. One that has
    * changed on this page or in another tab since `kept` was read, when this
@@ -345,7 +345,9 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
   // are not rewritten and forgotten records are always removed.
   const persisted = new Map<string, string>();
   // Conversations confirmed deleted: nothing further is kept for them.
-  const gone = new Set<string>();
+  // A deletion elsewhere can be known before another tab hands over its
+  // last messages. Remember which ones have already moved to a new draft.
+  const gone = new Map<string, Set<string> | null>();
   const transferring = new Set<string>();
   // The change at which each send was last changed or heard of, counted over
   // the whole ledger, so that an older read of the browser's storage or of a
@@ -662,17 +664,38 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     },
 
     conversationDeleted(conversationId, rescue) {
-      gone.add(conversationId);
-      const standing = get(byConversation).get(conversationId) ?? [];
-      if (rescue && standing.length > 0) rescue(standing);
-      updateConversation(conversationId, () => []);
-      for (const send of standing) syncRemove(send.client_id);
+      const standing = this.snapshotFor(conversationId);
+      if (!rescue) {
+        gone.set(conversationId, null);
+        updateConversation(conversationId, () => []);
+        for (const send of standing) syncRemove(send.client_id);
+        return true;
+      }
+      const moved = gone.get(conversationId) ?? new Set<string>();
+      gone.set(conversationId, moved);
+      let showDraft: () => void;
+      const saved = keepTogether(() => {
+        showDraft = rescue(standing);
+        for (const send of standing) storage?.remove(send.client_id);
+      });
+      return finishTransfer(undefined, saved, () => {
+        for (const { client_id } of standing) {
+          moved.add(client_id);
+          bumpRevision(client_id);
+          persisted.delete(client_id);
+        }
+        updateConversation(conversationId, (current) => current.filter((send) => !moved.has(send.client_id)));
+        showDraft();
+        return true;
+      });
     },
 
     takeUp(kept, missingReason, readAt = 0, silent = false) {
       const waiting: WaitingSend[] = [];
       for (const send of kept) {
-        if (gone.has(send.conversation_id)) {
+        const moved = gone.get(send.conversation_id);
+        if (moved?.has(send.client_id)) continue;
+        if (moved === null) {
           syncRemove(send.client_id);
           continue;
         }

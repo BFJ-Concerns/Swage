@@ -243,6 +243,34 @@ describe("what the browser keeps for a person", () => {
     attachments: [{ kind: "image_url", url: `data:image/png;base64,${"C".repeat(5_600_000)}` }],
   };
 
+  it.each(["draft", "send"])("keeps an inline picture in the original %s if only its reference fits", async (from) => {
+    const shelf = (await openShelf("this install"))!;
+    const draft = [{ id: "photo", name: "photo.png", url: oversized.attachments[0].url }];
+    const source = from === "draft" ? "draft-pictures:conv-1" : "sent:big";
+    const destination = from === "draft" ? "sent:big" : "draft-pictures:conv-1";
+    const original = from === "draft" ? draft : oversized;
+    const moved = from === "draft" ? oversized : draft;
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("swage-kept");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    db.transaction("kept", "readwrite").objectStore("kept").put(original, source);
+    db.close();
+    expect(await shelf.get(source)).toEqual(original);
+    const move = () => shelf.together!(() => {
+      shelf.put(destination, moved);
+      shelf.remove(source);
+    });
+    await withNoRoom(async () => expect(await move()).toBe(false));
+    const reopened = (await openShelf("this install"))!;
+    expect(await reopened.get(source)).toEqual(original);
+    expect(await reopened.get(destination)).toBeUndefined();
+    await move();
+    expect(await reopened.get(source)).toBeUndefined();
+    expect(await reopened.get(destination)).toEqual(moved);
+  });
+
   it("keeps a picture through a failed move, a resend and recovery until its last use is cleared", async () => {
     const first = (await openShelf("this install"))!;
     const key = "draft-pictures:conv-1";

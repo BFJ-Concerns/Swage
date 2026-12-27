@@ -456,6 +456,12 @@
   const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
   const requestNotYetSent = $derived(streamInView && messages.some((message) =>
     message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)));
+  let clearFailed = $state<string | null>(null);
+  async function clearSend(clientId: string): Promise<void> {
+    clearFailed = null;
+    if (!await streamingStore?.clearUnconfirmedSend?.(clientId)) clearFailed = clientId;
+  }
+
   const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping && !requestNotYetSent);
   // The cursor follows the answer. Active reasoning has its own indicator.
   const preparingTools = $derived(isGenerating ? stream?.preparingTools ?? [] : []);
@@ -1104,7 +1110,10 @@
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"
-                onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
+                onclick={() => clearSend(send.client_id)}>Clear</button>
+              {#if clearFailed === send.client_id}
+                <span role="alert">Your browser could not clear this message. Free some space and try again.</span>
+              {/if}
             </div>
           {/if}
         </div>

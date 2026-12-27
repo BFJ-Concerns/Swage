@@ -1372,7 +1372,7 @@ describe("ambient channel control path", () => {
       vi.mocked(getConversation).mockImplementation(async (id: string) => ({
         ...detail(id), root_thread_id: "root-1",
         messages: id !== "conv-2" ? detail(id).messages : [...detail(id).messages, {
-          id: "request-2", client_id: "arrived", role: "user" as const, content: "It did arrive", thread_id: "root-1",
+          id: "request-2", turn_id: "turn-2", client_id: "arrived", role: "user" as const, content: "It did arrive", thread_id: "root-1",
           timestamp: "2026-08-29T10:00:05Z", turn_state: "completed" as const,
         }],
       }));
@@ -1753,7 +1753,7 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.get("sent:later")).toEqual(saved);
 
       read.mockResolvedValue({ ...thread, state: "idle", messages: [{
-        ...saved, role: "user", turn_state: "completed",
+        ...saved, role: "user", turn_id: "turn-later", turn_state: "completed",
       }] });
       await vi.waitFor(() => expect(shelf.kept.has("sent:later")).toBe(false), { timeout: 4_000 });
       expect(button("Open branch")).toBeUndefined();
@@ -2002,6 +2002,71 @@ describe("ambient channel control path", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       await tick();
       expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+    });
+
+    it("rescues the send inherited after a deleted session’s draft exactly once", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const sender = openPage("original");
+      const read = vi.mocked(getConversation);
+      read.mockImplementation(async (id) => {
+        if (id === "lost") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      const shelf = await mountWith({
+        "draft-text:lost": "Later draft",
+        "sent:early": {
+          ...sent, client_id: "early", conversation_id: "lost", content: "Before deletion",
+          state: "waiting", page: "original", attachments: [{ kind: "image_url", url: "data:image/png;base64,AAAA" }],
+        },
+      });
+      const draft = () => shelf.kept.get("draft-text:unstarted");
+      await vi.waitFor(() => expect(draft()).toBe("Later draft"));
+      sender.close();
+      await vi.waitFor(() => expect(draft()).toBe("Later draft\n\nBefore deletion"));
+      expect(shelf.kept.get("draft-pictures:unstarted")).toHaveLength(1);
+      expect(shelf.kept.has("sent:early")).toBe(false);
+    });
+
+    it("reports a failed move from a deleted session and retries only what still needs moving", async () => {
+      const signal = mockSessionSignal();
+      const shelf = await mountWith({
+        "draft-text:conv-2": "Keep this",
+        "sent:mine": { ...sent, client_id: "mine", conversation_id: "conv-2", state: "written", content: "Used elsewhere" },
+      });
+      await vi.waitFor(() => expect(button("Open session")).toBeDefined());
+      const read = vi.mocked(getConversation);
+      read.mockImplementation(async (id) => {
+        if (id === "conv-2") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      shelf.together = () => Promise.resolve(false);
+      signal({ type: "session_updated", session_id: "conv-2" });
+      await vi.waitFor(() => expect(button("Retry move")).toBeDefined());
+      expect(shelf.kept.has("draft-text:unstarted")).toBe(false);
+      shelf.changeElsewhere("sent:mine", undefined);
+      await vi.waitFor(() => expect(button("Open session")).toBeUndefined());
+      delete shelf.together;
+      flushSync(() => button("Retry move")!.click());
+      expect(shelf.kept.get("draft-text:unstarted")).toBe("Keep this");
+      expect(shelf.kept.has("draft-text:conv-2")).toBe(false);
+    });
+
+    it("reports a failed Clear and lets the person retry it", async () => {
+      const shelf = await mountWith({
+        "sent:mine": { ...sent, client_id: "mine", conversation_id: "conv-1", state: "written", content: "Try clearing me" },
+      });
+      await vi.waitFor(() => expect(button("Clear")).toBeDefined());
+      shelf.together = () => Promise.resolve(false);
+      flushSync(() => button("Clear")!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain("could not clear this message"));
+      expect(shelf.kept.has("sent:mine")).toBe(true);
+      delete shelf.together;
+      flushSync(() => button("Clear")!.click());
+      expect(shelf.kept.has("sent:mine")).toBe(false);
+      expect(document.body.textContent).not.toContain("Try clearing me");
     });
 
     it("rescues a kept message at startup when its conversation was already deleted elsewhere", async () => {

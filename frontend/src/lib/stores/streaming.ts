@@ -215,7 +215,7 @@ export interface StreamingStore {
     checkMissing?: SendsLookedFor,
     onTheWay?: OnTheWay,
   ): boolean;
-  clearUnconfirmedSend?(clientId: string): boolean;
+  clearUnconfirmedSend?(clientId: string): boolean | Promise<boolean>;
   takeRefusedSend?(conversationId: string, clientId: string, receive?: PrepareDraft): boolean | Promise<boolean>;
 }
 
@@ -383,7 +383,7 @@ export function createStreamingStore(
    * When `rescue` is provided, unsent/given-back sends are handed to it
    * before being forgotten.
    */
-  forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
+  forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => () => void): boolean | Promise<boolean>;
   /** Every send that only its conversation's record can settle. */
   adriftSends(conversationId?: string): AdriftSend[];
   /** Snapshot the sends to check, across all threads when opening a conversation. */
@@ -693,10 +693,12 @@ export function createStreamingStore(
     const told: string[] = [];
     for (const row of queued ?? []) if (row.client_id) held.push({ clientId: row.client_id });
     for (const row of messages) {
-      if (!row.client_id) continue;
+      // Branch copies keep the original client id but have no turn.
+      // Even while a plugin is deciding, a copy can already be visible.
+      if (!row.client_id || !row.turn_id) continue;
       // A snapshot can show a provisional row just before a veto. Only
       // the live queue events let us follow that input through admission.
-      if (row.turn_id && runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
+      if (runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
       else told.push(row.client_id);
     }
     ledger.heldByGateway(conversationId, held);
@@ -928,7 +930,7 @@ export function createStreamingStore(
     messages: MessageView[],
   ): MessageView | undefined {
     if (!request) return;
-    return messages.find((message) => message.id !== undefined && message.client_id === request.message.client_id);
+    return messages.find((message) => message.turn_id && message.client_id === request.message.client_id);
   }
 
   // ---- Public interface -------------------------------------------------------
@@ -1593,13 +1595,13 @@ export function createStreamingStore(
       return ledger.takenByPerson(conversationId, clientId, receive);
     },
 
-    clearUnconfirmedSend(clientId): boolean {
+    clearUnconfirmedSend(clientId) {
       const conversationId = currentConversationId();
       if (!conversationId) return false;
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const send = ledger.get(conversationId, clientId);
       if (!send || send.state !== "unconfirmed" || send.thread_id !== threadId) return false;
-      return ledger.takenByPerson(conversationId, clientId) !== false;
+      return ledger.takenByPerson(conversationId, clientId);
     },
 
     messagesWritten(conversationId, clientIds): void {
@@ -1627,8 +1629,8 @@ export function createStreamingStore(
       return ledger.syncFromStorage(clientId, read);
     },
 
-    forgetSends(conversationId, rescue): void {
-      ledger.conversationDeleted(conversationId, rescue);
+    forgetSends(conversationId, rescue) {
+      return ledger.conversationDeleted(conversationId, rescue);
     },
 
     adriftSends(conversationId) {

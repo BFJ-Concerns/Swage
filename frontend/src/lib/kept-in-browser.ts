@@ -300,7 +300,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
     // over it. Every write verifies ownership inside its own transaction so a
     // tab left open on an earlier install can never write into another
     // install's storage.
-    const write = (asked: readonly ShelfOp[]): void | Promise<boolean> => {
+    const write = (asked: readonly ShelfOp[], together = false): void | Promise<boolean> => {
       // The last thing asked of a record is what becomes of it.
       if (!asked.length) return;
       if (!owned) return Promise.resolve(false);
@@ -308,14 +308,15 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       const { pack, added, reused, released, undo } = pictures.change([...final.keys()]);
       const ops = [...final.values()].map((op) =>
         op.type === "put" ? { ...op, value: pack(op.key, op.value) } : op);
-      // Stage ownership first. An unsaved picture can exceed localStorage
-      // on its own. A saved picture never needs to fit there again.
-      const { settles, staged } = setDown(ops);
-      for (const [key, value] of added) {
-        const image = { type: "put" as const, key, value };
-        if (staged) settles.set(key, setDown([image]).settles.get(key)!);
-        ops.push(image);
+      // A picture saved inline by an earlier release has no separate
+      // record yet. Stage its bytes with the move or wait for the whole
+      // transaction. A standalone first save can still keep just the words.
+      const images = Array.from(added, ([key, value]) => ({ type: "put" as const, key, value }));
+      const { settles, staged } = setDown(together ? [...ops, ...images] : ops);
+      if (staged && !together) {
+        for (const image of images) settles.set(image.key, setDown([image]).settles.get(image.key)!);
       }
+      ops.push(...images);
       for (const ref of reused.keys()) {
         const pending = ownPending(ref);
         if (pending) settles.set(ref, [pending.token]);
@@ -476,7 +477,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         } finally {
           gathered = null;
         }
-        return write(asked);
+        return write(asked, true);
       },
       onChangedElsewhere(listener) {
         channel?.addEventListener("message", (event: MessageEvent) => {

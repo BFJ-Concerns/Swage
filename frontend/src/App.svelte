@@ -29,13 +29,10 @@
   import { openPage, type OpenPage } from "./lib/open-pages";
   import { randomUuid } from "./lib/random-uuid";
   import {
-    appendToDraft,
+    prepareRescue,
     discardDraft,
     draftConversationIds,
     keepDrafts,
-    keepTogether,
-    moveDraft,
-    UNSTARTED_SESSION,
   } from "./lib/stores/drafts";
   import { fetchSettings } from "./lib/api/settings";
   import { modelNames as namesOfModels } from "./lib/model-names";
@@ -667,6 +664,8 @@
   // knows where to find them.
   let rescuedNotices = $state<{ id: number; count: number; picturesLost: boolean }[]>([]);
   let rescuedNoticeCount = 0;
+  const rescuing = new Set<string>();
+  let rescueFailed = $state<string[]>([]);
 
   function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
     const lines = deletionOutcome(deleted, answer);
@@ -678,10 +677,10 @@
   function forgetSession(
     id: string,
     rescue?: Parameters<typeof streamingStore.forgetSends>[1],
-  ): void {
+  ) {
     recoveringTurns.delete(id);
     streamingStore.endDeletedConversation(id);
-    streamingStore.forgetSends(id, rescue);
+    return streamingStore.forgetSends(id, rescue);
   }
 
   // A session open here, or one holding kept sends or drafts off-screen, was
@@ -698,24 +697,29 @@
     // words go with it. What is kept is looked for again once that is done.
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
-    let rescuedCount = 0;
+    if (rescuing.has(id) || rescueFailed.includes(id)) return;
+    rescuing.add(id);
+    let rescuedCount = draftConversationIds().includes(id) ? 1 : 0;
     let picturesLost = false;
-    keepTogether(() => {
-      if (moveDraft(id, UNSTARTED_SESSION)) rescuedCount += 1;
-      forgetSession(id, (sends) => {
-        rescuedCount += sends.length;
-        picturesLost = sends.some((send) => send.left_out?.includes("attachments"));
-        for (const send of sends) {
-          const pictures = (send.attachments ?? []).map(({ url }, index) => ({
-            name: `Attachment ${index + 1}`, url,
-          }));
-          appendToDraft(UNSTARTED_SESSION, send.content, pictures);
-        }
-      });
+    const saved = forgetSession(id, (sends) => {
+      rescuedCount += sends.length;
+      picturesLost = sends.some((send) => send.left_out?.includes("attachments"));
+      return prepareRescue(id, sends);
     });
-    if (!inViewHere && rescuedCount > 0) {
-      rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];
-    }
+    const finish = (ok: boolean) => {
+      rescuing.delete(id);
+      if (!ok) {
+        rescueFailed = [...rescueFailed, id];
+        return;
+      }
+      if (!inViewHere && rescuedCount > 0) {
+        rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];
+      }
+      // A tab may have handed over more sends while IndexedDB was busy.
+      if (streamingStore.keptConversationIds().includes(id)) sessionDeleted(id);
+    };
+    if (typeof saved === "boolean") finish(saved);
+    else void saved.then(finish);
     if (!inViewHere) return;
     router.conversationDeleted(id);
     void conversationStore.refreshConversations!();
@@ -1309,6 +1313,16 @@
         )}>{sameConversation ? "Open branch" : "Open session"}</button>
         <button class="icon-btn" aria-label="Dismiss notice"
           onclick={() => (dismissedUnsent = [...dismissedUnsent, place.clientId])}><Icon name="close" /></button>
+      </div>
+    {/each}
+
+    {#each rescueFailed as id (id)}
+      <div class="toast float" role="alert">
+        <span>Your browser could not move the messages from a deleted session to a new draft. Free some space and try again.</span>
+        <button class="text-btn" onclick={() => {
+          rescueFailed = rescueFailed.filter((failed) => failed !== id);
+          sessionDeleted(id);
+        }}>Retry move</button>
       </div>
     {/each}
 
