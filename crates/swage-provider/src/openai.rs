@@ -24,6 +24,7 @@ use crate::provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
 };
+use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
     is_openai_reasoning_model, openai_model_effort_capability as model_effort_capability,
 };
@@ -943,82 +944,52 @@ impl OpenAiProvider {
         build: impl Fn() -> ChatCompletionsRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        // On the heap, so that no caller holds two attempts across its await.
+        let attempt = || Box::pin(self.complete_attempt(&build, report));
+        match attempt().await {
+            Err((refusal, true)) => {
+                resend_whole(
+                    Correction::Guessed,
+                    refusal,
+                    self.config.api_key.as_deref(),
+                    report,
+                    async { attempt().await.map_err(|(error, _)| error) },
+                )
+                .await
+            }
+            outcome => outcome.map_err(|(error, _)| error),
+        }
+    }
+
+    /// One request and its reply. A failure says whether joining the
+    /// system messages may put it right.
+    async fn complete_attempt(
+        &self,
+        build: &impl Fn() -> ChatCompletionsRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, (ProviderError, bool)> {
+        let trying = crate::retry::trying_correction();
         let body = build();
-        let first = match self.complete_once(&body, report).await {
-            Err(error) if body.should_try_joined(&error) => error,
-            Ok(response) => {
-                let Some(error) = response
-                    .error
-                    .as_ref()
-                    .filter(|_| response.choices.is_empty())
-                else {
-                    return Self::parse_completion(response, report);
-                };
-                let failure = ProviderError::InvalidResponse(crate::provider::without_key(
-                    &stream_error_message(error),
-                    self.config.api_key.as_deref(),
-                ));
-                if !body.embedded_refusal(error) {
-                    return Err(failure);
-                }
-                failure
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(reserve) = crate::retry::correction_reporter()
-            && !reserve()
+        let response = self.complete_once(&body, report).await.map_err(|error| {
+            let joining_may_help = body.should_try_joined(&error);
+            (error, joining_may_help)
+        })?;
+        if let Some(error) = response
+            .error
+            .as_ref()
+            .filter(|_| response.choices.is_empty())
         {
-            return Err(first);
-        }
-        report(CallObservation::Refused {
-            message: crate::provider::without_key(
-                &first.to_string(),
+            let failure = ProviderError::InvalidResponse(crate::provider::without_key(
+                &stream_error_message(error),
                 self.config.api_key.as_deref(),
-            ),
-            resending: true,
-        });
-        let joined = crate::retry::trial_request(build);
-        let trial = self.complete_once(&joined, report).await;
-        let refused = |message| {
-            report(CallObservation::Refused {
-                message,
-                resending: false,
-            });
-        };
-        match trial {
-            Ok(response) if !response.choices.is_empty() => {
-                let reply = Self::parse_completion(response, report)?;
-                if !reply.content.trim().is_empty() || !reply.tool_calls.is_empty() {
-                    self.config.corrections.single_system.remember(&body.model);
-                }
-                Ok(reply)
-            }
-            Err(
-                error @ (ProviderError::CallStopped { .. }
-                | ProviderError::Auth { .. }
-                | ProviderError::Redirect { .. }
-                | ProviderError::ClientUnavailable { .. }),
-            ) => Err(error),
-            Err(error) => {
-                refused(crate::provider::without_key(
-                    &error.to_string(),
-                    self.config.api_key.as_deref(),
-                ));
-                Err(first)
-            }
-            Ok(response) => {
-                refused(response.error.as_ref().map_or_else(
-                    || "no choices in response".to_owned(),
-                    |error| {
-                        crate::provider::without_key(
-                            &stream_error_message(error),
-                            self.config.api_key.as_deref(),
-                        )
-                    },
-                ));
-                Err(first)
-            }
+            ));
+            return Err((failure, body.embedded_refusal(error)));
         }
+        let reply = Self::parse_completion(response, report).map_err(|error| (error, false))?;
+        if trying && (!reply.content.trim().is_empty() || !reply.tool_calls.is_empty()) {
+            self.config.corrections.single_system.remember(&body.model);
+        }
+        Ok(reply)
     }
 
     fn parse_completion(
@@ -2263,7 +2234,7 @@ impl LlmProvider for OpenAiProvider {
             let departure = crate::call_wrapper::StreamDeparture::default();
             let resend_here = || {
                 if let Some(correction) = correction {
-                    correction();
+                    correction(Correction::Guessed);
                     false
                 } else {
                     true
@@ -2284,7 +2255,8 @@ impl LlmProvider for OpenAiProvider {
                     let resend = body.should_try_joined(&e) && resend_here();
                     let failure = without_key(crate::http::failure_chunk(e));
                     if resend {
-                        return crate::retry::resend_stream(&provider, request, tx, failure).await;
+                        return resend_stream(Correction::Guessed, &provider, request, tx, failure)
+                            .await;
                     }
                     return departure.fail(&tx, failure);
                 }
@@ -2473,7 +2445,7 @@ impl LlmProvider for OpenAiProvider {
                 && matches!(terminal, StreamChunk::Error { .. })
                 && resend_here()
             {
-                return crate::retry::resend_stream(&provider, request, tx, terminal).await;
+                return resend_stream(Correction::Guessed, &provider, request, tx, terminal).await;
             }
             if trying && output.saw_output && matches!(terminal, StreamChunk::Done { .. }) {
                 provider
@@ -4138,6 +4110,68 @@ mod tests {
                 &[2, 1, 2],
             )
             .await;
+        }
+    }
+
+    /// A server that is busy when it is sent the joined messages has said
+    /// nothing of the layout, so they are sent joined again.
+    #[tokio::test]
+    async fn a_passing_failure_of_the_trial_retries_the_joined_messages() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            for method in ["whole", "tools", "stream"] {
+                let joined = std::sync::atomic::AtomicUsize::new(0);
+                let server = crate::test_support::serve_requests(3, move |body| {
+                    if body["messages"][1]["role"] == "system" {
+                        return ("400 Bad Request", "application/json", TEMPLATE_ERROR.into());
+                    }
+                    if joined.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return (status, "text/plain", "busy".into());
+                    }
+                    if body["stream"] == true {
+                        let reply = content_frame("Hello") + STOP_FRAMES;
+                        ("200 OK", "text/event-stream", reply)
+                    } else {
+                        ("200 OK", "application/json", HELLO_REPLY.into())
+                    }
+                });
+                let provider = OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "local",
+                    server.base_url(),
+                ));
+                let retry = crate::retry::RetryProvider::new(
+                    provider.clone(),
+                    crate::retry::RetryConfig {
+                        max_retries: 1,
+                        initial_backoff: std::time::Duration::ZERO,
+                        ..Default::default()
+                    },
+                );
+                let request = two_system_messages();
+                let reply = match method {
+                    "whole" => retry.complete(request.clone()).await.unwrap().content,
+                    "tools" => {
+                        retry
+                            .complete_with_tools(search_with_two_instructions())
+                            .await
+                            .unwrap()
+                            .content
+                    }
+                    _ => {
+                        let chunks: Vec<_> = retry.stream(request.clone()).collect().await;
+                        assert!(
+                            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                            "{chunks:?}"
+                        );
+                        reply_of(&chunks)
+                    }
+                };
+                assert_eq!(reply, "Hello", "{method} {status}");
+                assert_eq!(
+                    provider.provider_request_snapshot(&request, false)["body"]["messages"][0]["content"],
+                    "A\n\nB",
+                    "the answer teaches the layout: {method} {status}"
+                );
+            }
         }
     }
 

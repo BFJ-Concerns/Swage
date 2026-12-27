@@ -25,6 +25,7 @@ use swage_core::{
 };
 
 use crate::openai::{is_openai_reasoning_model, model_effort_capability, openai_reasoning_effort};
+use crate::retry::{Correction, resend_stream, resend_whole};
 
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
@@ -1179,58 +1180,60 @@ impl ResponsesProvider {
 
     async fn complete_request(
         &self,
-        mut body: ResponsesRequest,
+        build: impl Fn() -> ResponsesRequest,
         report: &CallReport<'_>,
     ) -> Result<(ResponsesResponse, ResponseOutput), ProviderError> {
-        let first = self.complete_once(&body, report).await;
-        let refused = match &first {
-            Err(error) => body.summary_refused(error),
-            Ok(response) => {
-                response.output.is_empty()
-                    && response
-                        .error
-                        .as_ref()
-                        .is_some_and(|error| body.summary_diagnostic(error, false))
+        // On the heap, so that no caller holds two attempts across its await.
+        let attempt = || Box::pin(self.complete_attempt(&build, report));
+        match attempt().await {
+            Err((refusal, true)) => {
+                resend_whole(
+                    Correction::Stated,
+                    refusal,
+                    self.config.api_key.as_deref(),
+                    report,
+                    async { attempt().await.map_err(|(error, _)| error) },
+                )
+                .await
             }
-        };
-        let trial = refused && crate::retry::correction_reporter().is_none_or(|reserve| reserve());
-        let response = if trial {
-            let message = match &first {
-                Err(error) => error.to_string(),
-                Ok(response) => response
-                    .error
-                    .as_ref()
-                    .and_then(|error| error["message"].as_str().or_else(|| error.as_str()))
-                    .unwrap_or("response failed without a message")
-                    .to_owned(),
-            };
-            report(CallObservation::Refused {
-                message: crate::provider::without_key(&message, self.config.api_key.as_deref()),
-                resending: true,
-            });
-            let effort = body.reasoning.and_then(|reasoning| reasoning.effort);
-            body.reasoning = crate::retry::trial_request(|| self.reasoning(&body.model, effort));
-            self.complete_once(&body, report).await?
-        } else {
-            first?
+            outcome => outcome.map_err(|(error, _)| error),
+        }
+    }
+
+    /// One request and its reply. A failure says whether it was a refusal
+    /// of the summary asked for.
+    async fn complete_attempt(
+        &self,
+        build: &impl Fn() -> ResponsesRequest,
+        report: &CallReport<'_>,
+    ) -> Result<(ResponsesResponse, ResponseOutput), (ProviderError, bool)> {
+        let trying = crate::retry::trying_correction();
+        let body = build();
+        let response = self.complete_once(&body, report).await.map_err(|error| {
+            let summary_refused = body.summary_refused(&error);
+            (error, summary_refused)
+        })?;
+        let failed = |message: &str| {
+            ProviderError::InvalidResponse(crate::provider::without_key(
+                message,
+                self.config.api_key.as_deref(),
+            ))
         };
         if let Some(error) = &response.error {
             let message = error["message"]
                 .as_str()
                 .or_else(|| error.as_str())
                 .unwrap_or("response failed without a message");
-            return Err(ProviderError::InvalidResponse(
-                crate::provider::without_key(message, self.config.api_key.as_deref()),
-            ));
+            let summary_refused =
+                response.output.is_empty() && body.summary_diagnostic(error, false);
+            return Err((failed(message), summary_refused));
         }
         if response.status.as_deref() == Some("failed") {
-            return Err(ProviderError::InvalidResponse(
-                "response failed without a message".into(),
-            ));
+            return Err((failed("response failed without a message"), false));
         }
-        let output =
-            Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
-        if trial && (!output.text.trim().is_empty() || !output.calls.is_empty()) {
+        let output = Self::extract_output(&response.output)
+            .map_err(|error| (ProviderError::InvalidResponse(error), false))?;
+        if trying && (!output.text.trim().is_empty() || !output.calls.is_empty()) {
             self.config.corrections.no_summary.remember(&body.model);
         }
         Ok((response, output))
@@ -1310,8 +1313,9 @@ impl LlmProvider for ResponsesProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let body = self.build_request(&request, false);
-        let (response, output) = self.complete_request(body, report).await?;
+        let (response, output) = self
+            .complete_request(|| self.build_request(&request, false), report)
+            .await?;
 
         Ok(CompletionResponse {
             usage: response.usage.as_ref().map(|usage| usage.token_usage()),
@@ -1344,8 +1348,9 @@ impl LlmProvider for ResponsesProvider {
         request: ToolCompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let body = self.build_tool_request(&request, false);
-        let (response, output) = self.complete_request(body, report).await?;
+        let (response, output) = self
+            .complete_request(|| self.build_tool_request(&request, false), report)
+            .await?;
 
         Ok(ToolCompletionResponse {
             usage: response.usage.as_ref().map(|usage| usage.token_usage()),
@@ -1423,9 +1428,10 @@ impl LlmProvider for ResponsesProvider {
             crate::provider::mask_failure(&mut terminal, provider.config.api_key.as_deref());
             if refused {
                 if let Some(correction) = correction {
-                    correction();
+                    correction(Correction::Stated);
                 } else {
-                    return crate::retry::resend_stream(&provider, request, tx, terminal).await;
+                    return resend_stream(Correction::Stated, &provider, request, tx, terminal)
+                        .await;
                 }
             }
             if matches!(terminal, StreamChunk::Done { .. }) {
@@ -2013,6 +2019,108 @@ mod tests {
 
     const SUMMARY_ERROR: &str =
         r#"{"param":"reasoning.summary","message":"Unsupported parameter"}"#;
+
+    #[tokio::test]
+    async fn a_transient_failure_retries_without_the_refused_summary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            for method in ["whole", "tools", "stream"] {
+                let calls = AtomicUsize::new(0);
+                let server = crate::test_support::serve_requests(3, move |body| {
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    if body["reasoning"]["summary"] == "auto" {
+                        return ("400 Bad Request", "application/json", SUMMARY_ERROR.into());
+                    }
+                    if index == 1 {
+                        return (status, "text/plain", "busy".into());
+                    }
+                    hello(&body)
+                });
+                let provider = crate::retry::RetryProvider::new(
+                    ResponsesProvider::from_config(ProviderConfig::keyless(
+                        "gpt-5",
+                        server.base_url(),
+                    )),
+                    crate::retry::RetryConfig {
+                        initial_backoff: std::time::Duration::ZERO,
+                        ..Default::default()
+                    },
+                );
+                let request = empty_completion_request();
+                match method {
+                    "stream" => {
+                        let chunks: Vec<_> = provider.stream(request.clone()).collect().await;
+                        assert!(
+                            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                            "{chunks:?}"
+                        );
+                        assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Delta { content } if content == "Hello")));
+                    }
+                    "tools" => {
+                        let reply = provider
+                            .complete_with_tools(ToolCompletionRequest {
+                                messages: vec![ChatMessage::new(Role::User, "Hello")],
+                                model: None,
+                                max_tokens: None,
+                                temperature: None,
+                                stop_sequences: None,
+                                metadata: None,
+                                tool_definitions: vec![
+                                    serde_json::json!({"name":"search","description":"Search"}),
+                                ],
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(reply.content, "Hello");
+                    }
+                    _ => assert_eq!(
+                        provider.complete(request.clone()).await.unwrap().content,
+                        "Hello"
+                    ),
+                }
+                assert!(
+                    provider.provider_request_snapshot(&request, false)["body"]
+                        .get("reasoning")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    /// The person never chose a summary, so once it is left out what they
+    /// are told is what else the endpoint refused.
+    #[tokio::test]
+    async fn a_refusal_of_the_request_without_a_summary_is_the_one_told() {
+        for retried in [false, true] {
+            for stream in [false, true] {
+                let server = crate::test_support::serve_requests(2, |body| {
+                    let refusal = if body["reasoning"]["summary"] == "auto" {
+                        SUMMARY_ERROR
+                    } else {
+                        r#"{"error":{"message":"This model is not available to you"}}"#
+                    };
+                    ("400 Bad Request", "application/json", refusal.into())
+                });
+                let bare = ResponsesProvider::from_config(ProviderConfig::keyless(
+                    "gpt-5",
+                    server.base_url(),
+                ));
+                let provider: Box<dyn LlmProvider> = if retried {
+                    Box::new(crate::retry::RetryProvider::with_defaults(bare))
+                } else {
+                    Box::new(bare)
+                };
+                let request = empty_completion_request();
+                let told = if stream {
+                    let chunks: Vec<_> = provider.stream(request).collect().await;
+                    format!("{:?}", chunks.last())
+                } else {
+                    provider.complete(request).await.unwrap_err().to_string()
+                };
+                assert!(told.contains("not available to you"), "{told}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_late_summary_error_never_replays_output() {
