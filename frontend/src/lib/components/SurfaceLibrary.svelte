@@ -242,10 +242,19 @@
     // showed it and is measured against that: this answer is none of its
     // own, and would have its next save send the older name back.
     answer((held) => {
-      // What is left of the change to the tags: what was taken off or
-      // added since the save went out.
-      const removed = held.removed.filter((tag) => !sent.removed.includes(tag));
-      const stillToAdd = held.added.filter((tag) => !added.includes(tag));
+      // What is left of the change to the tags, now that the entry holds
+      // the change as it was sent: what was taken off or added since the
+      // save went out, and what was sent and has been undone since. A tag
+      // taken off, saved so and put back is to be added again, and one
+      // added, saved so and taken off is to be taken off.
+      const removed = [...new Set([
+        ...held.removed.filter((tag) => !sent.removed.includes(tag)),
+        ...sent.added.filter((tag) => !held.added.includes(tag)),
+      ])];
+      const stillToAdd = [...new Set([
+        ...held.added.filter((tag) => !added.includes(tag)),
+        ...sent.removed.filter((tag) => !held.removed.includes(tag)),
+      ])];
       const nameAsSent = held.name === sent.name;
       const descriptionAsSent = held.description === sent.description;
       if (

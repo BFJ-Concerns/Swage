@@ -1440,6 +1440,63 @@ describe("changing a library entry from the library page", () => {
     expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: undefined });
   });
 
+  it("adds a tag again that was taken off, saved so, and put back while that save was out", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry(["ops", "daily"]);
+    button("Remove tag ops", form).click();
+    flushSync();
+    button("Save", form).click();
+    flushSync();
+    // The person thinks better of it before the save answers.
+    type("Tag to add", "ops");
+    button("Add tag", form).click();
+    flushSync();
+    pending.resolve({
+      name: "Plan", description: "A plan", tags: ["daily"], updated_at: "2026-10-02T10:00:00Z",
+    } as LibraryEntryResponse);
+    await settled();
+
+    // The entry was saved without the tag. The form still shows it, and is
+    // not closed as though nothing were left to save.
+    expect(form.isConnected).toBe(true);
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["daily", "ops"]);
+
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, tags: ["daily", "ops"] });
+  });
+
+  it("takes a tag off again that was added, saved so, and taken off while that save was out", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry();
+    type("Tag to add", "daily");
+    button("Add tag", form).click();
+    flushSync();
+    button("Save", form).click();
+    flushSync();
+    button("Remove tag daily", form).click();
+    flushSync();
+    pending.resolve({
+      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z",
+    } as LibraryEntryResponse);
+    await settled();
+
+    expect(form.isConnected).toBe(true);
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["ops"]);
+
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, tags: ["ops"] });
+  });
+
   it("takes one tag off an entry and leaves the rest as they were", async () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
     onTestFinished(() => update.mockRestore());
