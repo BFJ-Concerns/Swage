@@ -1873,7 +1873,7 @@ async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
             fixture.release_input.notify_one();
             let view = view_until(&pages.router, page, |v| v["dialog"].is_object()).await;
             assert_eq!(view["dialog"]["message"], "Widget asks?");
-            assert_eq!(view["address"], site);
+            assert_eq!(view["dialog"]["site"], site);
             let (_, listed) = http(&pages.router, "GET", "/api/browser-pages").await;
             assert_eq!(listed["pages"][0]["site"], site);
             act(&pages.router, page, answer_box(&view)).await;
@@ -4738,6 +4738,61 @@ async fn nothing_slips_in_as_a_page_is_handed_back() {
     pages.host.shutdown().await;
 }
 
+/// The address bar names the page the person is on: not the website whose
+/// message is over it, nor the browser's own page for one that did not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_gives_the_address_of_the_page_itself() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for (path, from) in [
+        (
+            "/nested-question",
+            Some(format!("http://localhost:{}", pages.site.addr.port())),
+        ),
+        ("/asks-without-site", None),
+    ] {
+        let page = pages.open(path).await;
+        let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+        assert_eq!(asked["address"], pages.site.url(path));
+        assert_eq!(asked["dialog"]["site"], json!(from));
+        close_page(&pages.router, &page, false).await;
+    }
+
+    let page = pages.open("/boxes").await;
+    let site = pages.site.url("/boxes");
+    view_until(&pages.router, &page, |view| view["address"] == site).await;
+    // Chromium refuses these ports without making a request.
+    for mistyped in ["http://127.0.0.1:1/", "http://127.0.0.1:7/"] {
+        act(
+            &pages.router,
+            &page,
+            json!([{"kind": "open", "address": mistyped}]),
+        )
+        .await;
+        view_until(&pages.router, &page, |view| {
+            view["address"] == mistyped && view["problem"].is_string()
+        })
+        .await;
+    }
+    act(&pages.router, &page, json!([{"kind": "back"}])).await;
+    let back = view_until(&pages.router, &page, |view| {
+        view["address"] != "http://127.0.0.1:7/"
+    })
+    .await;
+    assert_eq!(back["address"], "http://127.0.0.1:1/");
+    assert!(
+        back["problem"].to_string().contains("did not open"),
+        "{back}"
+    );
+    act(&pages.router, &page, json!([{"kind": "back"}])).await;
+    let back = view_until(&pages.router, &page, |view| view["address"] == site).await;
+    assert!(back["problem"].is_null(), "{}", back["problem"]);
+    pages.host.shutdown().await;
+}
+
 /// The pointer's button does not stay down on a page that showed a message as
 /// it was pressed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4875,7 +4930,8 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
     assert_eq!(taken["site"], json!(expected), "{taken}");
     let page = taken["id"].as_str().expect("id of the page taken");
     let view = view_until(&router, page, |v| v["dialog"].is_object()).await;
-    assert_eq!(view["address"], expected.as_deref().unwrap_or_default());
+    assert_eq!(view["address"], site.url(path));
+    assert_eq!(view["dialog"]["site"], json!(expected));
     assert_eq!(view["dialog"]["message"], "Framed?");
     let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
     assert_eq!(listed["pages"][0]["site"], json!(expected));
@@ -5020,7 +5076,11 @@ async fn a_window_that_asks_as_it_loads_is_answered() {
         act(&pages.router, &page, press(button)(&shown)).await;
         let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
         assert_eq!(asked["dialog"]["message"], says, "{button}");
-        assert_eq!(asked["address"], address);
+        assert_eq!(asked["dialog"]["site"], pages.site.url(""), "{button}");
+        // The last two are at no address of their own.
+        if address != pages.site.url("") {
+            assert_eq!(asked["address"], address, "{button}");
+        }
         act(&pages.router, &page, answer_box(&asked)).await;
         view_until(&pages.router, &page, |view| {
             view["popup"] == true && view["dialog"].is_null() && view["picture"].is_object()
@@ -5191,14 +5251,11 @@ async fn reloading_a_failed_address_clears_the_notice_only_when_it_opens() {
     )
     .await;
     view_until(&pages.router, &page, |v| {
-        v["problem"].is_string() && v["address"] == "chrome-error://chromewebdata/"
+        v["problem"].is_string() && v["address"] == hello
     })
     .await;
     act(&pages.router, &page, json!([{"kind":"reload"}])).await;
-    let failed = view_until(&pages.router, &page, |v| {
-        v["address"] == "chrome-error://chromewebdata/"
-    })
-    .await;
+    let failed = view_until(&pages.router, &page, |v| v["address"] == hello).await;
     assert!(failed["problem"].is_string());
 
     let listener = socket.listen(16).unwrap();
@@ -5611,10 +5668,8 @@ async fn a_person_signs_in_through_a_window_with_no_agent_asking() {
     )
     .await;
     let asked = view_until(&router, &page, |view| view["dialog"].is_object()).await;
-    assert_eq!(
-        asked["dialog"],
-        json!({"id": 1, "kind": "confirm", "message": "Share your name?", "suggestion": null})
-    );
+    assert_eq!(asked["dialog"]["kind"], "confirm");
+    assert_eq!(asked["dialog"]["message"], "Share your name?");
     act(&router, &page, answer_box(&asked)).await;
     // The window closes itself, and the page it was opened from goes on.
     view_until(&router, &page, |view| {

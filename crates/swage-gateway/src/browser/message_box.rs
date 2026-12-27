@@ -43,10 +43,19 @@ pub(super) struct MessageBox {
     pub(super) url: Option<String>,
     /// Only an actual web address is a destination for a stored login.
     pub(super) document_url: String,
+    /// Whether a frame of the page or window is asking, and not that itself.
+    framed: bool,
     /// The page's document when it opened, where that was seen to load.
     pub(super) document: Option<LoaderId>,
     /// The page or window that is showing it.
     window: TargetId,
+}
+
+impl MessageBox {
+    /// The address of `window`, where that is itself asking.
+    pub(super) fn page_address(&self, window: &TargetId) -> Option<String> {
+        (self.window == *window && !self.framed).then(|| self.document_url.clone())
+    }
 }
 
 /// The boxes that one page and the windows it has opened are showing. A
@@ -242,9 +251,11 @@ impl MessageBoxes {
         };
         let opened = Arc::new(MessageBox {
             number,
-            shown: shown(number, event),
+            shown: shown(number, event, url.as_deref()),
             url,
             document_url: event.url.clone(),
+            // A page's main frame has the page's own id.
+            framed: event.frame_id.as_ref() != window.as_ref(),
             document,
             window: window.clone(),
         });
@@ -460,9 +471,16 @@ impl ListenedPages {
     }
 }
 
-fn shown(number: u32, event: &EventJavascriptDialogOpening) -> BrowserPageDialog {
+fn shown(
+    number: u32,
+    event: &EventJavascriptDialogOpening,
+    url: Option<&str>,
+) -> BrowserPageDialog {
     BrowserPageDialog {
         id: number,
+        site: url
+            .and_then(super::destination_of)
+            .map(|destination| destination.site),
         kind: match event.r#type {
             DialogType::Alert => BrowserPageDialogKind::Alert,
             DialogType::Confirm => BrowserPageDialogKind::Confirm,
@@ -625,12 +643,14 @@ mod tests {
             number: 3,
             shown: BrowserPageDialog {
                 id: 3,
+                site: Some("https://example.test".into()),
                 kind,
                 message: message.into(),
                 suggestion: None,
             },
             url: Some("https://example.test/".into()),
             document_url: "https://example.test/".into(),
+            framed: false,
             document: None,
             window: TargetId::new("page"),
         }

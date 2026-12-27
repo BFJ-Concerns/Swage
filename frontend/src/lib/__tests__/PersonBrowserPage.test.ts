@@ -102,7 +102,7 @@ describe("a page as controls", () => {
     expect(document.activeElement).toBe(code);
 
     // A message takes it, and gives it back.
-    give(showing({ stamp: "s4", dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    give(showing({ stamp: "s4", dialog: { id: 1, site: "https://example.org", kind: "alert", message: "Hello", suggestion: null } }));
     await vi.waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("alertdialog"));
     give(showing({ stamp: "s5", parts: [field({})] }));
     await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("Page controls"));
@@ -199,7 +199,7 @@ describe("a page as controls", () => {
   });
 
   it("puts the page's own question to the person and holds the rest back", async () => {
-    await open(showing({ picture: null, dialog: { id: 4, kind: "confirm", message: "Share your name?", suggestion: null } }));
+    await open(showing({ picture: null, dialog: { id: 4, site: "https://example.org", kind: "confirm", message: "Share your name?", suggestion: null } }));
     const asked = document.querySelector<HTMLElement>("[role=alertdialog]")!;
     expect(asked.textContent).toContain("https://example.org says");
     expect(asked.textContent).toContain("Share your name?");
@@ -210,16 +210,22 @@ describe("a page as controls", () => {
   });
 
   it("warns when the site asking the question is unknown", async () => {
-    await open(showing({ address: "", picture: null, dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    await open(showing({ picture: null, dialog: { id: 1, site: null, kind: "alert", message: "Hello", suggestion: null } }));
     const asked = document.querySelector<HTMLElement>("[role=alertdialog]")!;
     expect(asked.textContent).toContain("Message from an unknown site");
     expect(asked.textContent).not.toContain("example.org");
   });
 
+  it("says which website asks, and leaves the page's own address alone", async () => {
+    await open(showing({ picture: null, dialog: { id: 1, site: "https://embedded.test", kind: "alert", message: "Hello", suggestion: null } }));
+    expect(document.querySelector("[role=alertdialog]")!.textContent).toContain("https://embedded.test says");
+    expect(document.querySelector<HTMLInputElement>("[aria-label=Address]")!.value).toBe("https://example.org/sign-in");
+  });
+
   it("asks a second question afresh, and keeps an answer that did not arrive", async () => {
     const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
     const asks = (id: number, message: string, suggestion: string | null) =>
-      showing({ stamp: `s${id}`, picture: null, dialog: { id, kind: "prompt", message, suggestion } });
+      showing({ stamp: `s${id}`, picture: null, dialog: { id, site: "https://example.org", kind: "prompt", message, suggestion } });
     await open(asks(1, "Your name?", null));
     vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
     type(answer(), "Ada");
@@ -359,7 +365,7 @@ describe("a page as a picture", () => {
   it("keeps a draft while the page shows a message", async () => {
     await open(showing({ parts: [field({ focused: true })] }));
     type(typingField(), "correct-horse");
-    give(showing({ stamp: "s2", dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    give(showing({ stamp: "s2", dialog: { id: 1, site: "https://example.org", kind: "alert", message: "Hello", suggestion: null } }));
     await vi.waitFor(() => expect(document.body.textContent).toContain("Hello"));
     expect(typingField().closest("[hidden]")).not.toBeNull();
     give(showing({ stamp: "s3", parts: [field({ focused: true })] }));
@@ -371,29 +377,29 @@ describe("a page as a picture", () => {
 describe("the page's address", () => {
   const address = () => document.querySelector<HTMLInputElement>("[aria-label=Address]")!;
 
+  const problem = "There is no website at exmaple.org. Check the address.";
+
   it("is there to put right when it did not open", async () => {
     await open(showing({}));
     type(address(), "exmaple.org");
     button("Go").click();
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "open", address: "exmaple.org" }]));
-    give(showing({ stamp: "s2", address: "chrome-error://chromewebdata/" }));
-    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem: "There is no website at exmaple.org. Check the address." }));
-    await vi.waitFor(() => expect(document.body.textContent).toContain("There is no website at exmaple.org"));
+    give(showing({ stamp: "s2", address: "https://exmaple.org/", problem }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
     expect(address().value).toBe("exmaple.org");
 
     document.querySelector<HTMLButtonElement>("[aria-label=Back]")!.click();
-    give(showing({ stamp: "s4", problem: "There is no website at exmaple.org. Check the address." }));
+    give(showing({ stamp: "s3" }));
     await vi.waitFor(() => expect(address().value).toBe("https://example.org/sign-in"));
   });
 
-  it("keeps the failed address when the notice arrives before the error page", async () => {
+  it("keeps the failed address when the notice arrives before the error page, until it opens", async () => {
     await open(showing({}));
     type(address(), "exmaple.org");
     button("Go").click();
-    const problem = "There is no website at exmaple.org. Check the address.";
     give(showing({ stamp: "s2", problem }));
     await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
-    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem }));
+    give(showing({ stamp: "s3", address: "https://exmaple.org/", problem }));
     await settle();
     expect(address().value).toBe("exmaple.org");
 
@@ -407,11 +413,10 @@ describe("the page's address", () => {
     await open(showing({}));
     type(address(), "exmaple.org");
     button("Go").click();
-    const problem = "The site did not open.";
     give(showing({ stamp: "s2", problem }));
     await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
     type(address(), "example.org");
-    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem }));
+    give(showing({ stamp: "s3", address: "https://exmaple.org/", problem }));
     await settle();
     expect(address().value).toBe("example.org");
   });

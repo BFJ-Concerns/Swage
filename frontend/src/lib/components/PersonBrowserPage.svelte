@@ -44,8 +44,8 @@
   // Why the last thing done did not reach the page.
   let refused = $state<string | null>(null);
   // What the person has typed in place of the page's address, where the page
-  // was then, and whether they have asked for it.
-  let address = $state.raw<{ typed: string; from: string; sent: boolean } | null>(null);
+  // was then, whether they have asked for it, and whether it did not open.
+  let address = $state.raw<{ typed: string; from: string; sent: boolean; failed: boolean } | null>(null);
   // How the person is ending their use of the page, if they are.
   let ending = $state<"finish" | "close" | null>(null);
   // Whether Swage has been told. Nothing takes that back.
@@ -78,12 +78,11 @@
 
   function show(next: BrowserPageView): void {
     if (!next.dialog) parts = { parts: next.parts, missing: next.parts_missing };
-    // The failure notice and Chromium's error page can arrive in either
-    // order. Keep the address to correct through both.
-    if (address?.sent && next.address !== address.from) {
-      address = next.problem || next.address.startsWith("chrome-error:")
-        ? { ...address, from: next.address }
-        : null;
+    // One that did not open is kept to be put right. The notice can come
+    // before the page has left where it was.
+    if (address?.sent) {
+      if (next.problem) address = { ...address, from: next.address, failed: true };
+      else if (address.failed || next.address !== address.from) address = null;
     }
     view = next;
   }
@@ -188,7 +187,7 @@
     event.preventDefault();
     const typed = address?.typed.trim();
     if (!typed) return;
-    address = { typed, from: view?.address ?? "", sent: true };
+    address = { typed, from: view?.address ?? "", sent: true, failed: false };
     void act({ kind: "open", address: typed });
   }
 
@@ -199,7 +198,7 @@
 
   function writeAddress(typed: string): void {
     const from = address && !address.sent ? address.from : view?.address ?? "";
-    address = { typed, from, sent: false };
+    address = { typed, from, sent: false, failed: false };
   }
 
   function dropAddress(): void {
@@ -277,7 +276,7 @@
     {#if view?.dialog}
       <!-- A page may ask something else as soon as it is answered. That is a
            new message, with none of the last answer in it. -->
-      {#key view.dialog.id}<BrowserPageMessage address={view.address} dialog={view.dialog} onInput={act} />{/key}
+      {#key view.dialog.id}<BrowserPageMessage dialog={view.dialog} onInput={act} />{/key}
     {/if}
 
     <BrowserPageScreen picture={view?.picture ?? null} title={view?.title ?? ""} onInput={act} />

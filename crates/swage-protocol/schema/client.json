@@ -671,6 +671,13 @@
         "message": {
           "type": "string"
         },
+        "site": {
+          "description": "The origin that is asking, such as `https://example.org`: that of the\npage, or of a frame in it. Absent where it could not be told.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "suggestion": {
           "description": "What the page suggests as the answer, for a `prompt`.",
           "type": [
@@ -1411,7 +1418,7 @@
       "description": "What a page shows.",
       "properties": {
         "address": {
-          "description": "The address of the page shown.",
+          "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
           "type": "string"
         },
         "dialog": {
@@ -1452,7 +1459,7 @@
           "type": "boolean"
         },
         "problem": {
-          "description": "Why the last address asked for did not open.",
+          "description": "Why the address asked for did not open.",
           "type": [
             "string",
             "null"

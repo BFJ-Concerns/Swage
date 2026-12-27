@@ -537,11 +537,35 @@ impl PersonPage {
                 self.answer(reading::read(&page))
             ),
         };
+        // A page that was still loading may have got to its own address before
+        // the message that ended the wait.
+        let address = match address {
+            Some(before) if self.boxes.now().is_some() => {
+                match tokio::time::timeout(ADDRESS_WAIT, page.url()).await {
+                    Ok(Ok(Some(now))) => Some(now),
+                    _ => Some(before),
+                }
+            }
+            address => address,
+        };
+        // Chromium puts a page of its own where one did not open, which still
+        // names the address that was asked for.
+        let failed = match &address {
+            Some(address) if address.starts_with(ERROR_PAGE) => {
+                Some(self.answer(failed_address(&page)).await.flatten())
+            }
+            _ => None,
+        };
         let open = self.boxes.now();
-        let address = open
-            .as_ref()
-            .map(|open| open.url.clone().unwrap_or_default())
-            .or(address);
+        let asked_from = open.as_ref().map(|open| open.url.clone());
+        let address = match failed.clone() {
+            Some(failed) => Some(failed.unwrap_or_default()),
+            None => address.or_else(|| {
+                // A window that asks as it loads can tell of itself only
+                // through that.
+                open.as_ref()?.page_address(page.target_id())
+            }),
+        };
         let dialog = open.map(|open| {
             let mut shown = open.shown.clone();
             if let Some((number, reply)) = &self.reply
@@ -554,8 +578,15 @@ impl PersonPage {
         });
         let (title, problem) = {
             let mut now = self.now();
-            if let Some(address) = &address {
-                now.site = site_of(address);
+            if let Some(address) = asked_from
+                .as_ref()
+                .or(address.is_some().then_some(&address))
+            {
+                // One that did not open is no page of that website's.
+                now.site = address
+                    .as_deref()
+                    .filter(|_| failed.is_none())
+                    .and_then(site_of);
             }
             if let Some(read) = &read {
                 now.title.clone_from(&read.title);
@@ -563,7 +594,13 @@ impl PersonPage {
             if dialog.is_some() {
                 (String::new(), None)
             } else {
-                (now.title.clone(), now.problem.clone())
+                let problem = now.problem.clone().or_else(|| {
+                    // Gone back to, or reached by a link, it was not asked for
+                    // here.
+                    let url = Url::parse(failed.as_ref()?.as_deref()?).ok()?;
+                    Some(did_not_open(&url, None))
+                });
+                (now.title.clone(), problem)
             }
         };
         let Reading {
@@ -1179,7 +1216,7 @@ impl PersonPage {
                 let Err(CdpError::ChromeMessage(reason)) = went else {
                     return;
                 };
-                person.now().problem = Some(did_not_open(&url, &reason));
+                person.now().problem = Some(did_not_open(&url, Some(&reason)));
                 person.changed.notify_waiters();
             }
             let Ok(mut navigations) = navigations else {
@@ -1189,7 +1226,7 @@ impl PersonPage {
                 let frame = &event.frame;
                 if frame.parent_id.is_none()
                     && frame.unreachable_url.is_none()
-                    && !frame.url.starts_with("chrome-error:")
+                    && !frame.url.starts_with(ERROR_PAGE)
                 {
                     if let Some(person) = owner.upgrade() {
                         person.now().problem = None;
@@ -1528,6 +1565,11 @@ fn filled_fields(nodes: &[AxNode]) -> impl Iterator<Item = (BackendNodeId, Strin
     })
 }
 
+/// The address that `page`, an error page of Chromium's, stands in for.
+async fn failed_address(page: &Page) -> Result<Option<String>, CdpError> {
+    Ok(main_document(page).await?.unreachable_url)
+}
+
 fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
     RefEntry {
         reference: String::new(),
@@ -1537,6 +1579,10 @@ fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
         name: String::new(),
     }
 }
+
+/// How the address of the page Chromium shows for one that did not open
+/// starts.
+const ERROR_PAGE: &str = "chrome-error:";
 
 const ANSWER_FIRST: &str = "The page is showing a message. Answer that first.";
 const CURSOR_MOVED: &str =
@@ -1604,15 +1650,18 @@ pub(super) fn web_address(typed: &str) -> Result<Url, PersonPageError> {
         })
 }
 
-fn did_not_open(url: &Url, reason: &str) -> String {
+fn did_not_open(url: &Url, reason: Option<&str>) -> String {
     let host = url.host_str().unwrap_or("The page");
     match reason {
-        "net::ERR_NAME_NOT_RESOLVED" => {
+        None => format!("{host} did not open. Check the address, or try again later."),
+        Some("net::ERR_NAME_NOT_RESOLVED") => {
             format!("There is no website at {host}. Check the address.")
         }
         // The page went elsewhere before this one opened, or sent a file.
-        "net::ERR_ABORTED" => format!("{host} did not open a page."),
-        _ => format!("{host} did not open. Check the address, or try again later. ({reason})"),
+        Some("net::ERR_ABORTED") => format!("{host} did not open a page."),
+        Some(reason) => {
+            format!("{host} did not open. Check the address, or try again later. ({reason})")
+        }
     }
 }
 

@@ -74,7 +74,8 @@ pub struct BrowserPageViewQuery {
 pub struct BrowserPageView {
     /// Names this view: two with the same stamp show the same.
     pub stamp: String,
-    /// The address of the page shown.
+    /// The address of the page shown, or the one that was asked for where that
+    /// did not open. Empty where it is not known.
     pub address: String,
     pub title: String,
     /// Names the page or the window shown, for the inputs done on it.
@@ -92,7 +93,7 @@ pub struct BrowserPageView {
     /// A message the page is showing, which waits for an answer before
     /// anything else on the page can be used.
     pub dialog: Option<BrowserPageDialog>,
-    /// Why the last address asked for did not open.
+    /// Why the address asked for did not open.
     pub problem: Option<String>,
 }
 
@@ -200,6 +201,9 @@ pub struct BrowserPageDialog {
     /// Tells this message from any other of the page's, for the answer to
     /// name it by.
     pub id: u32,
+    /// The origin that is asking, such as `https://example.org`: that of the
+    /// page, or of a frame in it. Absent where it could not be told.
+    pub site: Option<String>,
     pub kind: BrowserPageDialogKind,
     pub message: String,
     /// What the page suggests as the answer, for a `prompt`.

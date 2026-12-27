@@ -355,6 +355,7 @@ mod tests {
             navigated: Some(false),
             message_box: Some(BrowserPageDialog {
                 id: 1,
+                site: Some("https://example.test".into()),
                 kind: BrowserPageDialogKind::Leaving,
                 message: String::new(),
                 suggestion: None,
