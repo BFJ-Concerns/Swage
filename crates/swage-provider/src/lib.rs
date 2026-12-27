@@ -50,6 +50,7 @@ pub mod registry;
 
 mod corrections;
 mod inline_thinking;
+mod system_prompt_in_user_message;
 mod tool_schema;
 mod transcript;
 mod usage;
