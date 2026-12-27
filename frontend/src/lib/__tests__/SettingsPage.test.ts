@@ -797,6 +797,9 @@ describe("SettingsPage", () => {
     await openProvider();
     const layout = modelSetting(key, "Instruction layout");
     expect(layout.value).toBe("auto");
+    const trouble = layout.closest("details")!;
+    expect(trouble.open).toBe(false);
+    trouble.querySelector("summary")!.click();
     for (const value of ["single_system", "in_user_message", "auto"]) {
       vi.mocked(settingsApi.saveSettings).mockClear();
       choose(layout, value);
@@ -804,6 +807,7 @@ describe("SettingsPage", () => {
       const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
       expect(sent.capabilities?.instruction_layout ?? "auto").toBe(value);
       expect(sent.capabilities?.reasoning_replay).toBe("off");
+      expect(trouble.open).toBe(true);
     }
   });
 
@@ -815,7 +819,9 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    expect(modelSetting(key, "Instruction layout").value).toBe("single_system");
+    const layout = modelSetting(key, "Instruction layout");
+    expect(layout.value).toBe("single_system");
+    expect(layout.closest("details")!.open).toBe(true);
     choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];

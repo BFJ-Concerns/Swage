@@ -7,13 +7,13 @@
 -->
 <script lang="ts">
   import ModelEffortOverride from "./ModelEffortOverride.svelte";
+  import ModelInstructionLayout from "./ModelInstructionLayout.svelte";
   import type { ProviderProtocol } from "../../protocol/ProviderProtocol";
   import type { EffortChoices } from "../../protocol/EffortChoices";
   import Icon from "../Icon.svelte";
   import { checkProviderModel } from "../../api/settings";
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { OpenAiApi } from "../../protocol/OpenAiApi";
-  import type { InstructionLayout } from "../../protocol/InstructionLayout";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
   import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
@@ -209,11 +209,6 @@
     off: "Off", minimal: "Minimal", low: "Low", medium: "Medium",
     high: "High", xhigh: "Extra high", max: "Maximum",
   };
-  const layoutLabel = settingsLabels["models.*.capabilities.instruction_layout"];
-  function setLayout(model: ModelSettings, value: string): void {
-    const layout = value === "auto" ? undefined : value as InstructionLayout;
-    model.capabilities = { ...model.capabilities, instruction_layout: layout };
-  }
   const reasoningReplayLabel = settingsLabels["models.*.capabilities.reasoning_replay"];
 
   const replayWords: Record<ReasoningReplay, string> = {
@@ -546,17 +541,6 @@
               </div>
             {/if}
             <ModelEffortOverride {model} {modelKey} {protocol} {usesChat} automatic={found?.effort?.answer ?? model.listed?.effort} labels={effortLabels} />
-            {#if usesChat}
-              <div class="detail">
-                <label for={`${modelKey}-layout`}>{layoutLabel}</label>
-                <select id={`${modelKey}-layout`} class="input" aria-label={`${layoutLabel} for ${modelKey}`} aria-describedby={`${modelKey}-layout-help`} value={model.capabilities?.instruction_layout ?? "auto"} onchange={(event) => setLayout(model, event.currentTarget.value)}>
-                  <option value="auto">Automatic</option>
-                  <option value="single_system">One system message</option>
-                  <option value="in_user_message">In a user message</option>
-                </select>
-                <small id={`${modelKey}-layout-help`}>Automatic sends separate system messages and combines them if the server refuses several. Choose one system message if the server silently drops instructions, or a user message if it accepts no system role.</small>
-              </div>
-            {/if}
             {#if efforts.length || switchOn || model.capabilities?.effort_change_costs_cache != null}
               {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", model.listed?.effort_change_costs_cache, effortChangeCostsCache?.[modelKey] ?? null, found?.effort_change_costs_cache)}
             {/if}
@@ -579,6 +563,7 @@
             {/if}
             {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools, found?.supports_tools)}
             {@render answerSetting(modelKey, model, "several_tool_calls", "Multiple tool calls per reply", "Records what the model supports. This does not change how many calls Swage allows.", model.listed?.several_tool_calls, null, found?.several_tool_calls)}
+            {#if usesChat}<ModelInstructionLayout {model} {modelKey} />{/if}
             {#if !model.from_listing}
               <div class="detail remove">
                 <button type="button" class="btn small danger opt-warn" onclick={() => onremove(modelKey)}>Remove</button>

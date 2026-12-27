@@ -1168,8 +1168,9 @@ message. Compare the request in Swage's record with the prompt the server
 actually rendered. The same model can have a different chat template on
 another server.
 
-For a Chat Completions model, open **Settings → Providers**, open the model
-and choose **Instruction layout**.
+For a Chat Completions model, open **Settings → Providers**, open the model,
+then **If this model misses some of its instructions**, and choose
+**Instruction layout**.
 
 - **Automatic** keeps instructions separate. If the server refuses the
   request, Swage can try one combined system message. It remembers that
