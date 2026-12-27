@@ -598,6 +598,56 @@ mod tests {
         assert_eq!(event["call_id"], "call-1");
     }
 
+    #[tokio::test]
+    async fn tool_previews_and_replies_mask_mixed_encodings_before_delivery() {
+        use swage_agent::AgentEvent;
+        let store = store_masking(&["pass/word", "café bleu"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store, "model");
+        let turn = Uuid::new_v4();
+        for (i, ch) in r#"{"key":"pass%5Cu002Fword","note":"caf\u00e9\\ bleu"}"#
+            .chars()
+            .enumerate()
+        {
+            assert!(
+                live.show(
+                    turn,
+                    AgentEvent::ToolPreparing {
+                        index: 0,
+                        name: (i == 0).then(|| "shell".into()),
+                        arguments: ch.to_string()
+                    }
+                )
+                .is_none()
+            );
+            assert!(
+                live.show(
+                    turn,
+                    AgentEvent::Token {
+                        content: ch.to_string()
+                    }
+                )
+                .is_none()
+            );
+        }
+        let mut preview = String::new();
+        let mut reply = String::new();
+        while let Ok(event) = shown.try_recv() {
+            match event {
+                ServerEvent::ToolArguments { content, .. } => preview += &content,
+                ServerEvent::Token { content } => reply += &content,
+                ServerEvent::ToolPreparing { .. } => {}
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        for text in [preview, reply] {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                serde_json::json!({"key":"[REDACTED_SECRET]","note":"[REDACTED_SECRET]"})
+            );
+        }
+    }
+
     /// Reasoning and reply fragments reach the view as soon as they
     /// are safe, with matches held across the two independent streams.
     #[tokio::test]

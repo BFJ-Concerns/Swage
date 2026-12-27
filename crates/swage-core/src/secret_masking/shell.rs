@@ -7,7 +7,7 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
         add(value.replace('\'', r#"'"'"'"#));
     }
     if value.chars().any(|ch| ch.is_ascii_control()) {
-        add(adjacent_quotes(value));
+        add(adjacent_quotes(value, false));
     }
     let mut word = String::new();
     let mut double = String::new();
@@ -53,13 +53,13 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
     // A shell running in the C locale writes non-ASCII UTF-8 bytes
     // using three octal digits each, inside the same ANSI-C quotes.
     if !ansi.is_ascii() {
-        use std::fmt::Write;
+        add(adjacent_quotes(value, true));
         let mut bytes = String::new();
         for byte in ansi.bytes() {
             if byte.is_ascii() {
                 bytes.push(char::from(byte));
             } else {
-                write!(bytes, "\\{byte:03o}").expect("write to string");
+                octal(&mut bytes, byte);
             }
         }
         add(bytes);
@@ -74,15 +74,21 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
 
 /// GNU printf %q closes its single quotes for each run of controls,
 /// then resumes ordinary quoting. Leave the two outer quotes in place.
-fn adjacent_quotes(value: &str) -> String {
+fn adjacent_quotes(value: &str, ascii_only: bool) -> String {
     let mut body = String::new();
     let mut controls = false;
     for ch in value.chars() {
-        if ch.is_ascii_control() {
+        if ch.is_ascii_control() || (ascii_only && !ch.is_ascii()) {
             if !controls {
                 body.push_str("'$'");
             }
-            control(&mut body, ch, false);
+            if ch.is_ascii() {
+                control(&mut body, ch, false);
+            } else {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                    octal(&mut body, byte);
+                }
+            }
             controls = true;
         } else {
             if ch == '\'' {
@@ -100,7 +106,6 @@ fn adjacent_quotes(value: &str) -> String {
 }
 
 fn control(out: &mut String, ch: char, bash: bool) {
-    use std::fmt::Write;
     match ch {
         '\u{7}' => out.push_str(r"\a"),
         '\u{8}' => out.push_str(r"\b"),
@@ -110,6 +115,11 @@ fn control(out: &mut String, ch: char, bash: bool) {
         '\u{c}' => out.push_str(r"\f"),
         '\r' => out.push_str(r"\r"),
         '\u{1b}' if bash => out.push_str(r"\E"),
-        _ => write!(out, "\\{:03o}", ch as u8).expect("write to string"),
+        _ => octal(out, ch as u8),
     }
+}
+
+fn octal(out: &mut String, byte: u8) {
+    use std::fmt::Write;
+    write!(out, "\\{byte:03o}").expect("write to string");
 }

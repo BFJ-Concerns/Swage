@@ -102,47 +102,75 @@ pub(super) fn unfinished_literal(text: &str, forms: &[Cow<'_, str>]) -> usize {
     text.len()
 }
 
-/// An escaped JSON fragment in prose may lack the outer pair of quotes.
-/// Supply the delimiters for serde and map any matching document back to
-/// the original spelling. An ordinary quote ends one such fragment.
-pub(super) fn escaped_documents(
-    text: &str,
-    documents: &[serde_json::Value],
-    spans: &mut Vec<Range<usize>>,
-) {
-    if !text.contains(r#"\""#) || !text.contains(['{', '[']) {
-        return;
-    }
-    let mut base = 0;
-    for line in text.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\r', '\n']);
-        let quoted = format!("\"{body}\"");
-        let mut from = 0;
-        while from < body.len() {
-            let Candidate::Complete { source, value } = json::<String>(&quoted, from) else {
+/// One layer of JSON string escapes, including fragments in command output.
+/// An escape is at most a UTF-16 surrogate pair. Give serde just that
+/// bounded candidate with synthetic delimiters so unrelated quotes, lines
+/// and invalid escapes cannot change which characters it accepts.
+pub(super) struct JsonLayer {
+    pub text: String,
+    pub incomplete: bool,
+    // Decoded end offset and cumulative bytes removed, one per escape.
+    ends: Vec<(usize, usize)>,
+}
+
+impl JsonLayer {
+    pub fn read(input: &str) -> Option<Self> {
+        let mut start = input.find('\\')?;
+        let mut text = String::with_capacity(input.len());
+        let mut ends = Vec::new();
+        let mut copied = 0;
+        let mut incomplete = false;
+        loop {
+            let rest = &input[start..];
+            let mut candidate = [b'"'; 14];
+            let mut next = start + 1;
+            for width in [2, 6, 12] {
+                if rest.len() < width {
+                    // Ask serde about the open token, without a closing
+                    // delimiter that could be mistaken for part of it.
+                    candidate[1..=rest.len()].copy_from_slice(rest.as_bytes());
+                    incomplete = serde_json::from_slice::<char>(&candidate[..=rest.len()])
+                        .is_err_and(|error| error.is_eof());
+                    break;
+                }
+                candidate[1..=width].copy_from_slice(&rest.as_bytes()[..width]);
+                if let Ok(ch) = serde_json::from_slice::<char>(&candidate[..width + 2]) {
+                    text.push_str(&input[copied..start]);
+                    text.push(ch);
+                    next = start + width;
+                    copied = next;
+                    ends.push((text.len(), copied - text.len()));
+                    break;
+                }
+                if !rest.starts_with(r"\u") {
+                    break;
+                }
+            }
+            let Some(index) = input[next..].find('\\') else {
                 break;
             };
-            from = source.end - 1;
-            if !value.contains(['{', '[']) || !quoted[source.clone()].contains('\\') {
-                continue;
-            }
-            let mut characters = json_characters(&quoted, source, &value).peekable();
-            for span in super::document_spans(&value, documents) {
-                while characters
-                    .next_if(|(offset, _)| *offset < span.start)
-                    .is_some()
-                {}
-                let Some((_, first)) = characters.peek() else {
-                    break;
-                };
-                let start = first.start;
-                let mut end = start;
-                while let Some((_, range)) = characters.next_if(|(offset, _)| *offset < span.end) {
-                    end = range.end;
-                }
-                spans.push(base + start - 1..base + end - 1);
-            }
+            start = next + index;
         }
-        base += line.len();
+        if ends.is_empty() && !incomplete {
+            return None;
+        }
+        text.push_str(&input[copied..]);
+        Some(Self {
+            text,
+            ends,
+            incomplete,
+        })
+    }
+
+    pub fn changed(&self) -> bool {
+        !self.ends.is_empty()
+    }
+
+    pub fn source(&self, span: Range<usize>) -> Range<usize> {
+        let original = |at| {
+            let prior = self.ends.partition_point(|&(end, _)| end <= at);
+            at + self.ends[..prior].last().map_or(0, |&(_, extra)| extra)
+        };
+        original(span.start)..original(span.end)
     }
 }

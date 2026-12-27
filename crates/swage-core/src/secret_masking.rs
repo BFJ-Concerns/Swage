@@ -399,7 +399,8 @@ impl<'a> Matcher<'a> {
             }
             return changed;
         }
-        let encoded = encoded_secret(text, self, 0);
+        let mut spans = Vec::new();
+        let encoded = self.matches(text, &mut spans, 0);
         if encoded == RecordMask::Secret {
             *text = REDACTED_SECRET.to_owned();
             return RecordMask::Secret;
@@ -413,14 +414,6 @@ impl<'a> Matcher<'a> {
                 RecordMask::DecodeLimit
             };
         }
-        let mut spans: Vec<_> = document_spans(text, documents).collect();
-        if !documents.is_empty() {
-            recognise::escaped_documents(text, documents, &mut spans);
-        }
-        self.any_match(text, |span| {
-            spans.push(span);
-            false
-        });
         if spans.is_empty() {
             return RecordMask::Unchanged;
         }
@@ -440,6 +433,35 @@ impl<'a> Matcher<'a> {
         output.push_str(&text[copied..]);
         *text = output;
         RecordMask::Secret
+    }
+
+    /// Keep direct matches local, even in an embedded JSON string. Each
+    /// decoding step maps matches back to their original source bytes.
+    fn matches(
+        &self,
+        text: &str,
+        spans: &mut Vec<std::ops::Range<usize>>,
+        depth: usize,
+    ) -> RecordMask {
+        let encoded = encoded_secret(text, self, depth);
+        if encoded != RecordMask::Unchanged {
+            return encoded;
+        }
+        spans.extend(document_spans(text, &self.documents));
+        self.any_match(text, |span| {
+            spans.push(span);
+            false
+        });
+        if depth < MAX_LAYERS
+            && let Some(layer) = recognise::JsonLayer::read(text)
+            && layer.changed()
+        {
+            let mut nested = Vec::new();
+            let result = self.matches(&layer.text, &mut nested, depth + 1);
+            spans.extend(nested.into_iter().map(|span| layer.source(span)));
+            return result;
+        }
+        RecordMask::Unchanged
     }
 }
 
@@ -760,17 +782,30 @@ fn decoded_layer_matches(
     if !text.contains('\\') {
         return RecordMask::Unchanged;
     }
-    // In a structured record serde has already removed a field's
-    // delimiters. A URL pass can turn its contents back into a JSON escape.
-    let quoted;
-    let shifted;
-    let (text, changed) = if !text.contains('"') {
-        quoted = format!("\"{text}\"");
-        shifted = changed.iter().map(|offset| offset + 1).collect::<Vec<_>>();
-        (quoted.as_str(), shifted.as_slice())
-    } else {
-        (text, changed)
-    };
+    // URL decoding may expose a JSON escape in an unquoted field or
+    // beside other quoted text. Only matches touching a changed byte
+    // justify withholding the whole field.
+    if depth < MAX_LAYERS
+        && let Some(layer) = recognise::JsonLayer::read(text)
+        && layer.changed()
+    {
+        let mut spans = Vec::new();
+        let found = matcher.matches(&layer.text, &mut spans, depth + 1);
+        if found != RecordMask::Unchanged {
+            return found;
+        }
+        if spans
+            .into_iter()
+            .any(|span| touches_change(changed, layer.source(span)))
+        {
+            return RecordMask::Secret;
+        }
+    }
+    // Only a new quote can activate an escape outside the bytes
+    // that changed. Otherwise the mapped matches above are complete.
+    if !changed.iter().any(|&at| text.as_bytes()[at] == b'"') {
+        return RecordMask::Unchanged;
+    }
     let mut result = RecordMask::Unchanged;
     let mut cursor = 0;
     while let Some(rel) = text[cursor..].find('"') {

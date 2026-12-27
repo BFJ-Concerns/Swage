@@ -82,33 +82,14 @@ impl Matcher<'_> {
     /// Work on the original spelling until a boundary is safe. Replacing
     /// a complete short match first can reveal the rest of a longer one.
     fn ready_end(&self, text: &str, records: bool) -> usize {
-        let mut end = text.len();
-        if records || !self.documents.is_empty() {
-            end = recognise::unfinished_document(text);
-        }
-        if !self.documents.is_empty() {
-            // A JSON-escaped opening quote makes the raw document invalid.
-            // Keep the fragment until its decoded document has an ending.
-            if let Some(start) = text.find(['{', '[']) {
-                let tail = &text[start..];
-                if tail.contains('\\') {
-                    let quoted = format!("\"{tail}\"");
-                    match recognise::json::<String>(&quoted, 0) {
-                        recognise::Candidate::Complete { value, .. }
-                            if recognise::unfinished_document(&value) < value.len() =>
-                        {
-                            end = end.min(start)
-                        }
-                        recognise::Candidate::Invalid | recognise::Candidate::Incomplete { .. }
-                            if tail.ends_with('\\') =>
-                        {
-                            end = end.min(start)
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        // A bare final backslash can start either a shell or JSON
+        // escape. Hold it together with the prefix just before it.
+        let prefix = text.strip_suffix('\\').unwrap_or(text);
+        let end = if records || !self.documents.is_empty() {
+            recognise::unfinished_document(prefix)
+        } else {
+            prefix.len()
+        };
         if self.encoded_prefix(&text[..end], 0) {
             // The source may contain a mixture of plain and escaped bytes.
             // Never split a candidate by using an offset in its decoded form.
@@ -134,6 +115,17 @@ impl Matcher<'_> {
         if let Some((_, rest)) = text.rsplit_once('%')
             && (rest.len() < 2 && rest.bytes().all(|b| b.is_ascii_hexdigit())
                 || rest.len() == 2 && u8::from_str_radix(rest, 16).is_ok_and(|b| b >= 128))
+        {
+            return true;
+        }
+        if let Some(layer) = recognise::JsonLayer::read(text)
+            && (layer.incomplete
+                || (layer.changed()
+                    && (recognise::unfinished_literal(&layer.text, &self.forms)
+                        < layer.text.len()
+                        || (!self.documents.is_empty()
+                            && recognise::unfinished_document(&layer.text) < layer.text.len())
+                        || self.encoded_prefix(&layer.text, depth + 1))))
         {
             return true;
         }

@@ -265,6 +265,9 @@ fn shell_words_with_prefixes_and_adjacent_quoted_segments() {
         ("#blue sky", r"token=#blue\ sky"),
         ("~blue sky", r"arg~blue\ sky"),
         ("~blue sky", r"arg=\~blue\ sky"),
+        ("café bleu", r"'caf'$'\303\251'' bleu'"),
+        ("café\tbleu", r"'caf'$'\303\251\t''bleu'"),
+        ("a\nb\tc", r"'a'$'\n''b'$'\t''c'"),
         ("blue\npears", r"'blue'$'\n''pears'"),
         ("blue\n\tpears", r"'blue'$'\n\t''pears'"),
         ("blue's\npear", r"'blue'\''s'$'\n''pear'"),
@@ -274,4 +277,80 @@ fn shell_words_with_prefixes_and_adjacent_quoted_segments() {
         check_all_pieces(value, body);
         check_all_pieces(value, &serde_json::json!({"out":body}).to_string());
     }
+}
+
+#[test]
+fn url_then_json_across_pieces() {
+    for input in [
+        r"pass%5C/word",
+        r"pass%5Cu002Fword",
+        r"https://example.test/?q=pass%5Cu002Fword&foo=1",
+        r#"{"key":"pass%5Cu002Fword"}"#,
+        r"pass%255cu002fword",
+        r"%70ass%5Cu002Fword",
+    ] {
+        check_all_pieces("pass/word", input);
+    }
+}
+
+#[test]
+fn mixed_encodings_in_prose_and_beside_unrelated_quotes() {
+    for input in [
+        r#"note={"q":"pass\u00252Fword"}"#,
+        r#""pass\u00252Fword""#,
+        r#"pass%5C/word "other""#,
+        r#""other" pass%5Cu002Fword"#,
+        r#"note={"pass\u00252Fword":1}"#,
+        r#"["pass\u00252Fword"]"#,
+        r#"pass\u0025252Fword"#,
+    ] {
+        check_all_pieces("pass/word", input);
+    }
+    check_all_pieces("two words", r#""two\u002bwords""#);
+}
+
+#[test]
+fn unicode_shell_words_in_embedded_json() {
+    for (value, body) in [
+        ("café bleu", r"caf\u00e9\\ bleu"),
+        ("Autumn's café", r"Autumn\\'s\\ caf\u00E9"),
+        ("🍎 pie", r"\ud83c\udf4e\\ pie"),
+        ("café bleu", r"\u0063af\u00E9\u005c bleu"),
+    ] {
+        for input in [
+            format!(r#"{{"output": "{body}"}}"#),
+            format!(r#"result={{"output": "{body}"}} done"#),
+            format!(r#"result={{"{body}": 1}} done"#),
+            format!(r#""{body}""#),
+        ] {
+            check_all_pieces(value, &input);
+        }
+    }
+}
+
+#[test]
+fn unicode_escapes_preserve_nearby_prose_and_lookalikes() {
+    let values = ["café bleu".into(), "🍎 pie".into()];
+    let mut text=r#"log "start" {"first":"caf\u00e9\\ bleu", "second":"\ud83c\udf4e\\ pie","third":"caf\u00e9\\ vert"} end"#.to_owned();
+    let expected = r#"log "start" {"first":"[REDACTED_SECRET]", "second":"[REDACTED_SECRET]","third":"caf\u00e9\\ vert"} end"#;
+    // A complete object sent on its own can be serialised afresh.
+    // Compare the public field by value in both stream modes.
+    for cut in 0..=text.len() {
+        for mut stream in [StreamMasking::default(), StreamMasking::records()] {
+            let mut shown = stream.push(&text[..cut], &values);
+            shown += &stream.push(&text[cut..], &values);
+            shown += &stream.finish(&values);
+            let object = shown
+                .strip_prefix(r#"log "start" "#)
+                .unwrap()
+                .strip_suffix(" end")
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(object).unwrap(),
+                serde_json::json!({"first":REDACTED_SECRET,"second":REDACTED_SECRET,"third":r"café\ vert"})
+            );
+        }
+    }
+    assert!(mask_record_text(&mut text, &values));
+    assert_eq!(text, expected);
 }
