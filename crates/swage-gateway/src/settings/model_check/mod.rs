@@ -38,9 +38,9 @@ use crate::state::AppState;
 pub(crate) async fn prepare_selected_model(
     state: &AppState,
     config: &mut swage_config::ResolvedConfig,
-    session: uuid::Uuid,
+    sessions: Option<Vec<uuid::Uuid>>,
 ) {
-    if let Some(found) = before_use(state, config, &config.models.default, Some(session)).await {
+    if let Some(found) = before_use(state, config, &config.models.default, sessions).await {
         *config = found;
     }
 }

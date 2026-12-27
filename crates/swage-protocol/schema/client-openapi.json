@@ -93,6 +93,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "note": {
+            "description": "Anything the answerer wants the script to read beside the verdict.\nIt plays no part in whether the answer is accepted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "verdict": {
             "type": "string"
           }
@@ -1683,12 +1690,20 @@
               "null"
             ]
           },
+          "problem": {
+            "description": "Why messages are not being read from the service, while they are not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "route_count": {
             "format": "uint",
             "minimum": 0,
             "type": "integer"
           },
           "status": {
+            "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
             "type": "string"
           }
         },
@@ -2245,7 +2260,7 @@
         "properties": {
           "old_servers": {
             "default": [],
-            "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+            "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Most old servers, including those with only TLS 1.0 or 1.1, need no line here: add one when an error says that Swage refused it as too old. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
             "items": {
               "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
               "type": "string"
@@ -2580,6 +2595,14 @@
             "description": "The agent definition the session runs under.",
             "type": "string"
           },
+          "arriving": {
+            "description": "The client ids of messages sent on a socket that the gateway had read\nand not finished taking in as this was read: one that neither\n`messages` nor `queued` shows yet may still come to be there.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -2656,6 +2679,14 @@
           },
           "unmatched_model_choice": {
             "description": "A previous release's model choice that could not be matched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "view": {
+            "description": "The view that held the conversation's socket as this was read, by the\nname it gave itself. What it has sent may not have been read yet.",
+            "format": "uuid",
             "type": [
               "string",
               "null"
@@ -2831,6 +2862,14 @@
               "string",
               "null"
             ]
+          },
+          "view": {
+            "description": "A name the view gives itself, the same on every socket it opens. The\nconversation's record names the view that holds its socket by it.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -2924,6 +2963,13 @@
           "messages": {
             "items": {
               "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          },
+          "queued": {
+            "description": "The session queue at the same instant as this thread's messages.",
+            "items": {
+              "$ref": "#/components/schemas/QueuedMessageView"
             },
             "type": "array"
           },
@@ -5491,6 +5537,11 @@
       "LibraryEntrySummary": {
         "description": "A library entry as the catalogue shows it: what it is, what it is for and\nhow it is labelled. Module content is not part of the catalogue.",
         "properties": {
+          "created_at": {
+            "description": "When the surface was saved as this entry: what tells two entries of\none name apart, and what a change to the entry's name, description\nor tags leaves as it was.",
+            "format": "date-time",
+            "type": "string"
+          },
           "description": {
             "type": "string"
           },
@@ -5520,6 +5571,7 @@
             "type": "array"
           },
           "updated_at": {
+            "description": "When the entry's name, description or tags last changed; the time\nit was saved, where none has.",
             "format": "date-time",
             "type": "string"
           }
@@ -5530,6 +5582,7 @@
           "description",
           "tags",
           "origin_topic_deleted",
+          "created_at",
           "updated_at"
         ],
         "type": "object"
@@ -6297,6 +6350,14 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "workflow_run_id": {
+            "description": "The run a workflow notice links to, even if its starting call never returned.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
@@ -8727,6 +8788,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_id": {
             "type": [
               "string",
@@ -8753,7 +8820,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Running totals for this response, which may overlap usage chunks."
           }
         },
         "required": [
@@ -11830,6 +11898,15 @@
             "description": "A tool call of the running turn has begun execution. The next\n`ToolEnd` carrying this `call_id` settles it.",
             "properties": {
               "arguments": true,
+              "began_ms_ago": {
+                "description": "How long ago the call began, in milliseconds, on a frame sent again\nin a replay of the running turn, so that a view opened part-way\nthrough a call counts its time from when it began. Absent on the\nframe sent as the call begins, which a view reads as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "call_id": {
                 "type": "string"
               },
@@ -12186,7 +12263,7 @@
             "type": "object"
           },
           {
-            "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+            "description": "Messages the conversation no longer holds: queued input that a plugin\nrefused, which is not kept, or that a stop returned to the queue. The\nviews showing them drop them. `message_refused` follows for a refused\none, and `queue_restored` for those returned.",
             "properties": {
               "message_ids": {
                 "items": {
@@ -12707,7 +12784,7 @@
             "type": "object"
           },
           {
-            "description": "A message this client sent neither started a turn nor joined the\nqueue, and nothing of it was recorded: the view gives its text and\nattachments back to the composer and shows why. Any running turn\ncarries on.",
+            "description": "A message this client sent did not reach the agent, and the\nconversation does not hold it: it neither started a turn nor joined\nthe queue, or it waited there and a plugin refused it as its turn\nbegan. The view gives its text and attachments back to the composer\nand shows why, so it keeps its copy of a queued message until its turn\nanswers. Any running turn carries on.",
             "properties": {
               "client_id": {
                 "description": "The client id the message was sent with, when it carried one.",
@@ -13485,6 +13562,16 @@
               "$ref": "#/components/schemas/OfferedCatalogue"
             },
             "type": "array"
+          },
+          "unavailable_tool_names": {
+            "description": "Previously declared plugin tools absent from the picker. Their\nnames still have meaning in a rule when a bundle is renamed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -14632,8 +14719,19 @@
         ],
         "type": "string"
       },
+      "TokenCount": {
+        "description": "An independently reported token count within one provider call.",
+        "enum": [
+          "input",
+          "output",
+          "cache_read_input",
+          "cache_write_input",
+          "cache_write_long_input"
+        ],
+        "type": "string"
+      },
       "TokenUsage": {
-        "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nReported usage arrives in parts that are summed, so each count is the\npart's own.",
+        "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nEach count is independent. An omitted count says nothing about that\nquantity, while zero means the provider explicitly reported zero.\nStream usage chunks are increments. Witnesses, whole replies and\nattempt records hold totals for the same call.",
         "properties": {
           "cache_lifetime_renewed_by_reads": {
             "description": "Whether a read from the provider's cache restarts the lifetime of\nwhat it read, as the provider documents its cache: Anthropic's\ndoes, Gemini's explicit cache keeps the lifetime its write began.",
@@ -14681,18 +14779,28 @@
           "input_tokens": {
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "output_tokens": {
             "format": "uint32",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retracted": {
+            "description": "Withdraw these earlier counts before applying this report. Each\nstays unknown until reported again, starting from a fresh total.",
+            "items": {
+              "$ref": "#/components/schemas/TokenCount"
+            },
+            "type": "array",
+            "uniqueItems": true
           }
         },
-        "required": [
-          "input_tokens",
-          "output_tokens"
-        ],
         "type": "object"
       },
       "ToolCallView": {
@@ -14813,7 +14921,7 @@
             "type": "object"
           },
           "deny": {
-            "description": "Tool names or patterns withheld even when allowed.",
+            "description": "Tool names, bundles or patterns withheld even when allowed.",
             "items": {
               "type": "string"
             },
@@ -14919,7 +15027,7 @@
             "type": "object"
           },
           "deny": {
-            "description": "Tool names or patterns withheld even when allowed.",
+            "description": "Tool names, bundles or patterns withheld even when allowed.",
             "items": {
               "type": "string"
             },
@@ -15387,6 +15495,14 @@
       },
       "TurnContextResponse": {
         "properties": {
+          "cost_microcents": {
+            "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "execution_isolation": {
             "anyOf": [
               {
@@ -16591,6 +16707,13 @@
               "null"
             ]
           },
+          "served_family": {
+            "description": "The vendor family of the model that answered, as the call recorded it\nwhen it settled. Absent where that model's name says no family and\nfor a call recorded before the family was kept.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "served_model": {
             "type": [
               "string",
@@ -17067,7 +17190,9 @@
       "WorkflowDecisionEventPayload": {
         "properties": {
           "dispositions": {
-            "items": true,
+            "items": {
+              "$ref": "#/components/schemas/WorkflowFindingDisposition"
+            },
             "type": [
               "array",
               "null"
@@ -17125,6 +17250,38 @@
         "required": [
           "run_id",
           "entry"
+        ],
+        "type": "object"
+      },
+      "WorkflowFindingAction": {
+        "enum": [
+          "fix",
+          "contract-question",
+          "accept-with-note"
+        ],
+        "type": "string"
+      },
+      "WorkflowFindingDisposition": {
+        "properties": {
+          "disposition": {
+            "$ref": "#/components/schemas/WorkflowFindingAction"
+          },
+          "finding": {
+            "description": "Zero-based position in the decision's findings.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "finding",
+          "disposition"
         ],
         "type": "object"
       },
@@ -17439,6 +17596,13 @@
               },
               "output": true,
               "provider_route": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "served_family": {
+                "description": "The vendor family of the model that answered, where its name says\none.",
                 "type": [
                   "string",
                   "null"
@@ -17929,6 +18093,14 @@
               "kind": {
                 "const": "hold",
                 "type": "string"
+              },
+              "note": {
+                "default": null,
+                "description": "What the answerer said beside the verdict. Absent from a hold\nanswered before notes were kept.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "verdict": {
                 "type": [
@@ -18784,6 +18956,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "note": {
+            "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "raised_at": {
             "format": "date-time",
             "type": "string"
@@ -18978,6 +19157,23 @@
         "required": [
           "roles",
           "role_families"
+        ],
+        "type": "object"
+      },
+      "WorkflowRunStanding": {
+        "properties": {
+          "open_decisions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/WorkflowRunState"
+          }
+        },
+        "required": [
+          "state",
+          "open_decisions"
         ],
         "type": "object"
       },
@@ -19192,7 +19388,38 @@
               "null"
             ]
           },
+          "before_event_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "before_worker_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_id": {
             "format": "uuid",
             "type": [
               "string",
@@ -24472,6 +24699,38 @@
           }
         },
         "summary": "Resume an interrupted workflow run."
+      }
+    },
+    "/api/workflow-runs/{id}/standing": {
+      "get": {
+        "operationId": "get_workflow_run_standing",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowRunStanding"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the state and number of open decisions on a workflow run."
       }
     },
     "/api/workflow-scripts/{id}": {

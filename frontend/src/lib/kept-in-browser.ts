@@ -12,36 +12,39 @@
 // that ownership inside its transaction too, so a tab left open on an
 // earlier install never writes into the new one's storage.
 //
-// Because IndexedDB commits asynchronously, a page reloaded immediately
-// after Send can abort an in-flight delete or put before it reaches disk.
-// A small synchronous write-ahead journal in localStorage records pending
-// changes until their IndexedDB transaction commits, and replays them on
-// the next open, so a cleared draft never reappears after an immediate
-// reload and a sent message is never lost between Send and reload. What is
-// too large for localStorage is journaled without the fields its writer named
-// as those that can be left out, and read back saying so.
+// IndexedDB commits some time after it is asked to, so a page reloaded
+// straight after Send can cut a write off before it reaches the disk, and a
+// browser whose storage is full refuses it altogether. So each write is first
+// set down in localStorage, which takes it at once, as a pending change under
+// a key of its own, and cleared from there when IndexedDB has it. A pending
+// change is read as if it had been written: what is read is IndexedDB with
+// the pending changes over it. Opening the page writes the ones it finds
+// again, and one that cannot be written stays pending and stays readable.
+//
+// Every tab writes to the one localStorage, so a pending change carries a
+// token of its own, and a tab clears only the change it has itself written.
+//
+// A saved picture moves by reference, so changing its owner never
+// requires space for another copy of the picture.
 //
 // Only what is handed to `put` is kept. A field that takes a secret hands
 // nothing here.
+
+import { canHoldPictures, keptPictures, pictureKeys, PICTURE } from "./kept-pictures";
+import { randomUuid } from "./random-uuid";
 
 const DATABASE = "swage-kept";
 const STORE = "kept";
 // The record that says whose the rest are.
 const OWNER = "owner";
 const CHANNEL = "swage-kept";
-const JOURNAL_KEY = "swage-kept-pending";
-const JOURNAL_VALUE_PREFIX = "swage-kept-pending-v:";
-// Small values sit inline in the index; larger values (such as pictures on a
-// sent message or draft) sit in their own localStorage key so one oversized
-// write can never drop other journaled operations or lose attachments.
-const JOURNAL_INLINE_LIMIT = 32_768;
+const PENDING = "swage-kept-pending:";
 
-export type ShelfOp =
+type ShelfOp =
   | {
     readonly type: "put";
     readonly key: string;
     readonly value: unknown;
-    readonly canLeaveOut?: readonly string[];
   }
   | { readonly type: "remove"; readonly key: string };
 
@@ -51,35 +54,27 @@ export interface Shelf {
   entries(): Promise<Map<string, unknown>>;
   /** The record under `key`, or undefined where none is kept. */
   get(key: string): Promise<unknown>;
-  /**
-   * Keep `value` under `key`, in place of what was there. `canLeaveOut` names
-   * the fields that may be lost if the page is reloaded before the browser
-   * has written a value too large to keep at once: it is then read back
-   * without them, and names them in `left_out`.
-   */
-  put(key: string, value: unknown, canLeaveOut?: readonly string[]): void;
+  /** Keep `value` under `key`, in place of what was there. */
+  put(key: string, value: unknown): void;
   remove(key: string): void;
-  /** Remove several keys in one transaction. */
-  removeMany?(keys: readonly string[]): void;
+  /**
+   * Make every change `changes` asks for before it returns as one: all of
+   * them are kept, or none is. What moves from one record to another is
+   * then never in neither, nor in both. If the changes cannot be staged
+   * immediately, the promise says whether IndexedDB committed them.
+   */
+  together?(changes: () => void): void | Promise<boolean>;
   /** Hear of a record another tab of this browser changed. */
   onChangedElsewhere(listener: (key: string) => void): void;
-  /** Broadcast a lightweight coordination notice to other tabs of the same install. */
-  notify?(topic: string, payload: unknown): void;
-  /** Listen for coordination notices from other tabs of the same install. */
-  onNotice?(topic: string, listener: (payload: unknown) => void): () => void;
 }
 
-type JournalEntry =
-  | { readonly seq: number; readonly op: "remove" }
-  | { readonly seq: number; readonly op: "put"; readonly value: unknown }
-  | { readonly seq: number; readonly op: "put_external" }
-  | { readonly seq: number; readonly op: "put_partly"; readonly value: object; readonly left_out: readonly string[] };
-
-interface PendingJournal {
-  owner: string;
-  seq: number;
-  entries: Record<string, JournalEntry>;
-}
+/** A change set down in localStorage until IndexedDB has it. */
+type PendingChange =
+  & { readonly owner: string; readonly token: string }
+  & (
+    | { readonly op: "remove" }
+    | { readonly op: "put"; readonly value: unknown }
+  );
 
 function readLocalStorage(): Storage | null {
   try {
@@ -89,128 +84,55 @@ function readLocalStorage(): Storage | null {
   }
 }
 
-function loadJournal(): PendingJournal | null {
-  const storage = readLocalStorage();
-  if (!storage) return null;
+function pendingUnder(key: string): PendingChange | null {
   try {
-    const raw = storage.getItem(JOURNAL_KEY);
+    const raw = readLocalStorage()?.getItem(PENDING + key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as PendingJournal | null;
-    if (!parsed || typeof parsed.owner !== "string" || typeof parsed.seq !== "number" ||
-        typeof parsed.entries !== "object" || parsed.entries === null) {
-      return null;
-    }
-    return parsed;
+    const change = JSON.parse(raw) as PendingChange | null;
+    return typeof change?.owner === "string" && typeof change.token === "string" ? change : null;
   } catch {
     return null;
   }
 }
 
-function removeExternalJournalValue(key: string): void {
+/** Every key with a pending change under it, whoever it belongs to. */
+function pendingKeys(): string[] {
   const storage = readLocalStorage();
-  if (!storage) return;
+  if (!storage) return [];
   try {
-    storage.removeItem(JOURNAL_VALUE_PREFIX + key);
+    return Array.from({ length: storage.length }, (_, index) => storage.key(index))
+      .filter((key): key is string => key !== null && key.startsWith(PENDING))
+      .map((key) => key.slice(PENDING.length));
   } catch {
-    // Ignore storage cleanup errors.
+    return [];
   }
 }
 
-function clearAllExternalJournalValues(): void {
-  const storage = readLocalStorage();
-  if (!storage) return;
+function dropPending(key: string): void {
   try {
-    const toRemove: string[] = [];
-    for (let i = 0; i < storage.length; i += 1) {
-      const key = storage.key(i);
-      if (key?.startsWith(JOURNAL_VALUE_PREFIX)) toRemove.push(key);
-    }
-    for (const key of toRemove) storage.removeItem(key);
+    readLocalStorage()?.removeItem(PENDING + key);
   } catch {
-    // Ignore storage cleanup errors.
+    // It is written again at the next opening, over the same value.
   }
 }
 
-/** Returns whether the journal is kept as given. */
-function saveJournal(journal: PendingJournal | null): boolean {
+/** Set `change` down under `key`. Where there is no room for it, whatever
+ *  was pending there still is. */
+function setPending(key: string, change: PendingChange): boolean {
   const storage = readLocalStorage();
   if (!storage) return false;
   try {
-    if (!journal || Object.keys(journal.entries).length === 0) {
-      storage.removeItem(JOURNAL_KEY);
-      clearAllExternalJournalValues();
-    } else {
-      storage.setItem(JOURNAL_KEY, JSON.stringify(journal));
-    }
+    storage.setItem(PENDING + key, JSON.stringify(change));
     return true;
   } catch {
-    // Quota or private-mode failure: IndexedDB still carries the write.
     return false;
   }
 }
 
-// `op`'s value without the fields that can be left out of it, for when there
-// is no room for the whole.
-function partialEntry(seq: number, op: ShelfOp): JournalEntry | null {
-  if (op.type !== "put" || !op.canLeaveOut || typeof op.value !== "object" || op.value === null) return null;
-  const left_out = op.canLeaveOut.filter((field) => field in (op.value as object));
-  if (left_out.length === 0) return null;
-  const value = Object.fromEntries(Object.entries(op.value).filter(([field]) => !left_out.includes(field)));
-  return { seq, op: "put_partly", value, left_out };
-}
-
-/** The value a partial entry stands for: whole where `stored`, an earlier
- *  write of the same record, has what was left out. */
-function completed(entry: JournalEntry & { op: "put_partly" }, stored: unknown): object {
-  const before = typeof stored === "object" && stored !== null ? stored as Record<string, unknown> : {};
-  const restored = Object.fromEntries(entry.left_out.filter((field) => field in before).map((field) => [field, before[field]]));
-  const left_out = entry.left_out.filter((field) => !(field in before));
-  return { ...entry.value, ...restored, ...(left_out.length ? { left_out } : {}) };
-}
-
-function makeJournalEntry(seq: number, op: ShelfOp, roomForLarge: boolean): JournalEntry | null {
-  if (op.type === "remove") {
-    removeExternalJournalValue(op.key);
-    return { seq, op: "remove" };
-  }
-  try {
-    const serialised = JSON.stringify(op.value);
-    if (serialised === undefined) return null;
-    if (serialised.length <= JOURNAL_INLINE_LIMIT) {
-      removeExternalJournalValue(op.key);
-      return { seq, op: "put", value: op.value };
-    }
-    // Store large values (such as picture attachments on a send, retry, or
-    // draft) verbatim in their own localStorage slot so replay never loses or
-    // substitutes attachments and a quota error on one key never blocks the rest.
-    const storage = readLocalStorage();
-    if (!storage) return null;
-    try {
-      if (roomForLarge) {
-        storage.setItem(JOURNAL_VALUE_PREFIX + op.key, serialised);
-        return { seq, op: "put_external" };
-      }
-    } catch {
-      // No room for it: what can be kept of it is, below.
-    }
-    removeExternalJournalValue(op.key);
-    return partialEntry(seq, op);
-  } catch {
-    // Unserialisable values skip the synchronous journal.
-  }
-  return null;
-}
-
-function readExternalJournalValue(key: string): { ok: true; value: unknown } | { ok: false } {
-  const storage = readLocalStorage();
-  if (!storage) return { ok: false };
-  try {
-    const raw = storage.getItem(JOURNAL_VALUE_PREFIX + key);
-    if (raw === null) return { ok: false };
-    return { ok: true, value: JSON.parse(raw) as unknown };
-  } catch {
-    return { ok: false };
-  }
+/** A pending change takes precedence over whatever the database holds. */
+function changed(stored: unknown, change: PendingChange | null): unknown {
+  if (!change) return stored;
+  return change.op === "remove" ? undefined : change.value;
 }
 
 function settled<T>(request: IDBRequest<T>): Promise<T> {
@@ -233,7 +155,7 @@ function done(transaction: IDBTransaction): Promise<void> {
  * afresh: what the person before them wrote is not theirs to find.
  */
 export async function forgetWhatIsKept(): Promise<void> {
-  saveJournal(null);
+  for (const key of pendingKeys()) dropPending(key);
   if (typeof indexedDB === "undefined") return;
   try {
     const removing = indexedDB.deleteDatabase(DATABASE);
@@ -253,6 +175,7 @@ export async function forgetWhatIsKept(): Promise<void> {
  * its install and sign-in, removing first whatever was kept under another.
  * Null where the browser offers no storage, or refuses it: what the person
  * writes is then kept for as long as the page stays open, and no longer.
+ * Storage that is full is still opened, and what it holds is still read.
  */
 export async function openShelf(keptFor: string): Promise<Shelf | null> {
   if (typeof indexedDB === "undefined") return null;
@@ -262,117 +185,151 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       opening.result.createObjectStore(STORE);
     };
     const database = await settled(opening);
-    // Another tab's newer page may need to change the store's shape.
-    database.onversionchange = () => database.close();
+    const pictures = keptPictures();
+    let owned = true;
+    database.onversionchange = () => {
+      // Another tab is removing everything kept here, or its newer page
+      // needs another shape of store: nothing more is kept from this one.
+      owned = false;
+      database.close();
+    };
 
     const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CHANNEL);
-    let owned = true;
-    const noticeListeners = new Map<string, Set<(payload: unknown) => void>>();
-
     channel?.addEventListener("message", (event: MessageEvent) => {
-      const data = event.data as {
-        claimedBy?: unknown;
-        keptFor?: unknown;
-        topic?: unknown;
-        payload?: unknown;
-      } | null;
-      if (typeof data?.claimedBy === "string" && data.claimedBy !== keptFor) {
-        owned = false;
-        return;
-      }
-      if (data?.keptFor === keptFor && typeof data.topic === "string") {
-        for (const listener of noticeListeners.get(data.topic) ?? []) listener(data.payload);
-      }
+      const claimedBy = (event.data as { claimedBy?: unknown } | null)?.claimedBy;
+      if (typeof claimedBy === "string" && claimedBy !== keptFor) owned = false;
     });
 
-    const claim = database.transaction(STORE, "readwrite");
-    const records = claim.objectStore(STORE);
-    const previousOwner = await settled(records.get(OWNER));
-    const claimed = previousOwner !== keptFor;
-    if (claimed) {
-      records.clear();
-      records.put(keptFor, OWNER);
-      // Drop any pending journal written by an earlier install/sign-in.
-      const priorJournal = loadJournal();
-      if (priorJournal && priorJournal.owner !== keptFor) saveJournal(null);
-    }
-    await done(claim);
-    if (claimed) {
+    // Asked without writing, so that storage with no room left still opens.
+    const standing = await settled(database.transaction(STORE, "readonly").objectStore(STORE).get(OWNER));
+    if (standing !== keptFor) {
+      const claim = database.transaction(STORE, "readwrite");
+      const records = claim.objectStore(STORE);
+      const owner = records.get(OWNER);
+      owner.onsuccess = () => {
+        // Another tab of the same install may have claimed it meanwhile.
+        if (owner.result === keptFor) return;
+        records.clear();
+        records.put(keptFor, OWNER);
+      };
+      await done(claim);
       channel?.postMessage({ claimedBy: keptFor });
-    } else {
-      // Replay any synchronous journal entries whose IndexedDB transactions
-      // were cut off by an immediate reload.
-      const pending = loadJournal();
-      if (pending && pending.owner === keptFor) {
-        const entries = Object.entries(pending.entries);
-        const replay = database.transaction(STORE, "readwrite");
-        const replayStore = replay.objectStore(STORE);
-        for (const [key, entry] of entries) {
-          if (entry.op === "put") {
-            replayStore.put(entry.value, key);
-          } else if (entry.op === "put_external") {
-            const loaded = readExternalJournalValue(key);
-            if (loaded.ok) replayStore.put(loaded.value, key);
-          } else if (entry.op === "put_partly") {
-            replayStore.put(completed(entry, await settled(replayStore.get(key))), key);
-          }
-        }
-        for (const [key, entry] of entries) {
-          if (entry.op === "remove") replayStore.delete(key);
-        }
-        await done(replay);
-        saveJournal(null);
-      } else if (pending && pending.owner !== keptFor) {
-        saveJournal(null);
-      }
     }
 
-    function recordInJournal(ops: readonly ShelfOp[]): Map<string, number> {
-      const recorded = new Map<string, number>();
-      const existing = loadJournal();
-      if (existing && existing.owner !== keptFor) return recorded;
-      const journal: PendingJournal = existing ?? { owner: keptFor, seq: 0, entries: {} };
-      // A large value can fit and leave no room for the journal that names
-      // it, so what does not save with large values is saved without them.
-      for (const roomForLarge of [true, false]) {
-        recorded.clear();
-        for (const op of ops) {
-          const seq = ++journal.seq;
-          const entry = makeJournalEntry(seq, op, roomForLarge);
-          if (entry) {
-            journal.entries[op.key] = entry;
-            recorded.set(op.key, seq);
-          } else {
-            delete journal.entries[op.key];
-          }
-        }
-        if (saveJournal(journal)) break;
-      }
-      return recorded;
+    /** The change pending under `key` that is this install's and sign-in's. */
+    function ownPending(key: string): PendingChange | null {
+      const change = pendingUnder(key);
+      return change?.owner === keptFor ? change : null;
     }
 
-    function clearFromJournal(recorded: ReadonlyMap<string, number>): void {
-      if (recorded.size === 0) return;
-      const journal = loadJournal();
-      if (!journal || journal.owner !== keptFor) return;
-      let changed = false;
-      for (const [key, seq] of recorded) {
-        if (journal.entries[key]?.seq === seq) {
-          if (journal.entries[key]?.op === "put_external") removeExternalJournalValue(key);
-          delete journal.entries[key];
-          changed = true;
+    function clearPending(key: string, tokens: readonly string[]): void {
+      const change = ownPending(key);
+      if (change && tokens.includes(change.token)) dropPending(key);
+    }
+
+    /** Set `ops` down as pending. Returns, for each key, the tokens of the
+     *  changes that are settled once `ops` are written. */
+    function setDown(ops: readonly ShelfOp[]) {
+      const settles = new Map<string, string[]>();
+      const before = new Map<string, PendingChange | null>();
+      for (const { key } of ops) {
+        const change = pendingUnder(key);
+        before.set(key, change);
+        settles.set(key, change?.owner === keptFor ? [change.token] : []);
+      }
+      const set = (op: ShelfOp): boolean => {
+        const { key } = op;
+        const change = op.type === "put" ? { op: op.type, value: op.value } : { op: op.type };
+        const earlier = before.get(key);
+        if (earlier && earlier.owner !== keptFor) return false;
+        const token = randomUuid();
+        if (!setPending(key, { owner: keptFor, token, ...change })) return false;
+        settles.get(key)?.push(token);
+        return true;
+      };
+      // Stage a move whole, including anything left in its source.
+      // Roll back only this tab's changes if the records do not fit.
+      const puts = ops.filter((op) => op.type === "put");
+      const removals = ops.filter((op) => op.type === "remove");
+      const staged = puts.every(set) && removals.every(set);
+      if (!staged) {
+        for (const [key, change] of before) {
+          if (ownPending(key)?.token !== change?.token) clearPending(key, settles.get(key) ?? []);
+        }
+        for (const [key, change] of before) {
+          if (change?.owner === keptFor && !ownPending(key)) setPending(key, change);
         }
       }
-      if (changed) saveJournal(journal);
+      return { settles, staged };
+    }
+
+    // A move can be pending in one tab while another is still writing
+    // the old owner. Reclaim bytes only once neither the database nor
+    // pending changes refer to them. Read just the small owner records.
+    async function releasePictures(): Promise<void> {
+      if (!owned) return;
+      try {
+        const tx = database.transaction(STORE, "readwrite");
+        const store = tx.objectStore(STORE);
+        const [owner, keys] = await Promise.all([settled(store.get(OWNER)), settled(store.getAllKeys())]);
+        if (owner !== keptFor) return;
+        const owners = keys.filter((key): key is string => typeof key === "string" && canHoldPictures(key));
+        const records = await Promise.all(owners.map((key) => settled(store.get(key))));
+        const used = new Set(records.flatMap(pictureKeys));
+        const pending = pendingKeys();
+        for (const key of pending) {
+          if (!canHoldPictures(key)) continue;
+          const change = ownPending(key);
+          if (change && change.op !== "remove") pictureKeys(change.value).forEach((ref) => used.add(ref));
+        }
+        for (const key of keys) {
+          if (typeof key === "string" && key.startsWith(PICTURE) && !used.has(key)) store.delete(key);
+        }
+        for (const key of pending) {
+          const change = key.startsWith(PICTURE) && ownPending(key);
+          if (change && !used.has(key)) clearPending(key, [change.token]);
+        }
+        await done(tx);
+      } catch (error) {
+        console.warn("Could not remove unused pictures from this browser:", error);
+      }
     }
 
     // A write that fails, as when the browser's allowance is spent, leaves
-    // the record as it was: what was written is still on the page. Every
-    // write verifies ownership inside its own transaction so a tab left open
-    // on an earlier install can never write into another install's storage.
-    const write = (ops: readonly ShelfOp[]): void => {
-      if (!owned || ops.length === 0) return;
-      const journaled = recordInJournal(ops);
+    // the record as it was, with what was set down of the write still pending
+    // over it. Every write verifies ownership inside its own transaction so a
+    // tab left open on an earlier install can never write into another
+    // install's storage.
+    const write = (asked: readonly ShelfOp[]): void | Promise<boolean> => {
+      // The last thing asked of a record is what becomes of it.
+      if (!asked.length) return;
+      if (!owned) return Promise.resolve(false);
+      const final = new Map(asked.map((op) => [op.key, op]));
+      const { pack, added, reused, released, undo } = pictures.change([...final.keys()]);
+      const ops = [...final.values()].map((op) =>
+        op.type === "put" ? { ...op, value: pack(op.key, op.value) } : op);
+      // Stage ownership first. An unsaved picture can exceed localStorage
+      // on its own. A saved picture never needs to fit there again.
+      const { settles, staged } = setDown(ops);
+      for (const [key, value] of added) {
+        const image = { type: "put" as const, key, value };
+        if (staged) settles.set(key, setDown([image]).settles.get(key)!);
+        ops.push(image);
+      }
+      for (const ref of reused.keys()) {
+        const pending = ownPending(ref);
+        if (pending) settles.set(ref, [pending.token]);
+      }
+      const failed = (error: unknown): false => {
+        console.warn("Could not keep what was written in this browser:", error);
+        if (!staged) {
+          undo();
+        } else {
+          for (const key of final.keys()) if (ownPending(key)) channel?.postMessage({ keptFor, key });
+          if (released.size) void releasePictures();
+        }
+        return false;
+      };
       try {
         const transaction = database.transaction(STORE, "readwrite");
         const store = transaction.objectStore(STORE);
@@ -384,22 +341,71 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
             return;
           }
           applied = true;
+          // A previous write might never have saved a new picture. Try
+          // its bytes again if the owner changes once space is available.
+          for (const [ref, url] of reused) {
+            const existing = store.getKey(ref);
+            existing.onsuccess = () => {
+              if (existing.result === undefined) store.put(url, ref);
+            };
+          }
           for (const op of ops) {
             if (op.type === "put") store.put(op.value, op.key);
             else store.delete(op.key);
           }
         };
-        done(transaction).then(
-          () => {
-            clearFromJournal(journaled);
-            if (!applied) return;
-            for (const op of ops) channel?.postMessage({ keptFor, key: op.key });
-          },
-          (error: unknown) => console.warn("Could not keep what was written in this browser:", error),
-        );
+        const committed = done(transaction).then(() => {
+          for (const [key, tokens] of settles) clearPending(key, tokens);
+          if (!applied) return false;
+          for (const key of final.keys()) channel?.postMessage({ keptFor, key });
+          if (released.size) void releasePictures();
+          return true;
+        }, failed);
+        if (!staged) return committed;
       } catch (error) {
-        console.warn("Could not keep what was written in this browser:", error);
+        failed(error);
+        if (!staged) return Promise.resolve(false);
       }
+    };
+
+    // Write what an earlier opening left pending, or remove it where it was
+    // left by another install or sign-in. Each in a transaction of its own, so
+    // that one there is no room for holds none of the others back, and none of
+    // them holds back the page: every one of them is read as pending already.
+    const retrying = pendingKeys();
+    for (const key of retrying) {
+      const change = ownPending(key);
+      if (!change) {
+        dropPending(key);
+        continue;
+      }
+      const transaction = database.transaction(STORE, "readwrite");
+      const store = transaction.objectStore(STORE);
+      const ownerCheck = store.get(OWNER);
+      ownerCheck.onsuccess = () => {
+        if (ownerCheck.result !== keptFor) {
+          owned = false;
+          return;
+        }
+        // The tab that set it down may have written it since, or changed it.
+        if (ownPending(key)?.token !== change.token) return;
+        if (change.op === "remove") store.delete(key);
+        else store.put(change.value, key);
+      };
+      done(transaction).then(
+        () => clearPending(key, [change.token]),
+        (error: unknown) => console.warn("Could not keep what was written in this browser:", error),
+      );
+    }
+
+    // A reload can interrupt cleanup after the last owner was removed.
+    void releasePictures();
+
+    // The changes asked for inside `together`, until it ends.
+    let gathered: ShelfOp[] | null = null;
+    const ask = (op: ShelfOp): void => {
+      if (gathered) gathered.push(op);
+      else write([op]);
     };
 
     return {
@@ -419,10 +425,21 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         keys.forEach((key, index) => {
           if (typeof key === "string" && key !== OWNER) kept.set(key, values[index]);
         });
-        return kept;
+        for (const key of pendingKeys()) {
+          const change = ownPending(key);
+          if (!change) continue;
+          const value = changed(kept.get(key), change);
+          if (value === undefined) kept.delete(key);
+          else kept.set(key, value);
+        }
+        const visible = new Map<string, unknown>();
+        for (const [key, value] of kept) {
+          if (!key.startsWith(PICTURE)) visible.set(key, pictures.unpack(key, value, kept));
+        }
+        return visible;
       },
       async get(key) {
-        if (!owned) return undefined;
+        if (!owned || key.startsWith(PICTURE)) return undefined;
         const store = database.transaction(STORE, "readonly").objectStore(STORE);
         const [owner, value] = await Promise.all([
           settled(store.get(OWNER)),
@@ -432,36 +449,40 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
           owned = false;
           return undefined;
         }
-        return value;
+        const record = changed(value, ownPending(key));
+        if (!canHoldPictures(key)) return record;
+        const bytes = new Map<string, unknown>();
+        await Promise.all(pictureKeys(record).map(async (ref) => {
+          const saved = await settled(store.get(ref));
+          bytes.set(ref, changed(saved, ownPending(ref)));
+        }));
+        return pictures.unpack(key, record, bytes);
       },
-      put(key, value, canLeaveOut) {
-        write([{ type: "put", key, value, canLeaveOut }]);
+      put(key, value) {
+        ask({ type: "put", key, value });
       },
       remove(key) {
-        write([{ type: "remove", key }]);
+        ask({ type: "remove", key });
       },
-      removeMany(keys) {
-        write(keys.map((key) => ({ type: "remove", key })));
+      together(changes) {
+        if (gathered) {
+          changes();
+          return;
+        }
+        const asked: ShelfOp[] = [];
+        gathered = asked;
+        try {
+          changes();
+        } finally {
+          gathered = null;
+        }
+        return write(asked);
       },
       onChangedElsewhere(listener) {
         channel?.addEventListener("message", (event: MessageEvent) => {
           const change = event.data as { keptFor?: unknown; key?: unknown } | null;
           if (owned && change?.keptFor === keptFor && typeof change.key === "string") listener(change.key);
         });
-      },
-      notify(topic, payload) {
-        if (owned) channel?.postMessage({ keptFor, topic, payload });
-      },
-      onNotice(topic, listener) {
-        let listeners = noticeListeners.get(topic);
-        if (!listeners) {
-          listeners = new Set();
-          noticeListeners.set(topic, listeners);
-        }
-        listeners.add(listener);
-        return () => {
-          listeners?.delete(listener);
-        };
       },
     };
   } catch (error) {

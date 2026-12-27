@@ -529,7 +529,7 @@
     sendBlockedReason={() => composer?.sendBlockedReason()}
     refreshSendModels={onRefreshModels}
     prepareSendRequest={() => composer?.prepareSendRequest()}
-    sendRequest={(content, attachments) => composer?.sendRequest(content, attachments)}
+    sendRequest={(content, attachments, source) => composer?.sendRequest(content, attachments, source)}
   />
   </div>
   <!-- The composer stays in view while the conversation scrolls. A waiting

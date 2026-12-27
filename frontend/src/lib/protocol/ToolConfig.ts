@@ -51,7 +51,7 @@ browser: BrowserToolConfig,
  */
 allow: Array<string>,
 /**
- * Tool names or patterns withheld even when allowed.
+ * Tool names, bundles or patterns withheld even when allowed.
  */
 deny: Array<string>,
 /**

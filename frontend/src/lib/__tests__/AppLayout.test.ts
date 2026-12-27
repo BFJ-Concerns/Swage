@@ -10,6 +10,7 @@ import type { ConnectionStore } from "../stores/connection";
 import type { TopicStore } from "../stores/topics";
 import type { StreamingStore } from "../stores/streaming";
 import type { SurfacesStore } from "../stores/surfaces";
+import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { MessageView, Topic } from "../types";
 import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
 import type { RecentSession } from "../protocol/RecentSession";
@@ -152,6 +153,7 @@ function mockSurfacesStore(): SurfacesStore {
     selectedSurfaceId: surface.id,
     activeRead: "read",
     libraryRead: "read",
+    drafts: createSurfaceDrafts(),
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},
     openSurface: async () => {},
@@ -646,6 +648,51 @@ describe("AppLayout shell navigation", () => {
     expect(onNavigate).toHaveBeenCalledWith("/");
   });
 
+  it("goes back from the library to the session its address names, on a page reloaded there", () => {
+    const onNavigate = vi.fn();
+    // A reload at the library opens no session: only the address knows it.
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+    });
+
+    expect(document.body.textContent).not.toContain("Open a session to add one of these to it.");
+    flushSync(() => buttonNamed("Close library").click());
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/conversations/conv-9");
+  });
+
+  it("acts from the library on the session that is open, and puts an address that names another right", () => {
+    const onNavigate = vi.fn();
+    // As after the browser's Back from a second session: the address still
+    // names the first, and the second is the one open.
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    flushSync();
+
+    // The address is put right where it stands, so a reload acts on the same session.
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/library?session=conv-1", { replace: true });
+    flushSync(() => buttonNamed("Close library").click());
+    expect(onNavigate).toHaveBeenLastCalledWith("/conversations/conv-1");
+  });
+
+  it("leaves a library address alone that names the open session", () => {
+    const onNavigate = vi.fn();
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-1",
+      surfacesStore: mockSurfacesStore(),
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    flushSync();
+
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
   it("renders the sessions place with its index, messages, and composer", () => {
     component = mountLayout();
 
@@ -809,6 +856,8 @@ describe("AppLayout shell navigation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     layout.$destroy();
   });
@@ -864,7 +913,7 @@ describe("AppLayout shell navigation", () => {
     typeMessage("Hello");
     buttonNamed("Send").click();
 
-    expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null);
+    expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null, undefined, expect.any(Function));
   });
 
   function openHelper(
@@ -995,14 +1044,14 @@ describe("AppLayout shell navigation", () => {
         chooseOption(picker, selected);
         expect(send.disabled).toBe(false);
         send.click();
-        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null);
+        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null, undefined, expect.any(Function));
       }
     } else {
       expect(picker.value).toBe(shown);
       expect(document.querySelector(".model-guidance")).toBeNull();
       send.click();
       // The conversation's own model is not overwritten by the menu's.
-      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
     }
   });
 
@@ -1079,6 +1128,8 @@ describe("AppLayout shell navigation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     layout.$destroy();
   });
@@ -1382,6 +1433,8 @@ describe("surfaces beside the conversation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -1507,7 +1560,8 @@ describe("surfaces beside the conversation", () => {
     });
 
     flushSync(() => buttonNamed("Library", surfacesPane()!).click());
-    expect(onNavigate).toHaveBeenCalledWith("/library");
+    // The address says which session it was opened from, for the way back.
+    expect(onNavigate).toHaveBeenCalledWith("/library?session=conv-1");
   });
 
   it("starts a new session from the index while the surfaces are open", () => {

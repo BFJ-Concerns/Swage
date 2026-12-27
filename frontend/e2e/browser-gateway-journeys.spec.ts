@@ -666,6 +666,34 @@ test("shows reasoning inside the tool results in the running and saved conversat
   }
 });
 
+test("keeps details opened during reasoning in view through the answer", async ({ page }) => {
+  const gate = randomUUID();
+  const release = (part: string) => writeFile(join(process.env.SWAGE_E2E_INVOCATION_DIR!, `${part}-${gate}`), "release");
+  await send(page, `stream reasoning ${gate} after a tool`);
+  for (const part of ["more-arguments", "folded-arguments", "arguments", "preparing"]) await release(part);
+  const run = page.locator(".tool-run");
+  await expect(run.locator("details[open]")).toContainText("Compare the entries");
+  await run.locator(".tool-header").click();
+  await expect(run.locator(".detail")).toBeVisible();
+  await release("thinking");
+  await expect(page.locator(".assistant.streaming .assistant-content")).toHaveText("One result");
+  await expect(run.locator(".detail")).toBeVisible();
+  await release("answer");
+  await expect(page.locator(".assistant.streaming")).toHaveCount(0);
+  await expect(run.locator(".detail")).toBeVisible();
+});
+
+test("says a change of permissions stopped the reply, including after reload", async ({ page }) => {
+  const gate = randomUUID();
+  await send(page, `stream reasoning ${gate}`);
+  await expect(page.locator(".assistant.streaming .preparation")).toBeVisible();
+  await page.getByLabel("Permission preset").selectOption("read_only");
+  const explanation = page.getByText("Stopped because this conversation's permissions were changed.", { exact: true });
+  await expect(explanation).toBeVisible();
+  await page.reload();
+  await expect(explanation).toBeVisible();
+});
+
 test("draws a reply's text and tool calls where each arrived, and the same once settled and reloaded", async ({ page }) => {
   const gateId = randomUUID();
   const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
@@ -2163,11 +2191,17 @@ test("clears a stopped approval and keeps the tool under its partial reply", asy
     const reply = page.getByLabel("Assistant message").filter({ hasText: "Partial response before approval." });
     await expect(reply).toContainText("Stopped before the reply was finished.");
     await expandToolCalls(reply);
+    await expect(reply.locator(".tool-call.stopped")).toContainText("Stopped");
+    await expect(reply.locator(".problems, .error-icon")).toHaveCount(0);
+    await reply.locator(".tool-header").click();
     await expect(reply).toContainText("tool call was cancelled when its turn was stopped");
     await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
     await page.reload();
     await expect(reply).toContainText("Stopped before the reply was finished.");
     await expandToolCalls(reply);
+    await expect(reply.locator(".tool-call.stopped")).toContainText("Stopped");
+    await expect(reply.locator(".problems, .error-icon")).toHaveCount(0);
+    await reply.locator(".tool-header").click();
     await expect(reply).toContainText("tool call was cancelled when its turn was stopped");
   } finally {
     await other.close();

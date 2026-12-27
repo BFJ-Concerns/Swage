@@ -149,3 +149,102 @@ it("offers to trust the search address the gateway holds, and not one still bein
     tools: { search: { base_url: "https://search.example.org" } },
   }));
 });
+
+it("shows both meanings of a shared name and keeps the tool when the bundle moves", () => {
+  const settings = emptySettings();
+  settings.tools.allow = ["shell"];
+  settings.tools.require_approval = [];
+  settings.tools.deny = ["shell"];
+  settings.tools.bundles = { shell: ["web_search"] };
+  component = mount(AutomationSettingsPanel, { target: document.body, props: {
+    settings, choices: { catalogues: [{ catalogue: "tool", choices: [
+      { value: "shell", description: "Runs a command.", group: "Built in" },
+    ] }] },
+  } });
+  flushSync();
+  for (const label of ["Tool allow rules", "Tool deny rules"]) {
+    const entry = document.querySelector(`[aria-label="${label}"] li`);
+    expect.soft(entry).toHaveTextContent("Runs a command.");
+    expect.soft(entry).toHaveTextContent("web_search");
+  }
+  const field = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle shell"]')!;
+  field.value = "research";
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  for (const label of ["Tool allow rules", "Tool deny rules"]) {
+    const names = [...document.querySelectorAll(`[aria-label="${label}"] li .name`)].map((el) => el.textContent);
+    expect.soft(names).toEqual(["shell", "research"]);
+  }
+});
+
+it.each(["browser_**", "[", "file_["])("does not promise that %s withholds tools", (pattern) => {
+  const settings = emptySettings();
+  settings.tools.deny = [pattern];
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
+  flushSync();
+  expect(document.querySelector('[aria-label="Tool deny rules"] li')).not.toHaveTextContent("every tool whose name it matches is withheld");
+});
+
+it("refuses a bundle rename that would grant another tool", () => {
+  const settings = emptySettings();
+  settings.tools.allow = ["research"];
+  settings.tools.bundles = { research: ["web_search"] };
+  component = mount(AutomationSettingsPanel, { target: document.body, props: {
+    settings, choices: { catalogues: [{ catalogue: "tool", choices: [
+      { value: "shell", description: "Runs a command.", group: "Built in" },
+    ] }] },
+  } });
+  flushSync();
+  const field = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle research"]')!;
+  field.value = "shell";
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  expect(field.value).toBe("research");
+  expect(document.querySelector('[role="alert"]')).toHaveTextContent("would change access");
+});
+
+for (const list of ["allow", "deny"] as const) {
+  it.each([["shell", "research"], ["research", "shell"]])(`protects ${list} rules when renaming %s to %s without a catalogue`, (from, to) => {
+    const settings = emptySettings();
+    settings.tools.require_approval = [];
+    settings.tools[list] = [from];
+    settings.tools.bundles = { [from]: ["web_search"] };
+    component = mount(AutomationSettingsPanel, { target: document.body, props: { settings, choices: null } });
+    flushSync();
+    const field = document.querySelector<HTMLInputElement>(`[aria-label="Name of the bundle ${from}"]`)!;
+    field.value = to;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    expect(field.value).toBe(from);
+    expect(document.querySelector('[role="alert"]')).toHaveTextContent("tool list");
+    expect(settings.tools[list]).toEqual([from]);
+  });
+}
+
+for (const list of ["allow", "deny"] as const) {
+  it.each([["echo", "research"], ["research", "echo"]])(`protects ${list} rules when renaming %s to %s while the echo plugin cannot serve`, (from, to) => {
+    const settings = emptySettings();
+    settings.tools.require_approval = [];
+    settings.tools[list] = [from];
+    settings.tools.bundles = { [from]: ["web_search"] };
+    const choices = { catalogues: [{ catalogue: "tool" as const, choices: [] }], unavailable_tool_names: ["echo"] };
+    component = mount(AutomationSettingsPanel, { target: document.body, props: { settings, choices } });
+    flushSync();
+    if (from === "echo") {
+      expect(document.querySelector(`[aria-label="Tool ${list} rules"] li`)).toHaveTextContent("currently unavailable");
+    }
+    const field = document.querySelector<HTMLInputElement>(`[aria-label="Name of the bundle ${from}"]`)!;
+    field.value = to;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    const entries = [...document.querySelectorAll(`[aria-label="Tool ${list} rules"] li .name`)].map((entry) => entry.textContent);
+    if (from === "echo") {
+      expect(entries).toEqual(["echo", "research"]);
+      expect(document.querySelector(`[aria-label="Tool ${list} rules"] li`)).toHaveTextContent("Not among what is offered");
+    } else {
+      expect(field.value).toBe(from);
+      expect(entries).toEqual([from]);
+      expect(document.querySelector('[role="alert"]')).toHaveTextContent("would change access");
+    }
+  });
+}

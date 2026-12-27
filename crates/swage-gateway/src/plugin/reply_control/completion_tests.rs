@@ -146,8 +146,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
     (turn.id, outcome.result)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reply_controls_and_installed_tools_resolve_catalogue_models() {
+async fn configured_routes() -> (Fixture, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>) {
     let (install_url, install_seen) = endpoint("installation").await;
     let (session_url, session_seen) = endpoint("session").await;
     let mut config = ResolvedConfig::default();
@@ -190,6 +189,93 @@ async fn reply_controls_and_installed_tools_resolve_catalogue_models() {
         .await
         .unwrap();
 
+    (fixture, install_seen, session_seen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controls_invoker_shares_its_completions_and_checks_but_no_other_calls() {
+    use swage_storage::{ModelCallFilter, TopicStore};
+    let (fixture, _, _) = configured_routes().await;
+    let state = &fixture.state;
+    let topic = fixture.storage.general_scope().await.unwrap();
+    let acting = fixture
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let agent = crate::config_change::AgentCaller {
+        tool: "conversation_turn",
+        session_id: acting,
+        agent_id: "gateway".into(),
+        policy: None,
+        turn_id: None,
+    }
+    .into();
+    // Unrelated calls under the host's own turn.
+    dispatch(&fixture, "check_route").await;
+    state.model_checks.start();
+    invoke(
+        state,
+        &agent,
+        super::tests::call_for(&fixture, fixture.reply_id, "check_route", 1, None),
+    )
+    .await
+    .unwrap();
+    let offer = list_offered(state, fixture.session_id)
+        .await
+        .unwrap()
+        .controls
+        .remove(0);
+    invoke_offered(
+        state,
+        &agent,
+        fixture.session_id,
+        fixture.reply_id,
+        &offer.function,
+        InvokeOfferedReplyControlRequest {
+            binding: offer.binding,
+            text: None,
+        },
+    )
+    .await
+    .unwrap();
+    state.model_checks.drained().await;
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
+    let calls = |sessions| {
+        fixture.storage.list_model_calls(ModelCallFilter {
+            sessions,
+            before: None,
+            limit: 100,
+        })
+    };
+    let shared = calls(Some(vec![acting])).await.unwrap().calls;
+    let host = calls(Some(vec![fixture.session_id])).await.unwrap().calls;
+    assert_eq!(host.len(), shared.len() + 2);
+    assert!(
+        shared
+            .iter()
+            .all(|c| c.session_id == Some(fixture.session_id) && c.call.turn_id.is_none())
+    );
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|c| c.call.purpose.as_deref() == Some("plugin"))
+            .count(),
+        4
+    );
+    assert!(
+        shared
+            .iter()
+            .any(|c| c.call.purpose.as_deref() == Some("model_check"))
+    );
+    assert!(calls(None).await.unwrap().calls.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_controls_and_installed_tools_resolve_catalogue_models() {
+    let (fixture, install_seen, session_seen) = configured_routes().await;
+    let state = &fixture.state;
     let offer = list_offered(state, fixture.session_id)
         .await
         .unwrap()

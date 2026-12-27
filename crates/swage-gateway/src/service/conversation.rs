@@ -13,8 +13,8 @@ use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
     model::{
-        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadState,
-        TurnState,
+        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadSnapshot,
+        ThreadState, TurnState,
     },
     store::{Storage, TopicStore},
 };
@@ -55,6 +55,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        workflow_run_id: message.workflow_run_id,
         id: message.id,
         position: message.position,
         client_id: message.client_id,
@@ -885,7 +886,14 @@ impl ConversationService {
             crate::thread_selection::resolve_thread_for_session(self.storage.as_ref(), id, None)
                 .await?;
 
-        let mut all_messages = self.storage.list_messages_by_thread(root_thread.id).await?;
+        let ThreadSnapshot {
+            messages: mut all_messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(session.id, root_thread.id)
+            .await?;
 
         all_messages.sort_by(|a, b| {
             a.created_at
@@ -893,12 +901,7 @@ impl ConversationService {
                 .then(a.position.cmp(&b.position))
         });
 
-        let accounts = TurnAccounts::load(
-            self.storage.as_ref(),
-            self.storage.list_turns_by_thread(root_thread.id).await?,
-            &all_messages,
-        )
-        .await?;
+        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &all_messages).await?;
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -911,10 +914,7 @@ impl ConversationService {
                 .ok_or(GatewayError::TopicNotFound {
                     id: session.topic_id,
                 })?;
-        let queued = self
-            .storage
-            .list_queued_turn_inputs(session.id)
-            .await?
+        let queued = waiting
             .iter()
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
@@ -945,6 +945,9 @@ impl ConversationService {
             .await?,
             root_thread_id: root_thread.id,
             messages: message_views,
+            // What the gateway's sockets know, which its route adds.
+            arriving: Vec::new(),
+            view: None,
         })
     }
 
@@ -1288,8 +1291,14 @@ impl ConversationService {
             })
         })?;
 
-        let messages = self.storage.list_messages_by_thread(thread.id).await?;
-        let turns = self.storage.list_turns_by_thread(thread.id).await?;
+        let ThreadSnapshot {
+            messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(thread.session_id, thread.id)
+            .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
         let branch = match self.storage.get_branch(thread.id).await? {
             Some(branch) => Some(self.branch_response(branch).await?),
@@ -1297,6 +1306,10 @@ impl ConversationService {
         };
 
         Ok(ConversationThreadDetail {
+            queued: waiting
+                .iter()
+                .map(crate::turn_queue::queued_message_view)
+                .collect::<Result<_, _>>()?,
             id: thread.id,
             session_id: thread.session_id,
             agent_id: thread.agent_id,

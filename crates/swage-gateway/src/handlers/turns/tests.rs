@@ -56,9 +56,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
                 .push(request);
             Ok(CompletionResponse {
                 content: "Compacted history".to_string(),
-                input_tokens: 10,
-                output_tokens: 2,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(10, 2)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,

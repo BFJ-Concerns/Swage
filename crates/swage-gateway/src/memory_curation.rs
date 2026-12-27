@@ -690,7 +690,7 @@ async fn run_curator_pass(
             biased;
             () = stop.withdrawal.cancelled() => None,
             provider = heap_future::build(|| {
-                crate::turn::offered_completion_provider(state, &mut config, &session, true)
+                crate::turn::offered_completion_provider(state, &mut config, &session, turn_id, true)
             }) => Some(provider),
         };
         // Capture the route before the first step. The turn still loads its

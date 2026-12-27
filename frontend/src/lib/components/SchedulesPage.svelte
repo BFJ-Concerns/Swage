@@ -4,6 +4,7 @@
   runs did.
 -->
 <script lang="ts">
+  import RenderedMarkdown from "./RenderedMarkdown.svelte";
   import { onMount } from "svelte";
   import "./settings/controls.css";
   import Icon from "./Icon.svelte";
@@ -900,7 +901,9 @@
                       {@render stopControl(schedule)}
                     {/if}
                   </div>
-                  {#if outcome}
+                  {#if outcome && run.state === "completed" && run.output_text}
+                    <div class="run-outcome reply"><RenderedMarkdown text={outcome} /></div>
+                  {:else if outcome}
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
                   {#if run.script?.result === "wake_agent"}
@@ -1174,6 +1177,8 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+
+  .run-outcome.reply { white-space: normal; }
 
   .run-outcome.failed {
     color: var(--error);

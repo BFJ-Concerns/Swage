@@ -72,6 +72,7 @@ impl LiveTurn {
                 arguments,
                 parent_call_id: None,
                 summary: display_summary,
+                began_ms_ago: None,
             },
             AgentEvent::ToolEnd {
                 admitted_as,

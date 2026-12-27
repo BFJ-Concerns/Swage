@@ -31,13 +31,9 @@ pub fn recorded_reasoning(kept: &swage_core::NativeReasoning) -> String {
         NativeReasoningFormat::AnthropicMessages if item["type"] == "thinking" => {
             item["thinking"].as_str().unwrap_or_default().to_owned()
         }
-        NativeReasoningFormat::OpenaiResponses if item["type"] == "reasoning" => item["summary"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "summary_text")
-            .filter_map(|part| part["text"].as_str())
-            .collect(),
+        NativeReasoningFormat::OpenaiResponses => {
+            responses::summary_text(std::slice::from_ref(item))
+        }
         _ => String::new(),
     }
 }
@@ -55,6 +51,7 @@ pub mod registry;
 mod inline_thinking;
 mod tool_schema;
 mod transcript;
+mod usage;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -71,6 +68,7 @@ pub use provider::{
 };
 pub use registry::{Registry, RegistryError, ResolvedModel};
 pub use translated::{EndpointRound, EndpointTranslator, TranslatedProvider};
+pub use usage::CallUsage;
 pub use voice::{
     OpenAiVoiceProvider, SpeechRequest, SpeechResponse, TranscriptionRequest,
     TranscriptionResponse, UnsupportedVoiceProvider, VoiceCapabilities, VoiceModelRoutes,
