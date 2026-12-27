@@ -564,7 +564,10 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider = offered_completion_provider(state, &mut config, &session).await;
+    // A stopped turn must not rejoin the API greeting while resolving its
+    // end hooks. A pass already captured its route before its first step.
+    let discover = turn.state != TurnState::Cancelled && !matches!(model_from, ModelFrom::Pass(_));
+    let provider = offered_completion_provider(state, &mut config, &session, discover).await;
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -590,6 +593,7 @@ pub(crate) async fn offered_completion_provider(
     state: &AppState,
     config: &mut swage_config::ResolvedConfig,
     session: &swage_storage::Session,
+    discover: bool,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     if let Err(error) = ensure_any_model_offered(
         &config.models,
@@ -615,7 +619,9 @@ pub(crate) async fn offered_completion_provider(
             &config.models.default,
         ))
     } else {
-        crate::settings::model_check::prepare_selected_model(state, config, session.id).await;
+        if discover {
+            crate::settings::model_check::prepare_selected_model(state, config, session.id).await;
+        }
         crate::startup::selected_model_provider(state, config).await
     }
 }
@@ -1059,20 +1065,13 @@ async fn coordinate_turn(
 
     // What the model has to be asked before it is first used is asked while
     // the turn holds the session, so a Stop reaches the wait.
-    let model_key = config.models.default.clone();
-    let found = tokio::select! {
-        () = provider_withdrawal.cancelled() => None,
-        found = heap_future::build(|| {
-            crate::settings::model_check::before_use(
-                state,
-                &config,
-                &model_key,
-                Some(session_id),
-            )
-        }) => found,
-    };
-    if let Some(found) = found {
-        config = found;
+    if !matches!(model_from, ModelFrom::Pass(_)) {
+        tokio::select! {
+            () = provider_withdrawal.cancelled() => {}
+            () = heap_future::build(|| {
+                crate::settings::model_check::prepare_selected_model(state, &mut config, session_id)
+            }) => {}
+        }
     }
 
     // A session settles its preset at its first turn, which this one is

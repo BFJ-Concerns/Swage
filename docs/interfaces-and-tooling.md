@@ -358,7 +358,10 @@ nothing is sent to another model. An instruction you give in the **Memory**
 tab belongs to no conversation. It runs on the model in the curator's own
 `config.toml`, or else on the topic's default or yours. A pass that
 fails is not tried again for at least five minutes, and that wait doubles with
-each further failure, up to six hours. An archived conversation gets no pass.
+each further failure, up to six hours. If you stop a pass, Swage waits until
+you or the agent say more in that thread. The next pass reads the messages
+you stopped it reading together with the new ones.
+An archived conversation gets no pass.
 When a new turn brings it back, the next pass reads whatever was left unread.
 
 ## The record
@@ -4382,7 +4385,9 @@ it, drawn through `slot.curator` as for any slot, runs the pass with
 `swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
 host runs the pass's one turn in the curator session, as the curator
 definition, with `message` as what the curator is sent. The definition fixes
-the turn's tools and model; `instructions`, when given, replace the
+the turn's tools. The pass chooses its model before the first step. The turn,
+the steps and any call to `swage.complete` that leaves the model unnamed
+use that choice throughout the pass. When given, `instructions` replace the
 definition's instructions for that turn alone. With none given, the turn
 runs under the definition's own, the variant drawn at
 `prompts.memory_curator` and recorded; with its own, no draw is recorded.

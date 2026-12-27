@@ -590,7 +590,8 @@ pub(crate) async fn apply_stored_agent_definition(
     Ok(config)
 }
 
-/// Model settings shared by workflow admission and the turn it dispatches.
+/// Model settings shared by related calls in a workflow or a curation pass.
+#[derive(Clone)]
 pub(crate) struct WorkflowModelCatalogue {
     models: swage_config::ModelCatalogConfig,
     providers: swage_config::ProviderCatalogConfig,

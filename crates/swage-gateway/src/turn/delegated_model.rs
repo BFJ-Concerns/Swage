@@ -388,8 +388,31 @@ pub(crate) fn settle_child_model(
     }
 }
 
+/// A pass holds one catalogue, including the model selected when it started.
+/// Inputs share a snapshot by identity, as they share their held turn end.
+/// Keep the provider configuration out of the input's debug output.
+#[derive(Clone)]
+pub(crate) struct PassCatalogue {
+    catalogue: std::sync::Arc<super::WorkflowModelCatalogue>,
+    followed: bool,
+}
+
+impl std::fmt::Debug for PassCatalogue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PassCatalogue")
+    }
+}
+
+impl PartialEq for PassCatalogue {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.catalogue, &other.catalogue)
+    }
+}
+
+impl Eq for PassCatalogue {}
+
 /// Where a turn's model comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelFrom {
     /// The session: the model chosen for it, else the one its agent's
     /// configuration names.
@@ -401,13 +424,21 @@ pub(crate) enum ModelFrom {
     /// whatever model the session holds, which keeps its own. For a turn the
     /// platform makes over what was said there.
     Conversation(Uuid),
+    Pass(PassCatalogue),
 }
 
 impl ModelFrom {
+    pub(crate) fn for_pass(config: &ResolvedConfig, session: &Session) -> Self {
+        Self::Pass(PassCatalogue {
+            catalogue: std::sync::Arc::new(super::WorkflowModelCatalogue::capture(config)),
+            followed: session.selected_model_id.is_some(),
+        })
+    }
+
     /// Leave the model `session` holds out of this reading of it, where the
     /// turn's comes from elsewhere. The stored session keeps its own.
-    pub(crate) fn leave_out_own_model(self, session: &mut Session) {
-        if self != Self::Session {
+    pub(crate) fn leave_out_own_model(&self, session: &mut Session) {
+        if !matches!(self, Self::Session) {
             session.selected_model_id = None;
             session.unmatched_model_choice = None;
         }
@@ -419,13 +450,21 @@ impl ModelFrom {
     /// it there. A model the conversation's own turn would be refused for is
     /// refused here for the same reason, never replaced by another.
     pub(crate) async fn put_in_place(
-        self,
+        &self,
         state: &AppState,
         config: &mut ResolvedConfig,
         session: &mut Session,
     ) -> Result<(), GatewayError> {
-        let Self::Conversation(id) = self else {
-            return Ok(());
+        let id = match self {
+            Self::Session | Self::AgentConfiguration => return Ok(()),
+            Self::Pass(snapshot) => {
+                snapshot.catalogue.as_ref().clone().apply(config);
+                if snapshot.followed {
+                    session.selected_model_id = Some(config.models.default.clone());
+                }
+                return Ok(());
+            }
+            Self::Conversation(id) => *id,
         };
         let conversation = state
             .storage
