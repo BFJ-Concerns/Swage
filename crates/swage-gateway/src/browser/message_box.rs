@@ -14,8 +14,8 @@ use std::time::Duration;
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
-    DialogType, EventFrameNavigated, EventJavascriptDialogOpening, GetFrameTreeParams,
-    HandleJavaScriptDialogParams,
+    DialogType, EventFrameDetached, EventFrameNavigated, EventJavascriptDialogOpening, FrameId,
+    GetFrameTreeParams, HandleJavaScriptDialogParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
@@ -38,9 +38,10 @@ pub(super) struct MessageBox {
     /// one.
     pub(super) number: u32,
     pub(super) shown: BrowserPageDialog,
-    /// The address of the document that opened it, a frame's own where it
-    /// was one.
+    /// Its own address, or the site it inherits for an inline document.
     pub(super) url: String,
+    /// Only an actual web address is a destination for a stored login.
+    pub(super) document_url: String,
     /// The page's document when it opened, where that was seen to load.
     pub(super) document: Option<LoaderId>,
     /// The page or window that is showing it.
@@ -64,6 +65,9 @@ struct Seen {
     document: Option<LoaderId>,
     /// The page and each window that is listened to.
     windows: HashMap<TargetId, Listened>,
+    /// Chromium tells the origin when the frame loads. A dialog can
+    /// block any attempt to ask the frame for it afterwards.
+    sites: HashMap<FrameId, String>,
 }
 
 struct Listened {
@@ -88,6 +92,7 @@ impl MessageBoxes {
     /// it opened.
     async fn listen_to(self: &Arc<Self>, page: &Page) -> Result<(), CdpError> {
         let mut navigated = page.event_listener::<EventFrameNavigated>().await?;
+        let mut detached = page.event_listener::<EventFrameDetached>().await?;
         let mut opening = page
             .event_listener::<EventJavascriptDialogOpening>()
             .await?;
@@ -98,28 +103,29 @@ impl MessageBoxes {
             async move {
                 loop {
                     let event = tokio::select! {
-                        // The two kinds of event come apart. A document's own
+                        // Events come on separate streams. A document's own
                         // box opens after it loads, so the load is always
                         // read first.
                         biased;
                         Some(event) = navigated.next() => Happened::Navigated(event),
+                        Some(event) = detached.next() => Happened::Detached(event),
                         Some(event) = opening.next() => Happened::Opened(event),
                         else => Happened::Closed,
                     };
                     let Some(boxes) = boxes.upgrade() else { return };
                     match event {
-                        Happened::Navigated(event) if event.frame.parent_id.is_none() => {
-                            if window == boxes.page {
-                                boxes.seen().document = Some(event.frame.loader_id.clone());
-                            }
-                            // A box goes with the document it was on.
-                            boxes.close_on(&window);
+                        Happened::Navigated(event) => {
+                            boxes.navigated(&window, &event);
                         }
-                        Happened::Navigated(_) => {}
+                        Happened::Detached(event) => {
+                            boxes.seen().sites.remove(&event.frame_id);
+                        }
                         Happened::Opened(event) => boxes.show(&window, &event),
                         Happened::Closed => {
                             boxes.close_on(&window);
-                            boxes.seen().windows.remove(&window);
+                            let mut seen = boxes.seen();
+                            seen.sites.remove(window.as_ref());
+                            seen.windows.remove(&window);
                             return;
                         }
                     }
@@ -140,16 +146,49 @@ impl MessageBoxes {
         self.seen.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn navigated(&self, window: &TargetId, event: &EventFrameNavigated) {
+        let frame = &event.frame;
+        let mut seen = self.seen();
+        if let Some(origin) = super::destination_of(&frame.security_origin) {
+            seen.sites.insert(frame.id.clone(), origin.site);
+        } else if !inherits_site(&frame.url) {
+            seen.sites.remove(&frame.id);
+        }
+        if frame.parent_id.is_none() {
+            if window == &self.page {
+                seen.document = Some(frame.loader_id.clone());
+            }
+            drop(seen);
+            // A box goes with the document it was on.
+            self.close_on(window);
+        }
+    }
+
     fn show(&self, window: &TargetId, event: &EventJavascriptDialogOpening) {
-        let (number, document) = {
+        let (number, document, url) = {
             let mut seen = self.seen();
             seen.boxes += 1;
-            (seen.boxes, seen.document.clone())
+            let site = if inherits_site(&event.url) {
+                // An initial empty frame can ask before any navigation.
+                seen.sites
+                    .get(&event.frame_id)
+                    .or_else(|| seen.sites.get(window.as_ref()))
+            } else if event.url.starts_with("blob:") {
+                seen.sites.get(&event.frame_id)
+            } else {
+                None
+            };
+            (
+                seen.boxes,
+                seen.document.clone(),
+                site.unwrap_or(&event.url).clone(),
+            )
         };
         let opened = Arc::new(MessageBox {
             number,
             shown: shown(number, event),
-            url: event.url.clone(),
+            url,
+            document_url: event.url.clone(),
             document,
             window: window.clone(),
         });
@@ -247,7 +286,15 @@ impl MessageBoxes {
     }
 }
 
+fn inherits_site(url: &str) -> bool {
+    matches!(
+        url.split(['?', '#']).next(),
+        Some("about:blank" | "about:srcdoc")
+    )
+}
+
 enum Happened {
+    Detached(Arc<EventFrameDetached>),
     Navigated(Arc<EventFrameNavigated>),
     Opened(Arc<EventJavascriptDialogOpening>),
     Closed,
@@ -276,8 +323,19 @@ impl ListenedPages {
         pages.insert(page.clone(), Arc::downgrade(boxes));
     }
 
-    pub(super) fn opened(&self, opener: &TargetId, window: &TargetId) {
+    pub(super) fn opened(&self, opener: &TargetId, frame: Option<&FrameId>, window: &TargetId) {
         if let Some(boxes) = self.of(opener) {
+            // Capture the creator now. An empty window need never navigate,
+            // and its opener can have moved by the time a box opens.
+            let mut seen = boxes.seen();
+            if let Some(site) = frame
+                .and_then(|id| seen.sites.get(id))
+                .or_else(|| seen.sites.get(opener.as_ref()))
+                .cloned()
+            {
+                seen.sites.insert(FrameId::new(window.as_ref()), site);
+            }
+            drop(seen);
             self.keep(window, &boxes);
         }
     }
@@ -515,6 +573,7 @@ mod tests {
                 suggestion: None,
             },
             url: "https://example.test/".into(),
+            document_url: "https://example.test/".into(),
             document: None,
             window: TargetId::new("page"),
         }

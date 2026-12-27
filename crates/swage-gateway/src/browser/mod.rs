@@ -1744,7 +1744,7 @@ impl BrowserTurn {
                         .filter(|told| told.number == open.number)
                         .and_then(|told| told.part(reference))
                         .filter(|(part, _)| *part == BoxPart::Reply)
-                        .map(|_| open.url.clone())
+                        .map(|_| open.document_url.clone())
                         .ok_or_else(|| answer_first(tool_name))?,
                     None => page
                         .boxes
@@ -1909,7 +1909,8 @@ impl BrowserTurn {
                 },
             ) => {
                 if typed.site().is_some_and(|site| {
-                    destination_of(&open.url).is_none_or(|destination| destination.site != site)
+                    destination_of(&open.document_url)
+                        .is_none_or(|destination| destination.site != site)
                 }) {
                     return Err(not_on_site());
                 }

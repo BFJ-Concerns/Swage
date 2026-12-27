@@ -29,6 +29,7 @@ use std::collections::HashSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+use chromiumoxide::cdp::browser_protocol::page::FrameId;
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -120,6 +121,7 @@ enum OfWindows {
 struct AttachedTarget {
     target_id: TargetId,
     opener_id: Option<TargetId>,
+    opener_frame_id: Option<FrameId>,
     #[serde(default)]
     can_access_opener: bool,
 }
@@ -153,7 +155,11 @@ impl Windows {
                 if let Some((opener, opened)) = target_info.opener_id.zip(self.opened.as_ref()) {
                     // Remember whose site decision applies before letting
                     // even a window that runs apart make its first request.
-                    self.pages.opened(&opener, &target_info.target_id);
+                    self.pages.opened(
+                        &opener,
+                        target_info.opener_frame_id.as_ref(),
+                        &target_info.target_id,
+                    );
                     drop(opened.send(OpenedWindow {
                         window: target_info.target_id,
                         opener,

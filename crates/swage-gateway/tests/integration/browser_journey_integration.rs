@@ -353,10 +353,14 @@ impl CrossSiteFixture {
                 get(move || async move {
                     Html(format!(
                         r#"<button onclick="open('http://localhost:{port}/question', 'other', 'width=400,height=300')">Open question</button>
+                            <button onclick="open('http://localhost:{port}/inline', 'other', 'width=400,height=300')">Open inline</button>
                             <a target="_blank" rel="noopener" href="http://localhost:{port}/question">Open apart</a>"#
                     ))
                 }),
             )
+            .route("/inline", get(|| async {
+                Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
+            }))
             .route("/question", get({
                 let requests = Arc::clone(&landed);
                 move || {
@@ -1768,44 +1772,46 @@ async fn a_window_is_named_and_checked_again_when_answered() {
     let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
     config.allow_hosts.push("localhost".into());
     let host = FixtureBrowser::new(config);
-    let turn = host.turn("question");
-    let page = turn
-        .navigate(&fixture.url("/opens-question"))
-        .await
-        .unwrap();
-    let button = extract_ref_for_name(&page.output, "Open question").unwrap();
-    let (mut question, audit) = turn.click(&button).await.unwrap();
-    assert_eq!(audit.url_after, question.url);
-    for _ in 0..20 {
-        if question.output.contains("We use cookies.") {
-            break;
+    for (button, path) in [("Open question", "/question"), ("Open inline", "")] {
+        let turn = host.turn("question");
+        let page = turn
+            .navigate(&fixture.url("/opens-question"))
+            .await
+            .unwrap();
+        let button = extract_ref_for_name(&page.output, button).unwrap();
+        let (mut question, audit) = turn.click(&button).await.unwrap();
+        assert_eq!(audit.url_after, question.url);
+        for _ in 0..20 {
+            if question.output.contains("We use cookies.") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            question = turn.snapshot().await.unwrap();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        question = turn.snapshot().await.unwrap();
-    }
-    let url = format!("http://localhost:{}/question", fixture.port);
-    assert_eq!(question.url, url);
-    assert!(question.output.contains(&url), "{}", question.output);
-    let ok = extract_ref_for_name(&question.output, "OK").unwrap();
+        let url = format!("http://localhost:{}{path}", fixture.port);
+        assert_eq!(question.url, url);
+        assert!(question.output.contains(&url), "{}", question.output);
+        let ok = extract_ref_for_name(&question.output, "OK").unwrap();
 
-    let mut settings = host.settings.clone();
-    settings.allow_hosts.pop();
-    let restricted = BrowserTurn::new(host.host.clone(), "question".into(), &settings);
-    let (asker, asked) = answer_sites(Err("refused here".into()));
-    let _hold = host.hold_sites("question", asker, true, unrestricted());
-    let error = restricted
-        .click(&ok)
-        .await
-        .expect_err("the answer is refused");
-    assert!(error.to_string().contains("refused here"), "{error}");
-    let error = restricted
-        .snapshot()
-        .await
-        .expect_err("the question is refused");
-    assert!(error.to_string().contains("refused here"), "{error}");
-    assert_eq!(asked.lock().unwrap().len(), 2);
-    let (_, audit) = turn.click(&ok).await.expect("still there to answer");
-    assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
+        let mut settings = host.settings.clone();
+        settings.allow_hosts.pop();
+        let restricted = BrowserTurn::new(host.host.clone(), "question".into(), &settings);
+        let (asker, asked) = answer_sites(Err("refused here".into()));
+        let _hold = host.hold_sites("question", asker, true, unrestricted());
+        let error = restricted
+            .click(&ok)
+            .await
+            .expect_err("the answer is refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        let error = restricted
+            .snapshot()
+            .await
+            .expect_err("the question is refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        let (_, audit) = turn.click(&ok).await.expect("still there to answer");
+        assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
+    }
     host.shutdown().await;
 }
 
@@ -2973,7 +2979,7 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
         start_browser_tool_server(temp.path(), provider, browser.clone(), Arc::clone(&storage))
             .await;
     let (conversation, kept_up, mut ws_read) =
-        agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
     let question = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
     assert_eq!(
         question["subject"],
@@ -3161,7 +3167,7 @@ async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
 async fn agent_asks_for_a_sign_in(
     router: &Router,
     addr: SocketAddr,
-    site: &SignInSite,
+    address: String,
     navigate: tokio::sync::mpsc::Sender<StreamChunk>,
     hand_over: tokio::sync::mpsc::Sender<StreamChunk>,
 ) -> (String, AbortOnDropHandle<()>, WsStream) {
@@ -3183,7 +3189,7 @@ async fn agent_asks_for_a_sign_in(
             navigate,
             "open-account",
             "browser_navigate",
-            json!({"url": site.url("/account")}),
+            json!({"url": address}),
         ),
         (
             hand_over,
@@ -3244,7 +3250,8 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
         );
         let (router, addr, host) = serve_browser_tools(state.clone()).await;
         let (conversation, _kept_up, mut ws_read) =
-            agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+            agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over)
+                .await;
         let asked = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
         let (status, page) = send_json(
             &router,
@@ -3336,7 +3343,8 @@ async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
         );
         let (router, addr, host) = serve_browser_tools(state).await;
         let (conversation, _kept_up, mut ws_read) =
-            agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+            agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over)
+                .await;
         let asked = ws_recv_until(&mut ws_read, |event| {
             event["type"] == "approval_required"
                 || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
@@ -4395,6 +4403,61 @@ async fn a_button_held_as_a_message_opens_is_let_go() {
     pages.host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_question_has_a_site_to_hand_over() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let temp = TempDir::new().unwrap();
+    let site = SignInSite::spawn().await;
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![navigate_round, hand_over_round, finish_round],
+    );
+    let (router, addr, host) = start_browser_tool_server(
+        temp.path(),
+        provider,
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    )
+    .await;
+    let (session, _kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, site.url("/asks-inline"), navigate, hand_over)
+            .await;
+    let question = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "approval_required"
+            || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
+    })
+    .await;
+    assert_eq!(question["subject"]["site"], site.url(""), "{question}");
+    let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
+    let shown = agent.snapshot().await.unwrap();
+    assert!(shown.output.contains("Framed?"), "{}", shown.output);
+    assert_eq!(shown.url, site.url(""));
+    // A site to display does not turn an inline frame into a web
+    // address that a saved login can be sent to.
+    let field = box_field(&shown.output);
+    assert!(
+        agent
+            .type_secret(&field, "private-word", &site.url(""), true, false)
+            .await
+            .is_err()
+    );
+    let (_, taken) = send_json(&router, "/api/browser-pages", json!({"session_id":session})).await;
+    assert_eq!(taken["site"], site.url(""), "{taken}");
+    let page = taken["id"].as_str().unwrap();
+    let view = view_until(&router, page, |v| v["dialog"].is_object()).await;
+    assert_eq!(view["address"], site.url(""));
+    act(&router, page, answer_box(&view)).await;
+    close_page(&router, page, true).await;
+    host.shutdown().await;
+}
+
 /// A window can ask something as it loads, which holds up the page that opened
 /// it as well. The agent and the person are each told, and answer it, as they
 /// do for a window that runs apart from the page. That one opens without a
@@ -4410,6 +4473,7 @@ async fn a_window_that_asks_as_it_loads_is_answered() {
         ("Open a window", "Ready?"),
         ("Open one apart", "Ready?"),
         ("Ask in an empty window", "Empty?"),
+        ("Ask in a local document", "Local?"),
     ] {
         let agent = BrowserTurn::new(
             pages.host.clone(),
@@ -4434,11 +4498,25 @@ async fn a_window_that_asks_as_it_loads_is_answered() {
                 .output;
         }
         assert!(shown.contains(says), "{button}: {shown}");
+        let address = pages.site.url(match button {
+            "Open a window" => "/asks-as-it-loads",
+            "Open one apart" => "/asks-once-loaded",
+            _ => "",
+        });
+        assert!(
+            shown.contains(&format!("url: {address}\n")),
+            "{button}: {shown}"
+        );
         assert!(
             clicked.elapsed() < std::time::Duration::from_secs(5),
             "{button} was held up"
         );
-        let page = click_on(&agent, &shown, "OK").await;
+        let (answered, audit) = agent
+            .click(&extract_ref_for_name(&shown, "OK").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(audit.url_before.as_deref(), Some(address.as_str()));
+        let page = answered.output;
         assert!(
             page.contains("A page that opens windows"),
             "{button}: {page}"
@@ -4454,9 +4532,7 @@ async fn a_window_that_asks_as_it_loads_is_answered() {
         act(&pages.router, &page, press(button)(&shown)).await;
         let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
         assert_eq!(asked["dialog"]["message"], says, "{button}");
-        if button == "Open a window" {
-            assert_eq!(asked["address"], pages.site.url("/asks-as-it-loads"));
-        }
+        assert_eq!(asked["address"], address);
         act(&pages.router, &page, answer_box(&asked)).await;
         view_until(&pages.router, &page, |view| {
             view["popup"] == true && view["dialog"].is_null() && view["picture"].is_object()
@@ -4657,7 +4733,7 @@ async fn a_step_is_finished_even_if_the_page_cannot_be_returned() {
     )
     .await;
     let (session, _kept_up, mut ws_read) =
-        agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
     ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
     let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
     let (_, taken) = send_json(
@@ -6962,6 +7038,9 @@ impl SignInSite {
             .route("/closes-itself", get(closes_itself_page))
             .route("/holds-the-button", get(holds_the_button_page))
             .route("/opens-windows", get(opens_windows_page))
+            .route("/asks-inline", get(|| async {
+                Html(r#"<iframe srcdoc="<script>setTimeout(() => prompt('Framed?'), 300)</script>"></iframe>"#)
+            }))
             .route("/asks-as-it-loads", get(asks_as_it_loads_page))
             .route("/asks-once-loaded", get(asks_once_loaded_page))
             .route("/stuck", get(stuck_page))
@@ -7301,6 +7380,7 @@ async fn opens_windows_page() -> Html<&'static str> {
         <button onclick="open('/asks-once-loaded', '_blank', 'noopener,width=400,height=300')">Open one apart</button>
         <button onclick="open('/asks-as-it-loads', '_blank', 'noopener,width=400,height=300')">Open one that asks at once</button>
         <button onclick="const one = open('', 'two', 'width=400,height=300'); one.alert('Empty?')">Ask in an empty window</button>
+        <button onclick="open(window.URL.createObjectURL(new Blob(['&lt;script&gt;alert(&quot;Local?&quot;)&lt;/script&gt;'], {type:'text/html'})), '_blank', 'width=400,height=300')">Ask in a local document</button>
         <button onclick="count.textContent = 'Counted ' + ++counted">Count</button>
         <p id="count"></p>
         <script>let counted = 0;</script>"#,
