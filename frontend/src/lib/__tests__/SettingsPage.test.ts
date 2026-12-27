@@ -3575,6 +3575,339 @@ describe("SettingsPage", () => {
     expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], reading: ["file_edit"] });
   });
 
+  it("restores the rules after removing a refused rename and putting the saved bundle back", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading"];
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(save.mock.calls[0][0].tools?.deny).toEqual(["looking"]);
+    pick("Add to Tool deny rules", "browser_*");
+    renameBundle("looking", "checking");
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    save.mockClear();
+    await waitForSaveCall();
+    const tools = save.mock.calls[0][0].tools;
+    expect(tools?.bundles).toEqual({ reading: ["file_read"] });
+    expect(tools?.deny).toEqual(["reading", "browser_*"]);
+    expect(tools?.allow).toEqual(["reading"]);
+  });
+
+  it("leaves a name held by an approval rule free of a new bundle", async () => {
+    const initial = emptySettings();
+    initial.tools.require_approval = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("shell");
+    expect(document.body.textContent).toContain("An approval rule already names shell");
+    addBundle("reading");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: [] });
+  });
+
+  it.each([
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "restore", taken: true },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "restore" },
+    { before: [], refreshes: [["looking"], ["reading", "looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], ["looking"]], via: "undo", taken: true },
+    { before: [], refreshes: [["reading"], [], ["reading"]], via: "undo" },
+    { before: [], refreshes: [["reading"], ["reading", "looking"]], via: "undo with approval", taken: true },
+    { before: ["reading"], refreshes: [["shell"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading"]], via: "undo" },
+    { before: ["reading"], refreshes: [["reading", "looking"], ["reading"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["looking"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [[]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading", "looking"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading"]], via: "restore" },
+  ])("keeps allow and deny rules from $before through $refreshes and $via", async ({ before, refreshes, via, taken }) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = [...before];
+    initial.tools.deny = [...before];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    for (const [index, rules] of refreshes.entries()) {
+      const live = structuredClone(initial);
+      if (taken && index === refreshes.length - 1) live.tools.bundles.looking = ["shell"];
+      if (via === "undo with approval") live.tools.require_approval = ["reading"];
+      live.tools.allow = [...rules];
+      live.tools.deny = [...rules];
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.set(index + 1);
+      await flushUi();
+    }
+    if (via !== "restore") {
+      renameBundle("looking", "reading");
+      const restored = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle reading"]');
+      expect(restored?.value).toBe("reading");
+      if (via === "undo with approval") expect(restored?.readOnly).toBe(true);
+    } else {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle looking"]')!.click();
+      flushSync();
+      addBundle("reading");
+      buttonNamed("Restore saved bundle reading").click();
+    }
+    await flushUi();
+    expect(save).toHaveBeenCalledTimes(1);
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    const expected = refreshes.at(-1)!;
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: taken ? { reading: ["file_read"], looking: ["shell"] } : initial.tools.bundles,
+      allow: expected, deny: [...expected, "browser_*"],
+    });
+  });
+
+  it.each(["undo", "restore"])("keeps the original bundle on %s when another window takes an intermediate name", async (via) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading"];
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings)
+      .mockRejectedValueOnce(new Error("Nothing was saved."))
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    save.mockClear();
+    renameBundle("looking", "checking");
+    await waitForSaveCall();
+    const live = structuredClone(initial);
+    live.tools.bundles.looking = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    if (via === "undo") renameBundle("checking", "reading");
+    else {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+      flushSync();
+      addBundle("reading");
+      buttonNamed("Restore saved bundle reading").click();
+    }
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(document.querySelector('[aria-label="Tools in looking"]')?.textContent).toContain("shell");
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: live.tools.bundles, allow: ["reading"], deny: ["reading", "browser_*"],
+    });
+  });
+
+  it("follows a new bundle through two renames while its first save is outstanding", async () => {
+    const initial = emptySettings();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("reading");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Tool deny rules", "reading");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    renameBundle("looking", "checking");
+    const live = structuredClone(initial);
+    live.tools.bundles = { reading: ["file_read"] };
+    live.tools.deny = ["reading"];
+    pending.resolve(live);
+    await flushUi();
+    expect(save.mock.calls[1][0].tools?.deny).toEqual(["checking"]);
+    renameBundle("checking", "reading");
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(document.querySelector('[aria-label="Tool deny rules"]')?.textContent).toContain("reading");
+  });
+
+  it("keeps separate rule edits when a save answer removes one of two overlapping names", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading", "looking"];
+    initial.tools.deny = ["reading", "looking"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("writing");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    pick("Add to Tool deny rules", "browser_*");
+    const live = structuredClone(initial);
+    live.tools.bundles.writing = [];
+    live.tools.allow = ["looking"];
+    live.tools.deny = ["reading"];
+    pending.resolve(live);
+    await flushUi();
+    expect(save.mock.calls[1][0].tools?.deny).toEqual(["looking", "browser_*"]);
+    renameBundle("looking", "reading");
+    save.mockClear();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      allow: ["looking"], deny: ["reading", "browser_*"], bundles: live.tools.bundles,
+    });
+  });
+
+  it("restores after a refresh without reviving a withdrawn rule or losing separate edits", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    renameBundle("looking", "checking");
+    pick("Add to Tool deny rules", "browser_*");
+    addBundle("writing");
+    const live = structuredClone(initial);
+    live.tools.deny = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    save.mockClear();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["file_read"], writing: [] }, deny: ["shell", "browser_*"],
+    });
+  });
+
+  it.each(["remove", "undo", "rename again", "add a rule and remove", "reuse the name"])("keeps the saved rules when I %s during a rename save then restore", async (action) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["shell", "reading"];
+    if (action !== "add a rule and remove") initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    if (action === "add a rule and remove") pick("Add to Tool deny rules", "reading");
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    const remove = (name: string) => {
+      document.querySelector<HTMLButtonElement>(`button[aria-label="Remove the bundle ${name}"]`)!.click();
+      flushSync();
+    };
+    const next = action === "undo" ? "reading" : "checking";
+    const removing = action === "remove" || action === "add a rule and remove";
+    if (action === "reuse the name") {
+      remove("looking");
+      addBundle("looking");
+    } else if (removing) remove("looking");
+    else renameBundle("looking", next);
+    const live = structuredClone(initial);
+    live.tools.bundles = { looking: ["file_read"] };
+    live.tools.allow = ["shell", "looking"];
+    live.tools.deny = ["looking"];
+    expect(save.mock.calls[0][0].tools).toMatchObject({ allow: live.tools.allow, deny: live.tools.deny });
+    pending.resolve(live);
+    await flushUi();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain("Nothing was saved.");
+    if (removing) {
+      expect(save.mock.calls[1][0].tools?.bundles).toEqual({});
+      expect(save.mock.calls[1][0].tools).toMatchObject({ allow: live.tools.allow, deny: live.tools.deny });
+    }
+    if (action === "reuse the name") {
+      expect(save.mock.calls[1][0].tools).toMatchObject({ bundles: { looking: [] }, allow: live.tools.allow, deny: live.tools.deny });
+      remove("looking");
+    } else if (!removing) remove(next);
+    addBundle("looking");
+    buttonNamed("Restore saved bundle looking").click();
+    await flushUi();
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: live.tools.bundles, allow: live.tools.allow, deny: ["looking", "browser_*"],
+    });
+  });
+
+  it("restores the original rules if a rename is refused after removal", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle looking"]')!.click();
+    flushSync();
+    pending.reject(new Error("Nothing was saved."));
+    await flushUi();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["file_read"] }, deny: ["reading", "browser_*"],
+    });
+  });
+
+  it("shows other tool changes after undoing a conflicting rename", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read", "url_fetch"] };
+    live.tools.deny = ["browser_*"];
+    live.tools.require_approval = ["looking"];
+    live.tools.allow = ["looking"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    renameBundle("looking", "reading");
+    await flushUi();
+    expect(document.body.textContent).toContain("All changes saved");
+    expect(document.querySelector('[aria-label="Tool deny rules"]')?.textContent).toContain("browser_*");
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("url_fetch");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
   it("restores the saved tools when undoing a pending bundle removal", async () => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };

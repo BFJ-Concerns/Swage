@@ -13,6 +13,7 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { acceptBundleRenames, bundleToolNames, rulesUnderDraftNames, type BundleOrigins } from "../bundle-renames";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
@@ -71,6 +72,8 @@
   // goes with it as the reading its edits are measured against.
   let settings = $state<SettingsResponse | null>(null);
   let saved = $state<SettingsResponse | null>(null);
+  // A refused rename can outlive the Tools tab.
+  const bundleNames: BundleOrigins = new Map();
   let savedRequest = $state("");
   let isPersisting = $state(false);
   let failedSave = $state<{ draft: string; message: string } | null>(null);
@@ -517,6 +520,8 @@
     return rows;
   }
 
+  let deferredBundles = $state<SettingsResponse["tools"]["bundles"] | null>(null);
+
   // A removal (including the old name in a rename) takes the whole
   // bundle. Keep the original reading for the gateway's conflict check
   // if someone changed its members or took the new name meanwhile.
@@ -525,16 +530,46 @@
     const edited = draft.tools.bundles;
     const current = live.tools.bundles;
     const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
-    if (!removed.length) return live;
-    const changed = removed.some(name => requestKey(current[name]) !== requestKey(original[name]));
-    const taken = Object.keys(edited).some(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name));
-    return changed || taken ? { ...live, tools: read.tools } : live;
+    const conflicts = removed.filter(name => requestKey(current[name]) !== requestKey(original[name]));
+    if (removed.length) {
+      conflicts.push(...Object.keys(edited).filter(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name)));
+    }
+    deferredBundles = conflicts.length ? current : null;
+    if (!conflicts.length) return live;
+    const bundles = { ...current };
+    for (const name of conflicts) {
+      if (Object.hasOwn(original, name)) bundles[name] = original[name];
+      else delete bundles[name];
+    }
+    return { ...live, tools: { ...live.tools, bundles } };
   }
+
+  // Once the rename or removal is undone, show the latest membership
+  // and count it as already saved, even if no more refreshes arrive.
+  $effect.pre(() => {
+    if (!deferredBundles || !settings || !saved) return;
+    const read = saved.tools.bundles;
+    const edited = settings.tools.bundles;
+    if (Object.keys(read).some(name => !Object.hasOwn(edited, name))) return;
+    settings.tools.bundles = adoptFields(edited, read, deferredBundles, "tools.bundles") as typeof read;
+    saved.tools.bundles = deferredBundles;
+    deferredBundles = null;
+    const previous = JSON.parse(savedRequest) as SettingsPayload;
+    Object.assign(previous, runtimeSettingsForSave(saved, saved, {}));
+    savedRequest = requestKey(previous);
+  });
 
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
-  function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
-    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, runtimeSections(live), ""));
+  function adoptRuntime(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, baseline = runtimeSections(read)): void {
+    const current = runtimeSections(live);
+    if (bundleNames.size) {
+      const names = bundleToolNames(choices);
+      const rules = (reading: SettingsResponse) => rulesUnderDraftNames(bundleNames, names, reading.tools);
+      baseline.tools = { ...baseline.tools, ...rules(read) };
+      current.tools = { ...current.tools, ...rules(live) };
+    }
+    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, current, ""));
   }
 
   // Leave out each runtime section nothing here changed, and send each of
@@ -592,7 +627,7 @@
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
-        adoptRuntime(draft, runtimeSections(baseline), live);
+        adoptRuntime(draft, baseline, live);
         draft.sandbox = live.sandbox;
         draft.restart_required = live.restart_required;
         draft.listed_model_counts = live.listed_model_counts;
@@ -625,6 +660,7 @@
     // person types, and a record sharing that object would change with it:
     // what was typed while the save was out would then look like what was
     // sent, and the answer would be put over it.
+    const sentNames = new Map(bundleNames);
     const sentCopy = $state.snapshot(settings) as SettingsResponse;
     const sentProviders = sentCopy.providers;
     // A withheld edit is still pending when this save comes back.
@@ -671,7 +707,8 @@
       keepTypedText(() => {
         draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
         adoptCatalogue(draft, request, answer);
-        adoptRuntime(draft, sentRuntime, answer);
+        acceptBundleRenames(bundleNames, sentNames, sentCopy.tools, draft.tools);
+        adoptRuntime(draft, sentCopy, answer, sentRuntime);
         draft.restart_required = answer.restart_required;
         draft.listed_model_counts = answer.listed_model_counts;
         draft.agent_set_addresses = answer.agent_set_addresses;
@@ -915,7 +952,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedBundles={saved?.tools.bundles} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {bundleNames} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
