@@ -136,10 +136,11 @@ impl Matcher<'_> {
         {
             return true;
         }
-        decoded_layers(text).any(|(decoded, _)| {
+        decoded_layers(text).any(|(decoded, changed)| {
             recognise::unfinished_literal(&decoded, &self.forms) < decoded.len()
                 || recognise::unfinished_document(&decoded) < decoded.len()
-                || unfinished_string(&decoded)
+                || (changed.iter().any(|&at| decoded.as_bytes()[at] == b'"')
+                    && unfinished_string(&decoded))
                 || self.encoded_prefix(&decoded, depth + 1)
         })
     }

@@ -157,8 +157,8 @@ impl JsonLayer {
         text.push_str(&input[copied..]);
         Some(Self {
             text,
-            ends,
             incomplete,
+            ends,
         })
     }
 
