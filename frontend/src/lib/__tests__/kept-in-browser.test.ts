@@ -23,20 +23,20 @@ async function written(): Promise<void> {
  * and as one does whose page is reloaded before it has written. `make` asks
  * for the writes; the database takes them again once they have failed.
  */
-async function withNoRoom(make: () => void | Promise<void>): Promise<void> {
+async function withNoRoom(make: () => void | Promise<void>, allowDeletes = false): Promise<void> {
   const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
   const refuse = function (this: { transaction: IDBTransaction }): IDBRequest {
     this.transaction.abort();
     return {} as IDBRequest;
   };
   const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refuse);
-  const remove = vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(refuse);
+  const remove = allowDeletes ? undefined : vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(refuse);
   try {
     await make();
     await vi.waitFor(() => expect(warned).toHaveBeenCalled(), { timeout: 4_000 });
   } finally {
     put.mockRestore();
-    remove.mockRestore();
+    remove?.mockRestore();
     warned.mockRestore();
   }
 }
@@ -166,9 +166,81 @@ describe("what the browser keeps for a person", () => {
     attachments: [{ kind: "image_url", url: `data:image/png;base64,${"C".repeat(5_600_000)}` }],
   };
 
+  it("keeps a picture through a failed move, a resend and recovery until its last use is cleared", async () => {
+    const first = (await openShelf("this install"))!;
+    const key = "draft-pictures:conv-1";
+    const url = oversized.attachments[0].url;
+    const original = { id: "p-1", name: "map.png", url };
+    first.put(key, [original]);
+    await written();
+
+    const other = (await openShelf("this install"))!;
+    expect(await other.get(key)).toHaveLength(1);
+    const changed = vi.fn();
+    other.onChangedElsewhere(changed);
+    const retry = { ...oversized, client_id: "retry", state: "written" };
+    await withNoRoom(async () => {
+      first.together!(() => {
+        first.put("sent:big", oversized);
+        first.remove(key);
+      });
+      await vi.waitFor(() => expect(changed).toHaveBeenCalledWith(key));
+      expect(await other.get(key)).toBeUndefined();
+      expect(await other.get("sent:big")).toEqual(oversized);
+      other.together!(() => {
+        other.put("sent:retry", retry);
+        other.remove("sent:big");
+      });
+      // Reopening can commit the deletions before any put succeeds.
+      const reopened = (await openShelf("this install"))!;
+      expect(await reopened.entries()).toEqual(new Map([["sent:retry", retry]]));
+    }, true);
+
+    const recovered = (await openShelf("this install"))!;
+    await written();
+    expect(await recovered.get("sent:retry")).toEqual(retry);
+    recovered.together!(() => {
+      recovered.put(key, [original, { ...original, id: "p-2" }]);
+      recovered.remove("sent:retry");
+    });
+    await written();
+    recovered.put(key, [original]);
+    await written();
+    expect(await recovered.get(key)).toEqual([original]);
+    recovered.remove(key);
+    await written();
+    // A hidden picture would still consume space after the user cleared it.
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("swage-kept");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      await vi.waitFor(async () => {
+        const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+          const request = database.transaction("kept").objectStore("kept").getAllKeys();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        expect(keys).toEqual(["owner"]);
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("retries a picture still in memory on a later change once there is room", async () => {
+    const shelf = (await openShelf("this install"))!;
+    await withNoRoom(() => shelf.put("sent:big", oversized));
+    const held = { ...oversized, state: "held" };
+    shelf.put("sent:big", held);
+    await written();
+    expect(await (await openShelf("this install"))!.get("sent:big")).toEqual(held);
+  });
+
   it("keeps the words of a message whose picture is too large to keep at once, and says what it left out", async () => {
     const shelf = await openShelf("this install");
-    await withNoRoom(() => shelf!.put("sent:big", oversized, ["attachments"]));
+    await withNoRoom(() => shelf!.put("sent:big", oversized));
 
     const { attachments: _picture, ...words } = oversized;
     expect(await (await openShelf("this install"))!.get("sent:big")).toEqual({ ...words, left_out: ["attachments"] });
@@ -177,7 +249,7 @@ describe("what the browser keeps for a person", () => {
   it("keeps the only pending picture when a refusal leaves no room for the whole message", async () => {
     const shelf = (await openShelf("this install"))!;
     const waiting = { ...oversized, attachments: [{ kind: "image_url", url: "data:image/png;base64,AAAA" }] };
-    await withNoRoom(() => shelf.put("sent:big", waiting, ["attachments"]));
+    await withNoRoom(() => shelf.put("sent:big", waiting));
     const refused = { ...waiting, state: "returned", reason: "The plugin refused this picture" };
     const write = Storage.prototype.setItem;
     const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
@@ -185,7 +257,7 @@ describe("what the browser keeps for a person", () => {
       write.call(this, key, value);
     });
     try {
-      await withNoRoom(() => shelf.put("sent:big", refused, ["attachments"]));
+      await withNoRoom(() => shelf.put("sent:big", refused));
     } finally {
       quota.mockRestore();
     }
@@ -193,26 +265,26 @@ describe("what the browser keeps for a person", () => {
     expect(await reopened.get("sent:big")).toMatchObject({ attachments: waiting.attachments });
   });
 
-  it("retains the complete source if a send would leave just the later picture in the draft", async () => {
+  it("leaves only the later picture in the draft when the first goes with a send", async () => {
     const shelf = (await openShelf("this install"))!;
     const later = { kind: "image_url", url: "data:image/png;base64,AAAA" };
     const original = [...oversized.attachments, later];
     shelf.put("draft-pictures:conv-1", original);
     expect(await shelf.get("draft-pictures:conv-1")).toHaveLength(2);
     await withNoRoom(() => shelf.together!(() => {
-      shelf.put("sent:big", oversized, ["attachments"]);
+      shelf.put("sent:big", oversized);
       shelf.put("draft-pictures:conv-1", [later]);
     }));
     const records = await (await openShelf("this install"))!.entries();
-    expect(records.get("draft-pictures:conv-1")).toHaveLength(2);
-    expect(records.has("sent:big")).toBe(false);
+    expect(records.get("draft-pictures:conv-1")).toEqual([later]);
+    expect(records.get("sent:big")).toEqual(oversized);
   });
 
   it("keeps the picture too where only the last change to its message was cut off", async () => {
     const shelf = await openShelf("this install");
-    shelf!.put("sent:big", oversized, ["attachments"]);
+    shelf!.put("sent:big", oversized);
     await written();
-    await withNoRoom(() => shelf!.put("sent:big", { ...oversized, state: "written" }, ["attachments"]));
+    await withNoRoom(() => shelf!.put("sent:big", { ...oversized, state: "written" }));
 
     const reloaded = await openShelf("this install");
     expect(await reloaded!.get("sent:big")).toEqual({ ...oversized, state: "written" });
@@ -271,7 +343,7 @@ describe("what the browser keeps for a person", () => {
     expect(await reloaded!.get("draft-text:conv-1")).toBe("typed since");
   });
 
-  it("moves what one record gives up into another whole, or leaves it where it was", async () => {
+  it("moves text and saved pictures back into drafts when writes fail", async () => {
     const shelf = await openShelf("this install");
     shelf!.put("sent:small", { content: "A few words" });
     shelf!.put("sent:big", oversized);
@@ -282,7 +354,7 @@ describe("what the browser keeps for a person", () => {
         shelf!.remove("sent:small");
       });
     });
-    // The picture is too large to set down, and the message holds the only copy.
+    // The saved picture can move back to a draft by reference.
     await withNoRoom(() => {
       shelf!.together!(() => {
         shelf!.put("draft-text:conv-2", oversized.content);
@@ -293,7 +365,8 @@ describe("what the browser keeps for a person", () => {
 
     expect(await (await openShelf("this install"))!.entries()).toEqual(new Map<string, unknown>([
       ["draft-text:conv-1", "A few words"],
-      ["sent:big", oversized],
+      ["draft-text:conv-2", oversized.content],
+      ["draft-pictures:conv-2", oversized.attachments],
     ]));
   });
 });

@@ -1,0 +1,104 @@
+// Picture bytes live under an immutable key. A draft, a queued message
+// and a refusal can pass that key on even when there is no room to copy
+// the picture. Only the browser shelf sees the references.
+
+import { randomUuid } from "./random-uuid";
+
+export const PICTURE = "picture:";
+export function canHoldPictures(key: string): boolean {
+  return key.startsWith("draft-pictures:") || key.startsWith("sent:");
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
+}
+
+function pictures(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  return isObject(value) && Array.isArray(value.attachments) ? value.attachments : [];
+}
+
+function reference(item: unknown): string | undefined {
+  return isObject(item) && typeof item.picture === "string" && item.picture.startsWith(PICTURE)
+    ? item.picture : undefined;
+}
+
+export function pictureKeys(value: unknown): string[] {
+  return pictures(value).flatMap((item) => reference(item) ?? []);
+}
+
+/** Only reuse pictures belonging to the records in this change. In
+ *  particular, sending the same file twice can give it two owners. */
+export function keptPictures() {
+  const byRecord = new Map<string, Map<string, string>>();
+
+  function remember(key: string, refs: Map<string, string>): void {
+    if (refs.size) byRecord.set(key, refs);
+    else byRecord.delete(key);
+  }
+
+  return {
+    change(keys: string[]) {
+      const available = new Map<string, string>();
+      const released = new Set<string>();
+      for (const key of keys) {
+        byRecord.get(key)?.forEach((ref, url) => {
+          available.set(url, ref);
+          released.add(ref);
+        });
+        byRecord.delete(key);
+      }
+      const reused = new Map<string, string>();
+      const added = new Map<string, string>();
+      function pack(key: string, value: unknown): unknown {
+        if (!canHoldPictures(key) || !pictures(value).length) return value;
+        const refs = new Map<string, string>();
+        const packed = pictures(value).map((item) => {
+          if (!isObject(item) || typeof item.url !== "string") return item;
+          const { url, ...fields } = item;
+          let picture = available.get(url);
+          if (!picture) {
+            picture = PICTURE + randomUuid();
+            added.set(picture, url);
+            available.set(url, picture);
+          } else if (!added.has(picture)) {
+            reused.set(picture, url);
+            released.delete(picture);
+          }
+          refs.set(url, picture);
+          return { ...fields, picture };
+        });
+        remember(key, refs);
+        return Array.isArray(value) ? packed : { ...value as object, attachments: packed };
+      }
+      return { pack, added, reused, released };
+    },
+
+    unpack(key: string, value: unknown, bytes: Map<string, unknown>): unknown {
+      if (!canHoldPictures(key)) return value;
+      const refs = new Map<string, string>();
+      let missing = false;
+      const unpacked = pictures(value).flatMap((item) => {
+        const ref = reference(item);
+        if (!ref || !isObject(item)) return [item];
+        const url = bytes.get(ref);
+        if (typeof url !== "string") {
+          missing = true;
+          return [];
+        }
+        refs.set(url, ref);
+        const { picture: _ref, ...fields } = item;
+        return [{ ...fields, url }];
+      });
+      remember(key, refs);
+      if (Array.isArray(value)) return unpacked;
+      if (!isObject(value) || !Array.isArray(value.attachments)) return value;
+      const { attachments: _images, ...message } = value;
+      return {
+        ...message,
+        ...(unpacked.length || !missing ? { attachments: unpacked } : {}),
+        ...(missing ? { left_out: ["attachments"] } : {}),
+      };
+    },
+  };
+}

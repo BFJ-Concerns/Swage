@@ -689,12 +689,12 @@ closed.
   and re-checked on `session_updated` once a working conversation finishes.
   The same check asks whether a conversation out of view that holds a
   returned message or a draft still exists, and moves both to the unstarted
-  session's draft where it does not. If a transfer between draft and send
-  is too large for `localStorage`, the saved source stays intact until
-  IndexedDB commits the transfer. A single send update can omit attachments
-  from the journal only if it preserves any complete pending copy. Where
-  neither store holds them, `left_out: ["attachments"]` tells the page to
-  report the missing pictures.
+  session's draft where it does not. A saved picture has its own
+  `picture:<uuid>` record. Drafts and sends refer to it, so the journal
+  can record a transfer without copying the picture. The shelf removes
+  the picture once no saved or pending record refers to it. Where neither
+  store holds the picture, `left_out: ["attachments"]` tells the page to
+  report it missing.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every

@@ -24,12 +24,13 @@
 // Every tab writes to the one localStorage, so a pending change carries a
 // token of its own, and a tab clears only the change it has itself written.
 //
-// What is too large for localStorage is pending without the fields its
-// writer named as those that can be left out, and read back saying so.
+// A saved picture moves by reference, so changing its owner never
+// requires space for another copy of the picture.
 //
 // Only what is handed to `put` is kept. A field that takes a secret hands
 // nothing here.
 
+import { canHoldPictures, keptPictures, pictureKeys, PICTURE } from "./kept-pictures";
 import { randomUuid } from "./random-uuid";
 
 const DATABASE = "swage-kept";
@@ -44,7 +45,6 @@ type ShelfOp =
     readonly type: "put";
     readonly key: string;
     readonly value: unknown;
-    readonly canLeaveOut?: readonly string[];
   }
   | { readonly type: "remove"; readonly key: string };
 
@@ -54,13 +54,8 @@ export interface Shelf {
   entries(): Promise<Map<string, unknown>>;
   /** The record under `key`, or undefined where none is kept. */
   get(key: string): Promise<unknown>;
-  /**
-   * Keep `value` under `key`, in place of what was there. `canLeaveOut` names
-   * the fields that may be lost if the page is reloaded before the browser
-   * has written a value too large to keep at once: it is then read back
-   * without them, and names them in `left_out`.
-   */
-  put(key: string, value: unknown, canLeaveOut?: readonly string[]): void;
+  /** Keep `value` under `key`, in place of what was there. */
+  put(key: string, value: unknown): void;
   remove(key: string): void;
   /**
    * Make every change `changes` asks for before it returns as one: all of
@@ -78,7 +73,6 @@ type PendingChange =
   & (
     | { readonly op: "remove" }
     | { readonly op: "put"; readonly value: unknown }
-    | { readonly op: "put_partly"; readonly value: object; readonly left_out: readonly string[] }
   );
 
 function readLocalStorage(): Storage | null {
@@ -134,30 +128,10 @@ function setPending(key: string, change: PendingChange): boolean {
   }
 }
 
-// `op`'s value without the fields that can be left out of it, for when there
-// is no room for the whole.
-function withoutLarge(op: ShelfOp & { type: "put" }): { value: object; left_out: string[] } | null {
-  if (!op.canLeaveOut || typeof op.value !== "object" || op.value === null) return null;
-  const left_out = op.canLeaveOut.filter((field) => field in (op.value as object));
-  if (left_out.length === 0) return null;
-  return {
-    value: Object.fromEntries(Object.entries(op.value).filter(([field]) => !left_out.includes(field))),
-    left_out,
-  };
-}
-
-/** What `key` holds once `change` is made to `stored`: undefined where it
- *  holds nothing. A partial change is whole where `stored`, an earlier write
- *  of the same record, has what was left out. */
-function changed(stored: unknown, change: PendingChange): unknown {
-  if (change.op === "remove") return undefined;
-  if (change.op === "put") return change.value;
-  const before = typeof stored === "object" && stored !== null ? stored as Record<string, unknown> : {};
-  const restored = Object.fromEntries(
-    change.left_out.filter((field) => field in before).map((field) => [field, before[field]]),
-  );
-  const left_out = change.left_out.filter((field) => !(field in before));
-  return { ...change.value, ...restored, ...(left_out.length ? { left_out } : {}) };
+/** A pending change takes precedence over whatever the database holds. */
+function changed(stored: unknown, change: PendingChange | null): unknown {
+  if (!change) return stored;
+  return change.op === "remove" ? undefined : change.value;
 }
 
 function settled<T>(request: IDBRequest<T>): Promise<T> {
@@ -210,6 +184,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       opening.result.createObjectStore(STORE);
     };
     const database = await settled(opening);
+    const pictures = keptPictures();
     let owned = true;
     database.onversionchange = () => {
       // Another tab is removing everything kept here, or its newer page
@@ -261,8 +236,9 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         before.set(key, change);
         settles.set(key, change?.owner === keptFor ? [change.token] : []);
       }
-      const set = (key: string, change: { op: "remove" } | { op: "put"; value: unknown } |
-        { op: "put_partly"; value: object; left_out: readonly string[] }): boolean => {
+      const set = (op: ShelfOp): boolean => {
+        const { key } = op;
+        const change = op.type === "put" ? { op: op.type, value: op.value } : { op: op.type };
         const earlier = before.get(key);
         if (earlier && earlier.owner !== keptFor) return false;
         const token = randomUuid();
@@ -270,37 +246,51 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         settles.get(key)?.push(token);
         return true;
       };
+      // Stage a move whole, including anything left in its source.
+      // Roll back only this tab's changes if the records do not fit.
       const puts = ops.filter((op) => op.type === "put");
       const removals = ops.filter((op) => op.type === "remove");
-      if (puts.length > 0 && ops.length > 1) {
-        // A move can also replace the source with what was typed or
-        // attached since Send. If the whole move will not fit, leave
-        // the original records pending until IndexedDB accepts it.
-        const whole = puts.every((op) => set(op.key, { op: "put", value: op.value })) &&
-          removals.every((op) => set(op.key, { op: "remove" }));
-        if (!whole) {
-          for (const [key, change] of before) {
-            if (ownPending(key)?.token !== change?.token) clearPending(key, settles.get(key) ?? []);
-          }
-          for (const [key, change] of before) {
-            if (change?.owner === keptFor && !ownPending(key)) setPending(key, change);
-          }
+      if (!puts.every(set) || !removals.every(set)) {
+        for (const [key, change] of before) {
+          if (ownPending(key)?.token !== change?.token) clearPending(key, settles.get(key) ?? []);
         }
-        return settles;
-      }
-      for (const op of ops) {
-        if (op.type === "remove") {
-          set(op.key, { op: "remove" });
-        } else if (!set(op.key, { op: "put", value: op.value })) {
-          // A previous pending write can hold a picture that IndexedDB
-          // never took. A longer status or reason must not displace it.
-          if (before.get(op.key)?.op !== "put") {
-            const partial = withoutLarge(op);
-            if (partial) set(op.key, { op: "put_partly", ...partial });
-          }
+        for (const [key, change] of before) {
+          if (change?.owner === keptFor && !ownPending(key)) setPending(key, change);
         }
       }
       return settles;
+    }
+
+    // A move can be pending in one tab while another is still writing
+    // the old owner. Reclaim bytes only once neither the database nor
+    // pending changes refer to them. Read just the small owner records.
+    async function releasePictures(): Promise<void> {
+      if (!owned) return;
+      try {
+        const tx = database.transaction(STORE, "readwrite");
+        const store = tx.objectStore(STORE);
+        const [owner, keys] = await Promise.all([settled(store.get(OWNER)), settled(store.getAllKeys())]);
+        if (owner !== keptFor) return;
+        const owners = keys.filter((key): key is string => typeof key === "string" && canHoldPictures(key));
+        const records = await Promise.all(owners.map((key) => settled(store.get(key))));
+        const used = new Set(records.flatMap(pictureKeys));
+        const pending = pendingKeys();
+        for (const key of pending) {
+          if (!canHoldPictures(key)) continue;
+          const change = ownPending(key);
+          if (change && change.op !== "remove") pictureKeys(change.value).forEach((ref) => used.add(ref));
+        }
+        for (const key of keys) {
+          if (typeof key === "string" && key.startsWith(PICTURE) && !used.has(key)) store.delete(key);
+        }
+        for (const key of pending) {
+          const change = key.startsWith(PICTURE) && ownPending(key);
+          if (change && !used.has(key)) clearPending(key, [change.token]);
+        }
+        await done(tx);
+      } catch (error) {
+        console.warn("Could not remove unused pictures from this browser:", error);
+      }
     }
 
     // A write that fails, as when the browser's allowance is spent, leaves
@@ -310,12 +300,27 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
     // install's storage.
     const write = (asked: readonly ShelfOp[]): void => {
       // The last thing asked of a record is what becomes of it.
-      const ops = [...new Map(asked.map((op) => [op.key, op])).values()];
-      if (!owned || ops.length === 0) return;
+      if (!owned || !asked.length) return;
+      const final = new Map(asked.map((op) => [op.key, op]));
+      const { pack, added, reused, released } = pictures.change([...final.keys()]);
+      const ops = [...final.values()].map((op) =>
+        op.type === "put" ? { ...op, value: pack(op.key, op.value) } : op);
+      // Stage ownership first. An unsaved picture can exceed localStorage
+      // on its own. A saved picture never needs to fit there again.
       const settles = setDown(ops);
+      for (const [key, value] of added) {
+        const image = { type: "put" as const, key, value };
+        settles.set(key, setDown([image]).get(key)!);
+        ops.push(image);
+      }
+      for (const ref of reused.keys()) {
+        const pending = ownPending(ref);
+        if (pending) settles.set(ref, [pending.token]);
+      }
       const failed = (error: unknown): void => {
         console.warn("Could not keep what was written in this browser:", error);
-        for (const { key } of ops) if (ownPending(key)) channel?.postMessage({ keptFor, key });
+        for (const key of final.keys()) if (ownPending(key)) channel?.postMessage({ keptFor, key });
+        if (released.size) void releasePictures();
       };
       try {
         const transaction = database.transaction(STORE, "readwrite");
@@ -328,6 +333,14 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
             return;
           }
           applied = true;
+          // A previous write might never have saved a new picture. Try
+          // its bytes again if the owner changes once space is available.
+          for (const [ref, url] of reused) {
+            const existing = store.getKey(ref);
+            existing.onsuccess = () => {
+              if (existing.result === undefined) store.put(url, ref);
+            };
+          }
           for (const op of ops) {
             if (op.type === "put") store.put(op.value, op.key);
             else store.delete(op.key);
@@ -336,7 +349,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         done(transaction).then(() => {
           for (const [key, tokens] of settles) clearPending(key, tokens);
           if (!applied) return;
-          for (const { key } of ops) channel?.postMessage({ keptFor, key });
+          for (const key of final.keys()) channel?.postMessage({ keptFor, key });
+          if (released.size) void releasePictures();
         }, failed);
       } catch (error) {
         failed(error);
@@ -347,7 +361,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
     // left by another install or sign-in. Each in a transaction of its own, so
     // that one there is no room for holds none of the others back, and none of
     // them holds back the page: every one of them is read as pending already.
-    for (const key of pendingKeys()) {
+    const retrying = pendingKeys();
+    for (const key of retrying) {
       const change = ownPending(key);
       if (!change) {
         dropPending(key);
@@ -356,8 +371,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       const transaction = database.transaction(STORE, "readwrite");
       const store = transaction.objectStore(STORE);
       const ownerCheck = store.get(OWNER);
-      const stored = store.get(key);
-      stored.onsuccess = () => {
+      ownerCheck.onsuccess = () => {
         if (ownerCheck.result !== keptFor) {
           owned = false;
           return;
@@ -365,13 +379,16 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         // The tab that set it down may have written it since, or changed it.
         if (ownPending(key)?.token !== change.token) return;
         if (change.op === "remove") store.delete(key);
-        else store.put(changed(stored.result, change), key);
+        else store.put(change.value, key);
       };
       done(transaction).then(
         () => clearPending(key, [change.token]),
         (error: unknown) => console.warn("Could not keep what was written in this browser:", error),
       );
     }
+
+    // A reload can interrupt cleanup after the last owner was removed.
+    void releasePictures();
 
     // The changes asked for inside `together`, until it ends.
     let gathered: ShelfOp[] | null = null;
@@ -404,10 +421,14 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
           if (value === undefined) kept.delete(key);
           else kept.set(key, value);
         }
-        return kept;
+        const visible = new Map<string, unknown>();
+        for (const [key, value] of kept) {
+          if (!key.startsWith(PICTURE)) visible.set(key, pictures.unpack(key, value, kept));
+        }
+        return visible;
       },
       async get(key) {
-        if (!owned) return undefined;
+        if (!owned || key.startsWith(PICTURE)) return undefined;
         const store = database.transaction(STORE, "readonly").objectStore(STORE);
         const [owner, value] = await Promise.all([
           settled(store.get(OWNER)),
@@ -417,11 +438,17 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
           owned = false;
           return undefined;
         }
-        const change = ownPending(key);
-        return change ? changed(value, change) : value;
+        const record = changed(value, ownPending(key));
+        if (!canHoldPictures(key)) return record;
+        const bytes = new Map<string, unknown>();
+        await Promise.all(pictureKeys(record).map(async (ref) => {
+          const saved = await settled(store.get(ref));
+          bytes.set(ref, changed(saved, ownPending(ref)));
+        }));
+        return pictures.unpack(key, record, bytes);
       },
-      put(key, value, canLeaveOut) {
-        ask({ type: "put", key, value, canLeaveOut });
+      put(key, value) {
+        ask({ type: "put", key, value });
       },
       remove(key) {
         ask({ type: "remove", key });

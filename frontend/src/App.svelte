@@ -235,7 +235,7 @@
     connectionStore,
     page,
     keptSends: {
-      put: (send) => shelf?.put(KEPT_SEND + send.client_id, send, ["attachments"]),
+      put: (send) => shelf?.put(KEPT_SEND + send.client_id, send),
       remove: (clientId) => shelf?.remove(KEPT_SEND + clientId),
     },
     stopTurn: async (id) => {

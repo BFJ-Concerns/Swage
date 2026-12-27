@@ -715,10 +715,10 @@ Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
 or reload it.
 
-If the browser saved a draft with a large picture but could not save the
-sent message, the draft may still be there after a reload. Check the
-conversation before sending it again. If the picture was never saved,
-you may need to attach it again.
+A saved picture goes with the message when you send it. You can start a
+new draft with other pictures while you wait for a reply. If the browser
+never had room to save a picture and you reload the page, you may need to
+attach it again.
 
 ## Commands and skills
 

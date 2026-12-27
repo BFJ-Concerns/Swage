@@ -9,13 +9,18 @@ import MessageInput from "../components/MessageInput.svelte";
 import { forgetSessionEffort } from "../stores/session-effort";
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { openShelf } from "../kept-in-browser";
-import { appendToDraft, keepDrafts, UNSTARTED_SESSION, type DraftPicture } from "../stores/drafts";
+import { get } from "svelte/store";
+import {
+  addDraftPictures, appendToDraft, draftOf, drafts, forgetDraftsForTest,
+  keepDrafts, UNSTARTED_SESSION, writeDraftText,
+} from "../stores/drafts";
 import { createStreamingStore, withConversationAutoCreate } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
 import type { ConversationDetail } from "../types";
-import type { StreamingStore } from "../stores/streaming";
+import type { KeptSend } from "../stores/kept-sends";
+import type { StreamingStore, StreamingStoreOptions } from "../stores/streaming";
 import type { Effort } from "../protocol/Effort";
 import type { EffortChoices } from "../protocol/EffortChoices";
 import type { WorkSurfaceChannel } from "../api/work-surface";
@@ -1279,6 +1284,8 @@ describe("MessageInput", () => {
   ] as const)("preserves a saved picture when storage refuses %s (open session = %s, connected = %s)", async (action, open, connected) => {
     localStorage.clear();
     vi.stubGlobal("indexedDB", new IDBFactory());
+    // Each simulated reload replaces the whole page, including its listeners.
+    vi.stubGlobal("BroadcastChannel", undefined);
     const shelf = (await openShelf("this install"))!;
     const source = open ? "conv-1" : UNSTARTED_SESSION;
     const url = "data:image/png;base64," + "B".repeat(5_500_000);
@@ -1286,7 +1293,7 @@ describe("MessageInput", () => {
     appendToDraft(source, "Look at this", [{ name: "map.png", url }]);
     expect(await shelf.get("draft-pictures:" + source)).toHaveLength(1);
     let active = open ? "conv-1" : null;
-    const sendMessage = vi.fn(() => connected);
+    const sendMessage = vi.fn<NonNullable<StreamingStoreOptions["connectionStore"]>["sendMessage"]>(() => connected);
     const base = createStreamingStore({
       conversationStore: {
         get activeConversation() { return active ? { id: active, messages: [] } : null; },
@@ -1294,7 +1301,7 @@ describe("MessageInput", () => {
       },
       connectionStore: { sendMessage },
       keptSends: {
-        put: (send) => shelf.put("sent:" + send.client_id, send, ["attachments"]),
+        put: (send) => shelf.put("sent:" + send.client_id, send),
         remove: (id) => shelf.remove("sent:" + id),
       },
     });
@@ -1318,12 +1325,36 @@ describe("MessageInput", () => {
       flushSync(() => button(action)!.click());
       await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
       await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      const clientId = sendMessage.mock.calls[0][5]!;
+      const key = "sent:" + clientId;
+      const before = await shelf.get(key) as KeptSend;
+      expect(before?.state).toBe(connected ? "written" : "waiting");
+      expect(before?.attachments?.[0]?.url === url).toBe(true);
+      if (!connected) base.messagesWritten("conv-1", [clientId]);
+      base.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: {
+        id: "queued", client_id: clientId, content: "Look at this", thread_id: "root",
+        origin: "user", queued_at: "2026-12-26T00:00:00Z",
+      } }, "conv-1");
+      // A second page opens while the gateway holds the message. It must
+      // never offer the sent words or picture in its message box.
+      const other = (await openShelf("this install"))!;
+      expect(await other.get("draft-text:" + source)).toBeUndefined();
+      expect(await other.get("draft-pictures:" + source)).toBeUndefined();
+      const next = { name: "second.png", url: "data:image/png;base64,AAAA" };
+      writeDraftText(source, "Another message");
+      addDraftPictures(source, [next]);
+      unmount(component!);
+      component = undefined;
+      forgetDraftsForTest();
       const again = (await openShelf("this install"))!;
-      const records = await again.entries();
-      const pictures = records.get("draft-pictures:" + source) as DraftPicture[] | undefined;
-      expect(pictures?.[0]?.url === url).toBe(true);
-      expect(records.get("draft-text:" + source)).toBe("Look at this");
-      expect([...records.keys()].some((key) => key.startsWith("sent:"))).toBe(false);
+      await keepDrafts(again);
+      const draft = draftOf(get(drafts), source);
+      expect(draft.text).toBe("Another message");
+      expect(draft.pictures).toMatchObject([next]);
+      const held = (await again.entries()).get(key) as KeptSend;
+      expect(held?.state).toBe("held");
+      expect(held?.attachments?.[0]?.url === url).toBe(true);
+      expect(await again.get(key)).not.toHaveProperty("left_out");
     } finally {
       put.mockRestore();
       warned.mockRestore();
