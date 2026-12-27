@@ -405,13 +405,16 @@ pub(super) fn resolve_turn_tool_root(
     config_root: &Path,
     policy: &TrustedWorkspacePolicy,
     scope: &ScopeLocation,
-    session_id: Uuid,
+    session: &swage_storage::Session,
     worker_placement: Option<PathBuf>,
 ) -> (ResolvedToolRoot, Vec<PathBuf>) {
     if let Some(path) = worker_placement {
         return (ResolvedToolRoot::worker_placement(path.clone()), vec![path]);
     }
-    resolve_agent_tool_root_from_policy(config_root, policy, scope, session_id)
+    workspace_with_scratch(
+        policy,
+        session_tool_output_directory(config_root, scope, session.id, session.metadata.as_ref()),
+    )
 }
 
 pub(super) fn worker_placement_path(
@@ -423,6 +426,7 @@ pub(super) fn worker_placement_path(
         .map(PathBuf::from)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_agent_tool_root_from_policy(
     config_root: &Path,
     policy: &TrustedWorkspacePolicy,

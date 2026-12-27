@@ -416,8 +416,7 @@ impl GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
-        let provider =
-            crate::startup::conversation_completion_provider(&self.state, &self.config).await;
+        let provider = crate::startup::selected_model_provider(&self.state, &self.config).await;
         let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
@@ -1825,10 +1824,21 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
         target_resolved.models.default = selection.model_key.clone();
         if let Some(model) = &selection.model {
-            target_resolved
+            // The child keeps its original settings and listing. The API
+            // and checks belong to the endpoint serving it now, and live
+            // on the catalogue row, never in the saved selection.
+            let served = target_resolved
                 .models
                 .entries
-                .insert(selection.model_key.clone(), model.as_ref().clone());
+                .get_mut(&selection.model_key)
+                .ok_or_else(|| {
+                    AgentError::InvalidConfig(format!("Missing model '{}'", selection.model_key))
+                })?;
+            *served = swage_config::ModelEndpointConfig {
+                checked: std::mem::take(&mut served.checked),
+                served_api: served.served_api,
+                ..model.as_ref().clone()
+            };
             if let Some(id) = &model.generation_preset {
                 target_resolved.generation.presets.remove(id);
                 if let Some(preset) = &selection.preset {
@@ -1839,18 +1849,14 @@ impl DelegationHandler for GatewayDelegationHandler {
                 }
             }
         }
-        if let Some(found) = crate::settings::model_check::before_use(
-            &self.state,
-            &target_resolved,
-            &selection.model_key,
-            None,
-        )
-        .await
-        {
-            target_resolved = found;
+        tokio::select! {
+            () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+            () = crate::settings::model_check::prepare_selected_model(
+                &self.state, &mut target_resolved, sender_session_id,
+            ) => {}
         }
         let child_provider =
-            crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
+            crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.

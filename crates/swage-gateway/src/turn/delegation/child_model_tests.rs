@@ -698,3 +698,119 @@ pub(crate) fn offered_base_url(
         _ => None,
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_child_keeps_its_responses_api_when_addressed_both_ways() {
+    address_both_ways("protocol = \"openai\"\napi = \"responses\"").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_child_keeps_its_folder_when_addressed_both_ways() {
+    address_both_ways("protocol = \"openai-responses\"").await;
+}
+
+async fn address_both_ways(protocol: &str) {
+    use axum::{Json, Router, routing::post};
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let app = Router::new().route("/v1/responses", post(move |Json(body): Json<serde_json::Value>| {
+        captured.lock().unwrap().push(body);
+        async {
+            ([("content-type", "text/event-stream")], concat!(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+            ))
+        }
+    }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let mut config = two_model_config();
+    let endpoint: swage_config::ProviderEndpointConfig =
+        toml::from_str(&format!("{protocol}\nbase_url = {url:?}")).unwrap();
+    config.models.listings.record_check(
+        "own",
+        &endpoint,
+        "own-wire",
+        None,
+        swage_config::CheckedCapabilities {
+            asked_over: Some(swage_config::OpenAiApi::Responses),
+            supports_tools: Some(swage_config::Checked {
+                answer: Some(false),
+                failed: false,
+                checked_at: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        },
+    );
+    let fixture = delegation_bounds_state(vec![], config.clone()).await;
+    write_installation_config(&fixture, config);
+    let scope = swage_core::ScopeLocation::General;
+    let dir = scope.agent_dir(&fixture.state.config_root, "a");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "[providers.entries.own]\n{protocol}\nbase_url = {url:?}\n\n\
+         [models]\ndefault = \"own-model\"\n\n\
+         [models.entries.own-model]\nprovider_id = \"own\"\nmodel_id = \"own-wire\"\n"
+        ),
+    )
+    .unwrap();
+    for round in 1..=2 {
+        if let Err(error) = continue_named_child(&fixture).await {
+            panic!("call {round}: {error}");
+        }
+        assert_eq!(requests.lock().unwrap().len(), round, "call {round}");
+    }
+    let child = fixture
+        .storage
+        .list_sessions_by_agent_id("a")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let folder = crate::turn::configuration::session_tool_output_directory(
+        &fixture.state.config_root,
+        &scope,
+        child.id,
+        child.metadata.as_ref(),
+    );
+    std::fs::write(folder.join("work.txt"), "kept").unwrap();
+    crate::turn::entry_points::process_person_turn(
+        &fixture.state,
+        child.id,
+        None,
+        "continue".to_owned().into(),
+    )
+    .await
+    .unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(!folder.parent().unwrap().join(child.id.to_string()).exists());
+    let (root, _) = crate::turn::configuration::resolve_turn_tool_root(
+        &fixture.state.config_root,
+        &Default::default(),
+        &scope,
+        &child,
+        None,
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path.join("work.txt")).unwrap(),
+        "kept"
+    );
+    for (i, body) in requests.iter().enumerate() {
+        assert_eq!(body["model"], "own-wire");
+        assert!(
+            body["tools"].as_array().is_none_or(Vec::is_empty),
+            "tools on call {}: {body}",
+            i + 1
+        );
+        assert!(
+            body.to_string()
+                .contains(&format!("Tool paths resolve at {},", folder.display())),
+            "folder on call {}: {body}",
+            i + 1
+        );
+    }
+}

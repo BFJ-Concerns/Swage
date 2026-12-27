@@ -551,7 +551,7 @@ async fn resolve_turn_end(
         &state.config_root,
         &workspace_policy,
         &scope,
-        session.id,
+        &session,
         worker_placement_path(session.metadata.as_ref()),
     );
     let slot_context = swage_plugin::InvocationContext {
@@ -1249,7 +1249,7 @@ async fn coordinate_turn(
         &state.config_root,
         &workspace_policy,
         &scope,
-        session.id,
+        &session,
         worker_placement,
     );
 
