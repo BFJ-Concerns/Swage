@@ -125,9 +125,10 @@ the whole prior and new state; expand **Full state before and after** to read
 them.
 
 **API.** `POST /api/operator/agent-definitions` and `PUT
-/api/operator/agent-definitions/{agent_id}` each save a whole definition,
-creating it or replacing the one with that id at that scope without a refusal;
-an optional field left out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}` each save a whole definition; an
+optional field left out is cleared. `POST` creates one, and answers 409 where
+the scope already has a definition of that id, changing nothing. `PUT`
+replaces the one with that id at that scope, or creates it. `DELETE
 /api/operator/agent-definitions/{agent_id}` (`topic_id` in the query for a
 topic's) deletes one and answers with `schedules_without_agent`. A complete
 `POST` body:

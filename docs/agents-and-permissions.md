@@ -145,9 +145,10 @@ afterwards. In **Activity**, choose **Record** and then **Setting changes**.
 Expand **Full state before and after** to see both.
 
 **Through the API.** `POST /api/operator/agent-definitions` and `PUT
-/api/operator/agent-definitions/{agent_id}` both save a whole definition: one
-that already has that id in that scope is replaced without a warning, and a
-field you leave out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}` both save a whole definition, and
+a field you leave out is cleared. `POST` creates an agent: where that scope
+already has one with that id, it answers 409 and leaves that agent as it was.
+`PUT` replaces the agent, or creates it where there is none. `DELETE
 /api/operator/agent-definitions/{agent_id}`, with `topic_id` in the query for
 a topic's own, deletes one. A complete request to `POST`:
 
