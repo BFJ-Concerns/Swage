@@ -510,7 +510,9 @@ The panel opens with a summary line — the assembly's name, or the plugin
 that composed the context in its place, the request's
 total tokens and how long assembly took — and a table of elements, each with
 its source, an estimated token count and, where recorded, its full text.
-Messages a composing plugin wrote itself are a row under the plugin's name. The
+Messages a composing plugin wrote itself are a row under the plugin's name.
+Where a trial can put another plugin in its place, the panel gives the location
+both serve, `slot.context_program`, and never says which was drawn. The
 last row is what the tools' definitions add to each request; open it for each
 tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
@@ -3302,7 +3304,8 @@ swage.progress("Read 20 of 40 pages");
 The conversation shows the message against the running call, and each message
 takes the place of the last. Report as often as suits the tool: messages
 closer together than half a second are shown as the latest of them, and one
-longer than 300 characters is cut. The model is not told of them, unless the
+longer than 300 characters is cut, after any stored secret in it is masked. The
+model is not told of them, unless the
 call is stopped before it returns: the call's record, and the model, are then
 told the last thing it said. Progress needs no grant, and only a tool's
 handler can report it. A process plugin reports it by sending a `call` named
@@ -4477,7 +4480,10 @@ what became of each. **Who does each step** at the top hands a step to an
 installed plugin that provides it, or back to Swage: assembling the context,
 summarising earlier messages, or tidying memories. The change is saved as a new
 revision and serves from the next turn. A choice that does not validate changes
-nothing, and the page says why.
+nothing, and the page says why. A plugin that is switched off or not running is
+listed as such and cannot be chosen, and one that is on or off in some topics
+says in how many: where it is off, Swage does the step itself, or for memories
+leaves them untidied.
 The API offers these operations:
 
 | Request | Operation |

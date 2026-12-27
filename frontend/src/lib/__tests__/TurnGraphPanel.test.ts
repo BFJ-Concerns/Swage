@@ -86,8 +86,44 @@ function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 }
 
+const switchedOn = {
+  service: { state: "serving" }, enabled_for_install: true, enabled_topics: [], disabled_topics: [],
+};
+
 describe("TurnGraphPanel", () => {
   let component: MountedComponent | undefined;
+
+  it("says where a plugin is switched off, and lets it be chosen only where it would serve", async () => {
+    const able = { ...switchedOn, provides: { tools: [], slots: ["context_program"] } };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => String(input).includes("/api/plugins")
+      ? jsonResponse({ plugins: [
+          { ...able, name: "everywhere" },
+          { ...able, name: "nowhere", enabled_for_install: false },
+          { ...able, name: "one-topic", enabled_for_install: false, enabled_topics: ["a"] },
+          { ...able, name: "most-topics", disabled_topics: ["a", "b"] },
+          { ...able, name: "broken", service: { state: "failed", reason: "does not load" } },
+        ] })
+      : jsonResponse({
+          active: 0, placements: [], composed: shipped,
+          revisions: [{ ...response.revisions[0], activation: "active" }],
+        }));
+    component = mount(TurnGraphPanel, { target: document.body });
+    const section = await vi.waitFor(() => {
+      const found = document.querySelector('[aria-label="Who does each step"]');
+      expect(found?.querySelector("select")).not.toBeNull();
+      return found!;
+    });
+
+    expect([...section.querySelectorAll("option")].map((option) => [option.textContent, option.disabled])).toEqual([
+      ["Swage", false],
+      ["plugin everywhere", false],
+      ["plugin nowhere (switched off)", true],
+      ["plugin one-topic (on in 1 topic only)", false],
+      ["plugin most-topics (off in 2 topics)", false],
+      ["plugin broken (not running)", true],
+    ]);
+    expect(section.textContent).toContain("can be chosen once it is enabled under Plugins");
+  });
 
   it("hands a step to an installed plugin as a new revision of what serves now", async () => {
     const start: TurnGraphResponse = {
@@ -100,8 +136,8 @@ describe("TurnGraphPanel", () => {
       const url = String(input);
       if (url.includes("/api/plugins")) {
         return jsonResponse({ plugins: [
-          { name: "house-note", provides: { tools: [], slots: ["context_program"] } },
-          { name: "other", provides: { tools: [], slots: ["prepare_notes"] } },
+          { ...switchedOn, name: "house-note", provides: { tools: [], slots: ["context_program"] } },
+          { ...switchedOn, name: "other", provides: { tools: [], slots: ["prepare_notes"] } },
         ] });
       }
       if (init?.method === "POST") {

@@ -573,11 +573,20 @@ found by `metadata.turn_id` (`AuditEventFilter::turn_id`). One wrapper's
 rewrites of one streamed reply are one change. `by` is a `plugin`, a
 `workflow`, or a `location` where variants can stand in for one another. Lists
 are shown without the items both sides begin and end with, and a string is cut
-at 16,000 characters. A hook's refusal of a call is not a change: see
+at 16,000 characters. A field only one side has is a change whatever it holds.
+A streamed reply passed on byte for byte is none, and one a wrapper is still
+holding while the turn runs is left out until more of it is known. A hook's refusal of a call is not a change: see
 `tool_call_refused`.
 
 A context a plugin composes reports the messages it wrote itself as an element
 named `plugin <name>`.
+
+Where a draw at `slot.<function>` can go more than one way (`SlotDraw::stands_at`),
+`served`, that element and every fallback or failure reason in the report give
+the location (`the plugin serving slot.context_program`), whichever plugin was
+drawn. The `variant_selected` event names the plugin, as does a step event's
+`implementation`, beside the `location` the step was drawn at. A hook with a
+`function` is recorded as the revision attaches it, and shown by its location.
 
 A `succession-degradation` compaction record's diagnosis details — the walls
 answered, each model call (stage, model, usage, report), the synthesis text,
@@ -4068,8 +4077,8 @@ stands. While the call runs, `CallProgress::each_report` hands each to
 500 ms (`REPORT_INTERVAL`), which mask and scan it and send a `tool_progress`
 frame. A replayed turn sends the latest for each running call. A call cut
 short is settled with it (`cut_short_result`). A plugin's message is trimmed,
-an empty one is ignored, and it is cut at 300 characters
-(`MAX_PROGRESS_CHARS`). Reports are not stored otherwise.
+masked and scanned whole, and then cut at 300 characters
+(`MAX_PROGRESS_CHARS`); an empty one is ignored. Reports are not stored otherwise.
 
 ### Plugin process messages
 

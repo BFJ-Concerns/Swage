@@ -43,9 +43,22 @@
   const fills = $derived(fillable.flatMap(({ slot, label }) => {
     const step = bodyStep(activeGraph, slot);
     if (!step) return [];
-    const able = plugins.filter((plugin) => plugin.provides.slots?.includes(slot)).map((plugin) => plugin.name);
+    const able = plugins.filter((plugin) => plugin.provides.slots?.includes(slot));
     return able.length > 0 || step.filler.kind !== "builtin" ? [{ slot, label, filler: step.filler, able }] : [];
   }));
+
+  // Where a plugin does not serve everywhere, what the person has to know
+  // before handing it a step.
+  function standing(plugin: PluginSummary): { note: string; off: boolean } {
+    const topics = (count: number) => `${count} ${count === 1 ? "topic" : "topics"}`;
+    if (plugin.service.state === "inactive" || plugin.service.state === "failed") return { note: " (not running)", off: true };
+    if (!plugin.enabled_for_install) {
+      return plugin.enabled_topics.length === 0
+        ? { note: " (switched off)", off: true }
+        : { note: ` (on in ${topics(plugin.enabled_topics.length)} only)`, off: false };
+    }
+    return { note: plugin.disabled_topics.length > 0 ? ` (off in ${topics(plugin.disabled_topics.length)})` : "", off: false };
+  }
 
   function bodyStep(graph: TurnGraph | null, slot: TurnSlot) {
     return graph?.steps.find((step) => step.slot === slot && (step.position ?? "body") === "body");
@@ -230,17 +243,21 @@
                   onchange={(event) => void fill(slot, event.currentTarget)}
                 >
                   <option value="builtin">Swage</option>
-                  {#if filler.kind !== "builtin" && !(filler.kind === "plugin" && able.includes(filler.name))}
+                  {#if filler.kind !== "builtin" && !(filler.kind === "plugin" && able.some((plugin) => plugin.name === filler.name))}
                     <option value={fillerValue(filler)}>{fillerLabel(filler)}</option>
                   {/if}
-                  {#each able as name (name)}
-                    <option value={`plugin:${name}`}>plugin {name}</option>
+                  {#each able as plugin (plugin.name)}
+                    {@const { note, off } = standing(plugin)}
+                    <option value={`plugin:${plugin.name}`} disabled={off}>plugin {plugin.name}{note}</option>
                   {/each}
                 </select>
               </label>
             </li>
           {/each}
         </ul>
+        {#if fills.some(({ able }) => able.some((plugin) => standing(plugin).off))}
+          <p class="settings-group-lead">A plugin that is switched off can be chosen once it is enabled under <strong>Plugins</strong>.</p>
+        {/if}
       {/if}
       {#if filled}<p class="settings-group-lead" role="status">{filled}</p>{/if}
     </section>
