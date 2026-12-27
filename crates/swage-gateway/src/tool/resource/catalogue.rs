@@ -40,6 +40,10 @@ const SERVED_BY_A_SIBLING: &[(&str, &str)] = &[("save_settings", "change_setting
 #[cfg(test)]
 const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
     (
+        "preview_plugin_controls",
+        "Reading a package for the install form changes nothing.",
+    ),
+    (
         "select_web_actions",
         "A page records the session's configured choices when it loads its controls. \
          No action is invoked and the page supplies no choices.",

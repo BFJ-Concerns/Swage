@@ -26,6 +26,9 @@ use super::{Execution, PluginService, PluginServiceError, tool::PluginTool};
 use crate::experimentation::{SelectionReason, select_stored_session_variant};
 use swage_storage::store::Storage;
 
+// The underscore keeps this id outside the plugin namespace.
+pub(super) const BUILT_IN: &str = "built_in";
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum FunctionKind {
     Tool,
@@ -166,8 +169,6 @@ impl ScopedFunctions {
         session_id: Option<Uuid>,
         turn_id: Option<Uuid>,
     ) -> Result<FunctionSelection, PluginServiceError> {
-        // The underscore keeps this id outside the plugin namespace.
-        const BUILT_IN: &str = "built_in";
         let web_action = function.kind == FunctionKind::WebAction;
         let empty = BTreeMap::new();
         let candidates = self.by_function.get(function).unwrap_or(&empty);

@@ -51,7 +51,7 @@ use super::dispatcher::{
 };
 use super::{
     AgentConfig, AppState, ToolRootSource, TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid,
-    expand_require_approval_entries, load_workspace_attachment_access,
+    expanded_approval_entries, load_workspace_attachment_access,
 };
 
 /// What one turn may use.
@@ -619,11 +619,11 @@ impl TurnAccess {
                     .map(|path| Resource::folder(path, LocationAccess::Write)),
             )
             .chain(
-                expand_require_approval_entries(&self.config, |name| tools.contains(name))
+                expanded_approval_entries(&self.config.runtime.tools.permissions, &tools)
                     .into_iter()
                     .map(|entry| {
                         Resource::here(ResourceItem::Tool {
-                            name: entry.tool_name,
+                            name: entry.tool_name().to_owned(),
                         })
                     }),
             )

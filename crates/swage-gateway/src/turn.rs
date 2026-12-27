@@ -81,7 +81,6 @@ pub(crate) use unattended_command::{
     CommandEnding, CommandPlace, UnattendedCommand, run_unattended_command,
 };
 mod workspace;
-pub(crate) use workspace::expand_require_approval_entries;
 
 pub(crate) use access::{NamingCall, TurnAccess};
 pub(crate) use configuration::*;

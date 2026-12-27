@@ -18,8 +18,8 @@
   // savedSearch is the web search the gateway holds, apart from the draft.
   // choices is what the installation offers for the settings that name one
   // of its own things, and null until that has been read.
-  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; choicesCurrent?: boolean; onNavigate?: (path: string) => void; }
-  let { refusals = {}, settings = $bindable(), savedSearch = null, choices = null, choicesCurrent = true, onNavigate }: Props = $props();
+  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedBundles?: SettingsResponse["tools"]["bundles"]; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; choicesCurrent?: boolean; onNavigate?: (path: string) => void; }
+  let { refusals = {}, settings = $bindable(), savedBundles, savedSearch = null, choices = null, choicesCurrent = true, onNavigate }: Props = $props();
   const id = $props.id();
   function changed(): void { settings = { ...settings }; }
 
@@ -75,8 +75,7 @@
   // rule with it, and the bundle's tools would stop waiting for a yes.
   const bundlesWaitingForYes = $derived(
     (settings.tools.require_approval ?? [])
-      .map((entry) => typeof entry === "string" ? entry : entry.tool)
-      .filter((name) => name in settings.tools.bundles),
+      .map((entry) => typeof entry === "string" ? entry : entry.tool),
   );
   // Only describe the simple wildcards unconditionally. The gateway checks
   // the full glob syntax on save. Older files can contain rejected patterns.
@@ -142,7 +141,7 @@
   <div class="setting">
     <div class="setting-text"><span id={`${id}-bundles-label`}>{settingsLabels["tools.bundles"]}</span><small>Named sets of tools. A bundle's name in the rules above stands for every tool in it.</small></div>
     <div class="setting-control">
-      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} {toolNames} known={choices !== null && choicesCurrent} waitingForYes={bundlesWaitingForYes} rules={[settings.tools.allow, settings.tools.deny]}
+      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {savedBundles} {tools} {toolNames} known={choices !== null && choicesCurrent} waitingForYes={bundlesWaitingForYes} rules={{ allow: settings.tools.allow, deny: settings.tools.deny }}
         onchange={(bundles, renamed) => {
           settings.tools.bundles = bundles;
           if (renamed) {

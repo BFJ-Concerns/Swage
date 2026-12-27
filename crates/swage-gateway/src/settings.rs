@@ -21,6 +21,7 @@ pub(crate) mod listing_refresh;
 pub mod model_check;
 mod model_listing;
 pub(crate) mod scope_files;
+mod tool_rules;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
@@ -607,6 +608,20 @@ fn settle_default_model(
     (key, false)
 }
 
+/// Resolve a proposed install with the listings it will have. Like a
+/// full load, choose afresh if no saved choice is still offered.
+fn resolve_catalogue(
+    mut partial: swage_config::PartialConfig,
+    listings: &swage_config::ModelListings,
+) -> swage_config::ResolvedConfig {
+    partial.model_listings = Some(listings.clone());
+    let mut config = swage_config::merge::resolve(partial);
+    if config.models.default.is_empty() {
+        config.models.settle_automatic_default(None);
+    }
+    config
+}
+
 /// What `config.toml` holds of the catalogue: the owner's providers, the
 /// default the owner chose, the owner's model rows and the generation
 /// presets.
@@ -642,6 +657,7 @@ fn write_owner_catalogue(partial: &mut swage_config::PartialConfig, catalogue: O
 /// open. A row added by hand remains on disk, out of the running catalogue.
 fn update_file_catalogue(
     file: &mut swage_config::PartialConfig,
+    file_default: &str,
     before: swage_config::PartialConfig,
     after: &swage_config::PartialConfig,
 ) -> Result<(), ApiError> {
@@ -667,9 +683,30 @@ fn update_file_catalogue(
         .as_ref()
         .expect("owner catalogue includes models");
     let models = file.models.get_or_insert_default();
+    // default_model_id overrides the row's upstream ID on load. When
+    // changing either the default or that ID, move the file's effective
+    // ID onto its row before applying the edit. Otherwise it would follow
+    // the new default, be lost, or mask the edited ID on the next start.
+    let id_of = |catalogue: &swage_config::merge::PartialModelCatalogConfig| {
+        catalogue
+            .entries
+            .as_ref()?
+            .get(file_default)
+            .map(|row| row.model_id.clone())
+    };
+    if (old.default != new.default || id_of(&old) != id_of(new))
+        && let Some(model_id) = models.default_model_id.take()
+    {
+        let row = models
+            .entries
+            .get_or_insert_default()
+            .entry(file_default.to_owned())
+            .or_default();
+        row.model_id = model_id;
+        models.default = Some(file_default.to_owned());
+    }
     if old.default != new.default {
         models.default.clone_from(&new.default);
-        models.default_model_id = None;
     }
     if old.light != new.light {
         models.light.clone_from(&new.light);
@@ -1490,6 +1527,13 @@ fn apply_runtime_edits(
     fn value(of: &impl Serialize) -> Result<Value, ApiError> {
         serde_json::to_value(of).map_err(|error| ApiError::validation(error.to_string()))
     }
+    if let (Some(read), Some(edit)) = (&baseline.tools, &draft.tools) {
+        tool_rules::check_bundle_edits(
+            &read.permissions.bundles,
+            &edit.permissions.bundles,
+            &running.tools.permissions.bundles,
+        )?;
+    }
     let (running, baseline) = (value(running)?, value(baseline)?);
     let Value::Object(draft) = value(draft)? else {
         return Err(ApiError::validation(
@@ -1757,61 +1801,6 @@ async fn change_settings_adopting(
     .await
 }
 
-/// Check only changes, so a pattern kept by an older installation does
-/// not block unrelated saves. Topic and agent rules can refer to a bundle
-/// they inherit from the installation.
-fn check_tool_rules(
-    root: &std::path::Path,
-    previous: &swage_config::ResolvedConfig,
-    next: &swage_config::ToolPermissionConfig,
-) -> Result<(), ApiError> {
-    let before = &previous.runtime.tools.permissions;
-    for entry in &next.deny {
-        if !before.deny.contains(entry)
-            && entry.contains(['*', '?', '['])
-            && let Err(error) = glob::Pattern::new(entry)
-        {
-            return Err(ApiError::validation(format!(
-                "Tool deny rule '{entry}' is not a valid pattern ({error}). Use * for any text or ? for one character."
-            )));
-        }
-    }
-    if !before
-        .bundles
-        .keys()
-        .any(|name| !next.bundles.contains_key(name))
-    {
-        return Ok(());
-    }
-    crate::security_settings::protect_approval_bundles(
-        &before.bundles,
-        &next.bundles,
-        &before.require_approval,
-    )?;
-    let mut updated = previous.clone();
-    updated.runtime.tools.permissions = next.clone();
-    for layer in scope_files::scope_layers(root) {
-        let overlay = |config| {
-            swage_config::overlay_scope_configuration(
-                config,
-                root,
-                &layer.scope,
-                layer.agent.as_deref(),
-            )
-            .map(|resolved| resolved.runtime.tools.permissions)
-            .map_err(|error| ApiError::validation(error.to_string()))
-        };
-        let prior = overlay(previous.clone())?;
-        let after = overlay(updated.clone())?;
-        crate::security_settings::protect_approval_bundles(
-            &prior.bundles,
-            &after.bundles,
-            &after.require_approval,
-        )?;
-    }
-    Ok(())
-}
-
 /// The save every settings change goes through. Beside the document it
 /// keeps the record of the service addresses agents set: an address a
 /// change from an agent sets is recorded as the agent's, one the person
@@ -1847,7 +1836,6 @@ pub(super) async fn change_catalogue_on_publish(
         request.default_provider.clear();
     }
     validate_settings_request(&request, automatic)?;
-    refuse_a_name_two_models_would_share(&prior_settings.models, &request.models)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
@@ -2072,10 +2060,9 @@ pub(super) async fn change_catalogue_on_publish(
         );
         unchanged
     };
-    let prior_file = swage_config::merge::resolve(swage_config::PartialConfig {
-        model_listings: Some(previous_config.models.listings.clone()),
-        ..on_disk.clone()
-    });
+    let listings_changed = listings != previous_config.models.listings;
+    let saved_listings = swage_config::ModelListings::load(&state.config_root).unwrap_or_default();
+    let prior_file = resolve_catalogue(on_disk.clone(), &saved_listings);
     let mut partial = swage_config::PartialConfig::default();
     write_owner_catalogue(
         &mut partial,
@@ -2093,7 +2080,7 @@ pub(super) async fn change_catalogue_on_publish(
     let mut file = on_disk;
     if toml_value(&before)? != toml_value(&partial)? {
         if path.exists() {
-            update_file_catalogue(&mut file, before, &partial)?;
+            update_file_catalogue(&mut file, &prior_file.models.default, before, &partial)?;
         } else {
             file = partial.clone();
         }
@@ -2103,16 +2090,17 @@ pub(super) async fn change_catalogue_on_publish(
     let write_settings = toml_value(&file)? != original;
     // Validate the running catalogue independently: a pending file edit
     // must neither hide a bad change nor become active before restart.
-    let validate = |candidate: &swage_config::PartialConfig| -> Result<_, ApiError> {
+    let validate = |candidate: &swage_config::PartialConfig,
+                    offered: &swage_config::ModelListings|
+     -> Result<_, ApiError> {
         let body = toml::to_string_pretty(candidate).map_err(|error| {
             ApiError::validation(format!("failed to serialise settings: {error}"))
         })?;
-        let mut checked =
+        let checked =
             swage_config::validation::parse_and_validate(&body, &path).map_err(|problems| {
                 ApiError::validation(format!("invalid config.toml: {problems:?}"))
             })?;
-        checked.model_listings = Some(listings.clone());
-        let config = swage_config::merge::resolve(checked);
+        let config = resolve_catalogue(checked, offered);
         // Diagnosis settings may already name a model that disappeared.
         // Check below whether this save broke either assignment.
         let problems =
@@ -2127,8 +2115,16 @@ pub(super) async fn change_catalogue_on_publish(
                 .collect::<Vec<_>>();
         Ok((body, config, problems))
     };
-    let (_, resolved, mut problems) = validate(&partial)?;
-    let (body, written, file_problems) = validate(&file)?;
+    let (_, resolved, mut problems) = validate(&partial, &listings)?;
+    let restart_listings = if listings_changed {
+        &listings
+    } else {
+        &saved_listings
+    };
+    let (body, written, file_problems) = validate(&file, restart_listings)?;
+    refuse_a_name_two_models_would_share(&previous_config.models, &resolved.models)?;
+    refuse_a_name_two_models_would_share(&prior_file.models, &written.models)
+        .map_err(|error| ApiError::validation(format!("Check config.toml. {}", error.message())))?;
     problems.extend(file_problems);
     problems.extend(diagnosis_models_the_save_breaks(
         &written,
@@ -2194,7 +2190,11 @@ pub(super) async fn change_catalogue_on_publish(
         let mut reasons: Vec<String> = problems.iter().map(ToString::to_string).collect();
         reasons.sort();
         reasons.dedup();
-        let refused = scope_files::refusals(&state.config_root, &previous_config, &next);
+        let refused = scope_files::refusals(
+            &state.config_root,
+            (&previous_config, &next),
+            (&prior_file, &written),
+        );
         if !refused.is_empty() {
             reasons.push(scope_files::describe(&refused));
         }
@@ -2208,7 +2208,6 @@ pub(super) async fn change_catalogue_on_publish(
             ApiError::validation(format!("failed to create config directory: {error}"))
         })?;
     }
-    let listings_changed = listings != previous_config.models.listings;
     let mut runtime_config = next_runtime_config(
         &previous_config,
         NextCatalogue {
@@ -2293,13 +2292,19 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 config_write_pause::wait(&path).await;
             }
-            check_tool_rules(
-                &state.config_root,
-                &previous_config,
+            let catalogue = tool_rules::check_tool_rules(
+                state,
+                &previous_config.runtime.tools.permissions,
                 &runtime_config.runtime.tools.permissions,
-            )?;
-            let refused =
-                scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
+                &prior_file.runtime.tools.permissions,
+                &written.runtime.tools.permissions,
+            )
+            .await?;
+            let refused = scope_files::refusals(
+                &state.config_root,
+                (&previous_config, &runtime_config),
+                (&prior_file, &written),
+            );
             if !refused.is_empty() {
                 return Err(ApiError::validation(format!(
                     "invalid settings: {}",
@@ -2334,6 +2339,7 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 write_config_atomically(&path, &body).await?;
             }
+            drop(catalogue);
             // Trimming the record to what the written file holds is
             // cleanup: what it was written as covers both files. Where the
             // file was written, the change is published and recorded
@@ -3165,14 +3171,14 @@ pub async fn restart_gateway(
 /// model already had is left alone, so a configuration written by hand with
 /// a shared name can still be saved over, and mended one model at a time.
 fn refuse_a_name_two_models_would_share(
-    prior: &std::collections::BTreeMap<String, ModelSettings>,
-    next: &HashMap<String, ModelSettings>,
+    prior: &swage_config::ModelCatalogConfig,
+    next: &swage_config::ModelCatalogConfig,
 ) -> Result<(), ApiError> {
-    let mut keys: Vec<&String> = next.keys().collect();
-    keys.sort_unstable();
-    for key in &keys {
-        let held = prior.get(*key).map_or(&[][..], |model| &model.aliases);
-        for name in next[*key].aliases.iter().filter(|name| {
+    let prior: HashMap<_, _> = prior.every_row().collect();
+    let next: std::collections::BTreeMap<_, _> = next.every_row().collect();
+    for (&key, row) in &next {
+        let held = prior.get(key).map_or(&[][..], |model| &model.aliases);
+        for name in row.aliases.iter().filter(|name| {
             !held.contains(name) || (next.contains_key(*name) && !prior.contains_key(*name))
         }) {
             if name.trim().is_empty() {
@@ -3181,11 +3187,11 @@ fn refuse_a_name_two_models_would_share(
                      model is called by its key."
                 )));
             }
-            let taken_by = keys.iter().find(|other| {
-                **other != *key && (**other == name || next[**other].aliases.contains(name))
+            let taken_by = next.iter().find_map(|(&other, model)| {
+                (other != key && (other == name || model.aliases.contains(name))).then_some(other)
             });
             if let Some(other) = taken_by {
-                let how = if *other == name {
+                let how = if other == name {
                     "the key of another model".to_owned()
                 } else {
                     format!("a name the model '{other}' already has")
@@ -3562,6 +3568,7 @@ pub(crate) fn endpoint_origin(url: &reqwest::Url) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod bundle_tests;
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
     use swage_core::ScopeLocation;
@@ -4703,6 +4710,148 @@ mod tests {
         assert_eq!(stored(&shared).await.updated_at, shared_replaced);
     }
 
+    const CATALOGUE: &str = r#"
+[providers.entries.local]
+protocol = "openai"
+[providers.entries.spare]
+protocol = "openai"
+[models]
+default = "first"
+[models.entries.first]
+provider_id = "local"
+model_id = "one"
+[models.entries.second]
+provider_id = "local"
+model_id = "two"
+"#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_keeps_the_default_rows_effective_id_when_the_default_or_id_changes() {
+        for change_default in [true, false] {
+            let home = SwageHomeGuard::new();
+            let state = state_from_file(
+                &home,
+                &CATALOGUE.replace("[models]", "[models]\ndefault_model_id = 'override'"),
+            );
+            let mut request = saved_document(&load_settings(&state).await.unwrap());
+            assert_eq!(request.models["first"].model_id, "override");
+            if change_default {
+                request.default_model = "second".into();
+            } else {
+                request.models.get_mut("first").unwrap().model_id = "edited".into();
+            }
+            let saved = save_settings(&state, request).await.unwrap();
+            let loaded = swage_config::load_running_config_from(home.path()).unwrap();
+            assert_eq!(loaded.models.default, saved.default_model);
+            for key in ["first", "second"] {
+                assert_eq!(
+                    loaded.models.entries[key].model_id,
+                    saved.models[key].model_id
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_checks_pending_aliases_and_keys_but_allows_existing_shared_names() {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, CATALOGUE);
+        let path = global_config_path(home.path());
+        let pending = format!(
+            "{CATALOGUE}\naliases = ['mine', 'first']\n[models.entries.extra]\nprovider_id = 'local'\nmodel_id = 'three'\n"
+        );
+        std::fs::write(&path, &pending).unwrap();
+        let request = saved_document(&load_settings(&state).await.unwrap());
+        for name in ["mine", "extra"] {
+            let mut edit = request.clone();
+            edit.models
+                .get_mut("first")
+                .unwrap()
+                .aliases
+                .push(name.into());
+            let error = save_settings(&state, edit).await.unwrap_err();
+            assert!(error.message().contains(name), "{error}");
+        }
+        let mut edit = request.clone();
+        edit.models
+            .insert("mine".into(), edit.models["first"].clone());
+        let error = save_settings(&state, edit).await.unwrap_err();
+        assert!(error.message().contains("mine"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pending);
+        assert!(
+            state.active_config().models.entries["first"]
+                .aliases
+                .is_empty()
+        );
+
+        let mut edit = request;
+        edit.models.get_mut("first").unwrap().context_window = Some(4096);
+        save_settings(&state, edit).await.unwrap();
+        let loaded = swage_config::load_running_config_from(home.path()).unwrap();
+        assert_eq!(loaded.models.entries["second"].aliases, ["mine", "first"]);
+        assert_eq!(loaded.models.entries["first"].context_window, Some(4096));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_checks_scoped_defaults_against_pending_provider_edits() {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, CATALOGUE);
+        let path = global_config_path(home.path());
+        let pending = CATALOGUE.replace(
+            "[models.entries.second]\nprovider_id = \"local\"",
+            "[models.entries.second]\nprovider_id = 'spare'",
+        );
+        std::fs::write(&path, &pending).unwrap();
+        let mut request = saved_document(&load_settings(&state).await.unwrap());
+        request.providers.remove("spare");
+        for file in [
+            "topics/orchard/config.toml",
+            "general/agents/scribe/config.toml",
+        ] {
+            let file = home.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "[models]\ndefault = 'second'\n").unwrap();
+            let error = save_settings(&state, request.clone()).await.unwrap_err();
+            assert!(
+                error.message().contains(&file.display().to_string()),
+                "{error}"
+            );
+            assert!(
+                state
+                    .active_config()
+                    .providers
+                    .entries
+                    .contains_key("spare")
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), pending);
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_settles_an_automatic_default_when_the_running_choice_is_absent() {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, CATALOGUE);
+        let path = global_config_path(home.path());
+        std::fs::write(
+            &path,
+            CATALOGUE
+                .replace("default = \"first\"", "default = 'pending'")
+                .split("[models.entries.second]")
+                .next()
+                .unwrap()
+                .replace("entries.first", "entries.pending"),
+        )
+        .unwrap();
+        let mut request = saved_document(&load_settings(&state).await.unwrap());
+        request.default_model.clear();
+        let saved = save_settings(&state, request).await.unwrap();
+        assert_eq!(saved.default_model, "first");
+        let loaded = swage_config::load_running_config_from(home.path()).unwrap();
+        assert_eq!(loaded.models.default, "pending");
+        assert!(loaded.models.default_is_automatic());
+    }
+
     /// A name given to a model is refused where another model has it, as
     /// its key or as a name it answers to, and the refusal says which. A
     /// name of the model's own is taken, and a shared name a model already
@@ -4775,13 +4924,17 @@ mod tests {
 
         // A configuration written by hand may already hold a shared name:
         // it is left for its owner to mend, and refuses no other change.
-        let held: std::collections::BTreeMap<String, ModelSettings> =
-            naming(&["Workhorse"]).models.into_iter().collect();
-        let mut next: HashMap<String, ModelSettings> = held.clone().into_iter().collect();
-        next.get_mut("other").unwrap().context_window = Some(4096);
+        let mut held = state.active_config().models;
+        held.entries.get_mut("kept").unwrap().aliases = vec!["Workhorse".into()];
+        let mut next = held.clone();
+        next.entries.get_mut("other").unwrap().context_window = Some(4096);
         refuse_a_name_two_models_would_share(&held, &next)
             .expect("a shared name already held is not this change's to answer for");
-        next.get_mut("other").unwrap().aliases.push("kept".into());
+        next.entries
+            .get_mut("other")
+            .unwrap()
+            .aliases
+            .push("kept".into());
         assert!(refuse_a_name_two_models_would_share(&held, &next).is_err());
     }
 

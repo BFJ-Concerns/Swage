@@ -177,9 +177,11 @@ fn typescript_bindings_are_regenerated() {
         .expect("export provider wrapper settings");
     client::plugin::SaveProviderWrappersRequest::export_all(&cfg)
         .expect("export save provider wrappers");
+    client::plugin::PluginControlPreview::export_all(&cfg).expect("export plugin control preview");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");
+    client::plugin::PluginListQuery::export_all(&cfg).expect("export PluginListQuery");
     client::plugin::PluginSettingsQuery::export_all(&cfg).expect("export PluginSettingsQuery");
     client::plugin::SavePluginSettingsSection::export_all(&cfg)
         .expect("export SavePluginSettingsSection");

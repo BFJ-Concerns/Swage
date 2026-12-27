@@ -412,6 +412,15 @@ export function createRouter(options?: RouterOptions): Router {
     updateRoute(parseRoute(path));
   }
 
+  // The session the library's address names is gone. The library stays in
+  // view and stops naming it, with the notice that a session is gone.
+  // `wasOpen` says the session had been open on this page.
+  function leaveLibrarySession(wasOpen: boolean): void {
+    const path = libraryPath();
+    window.history.replaceState(null, "", path);
+    updateRoute({ ...parseRoute(path), notFound: true, deleted: wasOpen });
+  }
+
   // The thread an address says to show: a branch by its id, null for the
   // main thread, and undefined where it names none. A message's fragment
   // with no thread named is a message of the main thread.
@@ -451,6 +460,24 @@ export function createRouter(options?: RouterOptions): Router {
     const route = parseRoute(location);
     const selectThread = addressesThread(route, location);
     updateRoute(route);
+
+    // With no session open, the library adds to the session its address
+    // names, as on a page reloaded there. One that is gone is not offered:
+    // the address stops naming it. With a session open the page acts on
+    // that one and puts the address right itself.
+    if (route.library && route.librarySessionId && store && !store.activeConversationId) {
+      try {
+        await store.checkConversationExists(route.librarySessionId);
+      } catch (error) {
+        // A check that could not be made leaves the address as it is. If
+        // the session is gone after all, the gateway refuses what is added
+        // to it and the page is told then.
+        if (generation === navigationGeneration && error instanceof Error && isNotAConversation(error)) {
+          leaveLibrarySession(false);
+        }
+      }
+      return;
+    }
 
     if (route.conversationId && store) {
       const isActiveConversation = route.conversationId === store.activeConversationId;
@@ -546,13 +573,18 @@ export function createRouter(options?: RouterOptions): Router {
 
     conversationDeleted(conversationId) {
       const addressed = currentRoute.conversationId === conversationId;
-      if (store?.activeConversationId !== conversationId && !addressed) return;
+      const wasOpen = store?.activeConversationId === conversationId;
+      // The library adds to the session its address names where none is open.
+      const namedByLibrary = currentRoute.library && currentRoute.librarySessionId === conversationId;
+      if (!wasOpen && !addressed && !namedByLibrary) return;
       // Whatever was being opened or switched to in it has nothing to open.
       navigationGeneration += 1;
-      if (store?.activeConversationId === conversationId) store.clearActiveConversation();
+      if (wasOpen) store?.clearActiveConversation();
       if (addressed) {
         window.history.replaceState(null, "", "/");
         updateRoute(rootRoute("/", true, true));
+      } else if (namedByLibrary) {
+        leaveLibrarySession(wasOpen);
       } else {
         // Another place is in view, a settings page say: it stays, and the
         // notice is shown over it.

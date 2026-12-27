@@ -2177,7 +2177,11 @@ and the form that saves it to the library belong to their surface, and the
 title of a new surface to its session. Open another surface or another
 session, close the pane or go to the library, and it is there when you come
 back. A save that fails says so beside what you typed and leaves it in its
-box. If the module or the note you were writing for is removed meanwhile,
+box. You can go on typing while a save is out: what you add stays in its
+box, and is saved the next time against the module as your own save left
+it. If you cancel while a save is out and begin again, the answer to the
+earlier save changes nothing in what you have begun: it neither closes it
+nor puts its failure beside it. If the module or the note you were writing for is removed meanwhile,
 your text is shown at the head of the surface: an edit can be added as a
 new module, and any of it discarded. All of this is kept in the open page,
 so a reload starts without it.
@@ -2191,7 +2195,9 @@ surface's provenance trail.
 Either party can preserve a useful surface in the shared library, giving it a
 name, a description of what it does and when to use it, and tags. In the web
 UI, open the surface in the surfaces pane, click **Save to library**, fill in
-the name, description and optional tags, and click **Save**. An agent saves
+the name, description and optional tags, and click **Save**. Tags are added
+one at a time, with **Add tag** or the Enter key, so a tag can hold a
+comma, and each is kept in lower case. An agent saves
 through `surface_write` when asked to — "save this surface to the library as
 Standup" is enough, though it needs a description too. Saving
 copies the surface's modules as they stand and opens nothing anywhere; the
@@ -2231,12 +2237,22 @@ entry is deleted from the library.
 The web UI shows the catalogue on the **Library** page, reachable from the
 surfaces pane of any session and at `/library`. Opened from a session, its
 address names that session (`/library?session={id}`), so **Back to
-session** returns there after a reload as well.
+session** returns there after a reload as well, and so does **Sessions** in
+the rail. If that session has been deleted, the page says so and offers no
+session to add to.
 From a session the page adds an entry as one of that session's surfaces and
-opens it. The front-door library can also remove entries. Open a session
+opens it. Each entry is busy on its own while its surface is made. If you
+leave the page before one is made you are not taken back to it: the
+surface is in the session's list, and the Library says beside the entry
+that it was added, or why it could not be, when you next open it for that
+session. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
 description and its tags: each tag it has is shown with a control that
-takes it off, and a field adds more, separated by commas. Several entries
+takes it off, and a field adds one more at a time. A tag is kept in lower
+case and can hold a comma. A tag somebody else added that the page has
+shown you stays on the entry when you save; one added in the moment
+between the page's last reading of the Library and your save can still be
+lost. Several entries
 can be open for change at once, and what you have typed for each stays
 until you save it or cancel it, through a look at the session and back as
 well; a reload starts without it. A change that is refused says so in its
@@ -3524,7 +3540,19 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-Settings → Plugins labels its switches **Enabled for the install** and
+When you choose a package directory, Settings → Plugins shows which browser
+controls the package offers to replace. It reads the package with
+`POST /api/plugins/package/controls` and a body of `{"source_path": "…"}`.
+The response gives the plugin's `name` and its `web_actions`. Installed
+plugins show the same information in `provides.web_actions`. Each entry
+gives the action's name, its label and the installation's choice. To see
+the topic's choice too, pass `topic_id` to `GET /api/plugins` or include
+the topic in the preview's `enable` field as you would for installation.
+If Swage cannot read the topic settings, `topic_choice` is null.
+Enabling a plugin makes it eligible. An agent can have its own settings,
+and a conversation keeps a choice it has already made.
+
+Settings → Plugins labels its switches **Enable for this installation** and
 **Enabled in this topic**. Choose **The topic General** under **Showing**
 to override the installation’s choice for General sessions. The audit
 record labels that decision **Enabled in the general scope**.
@@ -3594,8 +3622,9 @@ a session that skips questions, asks nothing. The question for an install or
 enablement names what the call would bring in, read from the package or the
 installed plugin at that moment: the plugin's name, version and description,
 whether it is new or replaces a serving revision, how it runs, its grants,
-tools and hooks, the steps and hooks it places in the turn, the secrets it
-asks for, and the scope it would be enabled for. A disable question names the
+tools and hooks, the steps and hooks it places in the turn, the browser
+controls it can replace and the setting for each in that scope, the secrets
+it asks for, and the scope it would be enabled for. A disable question names the
 scope, and says so where topics that enable the plugin themselves keep it. A
 question about a grant names the plugin and the secret. A person who rejects
 the call leaves nothing changed. The tool is outside the `configuration`

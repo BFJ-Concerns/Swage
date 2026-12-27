@@ -312,9 +312,12 @@ plugin it grants to. A plugin runs code outside the sandbox in every turn
 where it is enabled, so in a session that reviews actions the person is asked
 before each install, enablement or secret grant, even in a sandboxed turn. The
 question for an install or enablement says how the plugin runs, its grants,
-tools, hooks, placements and secrets. A disablement, a removal or taking a
-grant away is reviewed like any other action. See [Installing from a
-conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+tools, hooks, placements and secrets. It names the browser controls the
+plugin can replace and the setting for each in the requested scope. For
+the conversation’s topic it also shows any different choice configured
+for the conversation’s agent. A disablement,
+a removal or taking a grant away is reviewed like any other action. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, changes, rotates, revokes, restores, removes and checks them. It
@@ -784,13 +787,21 @@ Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
-A bundle can be renamed. Both allow and deny rules follow the new name.
-Where a tool has the same name as the bundle, the rule covers both and the
-tool stays on the list under its own name when the bundle moves. A
-bundle whose tools wait for your yes, because **Settings → Security** names
-it among the tools that ask first, keeps its name and cannot be removed here:
-that rule would not follow a new name, and its tools would stop asking. Take
-the bundle off that list first.
+When you rename a bundle, the allow and deny rules on this page follow
+the new name. A tool that shared the original name stays on the list under
+its own name, even if it is switched off. Swage checks both names against
+the rules for each topic and agent. If the rename would change which tools
+a rule covers, Swage leaves the settings alone and tells you which rule
+needs attention.
+
+Wait for **All changes saved** before reusing a name. If a rename fails,
+you can put the original name back on the bundle with its original tools.
+If you removed a bundle by mistake and the removal has yet to save, type
+its name under **Tool bundles** and choose **Restore saved bundle**.
+
+A bundle named in **Settings → Security** keeps its name until you change
+the approval rule there. To keep asking about the same tools while you
+rename the bundle, list them individually in the approval rule first.
 
 The other settings that name something the installation holds work the same
 way: the judge's model, the context assembly, the voice provider and its two

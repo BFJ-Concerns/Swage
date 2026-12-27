@@ -56,10 +56,10 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-        PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
-        ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-        SetPluginSecretBinding, WebActionModules,
+        PluginControlPreview, PluginEnablementRequest, PluginListQuery, PluginListResponse,
+        PluginSettingsQuery, PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings,
+        ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+        SaveProviderWrappersRequest, SetPluginSecretBinding, WebActionModules,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -1328,7 +1328,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/plugins",
             path_parameters: vec![],
-            query_parameters: vec![],
+            query_parameters: query_parameters::<PluginListQuery>(),
             summary: "List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled.",
             request_optional: false,
 
@@ -1336,6 +1336,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "preview_plugin_controls",
+            method: Method::Post,
+            path: "/api/plugins/package/controls",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the browser controls a plugin package offers without installing it.",
+            request_optional: false,
+
+            request: schema::<InstallPluginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<PluginControlPreview>(),
             },
         },
         Route {

@@ -241,6 +241,7 @@ impl InstalledPlugin {
             revision: record.revision,
             provides: manifest
                 .map(|manifest| PluginProvides {
+                    web_actions: web_action::offers(manifest),
                     reply_controls: manifest.provides.reply_controls.clone(),
                     settings_sections: manifest.provides.settings_sections.clone(),
                     tools: manifest
@@ -917,7 +918,6 @@ impl PluginService {
 
     /// Hold up every install, removal and change of grants, as one under way
     /// does, until the guard is dropped.
-    #[cfg(test)]
     pub(crate) async fn hold_installs(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.install_lock).lock_owned().await
     }
@@ -1756,10 +1756,13 @@ mod tests {
         );
         let service = &state.plugins;
         service.load().await.unwrap();
-        let listed = crate::handlers::plugins::list_plugins(axum::extract::State(state.clone()))
-            .await
-            .unwrap()
-            .0;
+        let listed = crate::handlers::plugins::list_plugins(
+            axum::extract::Query(Default::default()),
+            axum::extract::State(state.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(listed.plugins.len(), 1);
         let inactive = &listed.plugins[0];
         assert_eq!(inactive.name, "echo");

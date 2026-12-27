@@ -64,6 +64,9 @@
     // Whether the session's surfaces are open beside its conversation.
     surfacesOpen?: boolean;
     onSetSurfacesOpen?: (open: boolean) => void;
+    // The gateway has no such session: the library was asked to add a
+    // surface to one this page had not yet heard was deleted.
+    onSessionGone?: (sessionId: string) => void;
     surfacesStore?: SurfacesStore;
     desktopRuntime?: DesktopRuntimeInfo | null;
     displayPreferences?: DisplayPreferences;
@@ -99,6 +102,7 @@
     onRetry,
     surfacesOpen = false,
     onSetSurfacesOpen,
+    onSessionGone,
     surfacesStore,
     desktopRuntime,
     displayPreferences,
@@ -273,7 +277,10 @@
 
   function goToPlace(next: PlaceId): void {
     if (next === "settings") onNavigate?.("/settings/providers");
-    else if (next === "sessions") onNavigate?.(sessionPath());
+    // From the library the way to the sessions is the way back from it: to
+    // the session it was opened from, which on a page reloaded there is
+    // open nowhere and named by the address alone.
+    else if (next === "sessions") onNavigate?.(libraryMode ? libraryReturnPath() : sessionPath());
     else onNavigate?.(`/${next}`);
   }
 
@@ -475,6 +482,7 @@
               {topics}
               {generalName}
               onClose={() => onNavigate?.(libraryReturnPath())}
+              {onSessionGone}
               onSurfaceAdded={(surfaceId) => {
                 onSetSurfacesOpen?.(true);
                 onNavigate?.(libraryReturnPath(surfaceId));

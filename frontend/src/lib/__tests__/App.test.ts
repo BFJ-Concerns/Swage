@@ -25,10 +25,12 @@ import { deleteTopic, listTopics } from "../api/topics";
 import { fetchSettings } from "../api/settings";
 import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
+import * as surfacesApi from "../api/surfaces";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
 import { openShelf, type Shelf } from "../kept-in-browser";
 import { openPage } from "../open-pages";
+import { writeDraftText } from "../stores/drafts";
 import { accessStatus } from "../protocol/client";
 import { lockManager } from "./fixtures/locks";
 import { emptySettings } from "./fixtures/settings";
@@ -612,6 +614,131 @@ describe("ambient channel control path", () => {
     expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelector(surfacesPane)).not.toBeNull();
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-2");
+  });
+
+  describe("the library and a session that is gone", () => {
+    const library = 'section[aria-label="Surface library"]';
+    const saved = {
+      id: "entry-1", name: "Standup", description: "Notes for the morning call", tags: [],
+      created_at: "2026-08-29T10:00:00Z", updated_at: "2026-08-29T10:00:00Z", origin_topic_deleted: false,
+    };
+    const gone = new ApiError(404, "not_found", "Conversation missing");
+
+    beforeEach(() => {
+      vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [saved] });
+      onTestFinished(() => {
+        vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+        vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id));
+      });
+    });
+
+    async function mountAtLibrary(address: string): Promise<void> {
+      window.history.replaceState({}, "", address);
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(document.querySelector(`${library} .entry-name`)?.textContent).toBe("Standup"));
+    }
+
+    it("offers no session to add to where the one its address names is gone", async () => {
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id === "conv-gone") throw gone;
+        return detail(id);
+      });
+
+      await mountAtLibrary("/library?session=conv-gone");
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(document.querySelector(library)?.textContent).toContain("Open a session to add one of these to it.");
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(button("Back to session", library)?.isConnected).toBe(true);
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("stops offering a session the gateway turns out not to have, once an entry is added to it", async () => {
+      await mountAtLibrary("/library?session=conv-1");
+      vi.mocked(surfacesApi.createSurface).mockRejectedValueOnce(gone);
+
+      flushSync(() => button("Add to session", library)!.click());
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(surfacesApi.createSurface).toHaveBeenCalledExactlyOnceWith("conv-1", "Standup", "entry-1");
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("stops offering a session at the library once the person's own deletion of it has gone through", async () => {
+      await mountAppOnConversation();
+      button("Surfaces", sessionRegion)!.click();
+      await vi.waitFor(() => expect(document.querySelector(surfacesPane)).not.toBeNull());
+      const deleting = Promise.withResolvers<Awaited<ReturnType<typeof deleteConversation>>>();
+      vi.mocked(deleteConversation).mockReturnValueOnce(deleting.promise);
+      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
+      flushSync(() => button("Delete session…")!.click());
+      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
+      flushSync(() => button("Delete session")!.click());
+      // To the library, before the deletion has answered.
+      flushSync(() => button("Library", surfacesPane)!.click());
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+      expect(window.location.pathname + window.location.search).toBe("/library?session=conv-1");
+      wsClient.disconnect.mockClear();
+
+      deleting.resolve({ stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      await vi.waitFor(() => expect(button("Add to session", library)).toBeUndefined());
+      // Its connection is let go with it, as when it is deleted in view.
+      expect(wsClient.disconnect).toHaveBeenCalled();
+      // The person deleted it themselves: nothing tells them it is gone.
+      expect(document.body.textContent).not.toContain("no longer exists");
+      expect(document.body.textContent).not.toContain("The session you had open was deleted.");
+    });
+
+    function deleteElsewhere(id: string): void {
+      vi.mocked(getConversation).mockImplementation(async (asked: string) => {
+        if (asked === id) throw gone;
+        return detail(asked);
+      });
+    }
+
+    it("stops offering a session deleted elsewhere after the page was reloaded at its library", async () => {
+      const signal = mockSessionSignal();
+      // Nothing is open and nothing is kept for the session: only the
+      // library's address names it.
+      await mountAtLibrary("/library?session=conv-2");
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+
+      deleteElsewhere("conv-2");
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("says where the words kept for a session went when it is deleted elsewhere with only its library in view", async () => {
+      const signal = mockSessionSignal();
+      await mountAtLibrary("/library?session=conv-2");
+      writeDraftText("conv-2", "Half a thought");
+
+      deleteElsewhere("conv-2");
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      // The library stays in view, so the draft the words moved to is not.
+      expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      );
+      expect(button("Open new conversation")?.isConnected).toBe(true);
+    });
+
+    it("goes to the session the library's address names from Sessions in the rail, on a page reloaded there", async () => {
+      await mountAtLibrary("/library?session=conv-2");
+
+      flushSync(() => button("Sessions", places)!.click());
+
+      await vi.waitFor(() => expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-2"));
+      expect(window.location.pathname).toBe("/conversations/conv-2");
+      expect(createConversation).not.toHaveBeenCalled();
+    });
   });
 
   function fillDraft(text: string): HTMLTextAreaElement {

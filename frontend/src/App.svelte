@@ -64,7 +64,7 @@
   import { deletionOutcome, type DeletionAnswer } from "./lib/deletion-words";
   import { watchSessionList } from "./lib/gateway-signal-updates";
   import { followGatewayDisplayPreferences } from "./lib/gateway-display-preferences";
-  import { conversationPath, conversationThreadPath, createRouter, shownThreadPath } from "./lib/router";
+  import { conversationPath, conversationThreadPath, createRouter, libraryPath, shownThreadPath } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";
   import {
@@ -390,13 +390,16 @@
   // each send that only its thread's record can say (one sent to a
   // conversation still working when the page reloaded, say, once its turn
   // ends), and whether a conversation out of view that holds a message given
-  // back, or words in its message box, still exists.
+  // back, or words in its message box, still exists. The same is asked of
+  // the session a library adds to where none is open, as on a page reloaded
+  // there: nothing else this page reads would say that it has been deleted.
   function lookForWhatIsKept(conversationId?: string): void {
     // Even a connected page can have missed a refusal before it attached.
     const adrift = streamingStore.adriftSends(conversationId).map((send) => send.conversationId);
     const heldOffScreen = [
       ...streamingStore.givenBackIn.map((place) => place.conversationId),
       ...draftConversationIds(),
+      ...(currentRoute.library && currentRoute.librarySessionId ? [currentRoute.librarySessionId] : []),
     ].filter((id) => (conversationId === undefined || id === conversationId) &&
       id !== conversationStore.activeConversation?.id);
     for (const id of new Set([...adrift, ...heldOffScreen])) {
@@ -698,6 +701,10 @@
     // words go with it. What is kept is looked for again once that is done.
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
+    // The library's address names the session it adds to, open here or not.
+    // Where it is not open, the library stays in view and the new draft
+    // does not, so the person is told where their words went.
+    const namedByLibrary = currentRoute.library && currentRoute.librarySessionId === id;
     let rescuedCount = 0;
     let picturesLost = false;
     keepTogether(() => {
@@ -716,7 +723,7 @@
     if (!inViewHere && rescuedCount > 0) {
       rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];
     }
-    if (!inViewHere) return;
+    if (!inViewHere && !namedByLibrary) return;
     router.conversationDeleted(id);
     void conversationStore.refreshConversations!();
     // Its topic may have been deleted with it.
@@ -822,6 +829,12 @@
     // What was being written in a session the person deleted goes with it.
     discardDraft(id);
     tellDeletionOutcome("session", answer);
+    // A library opened from it has no session to add to now, and no way back.
+    if (currentRoute.library && currentRoute.librarySessionId === id) {
+      connectionStore.deselect?.();
+      await router.navigate(libraryPath(), { replace: true });
+      return;
+    }
     if (currentRoute.conversationId !== id) return;
 
     connectionStore.deselect?.();
@@ -1265,6 +1278,7 @@
     onRetry={handleRetry}
     {surfacesOpen}
     onSetSurfacesOpen={setSurfacesOpen}
+    onSessionGone={sessionDeleted}
     {surfacesStore}
     {desktopRuntime}
     {displayPreferences}

@@ -1036,3 +1036,158 @@ async fn a_plugin_an_agent_removes_is_gone_and_recorded_against_its_session() {
     let events = fixture.plugin_events(fixture.in_topic).await;
     assert_eq!(events["plugin_removed"]["source"], NAME);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_controls_are_disclosed_before_install_and_enable() {
+    let fixture = fixture().await;
+    let source = fixture.package();
+    std::fs::write(
+        source.join("plugin.toml"),
+        r#"
+name = "writer"
+version = "1"
+description = "Formats text."
+script = "plugin.js"
+variant_of = ["web_actions.copy_message", "web_actions.download_transcript", "web_actions.heading"]
+[provides.web_actions]
+copy_message = "AGFzbQEAAAA="
+download_transcript = "AGFzbQEAAAA="
+heading = "AGFzbQEAAAA="
+"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("plugin.js"), "").unwrap();
+    {
+        let mut config = fixture.state.runtime_config.write().unwrap();
+        let locations = &mut config.experimentation.locations;
+        locations
+            .entry("web_actions.copy_message".into())
+            .or_default()
+            .forced_variant = Some("writer".into());
+        locations.entry("web_actions.heading".into()).or_default();
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = fixture.context(fixture.in_topic);
+    let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
+        .with_app_state(Some(fixture.state.clone()));
+    let dispatcher = fixture.reviewed();
+    let install = json!({"action":"install","source_path":source,"scope":"none"});
+    let before = dispatcher.approval_prompt(NAME, None, &install, &ctx).await;
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+    fixture.call(fixture.in_topic, install).await.unwrap();
+    let enable = json!({"action":"enable","plugin":"writer"});
+    let after = dispatcher.approval_prompt(NAME, None, &enable, &ctx).await;
+    assert!(
+        after.contains("Copy message — topic setting: plugin writer"),
+        "{after}"
+    );
+    assert!(after.contains("Download transcript — topic setting: Swage’s built-in control"));
+    assert!(after.contains("heading — topic setting: a draw"));
+    assert!(!after.contains("AGFzbQEAAAA="));
+    assert!(
+        before.contains("Copy message — installation setting: plugin writer"),
+        "{before}"
+    );
+    assert!(
+        before.contains("Download transcript — installation setting: Swage’s built-in control")
+    );
+    assert!(before.contains("heading — installation setting: a draw"));
+    assert!(!before.contains("AGFzbQEAAAA="));
+    let listing = super::installation::list(&fixture.state).await.unwrap();
+    let plugin = &listing.plugins[0];
+    assert!(!plugin.enabled_for_install && plugin.enabled_topics.is_empty());
+    assert_eq!(plugin.provides.web_actions.len(), 3);
+    assert_eq!(
+        plugin.provides.web_actions[0]
+            .installation_choice
+            .as_deref(),
+        Some("plugin writer")
+    );
+    assert!(
+        !serde_json::to_string(plugin)
+            .unwrap()
+            .contains("AGFzbQEAAAA=")
+    );
+
+    // A pin is dormant while experimentation is off.
+    fixture
+        .state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .enabled = false;
+    let disabled = dispatcher.approval_prompt(NAME, None, &enable, &ctx).await;
+    assert!(disabled.contains("Copy message — topic setting: Swage’s built-in control"));
+    assert!(!disabled.contains("topic setting: plugin writer"));
+
+    fixture
+        .state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .enabled = true;
+    let location = fixture
+        .state
+        .topic_store
+        .get(fixture.topic)
+        .await
+        .unwrap()
+        .unwrap()
+        .location();
+    let dir = location.data_dir(fixture.root.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        r#"
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "built_in"
+[experimentation.locations."web_actions.download_transcript"]
+forced_variant = "writer"
+"#,
+    )
+    .unwrap();
+    let agent = fixture
+        .storage
+        .get_session(fixture.in_topic)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_id;
+    let agent_dir = location.agent_dir(fixture.root.path(), &agent);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("config.toml"),
+        r#"
+[experimentation.locations."web_actions.download_transcript"]
+forced_variant = "built_in"
+"#,
+    )
+    .unwrap();
+    let install = json!({"action":"install","source_path":source,"topic_id":fixture.topic});
+    for request in [install, enable] {
+        let question = dispatcher.approval_prompt(NAME, None, &request, &ctx).await;
+        assert!(
+            question.contains("Copy message — topic setting: Swage’s built-in control"),
+            "{question}"
+        );
+        assert!(
+            question.contains("Download transcript — topic setting: plugin writer"),
+            "{question}"
+        );
+        assert!(
+            question.contains(&format!("For agent {agent}: Swage’s built-in control")),
+            "{question}"
+        );
+    }
+}
