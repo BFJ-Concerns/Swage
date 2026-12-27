@@ -902,6 +902,30 @@ describe("TopicSettingsPage", () => {
     expect(buttonNamed("Save tags").disabled).toBe(true);
   });
 
+  it("keeps the separator for the next tag when another window adds a tag", async () => {
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    const current = writable({ ...topic, tags: ["ops"] });
+    const showing = fromStore(current);
+    component = mount(TopicSettingsPage, { target: document.body, props: {
+      get topic() { return showing.current; }, tab: "surfaces",
+    } });
+    await flushUi();
+    const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
+    tags.value += ", ";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
+    current.set({ ...topic, tags: ["ops", "remote"] });
+    await flushUi();
+    expect(tags.value).toBe("ops, ");
+    tags.value += "daily";
+    tags.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
+    vi.mocked(topicsApi.updateTopic).mockResolvedValue({ ...topic, tags: ["ops", "remote", "daily"] });
+    buttonNamed("Save tags").click();
+    await flushUi();
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith(topic.id, { tags: ["ops", "daily"], tags_baseline: ["ops"] });
+  });
+
   it("keeps tags typed after Save tags is pressed", async () => {
     vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
     vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
