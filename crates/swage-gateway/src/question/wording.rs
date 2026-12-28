@@ -17,7 +17,7 @@ use serde_json::Value;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::{Resource, ResourceItem, WaitsForYes};
-use swage_protocol::client::security_settings::SettingsScope;
+use swage_protocol::client::security_settings::{SecuritySettingsResponse, SettingsScope};
 use swage_protocol::client::settings_labels::{self, SettingLabels};
 use swage_protocol::client::topic::default_workspace_permissions;
 use uuid::Uuid;
@@ -326,7 +326,12 @@ fn folder_words(path: &str, access: LocationAccess) -> String {
 
 /// What `tool` called with `arguments` would do. What does not fit in a
 /// sentence goes on the lines after the first.
-async fn call_words(state: &AppState, session_id: Uuid, tool: &str, arguments: &Value) -> String {
+pub(crate) async fn call_words(
+    state: &AppState,
+    session_id: Uuid,
+    tool: &str,
+    arguments: &Value,
+) -> String {
     let text = |key: &str| arguments[key].as_str().filter(|text| !text.is_empty());
     let path = |key: &str| text(key).map(home_as_tilde);
     if let Some(command) = text("command").filter(|_| tool == "shell") {
@@ -595,6 +600,46 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
         },
         _ => None,
     };
+    describe_security(state, topic, arguments, None).await
+}
+
+/// Describe only the settings that changed, using the two readings from
+/// the save rather than the list the agent saw earlier.
+pub(crate) async fn saved_security(
+    state: &AppState,
+    before: &SecuritySettingsResponse,
+    saved: &SecuritySettingsResponse,
+) -> Option<String> {
+    let topic = match &saved.scope {
+        SettingsScope::Topic { topic_id } => Some(*topic_id),
+        _ => None,
+    };
+    let prior = serde_json::json!(before);
+    let now = serde_json::json!(saved);
+    let mut edit = serde_json::json!({});
+    if let Some(settings) = now["effective"].as_object() {
+        for (key, value) in settings {
+            if prior["overrides"][key] != now["overrides"][key] {
+                edit[key] = now["overrides"][key].clone();
+            } else if prior["effective"][key] != *value {
+                edit[key] = value.clone();
+            }
+        }
+    }
+    let from = &before.effective.waits_for_yes;
+    let to = &saved.effective.waits_for_yes;
+    if edit == serde_json::json!({}) {
+        return None;
+    }
+    Some(describe_security(state, topic, &edit, Some((from, to))).await)
+}
+
+async fn describe_security(
+    state: &AppState,
+    topic: Option<Uuid>,
+    arguments: &Value,
+    saved: Option<(&[WaitsForYes], &[WaitsForYes])>,
+) -> String {
     let place = match topic {
         Some(id) => topic_name(state, id)
             .await
@@ -609,15 +654,18 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
     for (key, value) in arguments.as_object().into_iter().flatten() {
         match key.as_str() {
             "scope" | "topic_id" | "action" | "list_baseline" => {}
-            "waits_for_yes" => lines.extend(
-                list_words(
-                    state,
-                    topic,
-                    value,
-                    &arguments["list_baseline"]["waits_for_yes"],
-                )
-                .await,
-            ),
+            "waits_for_yes" => lines.extend(match saved {
+                Some((before, after)) => list_changes(before, after),
+                None => {
+                    list_words(
+                        state,
+                        topic,
+                        value,
+                        &arguments["list_baseline"]["waits_for_yes"],
+                    )
+                    .await
+                }
+            }),
             "permission_preset" => {
                 let preset = serde_json::from_value::<PermissionPreset>(value.clone())
                     .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);

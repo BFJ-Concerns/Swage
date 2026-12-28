@@ -222,8 +222,8 @@ pub trait Tool: Send + Sync {
 
     /// Whether this call would change what holds an agent: how freely a
     /// conversation runs, which tools an agent may use, or what waits for the
-    /// person's yes. Such a call is asked about by itself in every session,
-    /// and only the person can allow it.
+    /// person's yes. Where calls are reviewed, this one needs a yes of
+    /// its own. Under No limits the person hears what changed afterwards.
     fn changes_limits(&self, _params: &Value) -> bool {
         false
     }

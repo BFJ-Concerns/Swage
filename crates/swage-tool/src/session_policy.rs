@@ -136,13 +136,10 @@ impl SessionPolicy {
         if self.asks_each_time(tool, args) {
             return Ok(asked(review));
         }
-        let effect = tool.effect(args);
-        // What holds agents is changed on the person's yes in every session,
-        // the unrestricted one too.
-        let limits = tool.changes_limits(args) && !self.skip_questions;
-        if !(limits || self.reviews_calls()) {
+        if !self.reviews_calls() {
             return Ok(Allowed);
         }
+        let effect = tool.effect(args);
         // A call the session meant to sandbox that runs outside the sandbox
         // is reviewed when it can change something. A sandbox the
         // configuration switched off is a relaxation of that check alone,
@@ -287,6 +284,8 @@ mod tests {
         for (preset, skip_questions) in [
             (PermissionPreset::Workspace, false),
             (PermissionPreset::Workspace, true),
+            (PermissionPreset::TakesWhatItNeeds, false),
+            (PermissionPreset::UnrestrictedButAsks, false),
             (PermissionPreset::Unrestricted, false),
         ] {
             let asking = SessionPolicy {
@@ -297,7 +296,7 @@ mod tests {
                 // A yes remembered from another call is not a yes to this one.
                 asking.check_call(&all, tool, &Value::Null, true, |_| true)
             };
-            for tool in [&WRITE, &SHELL, &INSTALL] {
+            for tool in [&WRITE, &SHELL, &INSTALL, &LIMITS] {
                 assert!(asks(check(tool)), "{preset:?}");
             }
             assert_eq!(check(&READ).unwrap(), PermissionCheckResult::Allowed);
@@ -305,11 +304,25 @@ mod tests {
     }
 
     #[test]
-    fn an_unrestricted_session_asks_before_what_holds_agents_is_changed() {
+    fn only_no_limits_skips_the_question_about_changing_limits() {
         let all = grants(&["*"], &[], &[]);
+        for preset in [
+            PermissionPreset::Workspace,
+            PermissionPreset::TakesWhatItNeeds,
+            PermissionPreset::UnrestrictedButAsks,
+        ] {
+            assert!(
+                asks(check(policy(preset, false), &all, &LIMITS, true)),
+                "{preset:?}"
+            );
+        }
         let unrestricted = policy(PermissionPreset::Unrestricted, false);
-        assert!(asks(check(unrestricted, &all, &LIMITS, true)));
-        assert!(!asks(check(unrestricted, &all, &WRITE, true)));
+        for tool in [&LIMITS, &WRITE] {
+            assert_eq!(
+                check(unrestricted, &all, tool, false).unwrap(),
+                PermissionCheckResult::Allowed
+            );
+        }
     }
 
     #[test]

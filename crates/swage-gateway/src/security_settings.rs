@@ -75,6 +75,18 @@ pub async fn save_security_settings(
     request: SaveSecuritySettingsRequest,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<SecuritySettingsResponse, ApiError> {
+    let (saved, _) = save_with_previous(state, scope, request, caller).await?;
+    Ok(saved)
+}
+
+/// A notice needs both sides of the actual edit, including list edits
+/// merged with another window's save. Read both under the same lock.
+pub(crate) async fn save_with_previous(
+    state: &AppState,
+    scope: SettingsScope,
+    request: SaveSecuritySettingsRequest,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<(SecuritySettingsResponse, Option<SecuritySettingsResponse>), ApiError> {
     validate_overrides(&scope, &request)?;
     let _config_update = state.config_updates.lock().await;
     let resolved = ResolvedScope::resolve(state, &scope).await?;
@@ -116,7 +128,7 @@ pub async fn save_security_settings(
         && serde_json::to_value(&prior.response.overrides).map_err(snapshot_error)?
             == serde_json::to_value(&current.response.overrides).map_err(snapshot_error)?
     {
-        return Ok(current.response);
+        return Ok((current.response, None));
     }
     let _ = state
         .broadcast
@@ -142,7 +154,7 @@ pub async fn save_security_settings(
         },
     )
     .await?;
-    Ok(current.response)
+    Ok((current.response, Some(before.response)))
 }
 
 /// End the yeses given before to what `current` has wait for the person's yes

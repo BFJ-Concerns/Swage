@@ -298,6 +298,8 @@ impl Tool for ResourceTool {
 
     async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
         let invalid = |message: String| super::invalid_configuration_call(self.kind, message);
+        let change = (self.changes_limits(&params) && super::tools_question::no_limits(context))
+            .then(|| params.clone());
         let call: Call =
             serde_json::from_value(params).map_err(|error| invalid(error.to_string()))?;
         let route = self.operation(&call.operation).ok_or_else(|| {
@@ -314,6 +316,13 @@ impl Tool for ResourceTool {
         let state =
             super::require_gateway_state(context, self.kind, "This tool needs a gateway session.")?;
         let caller = AgentCaller::from_tool(self.kind, context)?;
-        route_call::send(self.kind, state, caller, request).await
+        let session_id = caller.session_id;
+        let result = route_call::send(self.kind, state, caller, request).await?;
+        if let Some(params) = change {
+            let notice =
+                crate::question::wording::call_words(state, session_id, self.kind, &params).await;
+            super::tools_question::tell(state, context, Some(notice)).await;
+        }
+        Ok(result)
     }
 }

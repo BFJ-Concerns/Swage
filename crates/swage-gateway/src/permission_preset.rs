@@ -7,9 +7,9 @@
 //! ([`admit_start`], [`finish_start`]): the person any, an agent none freer
 //! than its own.
 //! After that the person switches it, from the composer or by telling an
-//! agent to. An agent's call to switch one waits for the person's yes before
-//! it runs, whichever way it moves the preset and whoever's session it is
-//! (`Tool::changes_limits`). The person's own switch to unrestricted waits on
+//! agent to. The calling turn's policy decides whether an agent's switch
+//! needs the person's yes (`Tool::changes_limits`), whichever way it moves
+//! the preset. The person's own switch to unrestricted waits on
 //! a session-owned question unless a remembered answer covers it. Applied
 //! switches are recorded with what the session ran under before and after.
 //!
@@ -188,8 +188,8 @@ pub(crate) async fn holding(
 }
 
 /// Whether the person has settled the session's preset for themselves. A
-/// switch an agent made counts: each one, wider or narrower, was put to them
-/// and had their yes first (`Tool::changes_limits`).
+/// switch an agent made counts too, including one the person authorised
+/// by choosing No limits.
 async fn switched_by_the_person(state: &AppState, session_id: Uuid) -> Result<bool, GatewayError> {
     // What a conversation was started under is recorded here too, and an
     // agent may have chosen that.
@@ -309,8 +309,8 @@ async fn self_confining_program(
 /// like any other (`decide`). The question outlives the request and a
 /// restart, and every client reading the preset sees it.
 ///
-/// An agent's switch had the person's yes before it came here, so it is made
-/// as asked. One that narrows the session it calls from leaves the turn under
+/// An agent's switch has already passed the calling turn's checks. One
+/// that narrows the session it calls from leaves the turn under
 /// way as it is, since that turn is the one saying so, and holds from the
 /// next.
 pub(crate) async fn switch(

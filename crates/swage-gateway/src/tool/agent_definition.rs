@@ -666,9 +666,11 @@ impl Tool for AgentDefinitionTool {
             "create" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
-                let _write = gateway.agent_definition_writes.lock().await;
+                let write = gateway.agent_definition_writes.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                let notice =
+                    tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
                 if stored(gateway, &id, topic_id).await?.is_some() {
@@ -696,10 +698,13 @@ impl Tool for AgentDefinitionTool {
                     service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
-                changed(gateway, change).await
+                let result = changed(gateway, change).await;
+                drop(write);
+                tools_question::tell(gateway, ctx, notice).await;
+                result
             }
             "update" => {
-                let _write = gateway.agent_definition_writes.lock().await;
+                let write = gateway.agent_definition_writes.lock().await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
                 let Some(current) = stored(gateway, &id, topic_id).await? else {
@@ -708,6 +713,18 @@ impl Tool for AgentDefinitionTool {
                         scope_phrase(topic_id)
                     )));
                 };
+                let tools = revised(
+                    given_object(&params, "tool_permissions")?,
+                    current.tool_permissions.clone(),
+                );
+                let notice = tools_question::notice(
+                    gateway,
+                    ctx,
+                    tools != current.tool_permissions,
+                    NAME,
+                    &params,
+                )
+                .await;
                 let definition = NewAgentDefinition {
                     light_work: given_bool(&params, "light_work")?.unwrap_or(current.light_work),
                     id,
@@ -728,10 +745,7 @@ impl Tool for AgentDefinitionTool {
                         "instructions",
                     )?,
                     model_id: revised(given_string(&params, "model_id")?, current.model_id),
-                    tool_permissions: revised(
-                        given_object(&params, "tool_permissions")?,
-                        current.tool_permissions,
-                    ),
+                    tool_permissions: tools,
                     skills: revised(given_strings(&params, "skills")?, Some(current.skills))
                         .unwrap_or_default(),
                     output_schema: revised(
@@ -747,20 +761,27 @@ impl Tool for AgentDefinitionTool {
                     service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
-                changed(gateway, change).await
+                let result = changed(gateway, change).await;
+                drop(write);
+                tools_question::tell(gateway, ctx, notice).await;
+                result
             }
             "delete" => {
                 let asked = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
-                let _write = gateway.agent_definition_writes.lock().await;
+                let write = gateway.agent_definition_writes.lock().await;
                 let now = changed_tools_in(gateway, &params, ctx).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
+                let notice =
+                    tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
                 let change =
                     service::delete_agent_definition(gateway, &id, topic_id, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
+                drop(write);
+                tools_question::tell(gateway, ctx, notice).await;
                 let mut answer = json!({
                     "id": change.agent_id,
                     "scope": scope_word(change.topic_id),

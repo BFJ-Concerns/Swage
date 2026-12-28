@@ -76,7 +76,16 @@ impl Agent {
             return Ok(());
         }
         if !scope.asks_for_a_tool(&question.subject, self.config.approval_prompts_enabled) {
-            let _ = answer.send(Err(QuestionError::Unavailable));
+            // A tool can discover a change of limits only once it runs.
+            // Give it the same decision as a call known at dispatch, for
+            // this call alone. Other requests still need a live question.
+            let result = match &question.subject {
+                QuestionSubject::Resource { resource } if resource.is_the_limits() => {
+                    Ok((AnswerScope::Once, None))
+                }
+                _ => Err(QuestionError::Unavailable),
+            };
+            let _ = answer.send(result);
             return Ok(());
         }
         let timer = self.question_timer(

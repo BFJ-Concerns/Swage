@@ -1776,13 +1776,6 @@ mod compaction_caller_tests {
 // Agent struct
 // ---------------------------------------------------------------------------
 
-/// Whether `asked` is to change what holds agents, which every session asks.
-fn asks_about_the_limits(asked: &QuestionSubject) -> bool {
-    asked
-        .resource()
-        .is_some_and(|resource| resource.is_the_limits())
-}
-
 /// How this turn answers the gates its tool calls raise.
 ///
 /// A gate is passed without a prompt where the gateway bypasses permissions,
@@ -1902,9 +1895,7 @@ impl TurnApprovalScope {
     /// Whether what `asked` asks about is already allowed: the gateway
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
-        // A session that asks nothing says nothing about what holds others.
-        let asks_nothing = self.bypasses_permissions && !asks_about_the_limits(asked);
-        asks_nothing || self.allowed.iter().any(|allowed| allowed.covers(asked))
+        self.bypasses_permissions || self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
     /// The root through which an answer already given opens the location
@@ -1960,14 +1951,12 @@ impl TurnApprovalScope {
     }
 
     /// Whether a tool's question about `asked` is put to the person of an
-    /// `attended` turn. A session that asks for no permission is asked for none
-    /// but that to change what holds agents. A step only the person can take
+    /// `attended` turn. A step only the person can take
     /// is no permission: they are asked to take it whatever the session may
     /// do by itself.
     pub(crate) fn asks_for_a_tool(&self, asked: &QuestionSubject, attended: bool) -> bool {
         self.asks_before_changes
             || !self.bypasses_permissions
-            || asks_about_the_limits(asked)
             || attended && matches!(asked, QuestionSubject::SignIn { .. })
     }
 

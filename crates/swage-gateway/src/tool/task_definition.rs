@@ -232,15 +232,18 @@ impl Tool for TaskDefinitionTool {
                 tools_question::yes_to(asked.as_ref(), NAME, &params, ctx).await?;
                 let now = changed_tools(gateway, &params).await?;
                 tools_question::still_as_asked(NAME, now.as_ref(), asked.as_ref())?;
-                crate::service::upsert_task_definition(
+                let notice =
+                    tools_question::notice(gateway, ctx, now.is_some(), NAME, &params).await;
+                let change = crate::service::upsert_task_definition(
                     gateway,
                     definition,
                     NAME,
                     ctx.session_id().parse().ok(),
                 )
                 .await
-                .map(|v| json!({"id":v.id,"summary":v.summary}))
-                .map_err(map)
+                .map_err(map)?;
+                tools_question::tell(gateway, ctx, notice).await;
+                Ok(json!({"id":change.id,"summary":change.summary}))
             }
             "delete" => {
                 let id = params

@@ -4515,10 +4515,9 @@ impl Tool for LimitChangingTool {
     }
 }
 
-/// An unrestricted conversation asks about nothing but what holds agents. A
-/// tool that finds that out only as it runs has the person to ask there too.
+/// The tool learns what would change only after dispatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unrestricted_turn_can_be_asked_by_a_running_tool_what_holds_agents() {
+async fn no_limits_allows_a_running_tools_change_without_a_question() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let mut tools = swage_tool::registry::ToolRegistry::new();
     tools.register(Arc::new(LimitChangingTool)).expect("tool");
@@ -4583,7 +4582,7 @@ async fn an_unrestricted_turn_can_be_asked_by_a_running_tool_what_holds_agents()
         .await
         .expect("the turn goes on");
 
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
     let turn = storage
         .list_turns_by_thread(thread.id)
         .await
