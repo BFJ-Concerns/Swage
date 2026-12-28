@@ -132,8 +132,7 @@ impl BrowserAudit {
         let (verb, attempt) = self.verbs();
         // Opening an address can end at a message box, with the page still
         // where it was.
-        let done = receipt.acknowledged
-            || (outcome == "completed" && self.tool_name != "browser_navigate");
+        let done = receipt.acknowledged || (outcome == "completed" && self.only_reads());
         let summary_verb = if done {
             verb.to_owned()
         } else {

@@ -121,8 +121,8 @@ pub(crate) struct PersonPage {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     /// What the agent's calls use of the page, until it is handed back.
     session: Mutex<Option<PageSession>>,
-    /// An answer the agent started in a box before handing the page over.
-    reply: Option<(u32, String)>,
+    /// Answers the agent started before handing the page over.
+    replies: std::collections::HashMap<u32, String>,
     /// Held while inputs are carried out, so that two requests' never mix.
     acting: Arc<Mutex<()>>,
     /// Held while the browser draws a page, sets its size or takes a pointer
@@ -351,16 +351,20 @@ impl PersonPage {
             page: session.page.clone(),
             boxes: Arc::clone(&session.boxes),
             gate: Arc::clone(&session.sites),
-            reply: session.told_box.as_ref().map(|told| {
-                let mut reply = told.reply.clone();
-                let secrets = super::super::combined_secrets(&session.sites, &process_secrets);
-                // Never offer a stored secret, or substitute the site's
-                // original suggestion for the answer the agent entered.
-                if swage_core::secret_masking::mask_record_text(&mut reply, &secrets) {
-                    reply.clear();
-                }
-                (told.number, reply)
-            }),
+            replies: session
+                .told_boxes
+                .values()
+                .map(|told| {
+                    let mut reply = told.reply.clone();
+                    let secrets = super::super::combined_secrets(&session.sites, &process_secrets);
+                    // Never offer a stored secret, or substitute the site's
+                    // original suggestion for the answer the agent entered.
+                    if swage_core::secret_masking::mask_record_text(&mut reply, &secrets) {
+                        reply.clear();
+                    }
+                    (told.number, reply)
+                })
+                .collect(),
             session: Mutex::new(Some(session)),
             acting: Arc::default(),
             drawing: Arc::default(),
@@ -670,8 +674,7 @@ impl PersonPage {
         };
         let dialog = open.map(|open| {
             let mut shown = open.shown.clone();
-            if let Some((number, reply)) = &self.reply
-                && *number == shown.id
+            if let Some(reply) = self.replies.get(&shown.id)
                 && shown.kind == swage_protocol::client::browser_page::BrowserPageDialogKind::Prompt
             {
                 shown.suggestion = Some(reply.clone());
@@ -1770,7 +1773,7 @@ impl PersonPage {
             .await?;
         let address = session.page.url().await?.unwrap_or_default();
         session.refs.clear();
-        session.told_box = None;
+        session.told_boxes.clear();
         let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
         gate.stopped.clear();
         gate.with_person = false;

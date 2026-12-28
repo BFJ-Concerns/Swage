@@ -281,6 +281,10 @@ impl MessageBoxes {
         });
     }
 
+    pub(super) fn is_open(&self, number: u32) -> bool {
+        self.open.borrow().iter().any(|open| open.number == number)
+    }
+
     /// The box to answer next: the newest.
     pub(super) fn now(&self) -> Option<Arc<MessageBox>> {
         self.open.borrow().last().cloned()

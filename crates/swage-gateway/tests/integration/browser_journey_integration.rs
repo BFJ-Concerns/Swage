@@ -388,6 +388,25 @@ impl CrossSiteFixture {
             .route("/inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
             }))
+            .route("/delayed-click", get(move || async move {
+                Html(format!(r#"<button onclick="open('http://localhost:{port}/interrupt', '_blank', 'width=400,height=300')">Open window</button>
+                    <button onclick="const req=new XMLHttpRequest(); req.open('POST','/wait-click',false); req.send()">Wait</button>"#))
+            }))
+            .route("/wait-click", axum::routing::post({
+                let release = release_input.clone();
+                move || async move {
+                    release.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                    "done"
+                }
+            }))
+            .route("/two-boxes", get(move || async move {
+                Html(format!(r#"<button onclick="open('http://localhost:{port}/interrupt', '_blank', 'width=400,height=300')">Open window</button>
+                    <button onclick="document.body.textContent='Answer: '+prompt('Name?', 'Ada')">Name</button>"#))
+            }))
+            .route("/interrupt", get(|| async {
+                Html(r#"<script>fetch('/hold-input').then(() => alert('Interrupt'))</script>"#)
+            }))
             .route("/asks-again", get(move || async move {
                 Html(format!(r#"<button onclick="open('http://localhost:{port}/ask-first', '_blank', 'width=400,height=300')">Stay</button>
                     <button onclick="open('http://localhost:{port}/ask-first?close', '_blank', 'width=400,height=300')">Close</button>
@@ -2010,6 +2029,190 @@ async fn an_answered_window_is_reported_when_the_next_box_is_private() {
             "the answer must distinguish a closed window from an open one"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_interrupting_a_prompt_leaves_its_draft_intact() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("draft");
+    let page = turn.navigate(&fixture.url("/two-boxes")).await.unwrap();
+    let page = click_on(&turn, &page.output, "Open window").await;
+    let asked = click_on(&turn, &page, "Name").await;
+    turn.type_text(&box_field(&asked), " Lovelace", false, false)
+        .await
+        .unwrap();
+    fixture.release_input.notify_one();
+    let interrupt = soon("the second window", async {
+        loop {
+            let view = turn.snapshot().await.unwrap();
+            if view.output.contains("Interrupt") {
+                break view.output;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let original = click_on(&turn, &interrupt, "OK").await;
+    let page = click_on(&turn, &original, "OK").await;
+    assert!(page.contains("Answer: Ada Lovelace"), "{page}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_cannot_confirm_an_unfinished_click_or_restore_pictures() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().unwrap();
+    let agent = Arc::new(BrowserTurn::new(
+        pages.host.clone(),
+        session.into(),
+        &pages.browser,
+    ));
+    agent
+        .navigate(&pages.site.url("/digits?advance"))
+        .await
+        .unwrap();
+    let (_, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id":session}),
+    )
+    .await;
+    let id = taken["id"].as_str().unwrap();
+    let view = view_until(&pages.router, id, |v| part(v, "field", "Digit 1").is_some()).await;
+    act(&pages.router, id, fill("Digit 1", SITE_CODE)(&view)).await;
+    let (_, closed) = close_page(&pages.router, id, true).await;
+    assert_eq!(closed["agent_pictures_withheld"], true);
+
+    let tools = swage_gateway::tool::browser::browser_tools(Some(agent.clone()));
+    let act = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_act")
+        .unwrap();
+    let base = swage_agent::context::AgentToolContext::new("agent", session, pages._root.path());
+    let (ws, _) = tokio::sync::mpsc::unbounded_channel();
+    let ctx =
+        swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, pages.storage.clone());
+    let navigate = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_navigate")
+        .unwrap();
+    let held = fixture.url("/hold-input");
+    {
+        let call = navigate.execute(json!({"url": held}), &ctx);
+        tokio::select! {
+            result = call => panic!("held navigation ended early: {result:?}"),
+            () = soon("request reached server", async {
+                while fixture.landed() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }) => {}
+        }
+    }
+    fixture.release_input.notify_one();
+    let stopped =
+        wait_for_navigation_audit(&pages.storage, session.parse().unwrap(), "stopped", &held).await;
+    let page = agent
+        .navigate(&fixture.url("/delayed-click"))
+        .await
+        .unwrap();
+    let page = click_on(&agent, &page.output, "Open window").await;
+    let wait = extract_ref_for_name(&page, "Wait").unwrap();
+    let result = soon(
+        "the interrupting window",
+        act.execute(json!({"action":"click","ref":wait}), &ctx),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result["output"].as_str().unwrap().contains("Interrupt"),
+        "{result}"
+    );
+    let events = pages
+        .storage
+        .list_audit_events_by_session(session.parse().unwrap())
+        .await
+        .unwrap();
+    let click = events
+        .iter()
+        .find(|e| e.event_kind == "browser_click")
+        .unwrap();
+    assert_eq!(
+        (
+            &click.metadata["acknowledged"],
+            &stopped.metadata["pictures_withheld"]
+        ),
+        (&json!(false), &json!(true)),
+        "the window cannot confirm the click, and stopping a navigation cannot restore pictures"
+    );
+    assert!(click.summary.starts_with("attempted to click"));
+    assert!(!result["output"].as_str().unwrap().starts_with("clicked"));
+    pages.host.shutdown().await;
+}
+
+/// Stop at successive yields of the tool, including between changing
+/// the field and reading the page back. No changed field may go unreported.
+#[tokio::test]
+async fn stopping_a_draft_change_keeps_a_record_if_the_answer_changed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = Arc::new(host.turn("draft"));
+    let page = turn.navigate(&fixture.url("/boxes")).await.unwrap();
+    let mut asked = click_on(&turn, &page.output, "Name").await;
+    let tools = swage_gateway::tool::browser::browser_tools(Some(turn.clone()));
+    let act = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_act")
+        .unwrap();
+    for stop in 1..=12 {
+        let ctx = swage_agent::context::AgentToolContext::new("agent", "draft", temp.path());
+        {
+            let mut call = act.execute(
+                json!({"action":"type", "ref":box_field(&asked), "text":"Grace","replace":true}),
+                &ctx,
+            );
+            let mut polls = 0;
+            std::future::poll_fn(|cx| {
+                polls += 1;
+                match call.as_mut().poll(cx) {
+                    std::task::Poll::Ready(result) => {
+                        panic!("draft completed before interruption: {result:?}")
+                    }
+                    std::task::Poll::Pending if polls == stop => std::task::Poll::Ready(()),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+        }
+        asked = turn.snapshot().await.unwrap().output;
+        if asked.contains("Grace") {
+            assert!(
+                ctx.progress.account().is_some(),
+                "draft changed without a record at yield {stop}"
+            );
+            host.shutdown().await;
+            return;
+        }
+    }
+    panic!("no interrupted call reached the field");
 }
 
 /// A second message in the opener says nothing about the window that
@@ -3811,6 +4014,7 @@ async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
 
 /// A gateway over a [`SignInSite`] whose agents' pages the person takes.
 struct TakenPages {
+    storage: Arc<SqliteStorage>,
     site: SignInSite,
     router: Router,
     host: Arc<BrowserHost>,
@@ -3836,14 +4040,16 @@ impl TakenPages {
             BrowserScreenshotPolicy::default(),
         );
         browser.allow_hosts.push("localhost".into());
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let (router, _addr, host) = start_browser_tool_server(
             root.path(),
             ChannelProvider::new("browser-channel-model", vec![]),
             browser.clone(),
-            Arc::new(SqliteStorage::in_memory().expect("storage")),
+            storage.clone(),
         )
         .await;
         Self {
+            storage,
             site: SignInSite::spawn().await,
             router,
             host,

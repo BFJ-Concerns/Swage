@@ -625,7 +625,14 @@ pub(crate) struct BrowserActionReceipt {
 }
 
 impl BrowserActionReceipt {
-    fn start(&mut self, before: Option<&str>, target: Option<&RefEntry>, secrets: &[String]) {
+    fn start(
+        &mut self,
+        before: Option<&str>,
+        target: Option<&RefEntry>,
+        secrets: &[String],
+        pictures_withheld: bool,
+    ) {
+        self.pictures_withheld = pictures_withheld;
         self.started = true;
         self.url_before = before.map(str::to_owned);
         if let Some(url) = &mut self.url_before {
@@ -811,8 +818,8 @@ struct PageSession {
     snapshot_seq: u64,
     /// The message boxes the page opens, whoever is using it.
     boxes: Arc<MessageBoxes>,
-    /// The one the agent was last shown.
-    told_box: Option<ToldBox>,
+    /// Each open box keeps its own draft when another window interrupts.
+    told_boxes: HashMap<u32, ToldBox>,
 }
 
 impl BrowserHost {
@@ -1222,7 +1229,7 @@ impl BrowserTurn {
                         before.split('#').next() == Some(&parsed[..url::Position::AfterQuery])
                     });
                 let secrets = self.page_secrets(page);
-                receipt.start(url_before.as_deref(), None, &secrets);
+                receipt.start(url_before.as_deref(), None, &secrets, page.no_pictures);
                 receipt.request_url(parsed.as_str(), &secrets);
                 // A fragment move may cause no intercepted request, so apply
                 // the same site policy as a read of the current document here.
@@ -1365,7 +1372,7 @@ impl BrowserTurn {
             "browser_snapshot",
             BrowserActionKind::Read,
             async |page| {
-                receipt.start(None, None, &[]);
+                receipt.start(None, None, &[], page.no_pictures);
                 let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await?;
                 receipt.navigated = Some(false);
                 receipt.observe(&observation);
@@ -1760,9 +1767,8 @@ impl BrowserTurn {
                 let page = slot.as_ref().ok_or_else(|| refused(NO_PAGE))?;
                 let url = match page.boxes.now() {
                     Some(open) => page
-                        .told_box
-                        .as_ref()
-                        .filter(|told| told.number == open.number)
+                        .told_boxes
+                        .get(&open.number)
                         .and_then(|told| told.part(reference))
                         .filter(|(part, _)| *part == BoxPart::Reply)
                         .map(|_| open.document_url.clone())
@@ -1909,18 +1915,22 @@ impl BrowserTurn {
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let tool_name = "browser_act";
         let (part, target) = page
-            .told_box
-            .as_ref()
-            .filter(|told| told.number == open.number)
+            .told_boxes
+            .get(&open.number)
             .zip(reference)
             .and_then(|(told, reference)| told.part(reference))
             .ok_or_else(|| self.answer_first(tool_name, page))?;
         self.check_box_site(page, open, tool_name)
             .await
             .map_err(ToolError::before_execution)?;
+        let mut text = page
+            .told_boxes
+            .get(&open.number)
+            .filter(|_| open.shown.kind == BrowserPageDialogKind::Prompt)
+            .map(|told| told.reply.clone());
         let accept = match (part, input) {
-            (BoxPart::Accept, BoxInput::Click) => Some(true),
-            (BoxPart::Dismiss, BoxInput::Click) => Some(false),
+            (BoxPart::Accept, BoxInput::Click) => true,
+            (BoxPart::Dismiss, BoxInput::Click) => false,
             (
                 BoxPart::Reply,
                 BoxInput::Type {
@@ -1936,28 +1946,33 @@ impl BrowserTurn {
                     return Err(not_on_site());
                 }
                 page.keep_from_view(typed);
-                if let Some(told) = &mut page.told_box {
-                    if replace {
-                        told.reply.clear();
-                    }
-                    told.reply.push_str(typed.text());
+                let reply = text.get_or_insert_default();
+                if replace {
+                    reply.clear();
                 }
-                submit.then_some(true)
+                reply.push_str(typed.text());
+                if !submit {
+                    let url_before = current_url(&page.page).await.ok();
+                    // Commit the draft and its receipt together. A submitted
+                    // answer goes straight to the site, never through a draft.
+                    let Some(told) = page.told_boxes.get_mut(&open.number) else {
+                        return Err(self.answer_first(tool_name, page));
+                    };
+                    told.reply = std::mem::take(reply);
+                    receipt.start(
+                        open.url.as_deref(),
+                        Some(&target),
+                        &self.page_secrets(page),
+                        page.no_pictures,
+                    );
+                    receipt.acknowledged = true;
+                    return self.observe_action(page, url_before, receipt, false).await;
+                }
+                true
             }
             _ => return Err(self.answer_first(tool_name, page)),
         };
-        let Some(accept) = accept else {
-            // The text stands in the box until a button is clicked.
-            let url_before = current_url(&page.page).await.ok();
-            receipt.start(open.url.as_deref(), Some(&target), &self.page_secrets(page));
-            receipt.acknowledged = true;
-            return self.observe_action(page, url_before, receipt, false).await;
-        };
-        let text = page
-            .told_box
-            .as_ref()
-            .filter(|_| accept && open.shown.kind == BrowserPageDialogKind::Prompt)
-            .map(|told| told.reply.clone());
+        let text = text.filter(|_| accept);
         let boxes = Arc::clone(&page.boxes);
         let number = open.number;
         self.dispatch_action(
@@ -2004,6 +2019,7 @@ impl BrowserTurn {
             answering.map_or(url_before.as_deref(), |open| open.url.as_deref()),
             target.as_ref(),
             &self.page_secrets(page),
+            page.no_pictures,
         );
         let mut navigation = ActionNavigation {
             events,
@@ -2012,18 +2028,18 @@ impl BrowserTurn {
             registered: self.registered_secrets(),
         };
         let boxes = Arc::clone(&page.boxes);
-        if answering.is_some() {
+        navigation.receipt.acknowledged = if answering.is_some() {
             // Another box can interrupt an ordinary page command, but it
             // cannot confirm or cancel the answer to the previous one.
             command(&page.page).await?;
+            true
         } else {
             tokio::select! {
                 biased;
-                done = command(&page.page) => done?,
-                _ = boxes.opens(None) => {},
+                done = command(&page.page) => { done?; true },
+                _ = boxes.opens(None) => false,
             }
-        }
-        navigation.receipt.acknowledged = true;
+        };
         if mask_target_after_action && let Some(target) = &target {
             page.mask_ref_target(target).await;
         }
@@ -2223,10 +2239,12 @@ impl BrowserTurn {
         if let Some(suggestion) = &mut shown.suggestion {
             mask_record_text(suggestion, &secrets);
         }
-        let reply = match page.told_box.take() {
-            Some(told) if told.number == open.number => told.reply,
-            _ => open.shown.suggestion.clone().unwrap_or_default(),
-        };
+        page.told_boxes
+            .retain(|number, _| page.boxes.is_open(*number));
+        let reply = page.told_boxes.remove(&open.number).map_or_else(
+            || open.shown.suggestion.clone().unwrap_or_default(),
+            |told| told.reply,
+        );
         let (rendered, told) = message_box::outline(
             open,
             reply,
@@ -2236,7 +2254,7 @@ impl BrowserTurn {
             &secrets,
         );
         page.refs.clear();
-        page.told_box = Some(told);
+        page.told_boxes.insert(told.number, told);
         Ok((
             BrowserObservation {
                 output: rendered.output,
@@ -3253,7 +3271,7 @@ impl PageSession {
             no_pictures: false,
             snapshot_seq: 0,
             boxes,
-            told_box: None,
+            told_boxes: HashMap::new(),
         })
     }
 
