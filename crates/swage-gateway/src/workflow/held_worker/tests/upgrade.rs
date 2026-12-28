@@ -62,7 +62,7 @@ fn parked_run(
         ],
     )
     .expect("run");
-    for (seq, entry) in journal.iter().enumerate() {
+    for (seq, entry) in (0_i64..).zip(journal) {
         let status = entry["status"].as_str().expect("status");
         conn.execute(
             "INSERT INTO workflow_journal
