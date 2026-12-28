@@ -87,12 +87,21 @@ impl TelegramClient {
     }
 
     pub async fn send_message(&self, chat_id: &str, content: &str) -> Result<(), TelegramError> {
-        for chunk in split_telegram_message(content) {
+        for (confirmed_parts, chunk) in split_telegram_message(content).into_iter().enumerate() {
             let request = SendMessageRequest {
                 chat_id,
                 text: chunk,
             };
-            self.answered("sendMessage", Some(&request)).await?;
+            if let Err(mut error) = self.answered("sendMessage", Some(&request)).await {
+                error.confirmed_parts = confirmed_parts;
+                if confirmed_parts > 0 {
+                    error.words = format!(
+                        "Telegram confirmed the reply up to part {confirmed_parts}. {}",
+                        error.words
+                    );
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -210,6 +219,7 @@ impl TelegramClient {
         TelegramError {
             words: format!("Telegram at {at} {what}"),
             unanswered: false,
+            confirmed_parts: 0,
         }
     }
 
@@ -237,6 +247,8 @@ pub struct TelegramError {
     /// Whether Telegram may have done it all the same: the request went out
     /// and nothing said what became of it.
     pub(crate) unanswered: bool,
+    /// Successful sendMessage calls before the one that failed.
+    pub(crate) confirmed_parts: usize,
 }
 
 impl From<TelegramError> for GatewayError {

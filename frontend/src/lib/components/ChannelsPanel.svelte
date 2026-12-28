@@ -115,7 +115,7 @@
                     <div>
                       <dt>Last unconfirmed reply</dt>
                       <dd>Chat {replies.conversation} · {new Date(replies.latest_at).toLocaleString()}.
-                        The reply may have arrived. Check the chat before sending it again.</dd>
+                        All or part of the reply may have arrived. Check the chat before sending it again.</dd>
                     </div>
                   {/if}
                 </dl>

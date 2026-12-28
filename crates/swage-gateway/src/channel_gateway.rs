@@ -789,6 +789,7 @@ async fn send_to_targets(
     let mut deliveries = Deliveries::default();
     let mut recording_failure = None;
     for target in targets {
+        let mut unconfirmed = None;
         let (status, delivery_error) =
             match deliver_to_target(state, session_id, &attribution, target, content).await {
                 Ok(outcome) => {
@@ -798,9 +799,13 @@ async fn send_to_targets(
                         DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
                     }
                 }
-                Err(failure) if failure.unanswered => {
+                Err(failure) if failure.unanswered || failure.confirmed_parts > 0 => {
+                    // A retry sends the whole reply, including any parts
+                    // already received before a later request was refused.
                     deliveries.uncertain.push(target.clone());
-                    ("uncertain", Some(reason_words(&failure.error)))
+                    let reason = reason_words(&failure.error);
+                    unconfirmed = Some(failure);
+                    ("uncertain", Some(reason))
                 }
                 Err(failure) => {
                     deliveries.failed.push(target.clone());
@@ -829,10 +834,11 @@ async fn send_to_targets(
             );
             recording_failure.get_or_insert(record_error);
         }
-        if status == "uncertain"
+        if let Some(failure) = unconfirmed
             && attribution.schedule_run.is_none()
             && let (Some(session), Some(turn)) = (session_id, attribution.turn_id)
-            && let Err(error) = reply::announce_uncertain(state, session, turn, target).await
+            && let Err(error) =
+                reply::announce_uncertain(state, session, turn, target, &failure).await
         {
             tracing::warn!(%session, %turn, %error, "could not tell the conversation about an unconfirmed reply");
             recording_failure.get_or_insert(error);
@@ -903,6 +909,8 @@ pub(crate) struct DeliveryFailure {
     /// Whether it may have arrived all the same: it went out, and nothing
     /// said what became of it.
     pub unanswered: bool,
+    /// Earlier parts of this same delivery that the destination accepted.
+    confirmed_parts: usize,
 }
 
 impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
@@ -910,6 +918,7 @@ impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
         Self {
             error: error.into(),
             unanswered: false,
+            confirmed_parts: 0,
         }
     }
 }
@@ -985,6 +994,7 @@ pub(crate) async fn deliver_to_target(
                 .await
                 .map_err(|error| DeliveryFailure {
                     unanswered: error.unanswered,
+                    confirmed_parts: error.confirmed_parts,
                     error: error.into(),
                 })?;
             Ok(DeliveryOutcome::Sent)
@@ -1026,6 +1036,7 @@ pub(crate) async fn deliver_to_target(
                             "the web address {origin} {problem}"
                         )),
                         unanswered: !unsent,
+                        confirmed_parts: 0,
                     }
                 })?;
 
@@ -1037,6 +1048,7 @@ pub(crate) async fn deliver_to_target(
                         response.status()
                     )),
                     unanswered: true,
+                    confirmed_parts: 0,
                 });
             }
             if !response.status().is_success() {

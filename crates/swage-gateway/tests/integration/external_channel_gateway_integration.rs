@@ -75,13 +75,13 @@ impl LlmProvider for MockProvider {
 }
 
 async fn start_test_server(provider: impl LlmProvider + 'static) -> SocketAddr {
-    start_channel_server(provider, None).await
+    start_channel_server(provider, None).await.0
 }
 
 async fn start_channel_server(
     provider: impl LlmProvider + 'static,
     telegram: Option<swage_gateway::telegram::TelegramClient>,
-) -> SocketAddr {
+) -> (SocketAddr, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let mut state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
@@ -94,7 +94,7 @@ async fn start_channel_server(
     state.telegram = telegram.map(Arc::new);
     let router: Router = build_router(state);
 
-    start_live_server(router).await.0
+    (start_live_server(router).await.0, storage)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -283,6 +283,126 @@ fn channel_target(integration: &str, account: &str, conversation: &str) -> Value
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
+    use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
+    use swage_storage::{MessageStore, TurnStore};
+    for (parts, status) in [
+        (1, StatusCode::TOO_MANY_REQUESTS),
+        (2, StatusCode::FORBIDDEN),
+        (1, StatusCode::GATEWAY_TIMEOUT),
+        (0, StatusCode::TOO_MANY_REQUESTS),
+        (1, StatusCode::OK),
+    ] {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let service = Router::new().route(
+            "/bottest/sendMessage",
+            post(move |Json(body): Json<Value>| async move {
+                let text = body["text"].as_str().unwrap();
+                tx.send(text.len()).unwrap();
+                if text == "!" { status } else { StatusCode::OK }
+            }),
+        );
+        let (service, _server) = start_live_server(service).await;
+        let client = TelegramClient::new(TelegramClientConfig {
+            base_url: format!("http://{service}"),
+            token: "test".into(),
+            request_timeout: std::time::Duration::from_secs(5),
+        })
+        .unwrap();
+        let (addr, storage) = start_channel_server(
+            MockProvider::new(vec![vec![
+                StreamChunk::Delta {
+                    content: format!("{}!", "a".repeat(4096 * parts)),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]]),
+            Some(client),
+        )
+        .await;
+        let telegram = channel_target("telegram", "bot", "777");
+        let (http, body) = post_json(
+            addr,
+            "/api/channels/dev-dm/inbound",
+            json!({
+                "account":"work","user_id":"alice","text":"hello",
+                "routing":{"deliver_to_origin":false,"explicit_targets":[telegram]}
+            }),
+        )
+        .await;
+        for _ in 0..parts {
+            assert_eq!(requests.try_recv().unwrap(), 4096);
+        }
+        assert_eq!(requests.try_recv().unwrap(), 1);
+        assert!(requests.try_recv().is_err());
+        let records = storage.list_delivery_records().await.unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        if parts == 0 {
+            assert_eq!(record.status, "failed");
+            assert_eq!(http, StatusCode::BAD_GATEWAY);
+        } else if status == StatusCode::OK {
+            assert_eq!(record.status, "sent");
+            assert_eq!(body["delivered_to"], json!([telegram]));
+        } else {
+            assert_eq!(record.status, "uncertain");
+            assert_eq!(http, StatusCode::ACCEPTED);
+            assert_eq!(body["uncertain_to"], json!([telegram]));
+            assert_eq!(body["delivered_to"], json!([]));
+            let turn = storage
+                .get_turn(record.turn_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let messages = storage
+                .list_messages_by_thread(turn.thread_id)
+                .await
+                .unwrap();
+            let notice = &messages
+                .iter()
+                .find(|m| {
+                    m.origin == swage_storage::MessageOrigin::Platform && m.content.contains("777")
+                })
+                .unwrap()
+                .content;
+            assert!(
+                notice.contains(if parts == 1 {
+                    "first part"
+                } else {
+                    "first 2 parts"
+                }),
+                "{notice}"
+            );
+            assert!(
+                notice.contains(if status == StatusCode::GATEWAY_TIMEOUT {
+                    "may also have arrived"
+                } else {
+                    "not delivered"
+                }),
+                "{notice}"
+            );
+            assert!(
+                record
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .contains(&format!("part {parts}"))
+            );
+            let (_, channels) = get_json(addr, "/api/channels").await;
+            let channel = channels["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["integration"] == "telegram")
+                .unwrap();
+            assert_eq!(channel["uncertain_replies"]["conversation"], "777");
+            assert_eq!(channel["delivery_count"], 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
     use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
     let (tx, mut received) = mpsc::unbounded_channel();
@@ -313,7 +433,7 @@ async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
                     request_timeout: std::time::Duration::from_secs(5),
                 })
                 .unwrap();
-                let addr = start_channel_server(
+                let (addr, _) = start_channel_server(
                     MockProvider::new(vec![vec![
                         StreamChunk::Delta {
                             content: "once".into(),

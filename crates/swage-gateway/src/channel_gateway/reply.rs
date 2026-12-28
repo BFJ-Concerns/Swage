@@ -173,6 +173,7 @@ pub(super) async fn announce_uncertain(
     session_id: uuid::Uuid,
     turn_id: uuid::Uuid,
     target: &super::DeliveryTarget,
+    failure: &super::DeliveryFailure,
 ) -> Result<(), swage_core::GatewayError> {
     let Some(turn) = state.storage.get_turn(turn_id).await? else {
         return Ok(());
@@ -186,6 +187,26 @@ pub(super) async fn announce_uncertain(
         super::DeliveryTarget::Webhook { .. } => "the web address".into(),
         _ => "the destination".into(),
     };
+    let content = match failure.confirmed_parts {
+        0 => format!(
+            "The reply to {destination} may have arrived. Swage received no confirmation, so sending it again could leave two copies."
+        ),
+        count => {
+            let received = if count == 1 {
+                "the first part".to_owned()
+            } else {
+                format!("the first {count} parts")
+            };
+            let next = if failure.unanswered {
+                "The next part may also have arrived."
+            } else {
+                "The next part was not delivered."
+            };
+            format!(
+                "{destination} received {received} of the reply. {next} Check the chat before sending it again."
+            )
+        }
+    };
     crate::service::append_platform_message(
         state,
         crate::service::PlatformMessage {
@@ -194,8 +215,9 @@ pub(super) async fn announce_uncertain(
             turn_id: Some(turn_id),
             agent_id: turn.agent_id,
             origin: swage_storage::MessageOrigin::Platform,
-            content: format!("The reply to {destination} may have arrived. Swage received no confirmation, so sending it again could leave two copies."),
+            content,
         },
-    ).await?;
+    )
+    .await?;
     Ok(())
 }
