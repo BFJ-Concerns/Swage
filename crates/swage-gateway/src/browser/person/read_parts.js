@@ -2,26 +2,17 @@
 // controls from (`BrowserPagePart`). Runs in a world of its own, which shares
 // the document with the page and none of its scripts' objects.
 //
-// `context` names that world, and with the world's mark and an element's
-// number makes the element's reference. An element keeps its number for as
-// long as the document lasts, so a control a client is showing goes on
-// meaning the same one while the page changes around it.
+// `controls` gives each control its reference. That lasts as long as the
+// document, so a control a client is showing goes on meaning the same one
+// while the page changes around it.
 //
 // `kindOf` tells a field's kind, and remembers one it has seen hide what is
 // typed in it.
-(context, limit, kindOf) => {
+(controls, limit, kindOf) => {
   const LONGEST_TEXT = 2000;
   const MOST_OPTIONS = 400;
 
-  const known = (globalThis.swageParts ??= {
-    mark: Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) =>
-      byte.toString(16).padStart(2, "0")).join(""),
-    numbers: new WeakMap(),
-    next: 1,
-    reference(number) { return `${context}-${this.mark}-${number}`; },
-    elements: new Map(),
-  });
-  known.elements = new Map();
+  controls.shown = new Map();
 
   const parts = [];
   let missing = false;
@@ -42,13 +33,8 @@
   };
 
   const referenceTo = (element) => {
-    let number = known.numbers.get(element);
-    if (number === undefined) {
-      number = known.next++;
-      known.numbers.set(element, number);
-    }
-    known.elements.set(number, new WeakRef(element));
-    return known.reference(number);
+    controls.shown.set(controls.numberOf(element), new WeakRef(element));
+    return controls.referenceTo(element);
   };
 
   const textOfIds = (element, attribute) => {
@@ -92,12 +78,7 @@
   const isDisabled = (element) =>
     element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
 
-  const focusedElement = () => {
-    let focused = document.activeElement;
-    while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
-    return document.hasFocus() ? focused : null;
-  };
-  const focused = focusedElement();
+  const focused = controls.withCursor();
 
   const button = (element, name) =>
     add({ kind: "button", reference: referenceTo(element), text: name, disabled: isDisabled(element) });

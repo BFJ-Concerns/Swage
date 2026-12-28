@@ -118,7 +118,7 @@ pub async fn use_browser_page(
     let page = browser(&state).await?.person_page(id).await?;
     // A client going away cannot take back an input Chromium has.
     // Finish accounting for what was typed and which buttons are down.
-    to_its_end(async move { Ok(Json(page.act(request.inputs).await?)) }).await
+    to_its_end(async move { Ok(Json(page.act(request.inputs, request.window).await?)) }).await
 }
 
 /// `POST /api/browser-pages/{id}/close` — the person is done with a page. An

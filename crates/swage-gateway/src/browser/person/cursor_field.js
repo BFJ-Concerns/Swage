@@ -1,55 +1,61 @@
 // The field that has the cursor in this document: its `kind` as `kindOf`
 // tells it, and, for one that is kept from the agent, the `value` it holds
-// and the most characters it takes (`room`), where it sets a limit.
+// and the most characters it takes (`limit`), where it sets one.
 // The kind is "frame" where the cursor is in a frame of the document, and
 // "elsewhere" where it is in another document.
+//
+// `parts` are references to the field, or the frame, and to the fields after
+// it that one code goes on in, each with the characters it has `room` for,
+// where that is known.
 //
 // A code is often asked for in a box for each of its characters. `boxes`
 // tells what each of those holds, in the page's order, and which has the
 // cursor (`at`).
-(kindOf) => {
-  if (!document.hasFocus()) return { kind: "elsewhere" };
-  let element = document.activeElement;
-  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
-  if (["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"].includes(element?.tagName)) return { kind: "frame" };
+(controls, kindOf, boxesOf) => {
+  const element = controls.withCursor();
+  if (!element) return { kind: "elsewhere" };
+  const part = (field, room = null) => ({ reference: controls.referenceTo(field), room });
+  if (["IFRAME", "FRAME", "OBJECT", "EMBED", "FENCEDFRAME"].includes(element.tagName)) {
+    return { kind: "frame", parts: [part(element)] };
+  }
   const kind = kindOf(element);
-  if (kind !== "kept") return { kind };
-  const value = element?.isContentEditable ? element.innerText : element?.value;
+  const input = element.tagName === "INPUT";
+  if (!input && element.tagName !== "TEXTAREA" && !element.isContentEditable) return { kind };
+  if (kind !== "kept") return { kind, parts: [part(element)] };
 
-  // Some pages limit each box to its character, and others move the cursor on
-  // instead, so boxes are known by being alike and holding no more than one.
-  const boxes = () => {
-    if (element?.tagName !== "INPUT" || element.maxLength > 1) return null;
-    const limited = element.maxLength === 1;
-    // A password and the same again are two fields with no limit.
-    if (!limited && element.type === "password") return null;
-    const alike = (other) => other.type === element.type && other.maxLength === element.maxLength
-      && other.inputMode === element.inputMode && [...other.value].length <= 1 && kindOf(other) === "kept";
-    const inputs = Array.from((element.form ?? element.getRootNode()).querySelectorAll("input"));
-    const group = inputs.filter(alike);
-    const at = group.indexOf(element);
-    if (at < 0 || group.length < (limited ? 2 : 3)) return null;
+  const value = element.isContentEditable ? element.innerText : element.value;
+  // A field for a number does not tell where in it the cursor is.
+  const from = element.selectionStart ?? value.length;
+  const to = element.selectionEnd ?? value.length;
+  const code = boxesOf(element, kindOf);
 
-    // Mask the whole group, but only follow the cursor through consecutive
-    // boxes already known to the person, starting with this one.
-    const row = [];
-    const known = globalThis.swageParts;
-    for (const box of inputs.slice(inputs.indexOf(element))) {
-      const number = known?.numbers.get(box);
-      if (number === undefined || box !== group[at + row.length] || box.form !== element.form) break;
-      row.push(known.reference(number));
+  // The fields after this one that a page moves the cursor on to as each of
+  // them is full.
+  const goesOnIn = () => {
+    // The whole group is masked, but the cursor is followed only through
+    // consecutive boxes already known to the person, starting with this one.
+    const inputs = code?.inputs ?? Array.from((element.form ?? element.getRootNode()).querySelectorAll("input"));
+    const limited = (field) => field.maxLength > 1 && field.type !== "password"
+      && field.type === element.type && field.inputMode === element.inputMode && kindOf(field) === "kept";
+    if (!code && !(input && limited(element))) return [];
+    const belongs = (field) => code ? code.group.includes(field) : limited(field);
+    const after = [];
+    for (const field of inputs.slice(inputs.indexOf(element) + 1)) {
+      if (!controls.numbers.has(field) || !belongs(field) || field.form !== element.form) break;
+      after.push(part(field, code ? 1 : Math.max(field.maxLength - field.value.length, 0)));
     }
-    return { values: group.map((box) => box.value), at, row };
+    return after;
   };
+  const most = code ? 1 : element.maxLength > 0 ? element.maxLength : null;
+  const room = most === null ? null : Math.max(most - (value.length - (to - from)), 0);
 
   return {
     kind,
+    parts: [part(element, room), ...goesOnIn()],
     // The selection offsets and slice both count UTF-16 code units.
-    around: value && element.selectionStart != null && element.selectionStart < value.length
-      ? [value.slice(0, element.selectionStart), value.slice(element.selectionEnd)]
-      : null,
-    value: typeof value === "string" ? value : null,
-    room: element?.maxLength > 0 ? element.maxLength : null,
-    boxes: boxes(),
+    around: value ? [value.slice(0, from), value.slice(to)] : null,
+    value,
+    limit: element.maxLength > 0 ? element.maxLength : null,
+    boxes: code && { values: code.group.map((box) => box.value), at: code.group.indexOf(element) },
   };
 }

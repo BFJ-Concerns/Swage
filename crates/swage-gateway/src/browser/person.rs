@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 pub(crate) use page::{ClosedPage, Ending, PersonPage};
 pub(super) use page::{HiddenOnDocument, keep_fields_drawn_again};
-use page::{Leaving, web_address};
+use page::{Leaving, Still, web_address};
 
 use super::session_pages::PageUse;
 use super::{
@@ -206,22 +206,22 @@ impl BrowserHost {
         id: Uuid,
         finished: bool,
     ) -> Result<ClosedPage, PersonPageError> {
-        let leaving = if finished {
-            let page = self.person_page(id).await?;
-            if page.session_id.is_some() {
-                page.may_be_handed_back().await?;
-            }
-            Leaving::Finished
-        } else {
-            Leaving::NotFinished
+        if !finished {
+            return self.end_person_page(id, Leaving::NotFinished, None).await;
+        }
+        let page = self.person_page(id).await?;
+        let still = match page.session_id {
+            Some(_) => Some(page.may_be_handed_back().await?),
+            None => None,
         };
-        self.end_person_page(id, leaving).await
+        self.end_person_page(id, Leaving::Finished, still).await
     }
 
     async fn end_person_page(
         &self,
         id: Uuid,
         leaving: Leaving,
+        still: Option<Still>,
     ) -> Result<ClosedPage, PersonPageError> {
         let page = self
             .with_person
@@ -230,7 +230,7 @@ impl BrowserHost {
             .remove(&id)
             .ok_or(PersonPageError::Closed)?;
         let given = |session_id: Uuid, host| self.give_site(&session_id.to_string(), host);
-        Ok(page.close(leaving, KEPT_FOR_AGENT, given).await)
+        Ok(page.close(leaving, still, KEPT_FOR_AGENT, given).await)
     }
 
     /// Close the pages the person left open and has not looked at for
@@ -247,7 +247,7 @@ impl BrowserHost {
         };
         let mut closed = Vec::new();
         for id in left {
-            match self.end_person_page(id, Leaving::Unused).await {
+            match self.end_person_page(id, Leaving::Unused, None).await {
                 Ok(page) => closed.push(page),
                 Err(error) => debug!(%error, "a page left open had closed already"),
             }

@@ -2078,13 +2078,32 @@ the picture. If the box names a field, **Send** puts the cursor back there.
 When a website asks for a code in a row of matching boxes and moves the
 cursor along as you type, you can send the whole code from the first box.
 Before each keystroke, Swage checks that the cursor is still in the
-field or has moved to the next box of a code it recognises. If the
-cursor has moved anywhere else, typing stops.
+field or has moved to the next box of a code it recognises. It recognises
+boxes for one character each that are limited to one or ask for digits, also
+where the first has room for the whole code. In a row of plain text boxes it
+can't tell a code from an ordinary form, so click each box before you type in
+it. If the cursor has moved anywhere else, typing stops. That goes for what
+you type straight onto the picture too: Swage gives the keyboard back, so that
+the rest of a password you are still typing goes nowhere, and you go on by
+clicking the field you want. A website that moves the cursor between ordinary
+fields, such as the parts of a licence key, stops you at each part.
+
+A key you press after typing, such as Enter, is for the field you typed in. If
+the website has moved the cursor out of it, to a button that pays for instance,
+Swage does not press the key and says so. Check the page, then press the key
+again if you want it where the cursor is now. Swage can't see where the cursor
+goes between fields inside a part of the page that belongs to another website.
 
 If the page stops taking what you type, because it showed a message or closed
 the window for instance, Swage says so. The box under the picture gets back
-the part that did not get there. What you typed straight onto the picture is
-not given back, so look at the page to see how much of it arrived.
+the part that did not get there, and names the box of a code that it goes on
+in. Where the page was too slow to confirm the last of it, the box gets that
+back as well, though it may have arrived. What you typed straight onto the
+picture is not given back, so look at the page to see how much of it arrived.
+
+What you do in a window the website has opened is done in that window. If it
+closes before a key or a click reaches it, Swage says so and does not pass it
+to the page beneath.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
