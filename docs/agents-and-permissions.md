@@ -780,8 +780,9 @@ back](interfaces-and-tooling.md#using-a-website-yourself) included. Where it was
 handing it work was not, it has that thing as the other agent would have had to: with
 nobody asked, or by asking you. You are asked
 once for a piece of work, and can let your yes stand for the topic or
-everywhere. A tool on the other agent's `require_approval` list is reviewed at
-each call instead, whether or not anybody attends. The commands of the one that does the work are held
+everywhere. Where the other agent has to ask about a tool on its
+`require_approval` list, each call needs that review before it runs,
+whether or not anybody attends. The commands of the one that does the work are held
 to whichever of the two has less: the sandbox, the network and the local
 services they may use.
 
@@ -846,11 +847,12 @@ even if the agent gets it by naming it during the run. **No limits** and
 [skipping questions](#skipping-questions) bypass this list.
 
 An attended session pauses for your answer. Work nobody attends, such as a
-schedule's run, [leaves the question with you](#a-question-that-waits) and goes on without the call. A Python
-program's own calls through the `swage` module meet the same review: a call
-that needs one asks its own question, apart from the answer given for the
-`python_execute` call. A [schedule's
-script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
+schedule's run, [leaves the question with you](#a-question-that-waits) and
+goes on without the call. A Python program's own calls through the `swage`
+module meet the same review. Each call that needs one asks its own
+question, apart from the answer given for the `python_execute` call.
+A [schedule's script](interfaces-and-tooling.md#scripts-in-schedules)
+that would meet a review
 runs only where you have [allowed the schedule](#what-a-schedule-is-allowed)
 its `shell` tool. This default is defined in `ToolPermissionConfig::default()`;
 a `require_approval` list in a global, topic or agent config file replaces it

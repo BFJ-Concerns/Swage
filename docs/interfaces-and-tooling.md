@@ -3866,7 +3866,8 @@ Those events name the calling session. `list` is an observation. `install` and
 that code read a credential, so in a session that reviews actions the person
 is asked before each one runs, even in a sandboxed turn; `disable`, `remove`
 and `revoke_secret` are reviewed like any other action. A turn nobody attends
-leaves the question with you, and a session that skips questions asks nothing.
+leaves the question with you. **No limits** and skipping questions bypass
+this review. **Ask me before it changes anything** still applies if selected.
 The question for an install or
 enablement names what the call would bring in, read from the package or the
 installed plugin at that moment: the plugin's name, version and description,

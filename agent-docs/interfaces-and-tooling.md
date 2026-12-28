@@ -2362,9 +2362,9 @@ its new path without detaching and re-attaching:
 (`RelinkWorkspaceAttachmentRequest`: `path`). An attachment whose path a link
 has since taken somewhere else is listed with `is_missing` true and that
 place in `leads_to`; relinking to it accepts it. An agent's attach or relink
-waits for the person's yes, in a turn nobody attends too
-(`CallEffect::Admit`), and names the folder's own path: one that leads to
-another is refused, naming it, before the person is asked
+waits for the person's yes in a session that reviews calls, even in a turn
+nobody attends (`CallEffect::Admit`). It names the folder's own path. One
+that leads to another is refused, naming it, before the person is asked
 (`refusal_of_a_link` in `service/workspace_attachment.rs`). Relinking updates
 only the path and clears the missing flag; the attachment's label, configured
 permissions, trust state, and default status are preserved.
@@ -4211,7 +4211,8 @@ for approval even in a sandboxed turn. `disable`, `remove` and `revoke_secret`
 are `CallEffect::Act`, reviewed like any other change. The `settings` tool's
 `save_provider_wrappers` is `Admit` too, since a wrapper runs whether or not
 its plugin is enabled. `list` is
-`CallEffect::Observe`. Sessions that skip questions hold none of them. `source_path` resolves through `resolve_context_path`, or
+`CallEffect::Observe`. Skipping questions leaves `ask_before_changes` in force.
+`source_path` resolves through `resolve_context_path`, or
 through the root a remembered read answer opens
 (`question::remembered_location_root`); any other place is refused with
 `InvalidParameters`, naming no more of the filesystem than the request did,

@@ -127,6 +127,6 @@ Neither of these takes the place of the denial:
 - **Asking before changes by default** (`ask_before_changes = true`). The
   person in the conversation can switch it off without a question, or allow
   the command, and a topic's own `permission_preset` replaces it.
-- **A review** (`require_approval = ["shell", "python_execute"]`). It pauses a
-  call until you answer, and only while questions are not skipped and the
-  preset is not **Unrestricted**: either runs the call without asking.
+- **A review** (`require_approval = ["shell", "python_execute"]`). You can
+  allow the call. **No limits** and skipping questions both bypass this
+  review. **Ask me before it changes anything** still applies if selected.
