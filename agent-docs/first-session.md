@@ -50,7 +50,10 @@ or assistant message. It excludes `memory_curation` sessions without an
 `attended_session_id`. Each preview shows the latest user or assistant message
 (tool and system messages never replace the preview). Automated sessions are
 grouped beneath their source (`entries[].automated` under a `conversation`,
-`schedule` or `workflow_run` source). `?topic_id=` narrows the list to a
+`schedule` or `workflow_run` source). A session carries `agent_display_name`,
+and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
+and `run_given`, and the `label` the run gave its current or last work.
+`?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
 session unarchives it). An archived conversation stays in the default list, as

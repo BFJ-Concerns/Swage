@@ -405,7 +405,9 @@ Effort menu has the same action with source `operator_http`.
 `conversation_turn` changes nothing in the calling agent's own work: any
 session that shares a lineage with it answers 409, except a conversation the
 agent only opened with `conversation`, which it may send to
-(`stand_in::refuse_sending_to_own_work`). A session that reviews
+(`stand_in::refuse_sending_to_own_work`). It is refused before the person is
+asked about it, as every stand-in's call on the agent's own work is
+(`tool/resource/own_work.rs`). A session that reviews
 actions reviews every change it makes, sandboxed or not. Each is recorded in
 the conversation acted in as `agent_stood_in`: a message once it is accepted,
 naming the `turn`; a control before its script runs, naming the reply's

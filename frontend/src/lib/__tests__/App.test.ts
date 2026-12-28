@@ -58,6 +58,7 @@ const summaries = [
   {
     id: "conv-1",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",
     message_preview: "Release checklist review",
@@ -66,6 +67,7 @@ const summaries = [
   {
     id: "conv-2",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     created_at: "2026-08-29T10:05:00Z",
     last_activity: "2026-08-29T10:05:00Z",
     message_preview: "Ledger migration",

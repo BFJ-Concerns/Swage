@@ -406,7 +406,9 @@ Effort menu has the same action with source `operator_http`.
 `conversation_turn` changes nothing in the calling agent's own work: any
 session that shares a lineage with it answers 409, except a conversation the
 agent only opened with `conversation`, which it may send to
-(`stand_in::refuse_sending_to_own_work`). A session that reviews
+(`stand_in::refuse_sending_to_own_work`). It is refused before the person is
+asked about it, as every stand-in's call on the agent's own work is
+(`tool/resource/own_work.rs`). A session that reviews
 actions reviews every change it makes, sandboxed or not. Each is recorded in
 the conversation acted in as `agent_stood_in`: a message once it is accepted,
 naming the `turn`; a control before its script runs, naming the reply's
@@ -2164,7 +2166,10 @@ or assistant message. It excludes `memory_curation` sessions without an
 `attended_session_id`. Each preview shows the latest user or assistant message
 (tool and system messages never replace the preview). Automated sessions are
 grouped beneath their source (`entries[].automated` under a `conversation`,
-`schedule` or `workflow_run` source). `?topic_id=` narrows the list to a
+`schedule` or `workflow_run` source). A session carries `agent_display_name`,
+and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
+and `run_given`, and the `label` the run gave its current or last work.
+`?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
 session unarchives it). An archived conversation stays in the default list, as
@@ -7243,18 +7248,31 @@ the roles are not set up on two families.
 A script may open with `export const defaults = { ... };` before its body.
 These are merged into every `agent()` / `agentStart()` call — call-site values
 override, but `undefined` at the call site falls back to the default; `null`
-clears it. `session()` takes the header's creation options, and every `send()`
-its `schema`, `maxAttempts`, `timeoutMs`, `phase`, `identity` and `minEffort`.
-The last three reach a held worker's turns from the header alone: as an option
-of `send()` itself each is refused with `HeldWorkerError`.
+clears it.
+
+What the header gives a worker is settled as the worker opens:
+
+- `session()` takes the header's creation options, `null` leaving one out, and
+  every `send()` is sent what the worker was opened with, whatever the header
+  sets. From the header a `send()` takes only `schema`, `maxAttempts`,
+  `timeoutMs`, `phase`, `identity` and `minEffort`. The last three reach a held
+  worker's turns from the header alone: as an option of `send()` itself each is
+  refused with `HeldWorkerError`.
+- A call that continues an earlier one (`session`) keeps the `agent`, `task`,
+  `tools`, `skills`, `model` and placement its worker started with. The
+  header's values for those are not asked of it. Its `effort`, `minEffort`,
+  `fallbackModel`, `elements`, `variables` and `assembly` are chosen call by
+  call, so the header gives them as it does to any call. Under a header `role`
+  the call counts as the work of the role its worker was opened for, and of
+  none where the worker was opened on a model of its own.
 
 ### Global API
 
 | Function | Returns | Notes |
 |---|---|---|
 | `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
-| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. On success it sets `.done` and updates the continuation token, the host-resolved working directory and who answered (*Role work*) from the response. Accepts the same options as `agent()`. |
-| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
+| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. `.done` turns true when the call ends, answered or failed. An answer also updates the continuation token, the host-resolved working directory and who answered (*Role work*). Accepts the same options as `agent()`. |
+| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `elements`, `variables`, `assembly`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
@@ -7409,7 +7427,7 @@ await close(reviewer);
 ```
 
 `session()` fixes `agent`, `tools`, `skills`, `model` or `role`, `effort`,
-`cwd`, and `isolation` at creation. The host resolves an omitted model and
+`cwd`, `isolation`, `elements`, `variables` and `assembly` at creation. The host resolves an omitted model and
 effort at that point, so later configuration changes do not move the worker to
 a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
@@ -7972,7 +7990,9 @@ A `land` that asks for fixes has them made and reviewed, and then asks again.
 ### Run-ending notices
 
 A run that `workflow_run` started adds a message with a link to the run, its
-`workflow_run_id`, to the conversation that started it:
+`workflow_run_id`, to the conversation that started it. The message names the
+run by its workflow and what it was given (`workflow/run_naming.rs`); the
+agent there also reads the run's id beneath it. It is added:
 
 - when the reply is stopped and the run goes on;
 - when the run ends after the tool had returned a progress update, even while
@@ -8062,8 +8082,9 @@ the next `agent()` or `agentStart()` call; that call continues the worker's
 session and thread. The session must have been created by this run; any other
 is refused with `AgentCallError`, as is a continued call that names a `model`
 or `role`, or `tools` or `skills` other than the worker's. One with `cwd` or
-`isolation` is refused with `WorkerPlacementError`. Values from `defaults`
-count; `null` on the call clears them. It holds through parking and replay.
+`isolation` is refused with `WorkerPlacementError`. What `defaults` gives a new
+worker is not asked of one already open (*Defaults header*). It holds through
+parking and replay.
 
 ## Cancellation
 

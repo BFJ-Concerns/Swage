@@ -608,7 +608,9 @@ The recent-sessions list covers topics and the general scope, newest message
 first. It omits memory-curation sessions with no attended session. Each
 session is named by the first message a person sent in it. Automated sessions
 are grouped by their source conversation, schedule or workflow run, and show
-their latest message.
+their latest message. A workflow's worker is shown by the name its workflow
+gave the work, where it gave one, and says which run it is part of and what
+that run was given.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
 stays beside the open session. Narrow it to one topic with the **All topics**

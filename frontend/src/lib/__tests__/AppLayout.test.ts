@@ -306,6 +306,7 @@ function recentSession(overrides: Partial<RecentSession> = {}): RecentSession {
     topic_id: "default",
     topic_name: "default",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     origin: { kind: "direct" },
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",

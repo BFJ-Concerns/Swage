@@ -139,6 +139,9 @@ pub struct OperatorSessionSummary {
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     pub message_preview: Option<String>,
+    /// The first non-empty message the person sent, for naming the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_message: Option<String>,
     pub has_interrupted_turn: bool,
     pub has_active_connection: bool,
     pub has_running_turn: bool,
@@ -146,25 +149,15 @@ pub struct OperatorSessionSummary {
     pub awaiting_approval: bool,
     pub ending: Option<OperatorSessionEnding>,
     pub agent_id: String,
+    /// What the agent is called, a workflow's worker with no agent of its
+    /// own included.
+    pub agent_display_name: String,
     pub parent_session_id: Option<Uuid>,
     /// The schedule or workflow run that opened this session, when applicable.
     pub source: Option<String>,
     /// The workflow run this session is a worker of, when it is one.
-    pub workflow_worker: Option<OperatorWorkflowWorker>,
+    pub workflow_worker: Option<crate::client::conversation::SessionWorkflowWorker>,
     pub activity: String,
-}
-
-/// The workflow run a session works for, and what the run has it do.
-#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
-#[ts(optional_fields = nullable)]
-pub struct OperatorWorkflowWorker {
-    pub run_id: Uuid,
-    pub run_name: String,
-    /// What the run was started with, as its own summary gives it.
-    pub run_given: Option<String>,
-    /// What the workflow calls the piece of work the session is doing, or
-    /// did last. Absent where the workflow gave it no name.
-    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -181,6 +174,17 @@ pub struct OperatorDeviceSummary {
     pub disconnected_at: Option<DateTime<Utc>>,
 }
 
+/// A question a workflow run has asked and nobody has answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorWorkflowQuestion {
+    /// The workflow's own name for where in its work the question arose.
+    pub stage: Option<String>,
+    /// What is asked, in a line; the run's page has it whole. Absent where
+    /// the workflow gave the question no words.
+    pub asks: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct OperatorWorkflowRunSummary {
@@ -188,6 +192,8 @@ pub struct OperatorWorkflowRunSummary {
     pub name: String,
     pub state: String,
     pub agent_id: Option<String>,
+    /// What the agent that started the run is called.
+    pub agent_display_name: Option<String>,
     pub parent_session_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
     pub activity: String,
@@ -195,6 +201,8 @@ pub struct OperatorWorkflowRunSummary {
     /// What the run was started with, in a line. Absent where it was started
     /// with nothing.
     pub given: Option<String>,
+    /// What the run is waiting to be told, first asked first.
+    pub questions: Vec<OperatorWorkflowQuestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -737,6 +745,9 @@ pub struct ModelCallView {
 pub struct ModelCallSession {
     pub id: Uuid,
     pub agent_id: String,
+    /// What the agent is called, a workflow's worker with no agent of its
+    /// own included.
+    pub agent_display_name: String,
     /// What opened the session: for work the asked-about session set going,
     /// the delegation, workflow run or memory pass that led to it.
     pub origin: crate::client::conversation::SessionOrigin,

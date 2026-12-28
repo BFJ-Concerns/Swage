@@ -1684,6 +1684,10 @@
     "ModelCallSession": {
       "description": "A session some of the listed calls are recorded under.",
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -1699,6 +1703,7 @@
       "required": [
         "id",
         "agent_id",
+        "agent_display_name",
         "origin"
       ],
       "type": "object"
@@ -2058,6 +2063,10 @@
         "activity": {
           "type": "string"
         },
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -2102,6 +2111,13 @@
             "null"
           ]
         },
+        "opening_message": {
+          "description": "The first non-empty message the person sent, for naming the session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "parent_session_id": {
           "format": "uuid",
           "type": [
@@ -2131,7 +2147,7 @@
         "workflow_worker": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OperatorWorkflowWorker"
+              "$ref": "#/$defs/SessionWorkflowWorker"
             },
             {
               "type": "null"
@@ -2150,6 +2166,7 @@
         "has_running_turn",
         "awaiting_approval",
         "agent_id",
+        "agent_display_name",
         "activity"
       ],
       "type": "object"
@@ -2225,10 +2242,37 @@
       },
       "type": "object"
     },
+    "OperatorWorkflowQuestion": {
+      "description": "A question a workflow run has asked and nobody has answered.",
+      "properties": {
+        "asks": {
+          "description": "What is asked, in a line; the run's page has it whole. Absent where\nthe workflow gave the question no words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "description": "The workflow's own name for where in its work the question arose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "OperatorWorkflowRunSummary": {
       "properties": {
         "activity": {
           "type": "string"
+        },
+        "agent_display_name": {
+          "description": "What the agent that started the run is called.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "agent_id": {
           "type": [
@@ -2264,6 +2308,13 @@
             "null"
           ]
         },
+        "questions": {
+          "description": "What the run is waiting to be told, first asked first.",
+          "items": {
+            "$ref": "#/$defs/OperatorWorkflowQuestion"
+          },
+          "type": "array"
+        },
         "started_at": {
           "format": "date-time",
           "type": "string"
@@ -2277,38 +2328,8 @@
         "name",
         "state",
         "activity",
-        "started_at"
-      ],
-      "type": "object"
-    },
-    "OperatorWorkflowWorker": {
-      "description": "The workflow run a session works for, and what the run has it do.",
-      "properties": {
-        "label": {
-          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "run_given": {
-          "description": "What the run was started with, as its own summary gives it.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "run_id": {
-          "format": "uuid",
-          "type": "string"
-        },
-        "run_name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "run_id",
-        "run_name"
+        "started_at",
+        "questions"
       ],
       "type": "object"
     },
@@ -4261,6 +4282,37 @@
           "type": "object"
         }
       ]
+    },
+    "SessionWorkflowWorker": {
+      "description": "The workflow run a session works for, and what the run has it do.",
+      "properties": {
+        "label": {
+          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_given": {
+          "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_name"
+      ],
+      "type": "object"
     },
     "SettingChange": {
       "description": "One setting a configuration change altered: what the settings surface\ncalls it, and its value before and after.",
