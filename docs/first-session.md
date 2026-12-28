@@ -159,19 +159,19 @@ what happens when multiple workspaces are attached.
 ## Stop trusting or detach
 
 Trust is reversible. **Stop trusting** marks the workspace untrusted without
-removing the attachment: from the next turn the topic's agents get no file
-access to it and its `AGENTS.md` is no longer read. A turn already running
-when you stop trusting it keeps the folder for its file tools until it ends,
-but its sandboxed commands lose it at once. **Trust** on an untrusted row
+removing the attachment. File tools and sandboxed commands lose that access
+at their next call, including in a running turn. The next turn also stops
+reading the folder's `AGENTS.md`. **Trust** on an untrusted row
 restores the configured access.
 
 **Detach** removes the workspace from the topic entirely, without touching the
 directory. You can detach the workspace sessions are working in: their next
 turns work in the topic's remaining default workspace, or in their scratch
 directory if there is none, and no other attachment becomes the default on its
-own. A turn already working in a folder you detach, or stop trusting, has its
-next sandboxed command refused, but its file tools keep the folder until the
-turn ends. To end that access at once, stop the turn too.
+own. A turn already working in a folder you detach, or stop trusting, has
+its next sandboxed command refused. If a file tool needs the folder again,
+it asks for access. A separate permission you gave in answer to a question
+still applies.
 
 ## Choose an agent
 
