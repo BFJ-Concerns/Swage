@@ -2351,7 +2351,7 @@ async fn change_catalogue_locked(
     if write_settings {
         config_write_pause::wait(&path).await;
     }
-    let (catalogue, rule_changes) = tool_rules::check_tool_rules(
+    let (catalogue, mut rule_changes) = tool_rules::check_tool_rules(
         &state,
         &previous_config.runtime.tools.permissions,
         &runtime_config.runtime.tools.permissions,
@@ -2388,6 +2388,12 @@ async fn change_catalogue_locked(
                  Try again to give this provider a separate key."
             )));
         }
+    }
+
+    // If the endpoint record goes first, read each rule file only
+    // after that write. Otherwise the first rule read can still stop.
+    if !record_changed {
+        rule_changes.prepare_first_write().await?;
     }
 
     use tracing::Instrument;
