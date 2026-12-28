@@ -313,8 +313,8 @@ impl CrossSiteFixture {
                     Redirect::temporary(&format!("http://localhost:{port}/landing"))
                 }),
             )
-            .route("/to-late-question", get(|| async {
-                Redirect::temporary("http://1.1.1.1/late-question")
+            .route("/to-late-question", get(move || async move {
+                Redirect::temporary(&format!("http://93.184.216.34:{port}/late-question"))
             }))
             .route("/late-question", get(|| async {
                 // Let the approved navigation enter its document load wait.
@@ -1442,7 +1442,7 @@ async fn a_late_site_approval_can_lead_to_a_message_box() {
         result = &mut navigation => panic!("opened without asking: {result:?}"),
         request = requests.recv() => request.unwrap(),
     };
-    assert_eq!(request.host, "1.1.1.1");
+    assert_eq!(request.host, "93.184.216.34");
     tokio::select! {
         result = &mut navigation => panic!("gave up before approval: {result:?}"),
         () = tokio::time::sleep(Duration::from_secs(32)) => request.answer(Ok(())),
