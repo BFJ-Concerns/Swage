@@ -29,7 +29,7 @@
 //! see it, such as a file-backed key edited in place. A turn under way
 //! follows a key's change from its next model call ([`KeyFollowingProvider`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,7 +86,7 @@ pub(crate) enum BuiltKey {
 }
 
 impl BuiltKey {
-    fn of(read: &KeyRead) -> Self {
+    pub(crate) fn of(read: &KeyRead) -> Self {
         match read {
             Ok(key) => Self::Sent(key.as_deref().map(key_mark)),
             Err(_) => Self::Unread,
@@ -562,28 +562,31 @@ pub(crate) async fn follow_key_changes(
     let config = state.active_config();
     let built = state.keys_built();
     let mut changed = BTreeSet::new();
+    let mut seen = BTreeMap::new();
     let recorded = built
         .chat
         .iter()
         .chain(built.voice.as_ref().map(|(id, key)| (id, key)));
     for (provider_id, was) in recorded {
-        if changed.contains(provider_id) {
-            continue;
-        }
         let Some(provider) = config.providers.entries.get(provider_id) else {
             continue;
         };
-        if BuiltKey::of(&keys.key(provider).await) != *was {
+        let now = BuiltKey::of(&keys.key(provider).await);
+        if now != *was {
             changed.insert(provider_id.clone());
         }
+        seen.insert(provider_id.clone(), (provider, now));
+    }
+    for (provider_id, (provider, now)) in &seen {
+        state.provider_standings.key_found(
+            provider_id,
+            provider,
+            now,
+            changed.contains(provider_id),
+        );
     }
     if changed.is_empty() {
         return;
-    }
-    for provider_id in &changed {
-        state
-            .provider_standings
-            .key_found_changed(provider_id, &config.providers.entries[provider_id]);
     }
     let stale = Stale {
         chat: changed.iter().any(|id| built.chat.contains_key(id)),
@@ -593,21 +596,20 @@ pub(crate) async fn follow_key_changes(
     state.note_provider_keys_changed();
 }
 
-/// Before the chat providers are built for `config`, note those whose key now
-/// reads otherwise than the running ones were built with.
-pub(crate) async fn note_keys_found_changed(
+/// Before the chat providers are built for `config`, note what each one's key
+/// now reads as, so that what was met with another key, or while it could not
+/// be read, is no longer said of the provider.
+pub(crate) async fn note_keys_found(
     state: &AppState,
     keys: &ProviderKeys,
     config: &swage_config::ResolvedConfig,
 ) {
     for (provider_id, was) in state.keys_built().chat {
-        if let Some(provider) = config.providers.entries.get(&provider_id)
-            && let Ok(key) = keys.key(provider).await
-            && BuiltKey::of(&Ok(key)) != was
-        {
+        if let Some(provider) = config.providers.entries.get(&provider_id) {
+            let now = BuiltKey::of(&keys.key(provider).await);
             state
                 .provider_standings
-                .key_found_changed(&provider_id, provider);
+                .key_found(&provider_id, provider, &now, now != was);
         }
     }
 }

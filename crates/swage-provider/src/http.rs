@@ -1360,6 +1360,7 @@ mod tests {
             provider: "hosted".into(),
             reason: "The reply was not sealed.".into(),
             sent: true,
+            address_refused: false,
         }
     }
 

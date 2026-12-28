@@ -1736,3 +1736,37 @@ async fn catalogue_routes_apply_the_same_settings_to_requests_and_replies() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+/// A server that keeps its listing from a request with no key is asking for
+/// one, whoever reads the listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_forbidden_to_a_plugins_provider_without_a_key_asks_for_one() {
+    use swage_protocol::client::error::ErrorCode;
+    let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (state, _, _) = gateway_with_package(&url, MANIFEST, SCRIPT).await;
+    let adapter = state.active_config().providers.entries["catalogue-endpoint"]
+        .adapter
+        .clone();
+    for (key, code) in [
+        (None, ErrorCode::ProviderRefusedKey),
+        (Some("a-key"), ErrorCode::ProviderError),
+    ] {
+        let draft = serde_json::from_value(json!({
+            "protocol": "plugin", "adapter": adapter, "base_url": url, "api_key": key,
+        }))
+        .unwrap();
+        let refused = crate::settings::discover_models(&state, "draft".into(), None, Some(draft))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), code, "{refused}");
+        assert_eq!(
+            refused.to_string().contains("this key"),
+            key.is_some(),
+            "{refused}"
+        );
+    }
+    server.abort();
+}

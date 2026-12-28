@@ -217,6 +217,7 @@ impl CallWrapper for PublicPeerCalls {
         public_peer(peer).map_err(|refused| CallStopped {
             provider: call.provider.clone(),
             reason: refused.to_string(),
+            address_refused: true,
         })?;
         let provider = call.provider.clone();
         match &self.inside {
@@ -260,7 +261,11 @@ async fn without_granted_secrets(
             })
             .await;
     }
-    Err(CallStopped { provider, reason })
+    Err(CallStopped {
+        provider,
+        reason,
+        address_refused: false,
+    })
 }
 
 // ---------------------------------------------------------------------------

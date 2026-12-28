@@ -24,6 +24,8 @@ use swage_protocol::client::settings::ProviderProblem;
 use swage_protocol::client::websocket::ServerEvent;
 use tokio::sync::broadcast;
 
+use crate::provider_keys::BuiltKey;
+
 #[derive(Default)]
 pub(crate) struct ProviderStandings {
     held: Mutex<HashMap<String, Held>>,
@@ -41,12 +43,17 @@ struct Held {
     unread: bool,
     /// No connection could be made, or Swage may not make one.
     unreached: bool,
+    /// The key the endpoint was last sent for its listing, which what the
+    /// listing found is about.
+    listing_key: Option<BuiltKey>,
     refused_by_listing: bool,
     refused_by_message: bool,
     /// The endpoint forbade a request (HTTP 403) without saying that the key
     /// is at fault. One such answer may be about the request alone.
     listing_forbidden: bool,
     message_forbidden: bool,
+    /// A completion was forbidden and the reply gave no reason for it.
+    message_forbidden_unexplained: bool,
     /// A completion was answered with this key.
     answered: bool,
     /// A completion was answered while the listing refused the key.
@@ -56,8 +63,11 @@ struct Held {
 impl Held {
     fn problem(&self) -> Option<ProviderProblem> {
         // An endpoint that has forbidden everything asked with a key has
-        // refused it, whatever it said.
-        let forbidden = self.listing_forbidden && self.message_forbidden && !self.answered;
+        // refused it, whatever it said; so has one that lists its models to
+        // anyone and forbids a message without saying what is wrong with it.
+        let forbidden = self.message_forbidden
+            && !self.answered
+            && (self.listing_forbidden || self.message_forbidden_unexplained);
         if self.unread {
             Some(ProviderProblem::KeyUnavailable)
         } else if self.unreached {
@@ -74,6 +84,57 @@ impl Held {
         self.unread = false;
         self.unreached = false;
     }
+
+    /// The listing is asked for with `key`: what it found of another goes.
+    fn listed_with(&mut self, key: &BuiltKey) {
+        if self.listing_key.as_ref() != Some(key) {
+            self.listing_key = Some(key.clone());
+            self.refused_by_listing = false;
+            self.listing_forbidden = false;
+            self.listing_refuses_a_good_key = false;
+        }
+    }
+
+    fn forget_messages(&mut self) {
+        self.refused_by_message = false;
+        self.message_forbidden = false;
+        self.message_forbidden_unexplained = false;
+        self.answered = false;
+    }
+}
+
+/// Whether the body of a 403 says no more than that the request is
+/// forbidden. A page is not read: it may be a proxy's own and say why.
+fn unexplained(body: &str) -> bool {
+    let bare = |text: &str| {
+        let words: String = text
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .to_lowercase();
+        words.split_whitespace().all(|word| {
+            matches!(
+                word,
+                "403" | "http" | "error" | "status" | "forbidden" | "access" | "denied"
+            )
+        })
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return bare(body);
+    };
+    fn texts<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::String(text) => found.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
+            serde_json::Value::Object(fields) => {
+                fields.values().for_each(|value| texts(value, found));
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    texts(&document, &mut found);
+    found.into_iter().all(bare)
 }
 
 /// How a read of a provider's model listing went, for what it says of
@@ -141,17 +202,39 @@ impl ProviderStandings {
         });
     }
 
-    /// A listing read found the provider's key changed where the gateway did
-    /// not see it: what that read met is of the key as it now is, and what
-    /// completions met is not.
-    pub(crate) fn key_found_changed(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) {
-        self.change(&named(provider_id, endpoint), |held| {
-            held.key += 1;
-            held.refused_by_message = false;
-            held.message_forbidden = false;
-            held.answered = false;
-            held.listing_refuses_a_good_key = false;
+    /// The provider's key was read again and is `now`; `replaced` where the
+    /// running provider was built with another. What completions met goes with
+    /// the key they were sent, and what the listing met with the key it was.
+    pub(crate) fn key_found(
+        &self,
+        provider_id: &str,
+        endpoint: &ProviderEndpointConfig,
+        now: &BuiltKey,
+        replaced: bool,
+    ) {
+        let changed = self.change(&named(provider_id, endpoint), |held| {
+            let before = held.problem();
+            held.unread = *now == BuiltKey::Unread;
+            if replaced {
+                held.key += 1;
+                held.forget_messages();
+                held.listing_refuses_a_good_key = false;
+            }
+            // A key that cannot be read for now may come back as it was.
+            if !held.unread && held.listing_key.is_some() {
+                held.listed_with(now);
+            }
+            held.problem() != before
         });
+        if changed {
+            self.announce();
+        }
+    }
+
+    fn announce(&self) {
+        if let Some(broadcast) = self.broadcast.get() {
+            let _ = broadcast.send(ServerEvent::SettingsChanged);
+        }
     }
 
     fn change<T>(&self, endpoint: &str, change: impl FnOnce(&mut Held) -> T) -> T {
@@ -161,7 +244,8 @@ impl ProviderStandings {
 }
 
 impl ProviderStanding {
-    pub(crate) fn listing(&self, outcome: ListingOutcome) {
+    /// A read of the listing, made with `key`, went as `outcome` says.
+    pub(crate) fn listing(&self, outcome: ListingOutcome, key: &BuiltKey) {
         self.change(|held| {
             match outcome {
                 ListingOutcome::KeyUnread => return held.unread = true,
@@ -169,7 +253,10 @@ impl ProviderStanding {
                     held.unread = false;
                     return held.unreached = true;
                 }
-                _ => held.asked(),
+                _ => {
+                    held.asked();
+                    held.listed_with(key);
+                }
             }
             match outcome {
                 ListingOutcome::Read => {
@@ -186,10 +273,11 @@ impl ProviderStanding {
         });
     }
 
-    /// Whether the listing refuses a key that completions are answered with.
-    pub(crate) fn listing_refuses_a_good_key(&self) -> bool {
-        self.standings
-            .change(&self.endpoint, |held| held.listing_refuses_a_good_key)
+    /// Whether the listing refuses `key`, which completions are answered with.
+    pub(crate) fn listing_refuses_a_good_key(&self, key: &BuiltKey) -> bool {
+        self.standings.change(&self.endpoint, |held| {
+            held.listing_refuses_a_good_key && held.listing_key.as_ref() == Some(key)
+        })
     }
 
     pub(crate) fn answered(&self) {
@@ -197,8 +285,7 @@ impl ProviderStanding {
             held.asked();
             held.listing_refuses_a_good_key |= held.refused_by_listing;
             held.refused_by_listing = false;
-            held.refused_by_message = false;
-            held.message_forbidden = false;
+            held.forget_messages();
             held.answered = true;
         });
     }
@@ -209,9 +296,10 @@ impl ProviderStanding {
                 held.asked();
                 held.refused_by_message = true;
             }
-            ProviderError::HttpError { status: 403, .. } => {
+            ProviderError::HttpError { status: 403, body } => {
                 held.asked();
                 held.message_forbidden = true;
+                held.message_forbidden_unexplained |= unexplained(body);
             }
             ProviderError::KeyUnavailable { .. } => held.unread = true,
             ProviderError::NotConnected(_) => held.unreached = true,
@@ -228,8 +316,8 @@ impl ProviderStanding {
             change(held);
             held.problem() != before
         });
-        if changed && let Some(broadcast) = self.standings.broadcast.get() {
-            let _ = broadcast.send(ServerEvent::SettingsChanged);
+        if changed {
+            self.standings.announce();
         }
     }
 }
@@ -256,6 +344,8 @@ mod tests {
         base_url: String,
         listing: Arc<AtomicU16>,
         completion: Arc<AtomicU16>,
+        /// What a completion that fails says.
+        said: Arc<std::sync::Mutex<&'static str>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -267,12 +357,17 @@ mod tests {
             let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
             let listing = Arc::new(AtomicU16::new(200));
             let completion = Arc::new(AtomicU16::new(200));
+            let said = Arc::new(std::sync::Mutex::new(""));
             let answers = |status: &Arc<AtomicU16>, body: serde_json::Value| {
-                let status = Arc::clone(status);
+                let (status, said) = (Arc::clone(status), Arc::clone(&said));
                 move || {
                     let status = StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap();
-                    let body = body.clone();
-                    async move { (status, axum::Json(body)).into_response() }
+                    let answer = if status.is_success() {
+                        (status, axum::Json(body.clone())).into_response()
+                    } else {
+                        (status, *said.lock().unwrap()).into_response()
+                    };
+                    async move { answer }
                 }
             };
             let app = axum::Router::new()
@@ -295,6 +390,7 @@ mod tests {
                 base_url,
                 listing,
                 completion,
+                said,
                 task,
             }
         }
@@ -322,6 +418,39 @@ mod tests {
             let gateway = Self { state, _key: key };
             gateway.save(provider).await;
             gateway
+        }
+
+        /// A gateway whose one provider is `server` with the key `file`
+        /// holds, and that provider as a save gives it.
+        async fn with_key_file(
+            server: &Server,
+            file: &std::path::Path,
+        ) -> (Self, serde_json::Value) {
+            let gateway =
+                Self::with(json!({"protocol": "openai", "base_url": server.base_url})).await;
+            let secret = gateway
+                .state
+                .secret_manager
+                .create_secret(crate::secret::CreateSecretRequest {
+                    name: "Key in a file".into(),
+                    material_kind: "provider_key".into(),
+                    owner_kind: "service".into(),
+                    backend_kind: "file".into(),
+                    scope_kind: "gateway".into(),
+                    scope_id: None,
+                    metadata: None,
+                    details: Default::default(),
+                    value: None,
+                    external_reference: Some(file.to_string_lossy().into_owned()),
+                })
+                .await
+                .unwrap();
+            let provider = json!({
+                "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
+                "api_key_secret_ref": secret.reference,
+            });
+            gateway.save(provider.clone()).await;
+            (gateway, provider)
         }
 
         async fn save(&self, provider: serde_json::Value) {
@@ -583,6 +712,46 @@ mod tests {
         server.task.abort();
     }
 
+    /// Such a server lists its models to anyone, so only its messages tell
+    /// of a key it does not know.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_whose_first_messages_are_forbidden_without_a_reason_is_refused() {
+        for (said, problem) in [
+            // One that says why is about what was asked.
+            (
+                r#"{"error":{"message":"This model is not available in your region."}}"#,
+                None,
+            ),
+            ("", Some(ProviderProblem::KeyRefused)),
+            ("Forbidden", Some(ProviderProblem::KeyRefused)),
+            (
+                r#"{"message":"Forbidden"}"#,
+                Some(ProviderProblem::KeyRefused),
+            ),
+        ] {
+            let server = Server::start().await;
+            let gateway = Gateway::with(json!({
+                "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
+                "api_key": "unknown",
+            }))
+            .await;
+            gateway.read_listings().await;
+            server.completion.store(403, Ordering::SeqCst);
+            *server.said.lock().unwrap() = said;
+            gateway.ask().await.unwrap_err();
+            assert_eq!(gateway.problem().await, problem, "{said}");
+
+            server.completion.store(200, Ordering::SeqCst);
+            gateway.ask().await.unwrap();
+            assert_eq!(gateway.problem().await, None, "{said}");
+            // A key that has been answered is known to the server.
+            server.completion.store(403, Ordering::SeqCst);
+            gateway.ask().await.unwrap_err();
+            assert_eq!(gateway.problem().await, None, "{said}");
+            server.task.abort();
+        }
+    }
+
     /// A server with no need of a key may still keep its listing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_provider_without_a_key_is_not_called_unusable_for_a_forbidden_listing() {
@@ -626,6 +795,67 @@ mod tests {
         back.abort();
     }
 
+    /// What the listing found of a key kept in a file goes with that key,
+    /// and is not waited for until models are next listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_after_a_key_file_is_put_right_clears_what_the_listing_found() {
+        for (held, problem) in [
+            (Some("revoked"), ProviderProblem::KeyRefused),
+            (None, ProviderProblem::KeyUnavailable),
+        ] {
+            let server = Server::start().await;
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("key");
+            std::fs::write(&file, held.unwrap_or("first")).unwrap();
+            let (gateway, provider) = Gateway::with_key_file(&server, &file).await;
+            if held.is_none() {
+                std::fs::remove_file(&file).unwrap();
+            }
+            server.listing.store(401, Ordering::SeqCst);
+            gateway.read_listings().await;
+            assert_eq!(gateway.problem().await, Some(problem));
+            gateway.save(provider.clone()).await;
+            assert_eq!(
+                gateway.problem().await,
+                Some(problem),
+                "nothing was put right"
+            );
+
+            std::fs::write(&file, "fresh").unwrap();
+            gateway.save(provider.clone()).await;
+            assert_eq!(gateway.problem().await, None);
+
+            // The new key is judged by what the listing makes of it.
+            gateway.read_listings().await;
+            assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+            gateway.save(provider).await;
+            assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+            server.task.abort();
+        }
+    }
+
+    /// A key read again as it was, after a moment when it could not be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_once_a_key_file_is_back_clears_that_it_was_missing() {
+        let server = Server::start().await;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("key");
+        std::fs::write(&file, "good").unwrap();
+        let (gateway, provider) = Gateway::with_key_file(&server, &file).await;
+        std::fs::remove_file(&file).unwrap();
+        crate::settings::discover_models(&gateway.state, "local".into(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            gateway.problem().await,
+            Some(ProviderProblem::KeyUnavailable)
+        );
+        std::fs::write(&file, "good").unwrap();
+        gateway.save(provider).await;
+        assert_eq!(gateway.problem().await, None);
+        server.task.abort();
+    }
+
     /// The key file is edited where the gateway does not see it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refusal_ends_with_the_key_a_file_held() {
@@ -634,30 +864,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let file = folder.path().join("key");
             std::fs::write(&file, "revoked").unwrap();
-            let gateway =
-                Gateway::with(json!({"protocol": "openai", "base_url": server.base_url})).await;
-            let secret = gateway
-                .state
-                .secret_manager
-                .create_secret(crate::secret::CreateSecretRequest {
-                    name: "Key in a file".into(),
-                    material_kind: "provider_key".into(),
-                    owner_kind: "service".into(),
-                    backend_kind: "file".into(),
-                    scope_kind: "gateway".into(),
-                    scope_id: None,
-                    metadata: None,
-                    details: Default::default(),
-                    value: None,
-                    external_reference: Some(file.to_string_lossy().into_owned()),
-                })
-                .await
-                .unwrap();
-            let provider = json!({
-                "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
-                "api_key_secret_ref": secret.reference,
-            });
-            gateway.save(provider.clone()).await;
+            let (gateway, provider) = Gateway::with_key_file(&server, &file).await;
             server.completion.store(401, Ordering::SeqCst);
             gateway.ask().await.unwrap_err();
             assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));

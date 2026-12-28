@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use reqwest::header::HeaderValue;
 use swage_outbound_tls::ConnectFailure;
-use swage_provider::CallWrapper;
-use swage_provider::call_wrapper::{ConnectionStage, SendError, stopped_in};
+use swage_provider::call_wrapper::{
+    ConnectionStage, LISTING_CONNECTION_TIME_LIMIT, SendError, stopped_in,
+};
+use swage_provider::{CallStopped, CallWrapper};
 
 use crate::error::ApiError;
 use crate::provider_standing::ListingOutcome;
@@ -26,11 +28,6 @@ pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
         message,
     )
 }
-
-/// How long a listing waits for its connection, apart from its reply, so that
-/// a server that is slow to list its models is not taken for one that is not
-/// there.
-const CONNECTING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A listing asked of an endpoint that could not be connected to.
 pub(super) fn unreachable(message: impl Into<String>) -> ApiError {
@@ -65,20 +62,18 @@ pub(super) fn listing_withheld(endpoint: &str, reason: &str) -> ApiError {
 }
 
 /// The failure of a call that what stands around it stopped, which says
-/// nothing of whether any other call would be.
-fn call_stopped(provider_id: &str, reason: String) -> swage_core::ProviderError {
+/// nothing of whether any other call would be unless its address is refused.
+fn call_stopped(provider_id: &str, stopped: CallStopped) -> swage_core::ProviderError {
     swage_core::ProviderError::CallStopped {
         provider: provider_id.to_owned(),
-        reason,
+        reason: stopped.reason,
         sent: false,
+        address_refused: stopped.address_refused,
     }
 }
 
 /// What a listing's `outcome` says of sending the provider a message.
-/// `agent_address` says that an agent set the provider's address, whose every
-/// call is stopped where the address is not public
-/// ([`swage_provider::endpoint_reach`]).
-pub(super) fn outcome<T>(listing: &Result<T, ApiError>, agent_address: bool) -> ListingOutcome {
+pub(super) fn outcome<T>(listing: &Result<T, ApiError>) -> ListingOutcome {
     use swage_core::{GatewayError, ProviderError};
     use swage_protocol::client::error::ErrorCode;
 
@@ -90,7 +85,10 @@ pub(super) fn outcome<T>(listing: &Result<T, ApiError>, agent_address: bool) -> 
         Some(GatewayError::Provider(ProviderError::HttpError { status: 403, .. })) => {
             return ListingOutcome::Forbidden;
         }
-        Some(GatewayError::Provider(ProviderError::CallStopped { .. })) if !agent_address => {
+        Some(GatewayError::Provider(ProviderError::CallStopped {
+            address_refused: false,
+            ..
+        })) => {
             return ListingOutcome::Failed;
         }
         _ => {}
@@ -102,6 +100,21 @@ pub(super) fn outcome<T>(listing: &Result<T, ApiError>, agent_address: bool) -> 
         ErrorCode::ValidationError | ErrorCode::ProviderUnreachable => ListingOutcome::NotReached,
         _ => ListingOutcome::Failed,
     }
+}
+
+/// Whether `listing` was refused on this machine, its key having been refused
+/// earlier in the same piece of work.
+pub(super) fn held_back<T>(listing: &Result<T, ApiError>) -> bool {
+    use swage_core::{GatewayError, ProviderError};
+
+    listing.as_ref().is_err_and(|error| {
+        matches!(
+            error.cause(),
+            Some(GatewayError::Provider(
+                ProviderError::KeyRefusedBefore { .. }
+            ))
+        )
+    })
 }
 
 /// Where a listing goes and what stands around it.
@@ -177,7 +190,7 @@ impl ListingCall {
         swage_provider::http::build_client_for(url.as_str(), |builder| {
             swage_provider::http::under_wrapper(
                 self.wrapper.as_ref(),
-                builder.connect_timeout(CONNECTING_TIME_LIMIT),
+                builder.connect_timeout(LISTING_CONNECTION_TIME_LIMIT),
                 follows(),
             )
         })
@@ -213,7 +226,7 @@ impl ListingCall {
             .map_err(|_| listing_failure(self.out_of_time()))?
             .map_err(|error| match error {
                 SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason))
-                    .caused_by(call_stopped(&self.provider_id, stopped.reason)),
+                    .caused_by(call_stopped(&self.provider_id, stopped)),
                 SendError::KeyRefused(refusal) => ApiError::new(
                     swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
                     refusal.to_string(),
@@ -232,7 +245,12 @@ impl ListingCall {
                     "model discovery at {} was withdrawn before it was sent",
                     self.endpoint
                 ))
-                .caused_by(call_stopped(&self.provider_id, "withdrawn".to_owned())),
+                .caused_by(swage_core::ProviderError::CallStopped {
+                    provider: self.provider_id.clone(),
+                    reason: "withdrawn".to_owned(),
+                    sent: false,
+                    address_refused: false,
+                }),
                 failure @ SendError::AfterRedirect(_) => listing_failure(format!(
                     "model discovery at {} failed: {}",
                     self.endpoint,
@@ -432,7 +450,7 @@ impl ListingCall {
         if error.is_connect() {
             return unreachable(failed(&format_args!(
                 "it did not answer within {} seconds",
-                CONNECTING_TIME_LIMIT.as_secs()
+                LISTING_CONNECTION_TIME_LIMIT.as_secs()
             )));
         }
         listing_failure(failed(&error.without_url()))
@@ -510,6 +528,7 @@ mod tests {
                 return Err(CallStopped {
                     provider: self.0.clone(),
                     reason: "PROBE-BODY-STOP".to_owned(),
+                    address_refused: false,
                 });
             }
             Ok(bytes)
@@ -647,6 +666,7 @@ mod tests {
             Err(CallStopped {
                 provider: call.provider,
                 reason: "no listings".to_owned(),
+                address_refused: false,
             })
         }
     }
@@ -673,13 +693,59 @@ mod tests {
                 .client(&url, reqwest::redirect::Policy::default)
                 .unwrap();
             let listing = call.send(client.get(url.clone())).await;
-            let said = outcome(&listing, chosen_by == Agent);
+            let said = outcome(&listing);
             assert_eq!(
                 matches!(said, ListingOutcome::NotReached),
                 chosen_by == Agent
             );
         }
         server.abort();
+    }
+
+    /// An agent's address is refused for every call where it is not public,
+    /// and a plugin's stop is of the listing alone there too.
+    #[tokio::test]
+    async fn a_plugin_that_stops_a_listing_at_an_agents_address_says_nothing_of_messages() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url =
+            reqwest::Url::parse(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
+        let app = axum::Router::new().fallback(|| async { "{\"data\":[]}" });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let call = ListingCall::new("hosted", &url, url.as_str(), Some(Arc::new(Stops)));
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let listing = call.send(client.get(url)).await;
+        assert!(matches!(outcome(&listing), ListingOutcome::Failed));
+        server.abort();
+    }
+
+    /// A server that accepts a connection and never secures it is not there
+    /// for a message either, whether or not something stands around the call.
+    #[tokio::test]
+    async fn a_listing_that_never_connects_tells_of_the_connection() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url =
+            reqwest::Url::parse(&format!("https://{}/v1", listener.local_addr().unwrap())).unwrap();
+        let wrapper = Arc::new(Busy(std::time::Duration::ZERO)) as Arc<dyn CallWrapper>;
+        let list = async |wrapper: Option<Arc<dyn CallWrapper>>| {
+            let wrapped = wrapper.is_some();
+            let call = ListingCall::new("hosted", &url, url.as_str(), wrapper);
+            let client = call
+                .client(&url, reqwest::redirect::Policy::default)
+                .unwrap();
+            let listing = call.send(client.get(url.clone())).await;
+            assert!(
+                matches!(outcome(&listing), ListingOutcome::NotReached),
+                "wrapped={wrapped}: {:?}",
+                listing.err()
+            );
+        };
+        tokio::join!(list(None), list(Some(wrapper)));
     }
 
     /// Lets every request go once its time has passed.
@@ -719,7 +785,7 @@ mod tests {
         let started = std::time::Instant::now();
         let listing = call.send(client.get(url)).await;
         assert!(
-            matches!(outcome(&listing, false), ListingOutcome::Failed),
+            matches!(outcome(&listing), ListingOutcome::Failed),
             "a slow listing says nothing of whether messages are answered"
         );
         let error = listing.unwrap_err().to_string();

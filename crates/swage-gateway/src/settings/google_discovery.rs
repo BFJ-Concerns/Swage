@@ -165,7 +165,7 @@ mod tests {
                 assert!(!error.to_string().contains("echoed-secret"), "{error}");
             }
             assert_eq!(
-                std::mem::discriminant(&outcome(&listing, false)),
+                std::mem::discriminant(&outcome(&listing)),
                 std::mem::discriminant(&expected)
             );
         }

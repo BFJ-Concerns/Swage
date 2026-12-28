@@ -2542,7 +2542,7 @@ async fn change_catalogue_locked(
                     state.provider_standings.key_changed(provider_id, endpoint);
                 }
             }
-            crate::provider_keys::note_keys_found_changed(state, keys, &runtime_config).await;
+            crate::provider_keys::note_keys_found(state, keys, &runtime_config).await;
             if keys.retain_current_findings(&mut runtime_config).await {
                 response = settings_from_config(
                     runtime_config.clone(),
@@ -2781,7 +2781,7 @@ pub async fn discover_models_for(
     let standing = follows_listing.then(|| state.provider_standings.of(&provider_id, &provider));
     let listing = list_models(state, &keys, &provider_id, &provider, draft_api_key).await;
     let mut models = match standing {
-        Some(standing) => note_listing(state, &standing, &provider_id, &provider, listing)?,
+        Some(standing) => note_listing(&keys, &standing, &provider, listing).await?,
         None => listing?,
     };
     if follows_listing {
@@ -2818,21 +2818,20 @@ pub async fn discover_models_for(
 /// Note what `listing`, read from `provider`, says of sending it a message,
 /// and give the listing back. A refusal of a key that messages are answered
 /// with is told as a listing kept from it.
-fn note_listing<T>(
-    state: &AppState,
+///
+/// `keys` are those the listing was read through, so the key found there is
+/// the one it was sent with.
+async fn note_listing<T>(
+    keys: &crate::provider_keys::ProviderKeys,
     standing: &crate::provider_standing::ProviderStanding,
-    provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     listing: Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    let agent_address = state
-        .active_config()
-        .provider_endpoint_chosen_by(provider_id, provider)
-        == swage_config::EndpointChosenBy::Agent;
-    standing.listing(listing_call::outcome(&listing, agent_address));
+    let key = crate::provider_keys::BuiltKey::of(&keys.key(provider).await);
+    standing.listing(listing_call::outcome(&listing), &key);
     listing.map_err(|error| {
         if error.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey
-            && standing.listing_refuses_a_good_key()
+            && standing.listing_refuses_a_good_key(&key)
         {
             return listing_call::listing_failure(
                 "The provider answers messages but does not list its models for this request. \
@@ -2876,24 +2875,28 @@ pub(crate) async fn list_models(
     .await?;
     // Use the mark of this very request, even for a draft or a key
     // replaced while a page was in flight.
-    let account = swage_config::ProviderAccount::of(
-        provider,
-        key.as_deref().map(crate::model_connection::key_mark),
-    );
+    let mark = key.as_deref().map(crate::model_connection::key_mark);
+    let account = swage_config::ProviderAccount::of(provider, mark.clone());
     let checks = model_check::PendingChecks::new(&state.model_checks, account);
     let work = checks.work();
     if let Some(error) = work.refusal() {
-        return Err(adapter_listing_failure(&error));
+        return Err(adapter_listing_failure(&error, true));
     }
     let listing = work
         .clone()
         .within(read_models(state, provider_id, provider, key.as_deref()))
         .await;
-    // A server can withhold its catalogue without rejecting the key.
+    // A server can withhold its catalogue without rejecting the key, and a
+    // listing held back here was refused by no server.
     if matches!(
-        listing_call::outcome(&listing, false),
+        listing_call::outcome(&listing),
         crate::provider_standing::ListingOutcome::KeyRefused
-    ) {
+    ) && !listing_call::held_back(&listing)
+        && !state
+            .provider_standings
+            .of(provider_id, provider)
+            .listing_refuses_a_good_key(&crate::provider_keys::BuiltKey::Sent(mark))
+    {
         let error = swage_core::ProviderError::Auth {
             provider: provider_id.to_owned(),
             model: None,
@@ -2954,7 +2957,7 @@ async fn read_models(
                 listing_wrapper(state, provider_id, provider),
             )
             .await
-            .map_err(|error| adapter_listing_failure(&error))?
+            .map_err(|error| adapter_listing_failure(&error, api_key.is_some()))?
         }
         swage_config::Protocol::Anthropic => {
             anthropic_discovery::discover_models(
@@ -2984,8 +2987,10 @@ async fn read_models(
 }
 
 /// A listing a plugin's adapter reads, as [`listing_call`] tells one: a
-/// refusal where nothing was sent, and the call's failure otherwise.
-fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
+/// refusal where nothing was sent, and the call's failure otherwise. `keyed`
+/// says whether the request carried a key: a server that forbids one without
+/// is asking for one.
+fn adapter_listing_failure(error: &swage_core::ProviderError, keyed: bool) -> ApiError {
     use swage_core::ProviderError;
 
     match error {
@@ -2996,27 +3001,24 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
         ProviderError::InvalidConfig { .. } | ProviderError::ClientUnavailable { .. } => {
             ApiError::validation(error.to_string())
         }
-        ProviderError::CallStopped {
-            sent: false,
-            provider,
-            reason,
-        } => ApiError::validation(error.to_string()).caused_by(ProviderError::CallStopped {
-            provider: provider.clone(),
-            reason: reason.clone(),
-            sent: false,
-        }),
+        ProviderError::CallStopped { sent: false, .. } => {
+            ApiError::validation(error.to_string()).caused_by(error.clone())
+        }
         ProviderError::HttpError { status, body }
             if swage_provider::http::key_refused(*status, body) =>
         {
             listing_call::key_refused("the provider's server", format_args!("HTTP {status}"))
         }
         ProviderError::HttpError { status: 403, .. } => {
-            listing_call::listing_withheld("The provider's server", "HTTP 403").caused_by(
-                ProviderError::HttpError {
-                    status: 403,
-                    body: String::new(),
-                },
-            )
+            let told = if keyed {
+                listing_call::listing_withheld("The provider's server", "HTTP 403")
+            } else {
+                listing_call::key_refused("the provider's server", "HTTP 403")
+            };
+            told.caused_by(ProviderError::HttpError {
+                status: 403,
+                body: String::new(),
+            })
         }
         ProviderError::Auth { provider, .. } => {
             listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
@@ -3636,7 +3638,7 @@ async fn discovery_credential_for_endpoint(
             let key = keys
                 .key(provider)
                 .await
-                .map_err(|error| adapter_listing_failure(&error))?;
+                .map_err(|error| adapter_listing_failure(&error, true))?;
             if key.is_some() && provider.api_key_secret_ref.is_some() {
                 crate::provider_keys::check_key_destination(state, provider)
                     .map_err(|error| ApiError::validation(error.to_string()))?;

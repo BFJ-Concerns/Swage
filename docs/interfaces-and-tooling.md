@@ -1611,7 +1611,9 @@ where its key comes from: **Key refused**, **Key needed** where it has none,
 Reading a listing and sending a message both count. Many servers list their
 models to anyone, so a key refused for a message is called good again only once
 a message is answered or the key is replaced, whatever happens to the server
-meanwhile. A listing that is slow, stopped by a plugin or not open to your key
+meanwhile. A server that forbids a new key's messages without saying why has
+refused it. Replacing the key, or putting right the file it is kept in and
+saving, clears what was said of the one before. A listing that is slow, stopped by a plugin or not open to your key
 says nothing against the provider, as it may still answer messages. Open the
 provider to read what went wrong. Swage starts afresh each time the gateway
 does.

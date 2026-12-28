@@ -122,6 +122,7 @@ impl AttemptWatch for Watch {
             return Err(CallStopped {
                 provider: self.provider.clone(),
                 reason: UNRECORDED.to_owned(),
+                address_refused: false,
             });
         }
         Ok(())
@@ -147,6 +148,7 @@ impl ReplyReader for Unsealed {
         Err(CallStopped {
             provider: self.0.clone(),
             reason: UNSEALED.to_owned(),
+            address_refused: false,
         })
     }
     async fn end(&mut self) -> Result<Bytes, CallStopped> {

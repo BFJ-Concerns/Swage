@@ -164,6 +164,10 @@ pub enum ProviderError {
         provider: String,
         reason: String,
         sent: bool,
+        /// Swage may not send to the provider's address at all, so every
+        /// call there is stopped.
+        #[serde(default)]
+        address_refused: bool,
     },
 
     /// A wrapped call received a redirect, which it cannot follow.
