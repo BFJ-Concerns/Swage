@@ -1579,8 +1579,40 @@ describe("changing a library entry from the library page", () => {
     });
   }
 
+  const lostReplyOrders = [
+    ["undo", "refresh", "fail"],
+    ["undo", "fail", "refresh"],
+    ["fail", "undo", "refresh"],
+    ["fail", "refresh", "undo"],
+    ["refresh", "fail", "undo"],
+    ["refresh", "undo", "fail"],
+  ] as const;
+
+  for (const key of ["name", "description"] as const) {
+    it.each(lostReplyOrders)(`retries the restored ${key} alone (%s, %s, %s)`, async (...order) => {
+      const { form, field, type, pending, update, saved, refresh } = await editingLiveEntry();
+      const label = "Entry " + key;
+      const original = field(label).value;
+      type(label, "Changed");
+      button("Save", form).click();
+      flushSync();
+      for (const step of order) {
+        if (step === "undo") type(label, original);
+        if (step === "refresh") await refresh({ ...saved, name: "Another name", description: "Another description", [key]: "Changed" });
+        if (step === "fail") {
+          pending.reject(new TypeError("Failed to fetch"));
+          await settled();
+        }
+      }
+      expect(field(label).value).toBe(original);
+      button("Save", form).click();
+      await settled();
+      expect(update).toHaveBeenLastCalledWith("saved", { [key]: original });
+    });
+  }
+
   for (const action of ["input", "chip", "removal"] as const) {
-    it.each(["before", "after"])(`keeps an undo of a pending ${action} when the catalogue refreshes %s a lost reply`, async (order) => {
+    it.each(lostReplyOrders)(`keeps an undo of a pending ${action} (%s, %s, %s)`, async (...order) => {
       const removing = action === "removal";
       const { form, type, pending, update, saved, refresh } = await editingLiveEntry(removing ? ["ops", "daily"] : ["ops"]);
       if (removing) button("Remove tag daily", form).click();
@@ -1589,20 +1621,21 @@ describe("changing a library entry from the library page", () => {
       flushSync();
       button("Save", form).click();
       flushSync();
-      if (removing) {
-        type("Tag to add", "daily");
-        button("Add tag", form).click();
-      } else if (action === "input") type("Tag to add", "");
-      else button("Remove tag daily", form).click();
-      flushSync();
-      const committed = { ...saved, tags: removing ? ["ops"] : ["ops", "daily"] };
-      if (order === "before") {
-        await refresh(committed);
-        expect(form.textContent?.includes("daily")).toBe(removing);
+      for (const step of order) {
+        if (step === "undo") {
+          if (removing) {
+            type("Tag to add", "daily");
+            button("Add tag", form).click();
+          } else if (action === "input") type("Tag to add", "");
+          else button("Remove tag daily", form).click();
+          flushSync();
+        }
+        if (step === "refresh") await refresh({ ...saved, tags: removing ? ["ops"] : ["ops", "daily"] });
+        if (step === "fail") {
+          pending.reject(new TypeError("Failed to fetch"));
+          await settled();
+        }
       }
-      pending.reject(new TypeError("Failed to fetch"));
-      await settled();
-      if (order === "after") await refresh(committed);
       expect(form.querySelector('[role="alert"]')).not.toBeNull();
       expect(form.textContent?.includes("daily")).toBe(removing);
       button("Save", form).click();
@@ -1610,6 +1643,78 @@ describe("changing a library entry from the library page", () => {
       expect(update).toHaveBeenLastCalledWith("saved", { [removing ? "add_tags" : "remove_tags"]: ["daily"] });
     });
   }
+
+  it("keeps an uncertain write through a refused retry, then clears it on success", async () => {
+    const { form, type, pending, update, saved } = await editingLiveEntry();
+    type("Entry name", "Changed");
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    pending.reject(new TypeError("Failed to fetch"));
+    await settled();
+    update.mockRejectedValueOnce(refusal("Retry refused"));
+    button("Save", form).click();
+    await settled();
+    type("Entry name", "Plan");
+    type("Tag to add", "");
+    const retry = Promise.withResolvers<LibraryEntryResponse>();
+    update.mockReturnValueOnce(retry.promise);
+    button("Save", form).click();
+    flushSync();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: "Plan", remove_tags: ["daily"] });
+    type("Entry description", "Morning");
+    retry.resolve({ ...saved, tags: ["ops"] });
+    await settled();
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
+  });
+
+  it("does not resend a name restored after a definite refusal", async () => {
+    const { form, type, pending, update } = await editingLiveEntry();
+    type("Entry name", "Changed");
+    button("Save", form).click();
+    pending.reject(refusal("Change refused"));
+    await settled();
+    type("Entry name", "Plan");
+    type("Entry description", "Morning");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
+  });
+
+  it.each(["success", "lost reply"])("can undo a tag restored directly in the input (%s)", async (result) => {
+    const { form, type, pending, update, saved } = await editingLiveEntry(["ops", "daily"]);
+    button("Remove tag daily", form).click();
+    flushSync();
+    type("Tag to add", " Daily ");
+    type("Entry description", "Changed");
+    button("Save", form).click();
+    flushSync();
+    type("Tag to add", "");
+    if (result === "success") pending.resolve({ ...saved, description: "Changed" });
+    else pending.reject(new TypeError("Failed to fetch"));
+    await settled();
+    expect(form.isConnected).toBe(true);
+    expect(form.textContent).not.toContain("daily");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", {
+      remove_tags: ["daily"], ...(result === "success" ? {} : { description: "Changed" }),
+    });
+  });
+
+  it("retries a lost removal with the tag restored straight from the input before any refresh", async () => {
+    const { form, type, pending, update } = await editingLiveEntry(["ops", "daily"]);
+    button("Remove tag daily", form).click();
+    flushSync();
+    button("Save", form).click();
+    pending.reject(new TypeError("Failed to fetch"));
+    await settled();
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["daily"] });
+  });
 
   it("keeps a replacement typed during a save whose reply is lost", async () => {
     const { form, type, pending, update, saved, refresh } = await editingLiveEntry();

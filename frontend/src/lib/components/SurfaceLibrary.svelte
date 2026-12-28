@@ -200,26 +200,28 @@
   // show somebody else's next edit. Keep each explicit choice until the
   // answer, even if the catalogue happens to agree with it right now.
   function setTag(entryId: string, edit: EntryEdit, tag: string, keep: boolean, typed?: string): void {
-    const pending = edit.pendingTags;
+    const pending = edit.unconfirmed;
     const listed = tagsOf(entryId, edit).includes(tag);
+    const unsettled = edit.saving || pending?.tags.includes(tag);
     const clearInput = typed === undefined && (keep || tagAsKept(edit.newTag) === tag);
     changeEdit(entryId, {
       newTag: typed ?? (clearInput ? "" : edit.newTag),
-      pendingTags: pending && {
+      unconfirmed: pending && {
+        ...pending,
         input: clearInput ? "" : pending.input,
         changed: withTag(pending.changed, tag),
       },
-      added: keep && (pending || !listed)
+      added: keep && (unsettled || !listed)
         ? withTag(edit.added, tag)
         : edit.added.filter((added) => added !== tag),
-      removed: !keep && (pending || listed)
+      removed: !keep && (unsettled || listed)
         ? withTag(edit.removed, tag)
         : edit.removed.filter((removed) => removed !== tag),
     });
   }
 
   function typeTag(entryId: string, edit: EntryEdit, newTag: string): void {
-    const pending = edit.pendingTags;
+    const pending = edit.unconfirmed;
     if (!pending?.input) {
       changeEdit(entryId, { newTag });
       return;
@@ -241,21 +243,34 @@
     if (!name || !description) return;
     // A tag typed and not yet added is one the person means the entry to have.
     const typed = tagAsKept(sent.newTag);
-    const added = tagsOf(entryId, sent).includes(typed) ? sent.added : withTag(sent.added, typed);
+    const present = tagsOf(entryId, sent).includes(typed) && !sent.unconfirmed?.tags.includes(typed);
+    const added = present ? sent.added : withTag(sent.added, typed);
     const taken = sent.removed.filter((tag) => tag !== typed);
-    const input = added.includes(typed) && !sent.added.includes(typed) ? typed : "";
-    changeEdit(entryId, { pendingTags: { input, changed: [] } });
+    // The input can supply a new tag or cancel a removal. Clearing it
+    // while the request is out undoes either choice.
+    const input = !sent.added.includes(typed) && (!present || sent.removed.includes(typed)) ? typed : "";
+    const sendName = name !== sent.from.name || !!sent.unconfirmed?.name;
+    const sendDescription = description !== sent.from.description || !!sent.unconfirmed?.description;
+    changeEdit(entryId, {
+      unconfirmed: { name: sendName, description: sendDescription, tags: [...added, ...taken], input, changed: [] },
+    });
     const answer = store.drafts.entries.send(entryId);
     let saved: LibraryEntryResponse;
     try {
       saved = await updateLibraryEntry(entryId, {
-        name: name === sent.from.name ? undefined : name,
-        description: description === sent.from.description ? undefined : description,
+        name: sendName ? name : undefined,
+        description: sendDescription ? description : undefined,
         ...(added.length ? { add_tags: [...added] } : {}),
         ...(taken.length ? { remove_tags: taken } : {}),
       });
     } catch (err) {
-      answer(() => ({ pendingTags: undefined, error: said(err, "Could not save this change.") }));
+      // A refusal settles this request. A lost response leaves the draft
+      // responsible for undoing even a write the catalogue has yet to show.
+      const refused = err instanceof ApiError && err.status >= 400 && err.status < 500;
+      answer(() => ({
+        ...(refused ? { unconfirmed: sent.unconfirmed } : {}),
+        error: said(err, "Could not save this change."),
+      }));
       return;
     }
     // The answer is for the form that sent it. One opened since, after a
@@ -267,7 +282,7 @@
       const latest = listed && later(listed.updated_at, saved.updated_at) ? listed : saved;
       // Only choices made since Save can still be outstanding. Compare
       // those with the newest row, including a reversal by another editor.
-      const changed = held.pendingTags?.changed ?? [];
+      const changed = held.unconfirmed?.changed ?? [];
       const removed = held.removed.filter((tag) => changed.includes(tag) && latest.tags.includes(tag));
       const stillToAdd = held.added.filter((tag) => changed.includes(tag) && !latest.tags.includes(tag));
       const nameAsSent = held.name === sent.name;
@@ -296,7 +311,7 @@
       return {
         from,
         removed,
-        pendingTags: undefined,
+        unconfirmed: undefined,
         added: stillToAdd,
         ...(held.newTag === sent.newTag ? { newTag: "" } : {}),
         ...(nameAsSent ? { name: from.name } : {}),

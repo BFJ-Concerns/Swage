@@ -126,8 +126,17 @@ export interface EntryEdit extends Saved {
   // saved, so a tag somebody else has added meanwhile is still there.
   removed: readonly string[];
   added: readonly string[];
-  /** A tag sent from the input, and the tags explicitly edited since Save. */
-  pendingTags?: { input: string; changed: readonly string[] };
+  // A lost reply leaves the write unconfirmed. Any field sent may have
+  // changed on the server, even when the draft has gone back to its start.
+  unconfirmed?: {
+    name: boolean;
+    description: boolean;
+    tags: readonly string[];
+    /** The tag sent straight from the input, until it is confirmed or removed. */
+    input: string;
+    /** Tags explicitly edited since Save. */
+    changed: readonly string[];
+  };
   /** A further tag as it is being typed, not yet added to the rest. */
   newTag: string;
 }
