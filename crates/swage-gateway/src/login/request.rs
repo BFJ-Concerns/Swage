@@ -151,6 +151,8 @@ pub(crate) async fn ask(
         // Keep only one box. A stale window must never be able to
         // answer for different work under the old question's id.
         replaces = Some(request.id);
+        // Left out, the user name stays as it was, as in a request put right.
+        wanted.username = wanted.username.or(request.username);
     }
     wanted.schedule_ids =
         crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;

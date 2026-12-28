@@ -643,8 +643,10 @@ async fn asking_again_after_stop_gets_an_answer_in_the_new_turn() {
         )
         .await,
     );
+    wanted.username = None;
     let next = ask(&state, wanted).await.unwrap();
     assert_ne!(next.id, first.id);
+    assert_eq!(next.username, first.username, "left out, it stays");
     let boxes = waiting_with(&state).await;
     assert_eq!(boxes.as_array().unwrap().len(), 1);
     assert_eq!(boxes[0]["id"], next.id.to_string());
