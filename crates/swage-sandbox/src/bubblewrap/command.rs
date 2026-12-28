@@ -222,8 +222,14 @@ pub(crate) fn build_bwrap_command_for_with_path(
 /// sandbox's own `/tmp`.
 const RUNTIME_DIRECTORY: &str = "/tmp/runtime";
 
-/// Where every sandbox has a filesystem of its own in place of the host's.
-pub(crate) const OWN_FILESYSTEMS: &[&str] = &["/dev", "/tmp"];
+/// Where this sandbox has a filesystem of its own in place of the host's.
+pub(crate) fn own_filesystems(config: &SandboxConfig) -> &'static [&'static str] {
+    if gives_the_machine(config) {
+        &["/dev"]
+    } else {
+        &["/dev", "/tmp"]
+    }
+}
 
 /// Whether `config` gives the whole machine for writing, so that only what
 /// it masks or holds read-only is kept from a command.
@@ -328,6 +334,7 @@ fn policy_command_covering(
     // process holds a checked file for shows that file, read from its
     // descriptor and not from the path (`crate::held_file`).
     let reopened = reopened_sockets_among(
+        config,
         &shown_and_masked(config, sockets, egress_socket),
         &crate::local_sockets::named(config),
     );
@@ -362,7 +369,9 @@ fn policy_command_covering(
     // once every grant inside it has its place, and closing it leaves those
     // as they are.
     for (path, kind) in &mounts {
-        if matches!(kind, PolicyMount::MaskDirectory) && hidden_by(&mounts, path) == Some(*path) {
+        if matches!(kind, PolicyMount::MaskDirectory)
+            && hidden_by(config, &mounts, path) == Some(*path)
+        {
             cmd.arg("--remount-ro").arg(path);
         }
     }
@@ -431,6 +440,7 @@ pub struct ShownSocket {
 pub fn reopened_sockets(config: &SandboxConfig) -> Vec<ShownSocket> {
     use std::os::unix::fs::MetadataExt as _;
     reopened_sockets_among(
+        config,
         &shown_and_masked(config, &[], None),
         &crate::local_sockets::named(config),
     )
@@ -446,10 +456,14 @@ pub fn reopened_sockets(config: &SandboxConfig) -> Vec<ShownSocket> {
 
 /// The sockets that `named` holds, as themselves or in a folder, and `mounts`
 /// hide.
-fn reopened_sockets_among(mounts: &[(&Path, PolicyMount)], named: &[PathBuf]) -> Vec<PathBuf> {
+fn reopened_sockets_among(
+    config: &SandboxConfig,
+    mounts: &[(&Path, PolicyMount)],
+    named: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut reopened = Vec::new();
     for path in named {
-        let Some(overlay) = hidden_by(mounts, path) else {
+        let Some(overlay) = hidden_by(config, mounts, path) else {
             // Already visible, and left as it is: a folder the turn may
             // write to stays writable.
             continue;
@@ -459,7 +473,7 @@ fn reopened_sockets_among(mounts: &[(&Path, PolicyMount)], named: &[PathBuf]) ->
             reopened.extend(
                 crate::local_sockets::sockets_in(path)
                     .into_iter()
-                    .filter(|socket| hidden_by(mounts, socket) == Some(overlay)),
+                    .filter(|socket| hidden_by(config, mounts, socket) == Some(overlay)),
             );
         } else if overlay != path {
             // A named socket may show through its containing folder, but
@@ -495,7 +509,7 @@ fn policy_mounts<'a>(
     // A socket the sandbox does not show is not there to be covered.
     let shown_sockets: Vec<_> = covered_sockets
         .iter()
-        .filter(|socket| hidden_by(&mounts, socket).is_none())
+        .filter(|socket| hidden_by(config, &mounts, socket).is_none())
         .map(|socket| (socket.as_path(), PolicyMount::MaskFile))
         .collect();
     mounts.extend(shown_sockets);
@@ -504,7 +518,7 @@ fn policy_mounts<'a>(
     // such as /usr/bin/python3. An exact mask still wins over an executable.
     let executable_mounts: Vec<_> = executables
         .iter()
-        .filter(|path| hidden_by(&mounts, path).is_some_and(|overlay| overlay != **path))
+        .filter(|path| hidden_by(config, &mounts, path).is_some_and(|overlay| overlay != **path))
         .map(|path| (*path, PolicyMount::ReadOnly))
         .collect();
     mounts.extend(executable_mounts);
@@ -562,7 +576,11 @@ fn shown_and_masked<'a>(
 /// file at `path`; `None` where the sandbox shows it. The mount over a path
 /// is the one that binds last over it, so a path beneath a grant that
 /// reopens its mask is visible.
-fn hidden_by<'a>(mounts: &[(&'a Path, PolicyMount)], path: &Path) -> Option<&'a Path> {
+fn hidden_by<'a>(
+    config: &SandboxConfig,
+    mounts: &[(&'a Path, PolicyMount)],
+    path: &Path,
+) -> Option<&'a Path> {
     match mounts
         .iter()
         .filter(|(parent, _)| path.starts_with(parent))
@@ -571,7 +589,7 @@ fn hidden_by<'a>(mounts: &[(&'a Path, PolicyMount)], path: &Path) -> Option<&'a 
         Some((parent, kind)) => {
             matches!(kind, PolicyMount::MaskDirectory | PolicyMount::MaskFile).then_some(*parent)
         }
-        None => OWN_FILESYSTEMS
+        None => own_filesystems(config)
             .iter()
             .map(Path::new)
             .find(|own| path.starts_with(own)),
@@ -628,6 +646,36 @@ mod tests {
     // -----------------------------------------------------------------------
     // Local sockets and the gateway's port
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_whole_machine_command_covers_refused_sockets_in_the_hosts_tmp() {
+        let socket = PathBuf::from("/tmp/service.sock");
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .write_path("/")
+            .build()
+            .unwrap();
+        // Exercise the mount fallback independently of this kernel's Landlock.
+        let command = policy_command_covering(
+            Path::new("/usr/bin/bwrap"),
+            &config,
+            &[],
+            &[],
+            None,
+            std::slice::from_ref(&socket),
+        )
+        .unwrap();
+        assert!(
+            args_of(&command).windows(3).any(|args| {
+                args == [
+                    OsStr::new("--ro-bind"),
+                    OsStr::new("/dev/null"),
+                    socket.as_os_str(),
+                ]
+            }),
+            "a whole-machine command shares the host's /tmp"
+        );
+    }
 
     #[test]
     fn a_named_socket_with_its_own_mask_stays_closed() {
@@ -893,7 +941,8 @@ mod tests {
             .unwrap();
         let reachable = [workspace.to_path_buf(), workspace.join("engine")];
         assert!(
-            reopened_sockets_among(&shown_and_masked(&config, &[], None), &reachable).is_empty()
+            reopened_sockets_among(&config, &shown_and_masked(&config, &[], None), &reachable)
+                .is_empty()
         );
     }
 
