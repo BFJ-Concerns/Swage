@@ -645,6 +645,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
@@ -926,6 +927,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap()

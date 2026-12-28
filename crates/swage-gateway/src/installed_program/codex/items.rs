@@ -16,18 +16,30 @@ use super::requests::writes_a_file;
 use super::work::{Piece, Told};
 use crate::installed_program::program::Heard;
 
-/// What to tell the turn of `told`, where it is anything yet.
-pub(super) fn heard(told: Told) -> Option<Heard> {
+/// What to tell the turn, which works on the thread `ours`, of `told`, where
+/// it is anything yet.
+pub(super) fn heard(told: &Told, ours: &str) -> Option<Heard> {
     match told {
-        Told::Began(item) if is_told_whole(&item) => own_call(&item).map(Heard::Began),
+        Told::Began(piece) if is_told_whole(&piece.item) => call_of(piece, ours).map(Heard::Began),
         Told::Began(_) => None,
-        Told::Over(piece) => Some(over(&piece)),
+        Told::Over(piece) => Some(over(piece, ours)),
     }
 }
 
+/// `piece` as something Codex does itself, where it is that. Codex names what
+/// it does on each thread by itself, so what an agent does on another than
+/// `ours` goes by its thread's id too.
+fn call_of(piece: &Piece, ours: &str) -> Option<OwnCall> {
+    let mut call = own_call(&piece.item)?;
+    if let Some(thread) = piece.thread_id.as_str().filter(|thread| *thread != ours) {
+        call.id = format!("{thread}/{}", call.id);
+    }
+    Some(call)
+}
+
 /// `piece` of Codex's work, which is over.
-fn over(piece: &Piece) -> Heard {
-    match own_call(&piece.item) {
+fn over(piece: &Piece, ours: &str) -> Heard {
+    match call_of(piece, ours) {
         Some(call) => Heard::Did {
             call,
             end: ended(&piece.item),
@@ -48,11 +60,11 @@ fn noted(piece: &Piece) -> Heard {
 /// told to stop with it, and which Codex has told no end of. `stopped` is
 /// whether Codex says that nothing of its thread goes on. Only then is it
 /// shown as stopped. What its model had only called for was never begun.
-pub(super) fn cut_off(piece: &Piece, stopped: bool) -> Heard {
+pub(super) fn cut_off(piece: &Piece, ours: &str, stopped: bool) -> Heard {
     if piece.is_bare_call() {
         return noted(piece);
     }
-    let mut told = over(piece);
+    let mut told = over(piece, ours);
     if let Heard::Did { end, .. } = &mut told {
         if stopped {
             end.execution = ToolExecution::cancelled(true);

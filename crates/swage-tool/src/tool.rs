@@ -220,6 +220,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Whether this call would change what holds an agent: how freely a
+    /// conversation runs, which tools an agent may use, or what waits for the
+    /// person's yes. Where calls are reviewed, this one needs a yes of
+    /// its own. Under No limits the person hears what changed afterwards.
+    fn changes_limits(&self, _params: &Value) -> bool {
+        false
+    }
+
     /// What a person asked to allow this call needs to know beyond its
     /// arguments: what the call would act on, as the tool finds it now. The
     /// approval question shows it beneath its own line; `None`, the

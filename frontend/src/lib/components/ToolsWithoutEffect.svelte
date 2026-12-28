@@ -14,9 +14,9 @@
   let { tools }: Props = $props();
 
   const reasons: Record<ToolWithoutEffectReason, string> = {
-    not_allowed: `not allowed on this installation. Add it to ${settingsLabels["tools.allow"]} under Settings → Tools.`,
+    not_allowed: `missing at the start. To include it, add it to ${settingsLabels["tools.allow"]} under Settings → Tools.`,
     denied: `denied by ${settingsLabels["tools.deny"]} under Settings → Tools.`,
-    withheld_by_file: "blocked by the tool rules in this topic or agent's configuration file.",
+    withheld_by_file: "missing at the start. Check the allow and deny rules in the topic’s or agent’s configuration file.",
     installation_bundle: `one of the ${settingsLabels["tools.bundles"]} under Settings → Tools, which an agent cannot be allowed by bundle name — list its tools individually.`,
   };
 

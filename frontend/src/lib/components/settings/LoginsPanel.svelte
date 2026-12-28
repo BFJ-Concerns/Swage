@@ -19,6 +19,7 @@
     LOGIN_KINDS, loginChange, loginSchedules, removalWords, RESTORATION, revocationWords, whoWords,
     type LoginAgent, type LoginDraft,
   } from "../../logins";
+  import { followLoginRequests, keepLoginDraft, loginDrafts, replacementFor } from "../../login-drafts.svelte";
   import { messagePreview } from "../../message-preview";
   import * as generated from "../../protocol/client";
   import type { Schedule } from "../../protocol/Schedule";
@@ -29,6 +30,7 @@
   import { momentWords } from "../../schedule-words";
   import type { SettingsResponse } from "../../types";
   import LoginForm from "../LoginForm.svelte";
+  import LoginRequestNotes from "../LoginRequestNotes.svelte";
   import StoredLoginOffer from "../StoredLoginOffer.svelte";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import StoredSecretProblems from "./StoredSecretProblems.svelte";
@@ -53,8 +55,8 @@
   type Opened = "change" | "replace" | "remove";
   /** What is open below each login. Each stays until it is saved or put away itself. */
   let open = $state<Record<string, Opened>>({});
-  /** The requests with a form open, by id. */
-  let answering = $state<Record<string, true>>({});
+  /** The requests with a form open, by id, and whether the person has turned down the login they have for it. */
+  let answering = $state<Record<string, "asked" | "another">>({});
   /** The requests settled some other way while their form was open here. */
   let settledSince = $state<Record<string, true>>({});
   let adding = $state(false);
@@ -90,7 +92,7 @@
     // A login is stored, used and asked for elsewhere while this is open.
     const channel = openChannel();
     channel.onSignal((event) => {
-      if (event.type === "session_updated" || event.type === "lagged") void load();
+      if (["session_updated", "logins_changed", "lagged"].includes(event.type)) void load();
       if (event.type === "schedules_changed" || event.type === "lagged") void loadSchedules();
     });
     channel.onReconnect(() => {
@@ -118,7 +120,16 @@
       kept = listed.secrets;
       problems = listed.problems;
       // A form somebody has open stays, though its request has been settled.
-      const overtaken = waiting.filter(({ id }) => answering[id] && !requests.some((request) => request.id === id));
+      // Where the agent has asked anew, it is open for the new request.
+      const gone = waiting.filter(({ id }) => answering[id] && !requests.some((request) => request.id === id));
+      const overtaken = gone.filter((request) => {
+        const now = replacementFor(request, requests);
+        if (!now) return true;
+        answering[now.id] = answering[request.id];
+        delete answering[request.id];
+        return false;
+      });
+      followLoginRequests(requests, null, overtaken.map(({ id }) => id));
       settledSince = Object.fromEntries(overtaken.map(({ id }) => [id, true]));
       waiting = [...requests, ...overtaken];
       loadError = null;
@@ -243,6 +254,7 @@
 
   function putAwayAnswer(id: string): void {
     delete answering[id];
+    delete loginDrafts[id];
     if (settledSince[id]) waiting = waiting.filter((request) => request.id !== id);
   }
 
@@ -286,19 +298,19 @@
             <span>{request.purpose}</span>
             <small>{agentName(request.agent_id)} asked for this {momentWords(request.created_at)}</small>
           </div>
-          {#if request.already_stored && !answering[request.id]}
+          {#if request.already_stored && request.already_stored_fits && !answering[request.id]}
             {@const login = request.already_stored}
             <div class="below">
               <StoredLoginOffer
                 {login} agent={agentName(request.agent_id)} {agents}
                 allow={() => saved(generated.allowStoredLogin(request.id, { secret_id: login.id }), `${agentName(request.agent_id)} can use ${login.name}.`)}
-                another={() => (answering[request.id] = true)}
+                another={() => (answering[request.id] = "another")}
                 decline={() => saved(generated.declineLoginRequest(request.id), `${agentName(request.agent_id)} is told that you said no.`)}
               />
             </div>
           {:else if !answering[request.id]}
             <div class="actions">
-              <button type="button" class="btn small primary" aria-label={`Enter ${request.name}`} onclick={() => (answering[request.id] = true)}>Enter it</button>
+              <button type="button" class="btn small primary" aria-label={`Enter ${request.name}`} onclick={() => (answering[request.id] = "asked")}>Enter it</button>
               <button
                 type="button" class="btn small" aria-label={`Don’t store ${request.name}`} disabled={busy}
                 onclick={() => change(() => generated.declineLoginRequest(request.id), `${agentName(request.agent_id)} is told that ${request.name} will not be stored.`, "That did not reach Swage. Try again.")}
@@ -306,10 +318,13 @@
             </div>
           {:else}
             <div class="below">
-              {#if settledSince[request.id]}
-                <p class="notice" role="status">This request has been answered since you opened it. What you typed here has not been stored. You can store it as a login of its own.</p>
-              {/if}
+              <LoginRequestNotes
+                {request} agent={agentName(request.agent_id)} settledSince={Boolean(settledSince[request.id])}
+                offerDeclined={answering[request.id] === "another"}
+                allow={(login) => saved(generated.allowStoredLogin(request.id, { secret_id: login.id }), `${agentName(request.agent_id)} can use ${login.name}.`, () => putAwayAnswer(request.id))}
+              />
               <LoginForm
+                resumed={loginDrafts[request.id]?.draft} onDraft={(draft) => keepLoginDraft(request.id, request, draft)}
                 start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} {onEdited} askedBy={request.agent_id} saveLabel="Store login"
                 save={(draft) => saved(settledSince[request.id] ? addSeparateLogin(draft) : generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`, () => putAwayAnswer(request.id))}
                 leave={() => putAwayAnswer(request.id)}

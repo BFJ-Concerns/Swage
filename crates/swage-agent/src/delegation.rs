@@ -157,6 +157,13 @@ pub struct DelegationExecutor {
     /// hooks are: a caller that does not wait for the child tells the parent
     /// here, however long those hooks take.
     pub result_written: Option<ObserveWrittenResult>,
+    /// How freely the child's own conversation runs, which its session keeps.
+    /// The turn itself runs under `target_config`, which the limits its work
+    /// came with may hold to less.
+    pub session_preset: swage_protocol::client::permission::PermissionChoice,
+    /// The limits the work came with, kept on the child's turn and read only
+    /// by the caller.
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 /// Runs once a child's Result is written.
@@ -169,7 +176,7 @@ pub type DelegationAdmission = Arc<dyn std::any::Any + Send + Sync>;
 pub type AdmitDelegation = Arc<
     dyn Fn(
             Uuid,
-            swage_protocol::client::permission::PermissionPreset,
+            swage_protocol::client::permission::PermissionChoice,
             tokio_util::sync::CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<DelegationAdmission, AgentError>>
         + Send
@@ -393,10 +400,7 @@ impl DelegationExecutor {
                     .await?;
                 let session = self
                     .storage
-                    .initialise_session_permission_preset(
-                        session.id,
-                        target_config.permission_preset,
-                    )
+                    .initialise_session_permission_preset(session.id, self.session_preset)
                     .await?;
                 let thread = ThreadStore::create(
                     self.storage.as_ref(),
@@ -411,14 +415,9 @@ impl DelegationExecutor {
         };
 
         let admission = match &self.admission {
-            Some(admit) => Some(
-                admit(
-                    session.id,
-                    target_config.permission_preset,
-                    cancel_token.clone(),
-                )
-                .await?,
-            ),
+            Some(admit) => {
+                Some(admit(session.id, self.session_preset, cancel_token.clone()).await?)
+            }
             None => None,
         };
 
@@ -481,13 +480,19 @@ impl DelegationExecutor {
         );
         let turn = self
             .storage
-            .create_turn(NewTurn {
-                thread_id: thread.id,
-                agent_id: target_agent_id.clone(),
-                state: TurnState::Pending,
-                user_input: Some(task_description.to_string()),
-                parent_turn_id: sender_turn_id,
-            })
+            .create_attributed_turn(
+                NewTurn {
+                    thread_id: thread.id,
+                    agent_id: target_agent_id.clone(),
+                    state: TurnState::Pending,
+                    user_input: Some(task_description.to_string()),
+                    parent_turn_id: sender_turn_id,
+                },
+                swage_storage::model::TurnAttribution {
+                    limits_handed_on: self.limits_handed_on.clone(),
+                    ..Default::default()
+                },
+            )
             .await?;
         let turn_id = turn.id;
         if let Some(isolation) = &self.execution_isolation {
@@ -1346,6 +1351,8 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            session_preset: Default::default(),
+            limits_handed_on: None,
         };
         let mut config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
         config.model_id = Some("child-model".into());
@@ -1510,6 +1517,8 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            session_preset: Default::default(),
+            limits_handed_on: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
 
@@ -1604,6 +1613,8 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            session_preset: Default::default(),
+            limits_handed_on: None,
         };
         let result = Box::pin(executor.execute_delegation(
             &delegate_message,
@@ -1740,6 +1751,8 @@ mod tests {
             interruption: None,
             stopped: None,
             result_written: None,
+            session_preset: Default::default(),
+            limits_handed_on: None,
         };
 
         let parent_cancel = tokio_util::sync::CancellationToken::new();
@@ -1861,6 +1874,8 @@ mod tests {
             interruption: None,
             stopped: Some(stopped.clone()),
             result_written: None,
+            session_preset: Default::default(),
+            limits_handed_on: None,
         };
 
         let result = executor

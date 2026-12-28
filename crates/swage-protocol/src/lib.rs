@@ -20,3 +20,4 @@ pub mod hosting;
 pub mod plugin;
 pub mod provider;
 pub mod sandbox;
+pub mod text_cuts;

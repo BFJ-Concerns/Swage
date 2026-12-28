@@ -3,4 +3,4 @@
 /**
  * The sessions a remembered answer applies to.
  */
-export type RememberedFor = { "scope": "session", session_id: string, } | { "scope": "topic", topic_id: string, } | { "scope": "everywhere" };
+export type RememberedFor = { "scope": "session", session_id: string, } | { "scope": "topic", topic_id: string, } | { "scope": "schedule", schedule_id: string, } | { "scope": "task", task_id: string, } | { "scope": "agent", agent_id: string, } | { "scope": "everywhere" };

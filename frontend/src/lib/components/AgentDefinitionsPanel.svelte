@@ -137,7 +137,7 @@
           {#if selected.unmatched_denials?.length}
             <div><dt>Check deny rules</dt><dd class="notice warning">{selected.unmatched_denials.join(", ")} — these rules withhold no tools here. Check the tool and bundle names in this definition and the topic and agent files.</dd></div>
           {/if}
-          {#if selected.tools_without_effect?.length}<div><dt>Tools it does not get</dt><dd>Named above, but not given to this agent:<ToolsWithoutEffect tools={selected.tools_without_effect} /></dd></div>{/if}
+          {#if selected.tools_without_effect?.length}<div><dt>Tools it does not start with</dt><dd><ToolsWithoutEffect tools={selected.tools_without_effect} /></dd></div>{/if}
           <div><dt>Skills</dt><dd>{selected.skills.length ? selected.skills.join(", ") : "None"}</dd></div>
           <div><dt>Output schema</dt><dd>{#if selected.output_schema == null}None{:else}<pre>{formatted(selected.output_schema)}</pre>{/if}</dd></div>
           <div><dt>Output retries</dt><dd>{selected.output_max_retries ?? "Default"}</dd></div>

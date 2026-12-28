@@ -262,6 +262,58 @@
         }
       ]
     },
+    "LeftOutMiddle": {
+      "description": "The middle of a stream, with a note in its place.",
+      "properties": {
+        "before_rest": {
+          "description": "The end of what was left out.",
+          "type": "string"
+        },
+        "bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "$ref": "#/$defs/Range_of_uint"
+        },
+        "of": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stream": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stream",
+        "note",
+        "before_rest",
+        "bytes",
+        "of"
+      ],
+      "type": "object"
+    },
+    "Range_of_uint": {
+      "properties": {
+        "end": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
     "RegisterDeviceRequest": {
       "description": "Register a device: its identity, the secret its connection credential\nresolves against, and the workspace it may operate in. What it can run\nis not registered — the device advertises that each time it connects.",
       "properties": {
@@ -368,6 +420,97 @@
       ],
       "type": "object"
     },
+    "TextAroundCuts": {
+      "description": "What the output of a tool that returns text in part holds beside its own\nfields.",
+      "properties": {
+        "text_around_cuts": {
+          "items": {
+            "$ref": "#/$defs/TextCut"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "text_around_cuts"
+      ],
+      "type": "object"
+    },
+    "TextCut": {
+      "description": "One text cut from a longer one. Places are byte offsets in the `output`\nfield beside it.",
+      "oneOf": [
+        {
+          "description": "The beginning of a text, or all of one that was broken off. A\n`follow_up` that carries on from its end does so from the start of a\nvalue the end was inside.",
+          "properties": {
+            "kind": {
+              "const": "leading",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A page from anywhere in a text. A value its edges are inside is part\nof it as the marker, and the next page begins behind that value.",
+          "properties": {
+            "after": {
+              "type": "string"
+            },
+            "before": {
+              "type": "string"
+            },
+            "goes_on": {
+              "description": "Whether the text goes on behind `after`.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "page",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "before",
+            "after",
+            "goes_on"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One of a command's streams.",
+          "properties": {
+            "broken_off": {
+              "description": "Whether the stream was broken off where it ends here.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "stream",
+              "type": "string"
+            },
+            "middle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftOutMiddle"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "shown": {
+              "$ref": "#/$defs/Range_of_uint"
+            }
+          },
+          "required": [
+            "kind",
+            "shown",
+            "broken_off"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ToolOutputLocation": {
       "description": "Runtime-owned storage kept separate from attached workspace permissions.",
       "properties": {
@@ -414,13 +557,18 @@
     },
     "register": {
       "$ref": "#/$defs/RegisterDeviceRequest"
+    },
+    "tool_output": {
+      "$ref": "#/$defs/TextAroundCuts",
+      "description": "Fields the `output` of a device's result can hold."
     }
   },
   "required": [
     "register",
     "list",
     "device_frame",
-    "gateway_frame"
+    "gateway_frame",
+    "tool_output"
   ],
   "title": "DeviceSurface",
   "type": "object"

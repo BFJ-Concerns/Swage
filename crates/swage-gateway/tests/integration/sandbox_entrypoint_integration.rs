@@ -469,11 +469,12 @@ async fn fallback_sandbox_real_binary_rejects_oversized_ipc_payloads() {
 
     sandbox.spawn_agent().await.unwrap();
 
-    let err = sandbox
-        .execute_tool("echo", json!({ "blob": "x".repeat(1_100_000) }))
-        .await
-        .unwrap_err();
-    match err {
+    let result = sandbox
+        .execute_tool("echo", json!({ "blob": "x".repeat(2 * 1024 * 1024) }))
+        .await;
+    // An answer repeats the message, which is too long to print.
+    let error = result.map(|_| "an answer").unwrap_err();
+    match error {
         SandboxError::IpcError { message } => {
             assert!(message.contains("byte limit"), "got: {message}");
         }

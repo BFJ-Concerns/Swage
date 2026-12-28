@@ -579,6 +579,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -727,6 +728,7 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -982,6 +984,7 @@ async fn operator_run_given(
             dispatch_bound_task_definition_ids: vec![],
             workflow_call_tools: None,
             inherited_worker_placement: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap()

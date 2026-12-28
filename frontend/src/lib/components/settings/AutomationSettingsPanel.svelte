@@ -63,7 +63,7 @@
     return [...choices, ...byName.values()];
   });
   const allowChoices = $derived<SettingsChoice[]>([
-    { value: "*", description: "All standard tools (excludes sensitive tools, which must be granted by name or through a bundle).", group: "Everything" },
+    { value: "*", description: "All tools, including those that change settings or act on your behalf. Deny rules still apply.", group: "Everything" },
     ...ruleChoices,
   ]);
 
@@ -128,14 +128,14 @@
 <section class="settings-group">
   <h2>Tools agents are offered</h2>
   <p class="settings-group-lead">
-    Which tools an agent can see at all. Whether a tool must ask before it acts, and the sandbox it runs in, are set under
+    Which tools agents start with and which they cannot use. Whether a tool must ask before it acts, and the sandbox it runs in, are set under
     <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security</a>.
   </p>
   <div class="setting">
-    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small id={`${id}-allow-hint`}>Tools and bundles offered to agents. * excludes sensitive tools that change permissions or act on your behalf (such as settings and channel): grant them by name or through a bundle, and in the agent's own tool list if it has one.</small></div>
+    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small id={`${id}-allow-hint`}>The * rule includes every tool, even those that change permissions or act on your behalf. Use Tool deny rules to keep a tool from agents however they run.</small></div>
     <div class="setting-control">
       <ChoiceList id={`${id}-allow`} label={settingsLabels["tools.allow"]} values={settings.tools.allow} choices={allowChoices} known={choices !== null}
-        allowOther emptyWords="Agents are offered no tool." addWords="Find a tool or bundle to offer…" describedBy={`${id}-allow-hint`}
+        allowOther emptyWords="Agents start with no tools." addWords="Find a tool or bundle to offer…" describedBy={`${id}-allow-hint`}
         onchange={(values) => changeRules("allow", values)} />
     </div>
   </div>

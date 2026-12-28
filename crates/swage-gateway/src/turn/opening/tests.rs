@@ -1450,6 +1450,38 @@ async fn a_program_goes_on_where_a_note_is_cut_from_what_is_sent() {
     assert!(claude.asked(4).contains("Tuesdays"));
 }
 
+/// What corrects something the program was told goes in the conversation. An
+/// assembly that sends none of it sends no correction either, so a program
+/// that would go on by what it was told begins again, and the turn is not
+/// recorded as having told of the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_starts_another_conversation_where_the_assembly_leaves_out_a_correction() {
+    let conversation = Conversation::new(Vec::new()).await;
+    let claude = Claude::installed();
+    conversation.write_assembly("bare", &[]);
+    conversation.configure(|config| {
+        claude.serve(config, "a-model");
+        config.runtime.context.assembly = "bare".into();
+    });
+    let guidance = conversation.root().join("AGENTS.md");
+    conversation.turn("First").await;
+    std::fs::write(&guidance, "Release on Mondays.").unwrap();
+    conversation.turn("Second").await;
+    assert!(claude.asked(2).contains("Mondays"));
+    std::fs::write(&guidance, "Release on Tuesdays.").unwrap();
+    conversation.write_assembly("bare", &["history"]);
+    conversation.turn("Third").await;
+
+    assert_eq!(claude.resumed(3), None, "it still holds Mondays");
+    assert_eq!(claude.asked(3), "Third");
+    assert!(claude.handed(3).contains("Tuesdays"));
+    let account = &conversation.accounts().await[2];
+    assert!(account.get("told").is_none(), "{account}");
+    let db = conversation.storage.db.lock().await;
+    let third = &db.turn_openings[&db.turns_written[2]];
+    assert_eq!(third.told_text, None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_starts_another_conversation_once_reference_material_is_archived() {
     let conversation = Conversation::new(Vec::new()).await;

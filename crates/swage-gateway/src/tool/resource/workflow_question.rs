@@ -51,6 +51,7 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
     about_other_tools: &[],
     operations: &["answer_workflow_run_hold", "post_workflow_run_event"],
     admits: &["answer_workflow_run_hold", "post_workflow_run_event"],
+    limits: |_, _| false,
 };
 
 /// The kind of event that answers a question a script asked by event.

@@ -120,7 +120,7 @@ mod tests {
         let mut host = IpcTransport::new(host);
         let mut agent = AgentConnection::new(IpcTransport::new(agent));
         agent
-            .send_tool_result("large".into(), json!("x".repeat(1_100_000)), 1, None)
+            .send_tool_result("large".into(), json!("x".repeat(2 * 1024 * 1024)), 1, None)
             .await
             .unwrap();
         assert!(matches!(

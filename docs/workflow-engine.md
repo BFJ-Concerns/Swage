@@ -844,8 +844,8 @@ An agent can answer with one of two tools:
   (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
   and a `verdict`). It answers as itself, not for you.
 - `workflow_question` answers one in your place, in any topic, except on a run
-  the agent's own work started. A wildcard never grants it: see [Tools a
-  wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
+  the agent's own work started. See [Tools outside the
+  bundle](agents-and-permissions.md#tools-outside-the-bundle).
   Where you are asked to allow such a call, the question names the run and
   says what the run asks. For an event, it says that only where the run
   would take the event as the answer. Otherwise it says whether the run is

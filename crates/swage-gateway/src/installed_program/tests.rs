@@ -141,26 +141,39 @@ impl Launcher for Playing {
 
 /// Grants the workspace, all but its `.git`, to write in until a file named
 /// `withdrawn` is beside it.
-struct Workspace(PathBuf);
+struct Workspace {
+    folder: PathBuf,
+    /// What the turn takes is added.
+    access: crate::turn::TurnAccess,
+}
 
 #[async_trait::async_trait]
 impl crate::turn::GrantedReach for Workspace {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         Ok(swage_sandbox::SandboxConfig {
-            write_paths: if self.0.with_file_name("withdrawn").exists() {
-                Vec::new()
-            } else {
-                vec![self.0.clone()]
-            },
-            read_only_paths: Some(self.0.join(".git"))
+            write_paths: Some(self.folder.clone())
+                .filter(|folder| !folder.with_file_name("withdrawn").exists())
+                .into_iter()
+                .chain(
+                    self.access
+                        .taken_folders()
+                        .into_iter()
+                        .map(|(folder, _)| folder),
+                )
+                .collect(),
+            read_only_paths: Some(self.folder.join(".git"))
                 .filter(|git| git.exists())
                 .into_iter()
                 .collect(),
             ..swage_sandbox::SandboxConfig::builder()
-                .working_directory(&self.0)
+                .working_directory(&self.folder)
                 .build()
                 .unwrap()
         })
+    }
+
+    fn access(&self) -> &crate::turn::TurnAccess {
+        &self.access
     }
 }
 
@@ -171,6 +184,12 @@ struct Steps {
     fails: bool,
     /// Text to take out of every message there is.
     takes_out: Option<&'static str>,
+    /// Whether the last message there is is left out.
+    drops_the_last: bool,
+    /// Whether all but the last message there is gives way to a summary.
+    sums_up: bool,
+    /// What the step has the person say as well, last.
+    adds: Option<&'static str>,
     failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
 }
 
@@ -185,6 +204,14 @@ impl ModelCallSteps for Steps {
                 })
                 .collect();
         }
+        if self.drops_the_last {
+            messages.pop();
+        }
+        if self.sums_up {
+            messages.drain(..messages.len() - 1);
+            messages.insert(0, user("Summary: the invoice was sent."));
+        }
+        messages.extend(self.adds.map(user));
         messages.insert(0, system("Added by a step."));
         messages
     }
@@ -230,6 +257,8 @@ struct Session {
     stops_at_an_open_question: bool,
     /// Withdraw the session's leave to write while a question is open.
     withdraws_at_an_open_question: bool,
+    /// What the turns' work came with.
+    limits: crate::turn::Limits,
     /// Stop the turn once this piece of its reply is shown.
     stops_once_shown: Option<&'static str>,
 }
@@ -367,6 +396,7 @@ impl Session {
             answers: Vec::new(),
             stops_at_an_open_question: false,
             withdraws_at_an_open_question: false,
+            limits: crate::turn::Limits::NONE,
             stops_once_shown: None,
         }
     }
@@ -404,6 +434,7 @@ impl Session {
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
                 preset: PermissionPreset::Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -449,6 +480,15 @@ impl Session {
         if let Some((schema, retries)) = &self.schema {
             config = config.with_output_schema(schema.clone(), *retries);
         }
+        if self.limits != crate::turn::Limits::NONE {
+            // The folder is one Swage made for the conversation.
+            config.working_directory_source = Some(crate::turn::ToolRootSource::ManagedScratch);
+        }
+        let reach = Workspace {
+            folder: workspace,
+            access: crate::turn::TurnAccess::of_test_turn(&self.state, &config)
+                .under(self.limits.clone()),
+        };
         let agent = swage_agent::AgentBuilder::new()
             .config(config)
             .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
@@ -480,7 +520,7 @@ impl Session {
             ),
             reach: self
                 .here
-                .then(|| Arc::new(Workspace(workspace)) as Arc<dyn crate::turn::GrantedReach>),
+                .then(|| Arc::new(reach) as Arc<dyn crate::turn::GrantedReach>),
             program: self.program,
             command: self
                 .command
@@ -549,7 +589,6 @@ impl Session {
                                 scope: AnswerScope::Once,
                                 reason: None,
                             },
-                            &[],
                         )
                         .await
                         .unwrap_or_else(|_| panic!("the answer is taken"));
@@ -1592,6 +1631,231 @@ async fn what_a_step_takes_out_of_earlier_messages_does_not_reach_the_program() 
         .await;
 }
 
+/// Where a step takes out what the person has just asked, there is nothing to
+/// answer. What they asked before has been answered, so asking it again would
+/// have the program do its work twice.
+#[tokio::test]
+async fn an_answered_message_is_not_asked_again_where_a_step_takes_out_the_latest() {
+    for kept in [true, false] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        let mut context = vec![user("Send the invoice.")];
+        if kept {
+            session
+                .run(
+                    context.clone(),
+                    "Send the invoice.",
+                    [claude_replies("kept", "Sent.", |_, _| {})],
+                )
+                .await;
+        }
+        context.extend([assistant("Sent."), user("Thank you.")]);
+        session.steps = Some(Arc::new(Steps {
+            drops_the_last: true,
+            ..Steps::default()
+        }));
+        // No part is played: the program is not to be run at all.
+        let ran = session.run(context, "Thank you.", []).await;
+        let refused = ran.result.expect_err("nothing is asked").to_string();
+        assert!(refused.contains("left nothing for the model"), "{refused}");
+    }
+}
+
+/// A step can put the request in words the person has used before. It is asked
+/// all the same, and where a step takes it out, the earlier message in those
+/// words is not.
+#[tokio::test]
+async fn a_request_in_words_used_before_is_told_from_the_one_already_answered() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some("Please "),
+        ..Steps::default()
+    }));
+    let context = vec![
+        user("Run the tests."),
+        assistant("They passed."),
+        user("Please Run the tests."),
+    ];
+    let asks = claude_replies("new", "They passed again.", |stage, prompt| {
+        assert_eq!(prompt, "Run the tests.");
+        let told = stage.argument_file("--append-system-prompt-file");
+        assert!(told.contains("They passed."), "{told}");
+    });
+    let ran = session.run(context, "Please Run the tests.", [asks]).await;
+    ran.result.expect("the request is answered");
+
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some(" All green."),
+        drops_the_last: true,
+        ..Steps::default()
+    }));
+    let context = vec![
+        user("Run the tests."),
+        assistant("They passed. All green."),
+        user("Run the tests."),
+    ];
+    let ran = session.run(context, "Run the tests.", []).await;
+    let refused = ran.result.expect_err("nothing is asked").to_string();
+    assert!(refused.contains("left nothing for the model"), "{refused}");
+}
+
+/// A step can put a summary in place of what was said before and rewrite the
+/// request as well, in words used before too. The summary is told, and is no
+/// part of what is asked.
+#[tokio::test]
+async fn a_step_s_summary_is_told_and_not_asked_with_a_rewritten_request() {
+    for request in ["Book the room.", "Send the invoice."] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.steps = Some(Arc::new(Steps {
+            takes_out: Some("Please "),
+            sums_up: true,
+            ..Steps::default()
+        }));
+        let as_sent = format!("Please {request}");
+        let context = vec![
+            user("Send the invoice."),
+            assistant("Sent."),
+            user(&as_sent),
+        ];
+        let asks = claude_replies("new", "Done.", move |stage, prompt| {
+            assert_eq!(prompt, request);
+            let told = stage.argument_file("--append-system-prompt-file");
+            assert!(told.contains("the invoice was sent"), "{told}");
+        });
+        let ran = session.run(context, &as_sent, [asks]).await;
+        ran.result.expect("the request is answered");
+    }
+}
+
+/// Where a step rewrites an answered message into the words of the request and
+/// takes the request out, none of what was answered is asked again.
+#[tokio::test]
+async fn answered_messages_a_step_makes_alike_are_not_asked_again() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some("Please "),
+        drops_the_last: true,
+        ..Steps::default()
+    }));
+    let context = vec![
+        user("Please Run the tests."),
+        assistant("They passed."),
+        user("Run the tests."),
+        assistant("They passed again."),
+        user("Run the tests."),
+    ];
+    let ran = session.run(context, "Run the tests.", []).await;
+    let refused = ran.result.expect_err("nothing is asked").to_string();
+    assert!(refused.contains("left nothing for the model"), "{refused}");
+}
+
+/// A step can add to what the person asks and rewrite it as well, or rewrite
+/// the reply before it. The program is asked both, and nothing earlier.
+#[tokio::test]
+async fn a_rewritten_request_is_asked_with_what_a_step_adds_to_it() {
+    for takes_out in ["Please ", "e"] {
+        let mut session = Session::new(Program::ClaudeCode).await;
+        session.steps = Some(Arc::new(Steps {
+            takes_out: Some(takes_out),
+            adds: Some("Also book a projector."),
+            ..Steps::default()
+        }));
+        let context = vec![
+            user("Send the invoice."),
+            assistant("Sent."),
+            user("Please Book the room."),
+        ];
+        let request = "Please Book the room.".replace(takes_out, "");
+        let asks = claude_replies("new", "Booked.", move |_, prompt| {
+            assert_eq!(prompt, format!("{request}\n\nAlso book a projector."));
+        });
+        let ran = session.run(context, "Please Book the room.", [asks]).await;
+        ran.result.expect("the request is answered");
+    }
+}
+
+/// A context put together without the person's message has it added, and what
+/// they asked before stays what was said before.
+#[tokio::test]
+async fn a_context_without_the_person_s_message_asks_it_and_no_earlier_one() {
+    let session = Session::new(Program::ClaudeCode).await;
+    session
+        .run(
+            vec![user("Send the invoice."), assistant("Sent.")],
+            "Thank you.",
+            [claude_replies("new", "Done.", |stage, prompt| {
+                assert_eq!(prompt, "Thank you.");
+                let told = stage.argument_file("--append-system-prompt-file");
+                assert!(told.contains("[user] Send the invoice."), "{told}");
+            })],
+        )
+        .await;
+}
+
+/// Messages that waited for the turn before to end are answered by one turn,
+/// so a program new to the conversation is asked all of them.
+#[tokio::test]
+async fn messages_that_waited_together_are_all_asked_of_a_new_program() {
+    let session = Session::new(Program::ClaudeCode).await;
+    session
+        .run(
+            vec![
+                user("Send the invoice."),
+                assistant("Sent."),
+                user("Book the room."),
+                user("And the projector."),
+            ],
+            "Book the room.\n\nAnd the projector.",
+            [claude_replies("new", "Booked.", |stage, prompt| {
+                assert_eq!(prompt, "Book the room.\n\nAnd the projector.");
+                let told = stage.argument_file("--append-system-prompt-file");
+                assert!(!told.contains("Book the room."), "{told}");
+            })],
+        )
+        .await;
+}
+
+/// What corrects something the program was told earlier goes with the
+/// person's message. Where a step takes it out, the program would go on by
+/// what it was told, so it begins another conversation.
+#[tokio::test]
+async fn a_program_is_not_gone_on_with_where_a_step_takes_out_the_correction() {
+    let note = swage_context::opening::change_note(&[swage_context::opening::OpeningChange {
+        element: "prompts".to_owned(),
+        key: "AGENTS.md".to_owned(),
+        label: "AGENTS.md".to_owned(),
+        text: Some("Release on Tuesdays.".to_owned()),
+        earlier: None,
+    }])
+    .expect("a change is told");
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let mut context = vec![user("One?")];
+    session
+        .run(
+            context.clone(),
+            "One?",
+            [claude_replies("kept", "One.", |_, _| {})],
+        )
+        .await;
+    context.extend([
+        assistant("One."),
+        swage_context::opening::noted(user("Two?"), &note),
+    ]);
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some(Box::leak(note.into_boxed_str())),
+        ..Steps::default()
+    }));
+    session
+        .run(
+            context,
+            "Two?",
+            [claude_replies("new", "Two.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume"), None);
+                assert_eq!(prompt.trim(), "Two?");
+            })],
+        )
+        .await;
+}
+
 /// A call of the model cut off by a Stop took what it had been counted at.
 #[tokio::test]
 async fn a_stopped_turn_counts_the_call_in_hand() {
@@ -1879,6 +2143,8 @@ fn asks_leave_for(calls: Vec<(Value, bool)>) -> Part {
 #[tokio::test]
 async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool_would_be() {
     let mut session = Session::new(Program::Antigravity).await;
+    // The sandbox Antigravity runs a command in opens the whole workspace.
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
     session.answers = vec![
         ApprovalDecisionValue::Approved,
         ApprovalDecisionValue::Rejected,
@@ -1891,10 +2157,8 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
             [asks_leave_for(vec![
                 (command("make"), true),
                 (writing(&workspace.join("notes.md")), false),
-                // None of these is the person's to be asked about.
+                // Neither of these is the person's to be asked about.
                 (reading(&workspace.join("notes.md")), true),
-                (writing(&workspace.join(".git/config")), false),
-                (reading(Path::new("/etc/passwd")), false),
                 (
                     json!({ "toolCallId": "c4", "name": "browse", "kind": "fetch" }),
                     false,
@@ -1905,7 +2169,7 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
     assert_eq!(ran.reply(), "Done.");
     assert_eq!(ran.questions(), ["shell", "file_write"]);
     let actions = session.actions().await;
-    assert_eq!(actions.len(), 6);
+    assert_eq!(actions.len(), 4);
     let mut allowed: Vec<_> = actions
         .iter()
         .filter(|action| action["allowed"] == true)
@@ -1920,6 +2184,8 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
 #[tokio::test]
 async fn what_antigravity_does_itself_is_shown_and_recorded_as_calls() {
     let mut session = Session::new(Program::Antigravity).await;
+    // The sandbox Antigravity runs a command in opens the whole workspace.
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
     session.answers = vec![ApprovalDecisionValue::Approved];
     let ran = session
         .run(
@@ -2004,6 +2270,8 @@ async fn a_command_antigravity_was_running_as_its_turn_ended_is_shown_as_cancell
     other["toolCallId"] = "c9".into();
     for stopped in [true, false] {
         let mut session = Session::new(Program::Antigravity).await;
+        // The sandbox Antigravity runs a command in opens the whole workspace.
+        std::fs::remove_dir(session.workspace().join(".git")).unwrap();
         session.answers = vec![ApprovalDecisionValue::Approved];
         session.stops_at_an_open_question = true;
         let other = other.clone();
@@ -2056,7 +2324,8 @@ async fn a_command_antigravity_was_running_as_its_turn_ended_is_shown_as_cancell
 
 #[tokio::test]
 async fn a_program_loses_reads_in_a_withdrawn_folder_except_where_still_granted() {
-    let session = Session::new(Program::Antigravity).await;
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![ApprovalDecisionValue::Rejected; 2];
     let workspace = session.workspace();
     let ran = session
         .run(
@@ -2075,7 +2344,8 @@ async fn a_program_loses_reads_in_a_withdrawn_folder_except_where_still_granted(
         )
         .await;
     assert_eq!(ran.reply(), "Done.");
-    assert!(ran.questions().is_empty());
+    // The run has to ask for the folder now, whichever way a file is named.
+    assert_eq!(ran.questions(), ["file_read", "file_read"]);
 }
 
 #[tokio::test]
@@ -2093,6 +2363,120 @@ async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
         .await;
     assert_eq!(ran.questions(), ["file_write"]);
     assert_eq!(session.actions().await[0]["allowed"], false);
+}
+
+/// Outside the workspace, Antigravity's own file actions name their places as
+/// the session's tools would, and a command its sandbox does not hold waits
+/// for the yes that running outside Swage's limits does. A place Swage keeps
+/// read-only is nobody's to open.
+#[tokio::test]
+async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![
+        ApprovalDecisionValue::Approved,
+        ApprovalDecisionValue::Rejected,
+        // Whether the command may run, and outside the limits.
+        ApprovalDecisionValue::Approved,
+    ];
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+    std::fs::write(outside.join("a"), "").unwrap();
+    let git = session.workspace().join(".git/config");
+    let mut unheld = command("make");
+    unheld["rawInput"]["BypassSandbox"] = json!(true);
+    session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![
+                (reading(&outside.join("a")), true),
+                (reading(Path::new("/etc/passwd")), false),
+                (writing(&git), false),
+                (unheld, true),
+            ])],
+        )
+        .await;
+    let events = session.storage.list_audit_events().await.unwrap();
+    let decided: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "resource_decided")
+        .map(|event| {
+            let said = |key: &str| event.metadata[key].as_str().unwrap_or_default().to_owned();
+            (
+                said("tool"),
+                said("resource"),
+                said("decision"),
+                said("because"),
+            )
+        })
+        .collect();
+    let row = |tool: &str, resource: String, decision: &str, because: &str| {
+        (
+            tool.to_owned(),
+            resource,
+            decision.to_owned(),
+            because.to_owned(),
+        )
+    };
+    let git = git.parent().unwrap().display();
+    assert_eq!(
+        decided,
+        [
+            row(
+                "file_read",
+                format!("folder.read:{}", outside.display()),
+                "asked",
+                ""
+            ),
+            row(
+                "file_read",
+                format!("folder.read:{}", outside.display()),
+                "allowed",
+                ""
+            ),
+            row("file_read", "folder.read:/etc".into(), "asked", ""),
+            row(
+                "file_read",
+                "folder.read:/etc".into(),
+                "refused",
+                "declined"
+            ),
+            row(
+                "file_write",
+                format!("folder:{git}"),
+                "refused",
+                "not_offered"
+            ),
+            row("shell", "tool:shell".into(), "asked", ""),
+            row("shell", "tool:shell".into(), "allowed", ""),
+            row("shell", "unconfined".into(), "asked", ""),
+            row("shell", "unconfined".into(), "allowed", ""),
+        ]
+    );
+}
+
+/// Work handed on by an agent that lacked the tool, in a folder of the
+/// conversation's own: the person is asked once whether the work may use it.
+#[tokio::test]
+async fn antigravity_waits_once_for_a_tool_the_handing_agent_lacked() {
+    let mut session = Session::new(Program::Antigravity).await;
+    (session.state).replace_tool_dispatcher(Session::dispatcher());
+    let workspace = session.workspace().canonicalize().unwrap();
+    session.limits = crate::turn::Limits::of(swage_tool::run_access::RunAccess::default());
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    let notes = workspace.join("notes.md");
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [asks_leave_for(vec![
+                (reading(&notes), true),
+                (reading(&notes), true),
+            ])],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert_eq!(ran.questions(), ["file_read"]);
 }
 
 /// The program's sandbox goes on opening what the session has lost, so a
@@ -2243,6 +2627,7 @@ async fn a_program_that_ends_while_a_question_is_open_ends_the_turn() {
 #[tokio::test]
 async fn a_resumed_program_that_fails_once_let_act_is_not_asked_again() {
     let mut session = Session::new(Program::Antigravity).await;
+    std::fs::remove_dir(session.workspace().join(".git")).unwrap();
     let first = vec![user("One?")];
     session
         .run(
