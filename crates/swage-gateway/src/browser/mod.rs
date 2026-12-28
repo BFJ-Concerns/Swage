@@ -3691,6 +3691,9 @@ pub fn chromium_command(
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--password-store=basic")
         .arg("--disable-gpu")
+        // An alert pauses its renderer. Sharing one across embedded sites
+        // would also pause unrelated conversations using the same site.
+        .arg("--enable-features=DisableProcessReuse")
         .arg("--force-renderer-accessibility")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")

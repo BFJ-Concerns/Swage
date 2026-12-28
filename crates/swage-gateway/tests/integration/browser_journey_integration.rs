@@ -388,6 +388,9 @@ impl CrossSiteFixture {
             .route("/inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
             }))
+            .route("/embed-question", get(move || async move {
+                Html(format!(r#"<iframe src="http://localhost:{port}/question"></iframe>"#))
+            }))
             .route("/delayed-click", get(move || async move {
                 Html(format!(r#"<button onclick="open('http://localhost:{port}/interrupt', '_blank', 'width=400,height=300')">Open window</button>
                     <button onclick="const req=new XMLHttpRequest(); req.open('POST','/wait-click',false); req.send()">Wait</button>"#))
@@ -2063,6 +2066,47 @@ async fn a_window_interrupting_a_prompt_leaves_its_draft_intact() {
     let original = click_on(&turn, &interrupt, "OK").await;
     let page = click_on(&turn, &original, "OK").await;
     assert!(page.contains("Answer: Ada Lovelace"), "{page}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_in_an_embedded_site_only_blocks_its_own_conversation() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let first = host.turn("first");
+    soon("the embedded question", async {
+        let mut asked = first
+            .navigate(&fixture.url("/embed-question"))
+            .await
+            .unwrap();
+        while !asked.output.contains("We use cookies.") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            asked = first.snapshot().await.unwrap();
+        }
+    })
+    .await;
+    let other = host.turn("other");
+    let loaded = soon(
+        "a second conversation embedding the same site",
+        other.navigate(&fixture.url("/embed")),
+    )
+    .await
+    .unwrap();
+    assert!(
+        loaded.output.contains("The article itself."),
+        "{}",
+        loaded.output
+    );
+    assert_eq!(fixture.landed(), 2);
+    let still = first.snapshot().await.unwrap();
+    click_on(&first, &still.output, "OK").await;
     host.shutdown().await;
 }
 
