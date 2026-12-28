@@ -1809,6 +1809,8 @@ export function createStreamingStore(
       // stop: the turn it was sent behind can end while nothing is connected.
       options?.connectionStore?.takeBackMessages?.(conversationId, NOT_SENT_STOPPED);
       if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
+      // The reply already has its Stop: this one was for what was sent since.
+      if (stream?.stopRequestedState.current) return;
       const generation = stream?.activeTurnGeneration;
       await (options?.stopTurn ?? stopConversationTurn)(conversationId);
       // The ending and the next queued turn can both arrive before the HTTP response.
