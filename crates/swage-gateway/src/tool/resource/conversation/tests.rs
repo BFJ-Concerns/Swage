@@ -639,8 +639,16 @@ async fn search_resumes_after_newer_messages_arrive() {
             .map(|i| format!("parcel {i}"))
             .collect::<Vec<_>>()
     );
-    next["query"]["cursor"] = json!("bad cursor");
-    assert!(tool.execute(next, &context).await.is_err());
+    for invalid in [
+        json!("bad cursor"),
+        serde_json::from_str(first["next_cursor"].as_str().unwrap()).unwrap(),
+        json!({"page":2}),
+    ] {
+        next["query"]["cursor"] = invalid;
+        assert!(tool.execute(next.clone(), &context).await.is_err());
+    }
+    next["query"]["cursor"] = json!(null);
+    assert!(tool.execute(next, &context).await.is_ok());
     assert!(
         tool.execute(
             json!({"operation":"search_conversations","query":{"text":"  "}}),
