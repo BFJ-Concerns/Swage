@@ -232,3 +232,60 @@ async fn a_codex_sign_in_check_hides_renewals_in_other_account_errors() {
         );
     }
 }
+
+/// Codex uses such a token in place of its sign-in, and can repeat it in the
+/// first thing it says. The environment is set for a process of the test's
+/// own, away from other tests.
+#[test]
+fn a_token_codex_is_given_in_its_environment_is_hidden_whatever_is_asked_first() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "installed_program::codex::tests::sign_in::with_an_access_token_in_the_environment",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CODEX_ACCESS_TOKEN", GIVEN_TOKEN)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const GIVEN_TOKEN: &str = "given-at-the-start-7Qx";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run with the token in its environment by a_token_codex_is_given_in_its_environment_is_hidden_whatever_is_asked_first"]
+async fn with_an_access_token_in_the_environment() {
+    for method in ["account/read", "account/login/start", "account/logout"] {
+        let (state, mut server) = AccountServer::connect(Duration::from_secs(5)).await;
+        let answer = async {
+            let id = server.receive(method).await;
+            server
+                .answer(json!({"id":id,"error":{
+                    "code":-1, "message":format!("no use for {GIVEN_TOKEN}")
+                }}))
+                .await;
+        };
+        let ask = async {
+            match method {
+                "account/read" => sign_in_state(&state).await.unwrap_err(),
+                "account/login/start" => {
+                    start_sign_in(&state, Default::default()).await.unwrap_err()
+                }
+                _ => sign_out(&state).await.unwrap_err(),
+            }
+        };
+        let (error, ()) = tokio::join!(ask, answer);
+        assert!(error.contains("no use for [REDACTED_SECRET]"), "{error}");
+        // Reading the stored secrets again leaves it among the values.
+        state.secret_manager.refresh_registered_values().await;
+        let mut said = format!("refused {GIVEN_TOKEN}");
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut said).await;
+        assert_eq!(said, "refused [REDACTED_SECRET]");
+    }
+}

@@ -226,7 +226,13 @@ async fn serve(
         }
     };
     state.activity_tracker.record_activity();
-    let acceptance = tokio::spawn(accept_submission(state.clone(), request, id, true));
+    let acceptance = tokio::spawn(accept_submission(
+        state.clone(),
+        request,
+        id,
+        true,
+        crate::turn::Limits::NONE,
+    ));
     let (accepted, thread_id) = match acceptance.await {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {
@@ -398,7 +404,11 @@ fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
         } => TurnFollowEvent::ApprovalRequired {
             approval: ApprovalSummary {
                 id: approval_id,
+                asked_in_turn: owner.turn_id(),
+                // Whoever follows a turn sent it, so no schedule asks here.
+                schedule_id: None,
                 owner,
+                conversation_id: None,
                 agent_id,
                 subject,
                 offered,

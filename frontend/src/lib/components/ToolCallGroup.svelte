@@ -21,6 +21,8 @@
 
   interface Props {
     entries: RunEntry[];
+    /** The turn that made the calls. */
+    turnId?: string;
     foldKey?: string;
     /** The last entry is still receiving reasoning. */
     thinking?: boolean;
@@ -30,7 +32,7 @@
     awaitsRecord?: boolean;
   }
 
-  let { entries, foldKey, thinking = false, live = false, awaitsRecord = false }: Props = $props();
+  let { entries, turnId, foldKey, thinking = false, live = false, awaitsRecord = false }: Props = $props();
 
   const calls = $derived(callsOf(entries));
   const hasReasoning = $derived(entries.some((entry) => entry.type === "reasoning"));
@@ -165,7 +167,7 @@
         {:else}
           {@const toolCall = entry.call}
           {#key toolCall.call_id}
-            <ToolCallDisplay {toolCall} isLive={live && toolCall.status == null} {awaitsRecord} stateKey={`${key}/${index}:${toolCall.call_id}`} />
+            <ToolCallDisplay {toolCall} {turnId} isLive={live && toolCall.status == null} {awaitsRecord} stateKey={`${key}/${index}:${toolCall.call_id}`} />
           {/key}
         {/if}
       {/each}

@@ -18,6 +18,18 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::test_support::{MockProvider, make_state_with_session, observe_until};
 
+/// The word that the login the turn `asked_in` asked for is there.
+fn login_there(id: Uuid, asked_in: Uuid) -> Answered<'static> {
+    Answered {
+        kind: "login_request",
+        id,
+        asked_in: Some(asked_in),
+        schedules: &[],
+        asked_at: Vec::new(),
+        word: "The login is there.",
+    }
+}
+
 /// The word that a login is there, sent to `delivery_targets`.
 fn answer_to(attended: bool, delivery_targets: Vec<serde_json::Value>) -> QueuedInputSource {
     QueuedInputSource {
@@ -152,16 +164,9 @@ async fn check_chat_resumption(immediate: bool) {
         .await
         .expect("the chat has its reply");
 
-    take_up(
-        &state,
-        session_id,
-        Some(asked_in),
-        &[],
-        "The login is there.",
-        Uuid::new_v4(),
-    )
-    .await
-    .unwrap();
+    take_up(&state, session_id, login_there(Uuid::new_v4(), asked_in))
+        .await
+        .unwrap();
     let replies = observe_until(async || {
         let replies = replied(&state, session_id).await;
         (replies.len() == 2).then_some(replies)
@@ -258,6 +263,7 @@ async fn reporting_schedule(state: &AppState) -> swage_storage::Schedule {
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap()
@@ -299,16 +305,9 @@ async fn a_schedules_work_goes_on_unattended_and_replies_where_the_schedule_send
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
-    take_up(
-        &state,
-        session_id,
-        Some(turn.id),
-        &[],
-        "The login is there.",
-        Uuid::new_v4(),
-    )
-    .await
-    .unwrap();
+    take_up(&state, session_id, login_there(Uuid::new_v4(), turn.id))
+        .await
+        .unwrap();
     let queued = state
         .storage
         .list_queued_turn_inputs(session_id)
@@ -375,6 +374,48 @@ async fn ask_in(state: &AppState, session_id: Uuid, turn_id: Uuid) -> Uuid {
     .await
     .unwrap()
     .id
+}
+
+/// Work another agent sent to the conversation goes on, once a login is there,
+/// as held as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_on_within_the_limits_the_asking_work_came_with() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let limits = Limits::of(swage_tool::run_access::RunAccess::default()).stored();
+    for limits in [limits, None] {
+        let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            &*state.storage,
+            conversation,
+            None,
+        )
+        .await
+        .unwrap();
+        let asking = state
+            .storage
+            .create_attributed_turn(
+                NewTurn {
+                    thread_id: thread.id,
+                    agent_id: FIXTURE_AGENT_ID.into(),
+                    state: TurnState::Completed,
+                    user_input: Some("work".into()),
+                    parent_turn_id: None,
+                },
+                swage_storage::model::TurnAttribution {
+                    limits_handed_on: limits.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = ask_in(&state, conversation, asking.id).await;
+        hold(&state, conversation).await;
+        crate::login::request::decline(&state, id).await.unwrap();
+        assert_eq!(
+            waiting(&state, conversation).await[0].limits_handed_on,
+            limits
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -487,7 +528,7 @@ async fn retrying_an_answer_after_consumption_does_not_queue_it_again() {
     hold(&state, conversation).await;
     let id = Uuid::new_v4();
     let retry = async || {
-        take_up(&state, conversation, Some(asking.id), &[], "Settled.", id)
+        take_up(&state, conversation, login_there(id, asking.id))
             .await
             .unwrap();
     };
@@ -554,6 +595,7 @@ async fn check_mixed_batch(refused: MessageOrigin) {
             },
             Vec::new(),
             None,
+            crate::turn::Limits::NONE,
         )
         .await
         .unwrap();
@@ -1067,6 +1109,7 @@ async fn a_persons_stop_leaves_the_queue_standing_after_the_agent_stopped_its_wo
     state
         .storage
         .enqueue_turn_input(NewQueuedTurnInput {
+            limits_handed_on: None,
             session_id: conversation,
             thread_id: thread,
             origin: MessageOrigin::User,
@@ -1144,6 +1187,7 @@ async fn an_answer_after_a_restart_reaches_the_chat_that_asked() {
     let message = state.storage.list_pending_channel_messages().await.unwrap()[0].id;
     let thread = state.storage.list_by_session(conversation).await.unwrap()[0].id;
     let input = |channel_message_ids| NewQueuedTurnInput {
+        limits_handed_on: None,
         session_id: conversation,
         thread_id: thread,
         origin: MessageOrigin::User,
@@ -1205,6 +1249,7 @@ async fn a_message_run_again_after_a_stop_is_answered() {
     let message = state
         .storage
         .enqueue_turn_input(NewQueuedTurnInput {
+            limits_handed_on: None,
             session_id: conversation,
             thread_id: thread,
             origin: MessageOrigin::User,

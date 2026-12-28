@@ -4,10 +4,12 @@
 //! rejects binary files, and truncates output that exceeds the configured limit.
 
 use super::call_limits;
+use super::cut_edges::{AROUND, TextCut, note_cut};
 use super::output_window::optional_offset_bytes;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_core::secret_masking::whole_characters;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
@@ -56,7 +58,7 @@ impl Tool for FileReadTool {
                 "max_output_bytes": call_limits::page_schema(),
                 "path": {
                     "type": "string",
-                    "description": "The file to read: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach."
+                    "description": "The file to read: relative to the session's working directory, or absolute. Where reading there waits for the person's yes, the call itself asks them."
                 },
                 "start_line": {
                     "type":"integer", "minimum":1,
@@ -255,16 +257,33 @@ fn read_window(
     if known_total.is_some_and(|total| offset as u64 > total) {
         return Err(invalid());
     }
+    let before = offset.min(AROUND);
     source
-        .seek(SeekFrom::Start(offset as u64))
+        .seek(SeekFrom::Start((offset - before) as u64))
         .map_err(|e| failure(e.to_string()))?;
-    let mut bytes = Vec::with_capacity(max_bytes.min(8192));
+    let mut around = Vec::with_capacity(before + max_bytes.min(8192));
     // Include one byte of lookahead even when a single wide character exceeds the budget.
     let window_bytes = max_bytes.saturating_add(3).max(5);
+    let wanted = window_bytes.saturating_add(before + AROUND);
     source
-        .take(window_bytes as u64)
-        .read_to_end(&mut bytes)
+        .take(wanted as u64)
+        .read_to_end(&mut around)
         .map_err(|e| failure(e.to_string()))?;
+    let mut begins = before.min(around.len());
+    // A place inside a character is read from the start of it: neither half
+    // is part of any text, and so of no stored value.
+    let into = (1..=begins.min(3)).find(|back| {
+        let ahead = &around[begins - back..];
+        let first = ahead[..ahead.len().min(4)].utf8_chunks().next();
+        first
+            .and_then(|chunk| chunk.valid().chars().next())
+            .is_some_and(|character| character.len_utf8() > *back)
+    });
+    if let Some(into) = into {
+        begins -= into;
+        offset -= into;
+    }
+    let (before, bytes) = around.split_at(begins);
 
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
@@ -297,6 +316,18 @@ fn read_window(
     let next = offset + consumed;
     let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
     let mut result = json!({"output": output});
+    let left = &bytes[consumed..];
+    let after = whole_characters(&left[..left.len().min(AROUND)]);
+    if !before.is_empty() || !left.is_empty() {
+        note_cut(
+            &mut result,
+            TextCut::Page {
+                before: String::from_utf8_lossy(before).into_owned(),
+                after: String::from_utf8_lossy(after).into_owned(),
+                goes_on: around.len() == wanted || after.len() < left.len(),
+            },
+        );
+    }
     if offset > 0 || has_more {
         result["offset_bytes"] = json!(offset);
         result["total_bytes"] = json!(known_total);
@@ -603,7 +634,7 @@ mod regression_tests {
         let source = Guarded {
             inner: std::io::Cursor::new(vec![b'x'; 1_000_000]),
             consumed: 0,
-            allowance: 8192 + 20,
+            allowance: 8192 + 20 + 2 * AROUND,
         };
         let result = read_window(
             source,
@@ -619,6 +650,25 @@ mod regression_tests {
         assert_eq!(result["output"], "x".repeat(16));
         assert_eq!(result["next_offset_bytes"], 900_016);
         assert_eq!(result["total_bytes"], 1_000_000);
+    }
+    /// The rest of what was read does not travel with a short selection.
+    #[test]
+    fn a_line_of_a_large_file_makes_a_small_result() {
+        let mut file = b"first\n".to_vec();
+        file.resize(1_000_000, b'x');
+        let result = read_window(
+            std::io::Cursor::new(file),
+            1_000_000,
+            "notes",
+            ReadSelection {
+                line_count: Some(1),
+                ..Default::default()
+            },
+            500_000,
+        )
+        .unwrap();
+        assert_eq!(result["output"], "first\n");
+        assert!(result.to_string().len() < 3 * AROUND);
     }
     #[test]
     fn regression_binary_never_reads_past_sample() {
@@ -685,7 +735,7 @@ mod regression_tests {
             .execute(json!({"path":"notes", "offset_bytes":2}), &ctx)
             .await
             .unwrap();
-        assert_eq!(result["output"], "�");
+        assert_eq!(result["output"], "é");
         assert_eq!(result["next_offset_bytes"], 3);
     }
 }

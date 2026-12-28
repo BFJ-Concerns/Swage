@@ -11,7 +11,8 @@ use swage_protocol::hosting::{
     AgentDefinitionListResponse, AgentDefinitionMutationResponse, AgentDefinitionResponse,
     AgentDefinitionScopeQuery, ConversationModelCatalogue, CreateAgentDefinitionRequest,
     EffectiveAgentDefinitionListResponse, EffectiveAgentDefinitionResponse,
-    EffectiveAgentDefinitionSourceScope, ScheduleWithoutAgent, UpdateAgentDefinitionRequest,
+    EffectiveAgentDefinitionSourceScope, ScheduleWithoutAgent, SessionStart,
+    UpdateAgentDefinitionRequest,
 };
 
 use crate::{
@@ -131,9 +132,11 @@ async fn effective_agent_definitions_for_scope(
                     .as_ref()
                     .map(|config| config.tools_without_effect.clone())
                     .unwrap_or_default();
+                let session_start = session_start(&config);
                 effective_agent_definition_response(
                     effective,
                     tools_without_effect,
+                    session_start,
                     config
                         .as_ref()
                         .map(|cfg| {
@@ -194,6 +197,7 @@ async fn effective_agent_definitions_for_scope(
             } else {
                 EffectiveAgentDefinitionSourceScope::Topic
             },
+            session_start: session_start(&config),
             model_catalogue: Some(conversation_model_catalogue(config)),
         });
     }
@@ -206,6 +210,7 @@ async fn effective_agent_definitions_for_scope(
 fn effective_agent_definition_response(
     effective: crate::service::EffectiveAgentDefinition,
     tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
+    session_start: Option<SessionStart>,
     unmatched_denials: Vec<String>,
     model_catalogue: Option<ConversationModelCatalogue>,
 ) -> EffectiveAgentDefinitionResponse {
@@ -234,8 +239,21 @@ fn effective_agent_definition_response(
         selectable: effective.selectable,
         is_default: false,
         source_scope,
+        session_start,
         model_catalogue,
     }
+}
+
+/// How a session opened with this agent starts, as `config` resolves it.
+fn session_start(
+    config: &Result<swage_config::ResolvedConfig, GatewayError>,
+) -> Option<SessionStart> {
+    let config = config.as_ref().ok()?;
+    Some(SessionStart {
+        permission_preset: config.permission_preset,
+        ask_before_changes: config.ask_before_changes,
+        sandbox_enabled: config.sandbox.enabled,
+    })
 }
 
 fn conversation_model_catalogue(

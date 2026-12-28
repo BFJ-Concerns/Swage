@@ -1794,6 +1794,7 @@ async fn budget_snapshot_funds_the_following_closing_segment_from_the_reserve() 
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2520,6 +2521,7 @@ async fn saved_run_winds_down_into_reserve_and_replays_the_boundary() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2652,6 +2654,7 @@ async fn failed_refusal_transition_only_latches_wind_down_through_a_later_snapsh
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2743,6 +2746,7 @@ async fn failed_refusal_transition_completion_does_not_latch_on_replay() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -2874,6 +2878,7 @@ async fn snapshot_transition_completion_retries_before_latching_on_resume() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");

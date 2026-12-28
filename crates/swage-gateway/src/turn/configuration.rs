@@ -196,6 +196,7 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;
     agent_config.question_timers = config.runtime.hitl.clone();
     agent_config.permission_preset = config.permission_preset;
+    agent_config.ask_before_changes = config.ask_before_changes;
     if !config.default_model_id().is_empty() {
         agent_config.model_id = Some(config.default_model_id().to_string());
     }
@@ -297,6 +298,8 @@ pub(crate) fn with_drawn_short_replies(
     config
 }
 
+/// How an agent is set up to work in `topic`, on work held by `handed_on`, and
+/// the folder it works in.
 pub(crate) async fn build_agent_config_for_topic_workspace(
     state: &AppState,
     agent_id: String,
@@ -305,10 +308,14 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     topic: &swage_storage::model::Topic,
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
+    answers: &crate::question::SessionAnswers,
+    handed_on: Option<&super::HandedOn>,
 ) -> (AgentConfig, ResolvedToolRoot) {
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
-            .await;
+            .await
+            .within(handed_on)
+            .less_what_waits(&super::WaitingFolders::of(config, &answers.subjects()));
     let scratch = session_tool_output_directory(
         &state.config_root,
         &topic.location(),
@@ -316,9 +323,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         session_metadata,
     );
     let (tool_root, mut allowed_paths) = workspace_with_scratch(&workspace_policy, scratch.clone());
-    // Work in the topic with no session of its own yet takes what the person
-    // allowed for the topic's sessions and for every session.
-    let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
+    let answers = answers.clone().within(handed_on);
     let withdrawable_paths = withdrawable_paths(&tool_root, &allowed_paths, &answers);
     append_remembered_write_locations(&mut allowed_paths, &answers, None);
     let mut agent_config =
@@ -403,18 +408,18 @@ impl ResolvedToolRoot {
 
 /// Replace the topic's folders and location answers together. A worker's
 /// only grant is its placement, which can be withdrawn even when it names
-/// a subdirectory or a separate worktree.
-pub(super) fn place_worker(
-    mut config: AgentConfig,
-    path: PathBuf,
-) -> (AgentConfig, ResolvedToolRoot) {
-    let root = ResolvedToolRoot::worker_placement(path);
-    config = config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
-    config.withdrawable_paths.clone_from(&config.allowed_paths);
+/// a subdirectory or a separate worktree. Where its work may not have that
+/// directory, `root` is the folder Swage keeps for the session instead.
+pub(super) fn place_worker(config: AgentConfig, root: &ResolvedToolRoot) -> AgentConfig {
+    let mut config = config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
+    config.withdrawable_paths = match root.source {
+        ToolRootSource::ManagedScratch => Vec::new(),
+        _ => config.allowed_paths.clone(),
+    };
     config.remembered_answers.retain(|subject| {
         subject.kind() != swage_protocol::client::question::QuestionKind::Location
     });
-    (config, root)
+    config
 }
 
 pub(super) fn resolve_turn_tool_root(
@@ -537,7 +542,10 @@ pub(super) fn withdrawable_paths(
 /// a location allowed for writing joins them. A location allowed for
 /// reading alone stays outside: a call that reads it is passed at the
 /// turn's own gate, which knows the access asked, and a call that writes to
-/// it raises the question again (`AgentConfig::remembered_answers`).
+/// it raises the question again (`AgentConfig::remembered_answers`). The
+/// home folder stays outside too: an allowed path is open whole, and a yes for
+/// the home opens what programs keep there. Each call has it beside them
+/// (`TurnAccess::settle_places`).
 pub(super) fn append_remembered_write_locations(
     allowed_paths: &mut Vec<PathBuf>,
     answers: &crate::question::SessionAnswers,
@@ -546,8 +554,12 @@ pub(super) fn append_remembered_write_locations(
     if worker_placement_metadata_present(session_metadata) {
         return;
     }
+    let home = super::home_folder();
     for (path, access) in answers.locations() {
-        if access == LocationAccess::Write && !allowed_paths.contains(&path) {
+        if access == LocationAccess::Write
+            && home.as_ref() != Some(&super::dispatcher::sandbox_path(&path))
+            && !allowed_paths.contains(&path)
+        {
             allowed_paths.push(path);
         }
     }
@@ -575,7 +587,9 @@ pub(crate) fn load_session_config(
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    load_session_config_from_root(&state.config_root, state.active_config(), scope, agent_id)
+    let mut installed = state.active_config();
+    installed.dangerously_skip_permissions |= state.config.dangerously_skip_permissions;
+    load_session_config_from_root(&state.config_root, installed, scope, agent_id)
 }
 
 /// The configuration an agent runs under in a topic: its file layers
@@ -675,14 +689,21 @@ pub(crate) struct WorkflowTurnModel {
 /// topic or agent file edit at the next turn under it, and a scope with no
 /// files of its own runs under the running configuration unchanged. A
 /// present but invalid scope file fails the turn.
+///
+/// Questions switched off for the installation are off in every scope,
+/// whatever its files say, so this is where that setting is read: a question
+/// is not put where the configuration returned here skips permissions.
 pub(crate) fn load_session_config_from_root(
     root: &Path,
     active_config: swage_config::ResolvedConfig,
     scope: &ScopeLocation,
     agent_id: &str,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    swage_config::overlay_scope_layers(active_config, root, scope, agent_id)
-        .map_err(|error| GatewayError::ConfigError(error.to_string()))
+    let off_everywhere = active_config.dangerously_skip_permissions;
+    let mut config = swage_config::overlay_scope_layers(active_config, root, scope, agent_id)
+        .map_err(|error| GatewayError::ConfigError(error.to_string()))?;
+    config.dangerously_skip_permissions |= off_everywhere;
+    Ok(config)
 }
 
 /// The tool rules a stored definition sets, where the configuration it runs
@@ -850,7 +871,7 @@ fn tools_without_effect(
         .allow
         .iter()
         .any(|name| name == "*")
-        .then(|| rules_against_all(&mut wildcard_tools(tools)))
+        .then(|| rules_against_all(&mut tools.iter().map(String::as_str)))
         .flatten()
         .map(|rules| ("*".to_owned(), rules));
     let named = definition.allow.iter().filter(|name| *name != "*").cloned();
@@ -947,15 +968,6 @@ fn grants_tool(permissions: &swage_config::model::ToolPermissionConfig, tool: &s
     })
 }
 
-/// Those of `tools` a wildcard stands for: all but the ones that take a
-/// grant by name.
-fn wildcard_tools(tools: &std::collections::BTreeSet<String>) -> impl Iterator<Item = &str> {
-    tools
-        .iter()
-        .map(String::as_str)
-        .filter(|tool| !swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(tool))
-}
-
 /// The tools `names` reach: a bundle's label reaches what `bundles` holds
 /// under it, and a name that is also one of the `tools` reaches that tool as
 /// well, as it does where a call is checked
@@ -1033,6 +1045,17 @@ fn expanded_allow(
     ))
 }
 
+/// The tools the approval rules of `permissions` name, bundles expanded.
+pub(crate) fn tools_named_for_approval(
+    permissions: &swage_config::model::ToolPermissionConfig,
+    tools: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    expanded_approval_entries(permissions, tools)
+        .iter()
+        .map(|entry| entry.tool_name().to_owned())
+        .collect()
+}
+
 pub(super) fn expanded_approval_entries(
     permissions: &swage_config::model::ToolPermissionConfig,
     tools: &std::collections::BTreeSet<String>,
@@ -1083,30 +1106,22 @@ pub(crate) fn effective_tool_permissions_record(
     sources: &ToolRuleSources,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let tools = tools.list().into_iter().map(str::to_owned).collect();
+    let tools: std::collections::BTreeSet<String> =
+        tools.list().into_iter().map(str::to_owned).collect();
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
         // A dispatcher with no tools leaves only the wildcard itself to hold
         // against the denials.
-        let mut stands_for = wildcard_tools(&tools).collect::<Vec<_>>();
+        let mut stands_for: Vec<&str> = tools.iter().map(String::as_str).collect();
         if stands_for.is_empty() {
             stands_for.push("*");
         }
-        let mut names = Vec::new();
-        if stands_for
+        let reaches_something = stands_for
             .into_iter()
-            .any(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
-        {
-            names.push("*".to_string());
-        }
-        names.extend(
-            swage_tool::permission::EXPLICIT_GRANT_TOOLS
-                .iter()
-                .filter(|&&tool| {
-                    swage_tool::permission::check_permission(permissions, tool).is_ok()
-                })
-                .map(|&tool| tool.to_string()),
-        );
-        names
+            .any(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok());
+        reaches_something
+            .then(|| "*".to_string())
+            .into_iter()
+            .collect()
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
         expanded_grants(permissions.allow.clone(), &bundles, &tools)
@@ -1246,10 +1261,8 @@ pub(crate) fn apply_dispatch_bound(
     )
 }
 
-/// Intersect a configuration's tool grants with `bound`'s and join their
-/// denials. A tool the two do not both grant leaves the allow list, so what
-/// the list names is what stands, and the deny list holds only what somebody
-/// denied.
+/// Only the starting tools have to appear on both sides. A tool the
+/// agent names later still meets either side's denials and reviews.
 fn apply_tool_permission_bound(
     config: swage_config::ResolvedConfig,
     bound: &swage_config::model::ToolPermissionConfig,
@@ -1270,84 +1283,37 @@ fn narrow_permissions(
     }
     config.original_denials.extend(denials);
     let worker = &mut config.runtime.tools.permissions;
-    let denied = joined_denials(worker, bound);
-    // A wildcard on one side grants none of these, so the other side's
-    // naming one is not enough, though the wildcard leaves that side's list
-    // as it stands.
-    let excluded: Vec<_> = swage_tool::permission::EXPLICIT_GRANT_TOOLS
-        .iter()
-        .copied()
-        .filter(|tool| !grants_tool(worker, tool) || !grants_tool(bound, tool))
-        .collect();
-    if let Some(bound_allow) = expanded_allow(bound, tools) {
-        let grants = match expanded_allow(worker, tools) {
-            Some(worker_allow) => worker_allow.intersection(&bound_allow).cloned().collect(),
-            None => bound_allow,
-        };
-        worker.require_approval = expanded_approval_entries(worker, tools)
-            .into_iter()
-            .filter(|entry| grants.contains(entry.tool_name()))
-            .collect();
-        worker.allow = grants.into_iter().collect();
-        // The retained entries are concrete tool names. A name that also
-        // labels a bundle must not add that bundle's grants back afterwards.
-        worker.bundles.clear();
-    }
-    if excluded.iter().any(|tool| grants_tool(worker, tool))
-        || (!denied.is_empty() && !worker.bundles.is_empty())
-    {
-        // Concrete names in place of bundle labels, so that one member of a
-        // bundle can leave without the rest; the bundles go with the labels,
-        // as above.
-        worker.require_approval = expanded_approval_entries(worker, tools);
-        let (wildcard, named): (Vec<_>, Vec<_>) = std::mem::take(&mut worker.allow)
-            .into_iter()
-            .partition(|entry| entry == "*");
-        worker.allow = wildcard;
-        worker.allow.extend(
-            expanded_grants(named, &worker.bundles, tools)
-                .into_iter()
-                .filter(|tool| !excluded.contains(&tool.as_str())),
-        );
-        worker.bundles.clear();
-    }
-    worker.deny = denied;
-    if bound.require_approval.is_empty() {
+    let bound_allow = expanded_allow(bound, tools);
+    if bound_allow.is_none() && bound.deny.is_empty() && bound.require_approval.is_empty() {
         return config;
     }
-    let worker_approval_names = expanded_names(
-        worker
+
+    // Resolve each side's bundles before combining the rules. A tool's
+    // name may itself be a bundle label on the other side.
+    let allow = match (expanded_allow(worker, tools), bound_allow) {
+        (Some(own), Some(other)) => own.intersection(&other).cloned().collect(),
+        (Some(names), None) | (None, Some(names)) => names.into_iter().collect(),
+        (None, None) => vec!["*".into()],
+    };
+    let denied = joined_denials(worker, bound);
+    let mut reviews = expanded_approval_entries(worker, tools);
+    let mut carried = expanded_names(
+        bound
             .require_approval
             .iter()
             .map(|entry| entry.tool_name().to_owned()),
-        &worker.bundles,
+        &bound.bundles,
         tools,
     );
-    // Carried demands follow the worker's resulting allow set, not just this
-    // bound's: an allow-all bound leaves an earlier bound's narrowing in
-    // place, and a demand for a tool the worker cannot call is inert noise in
-    // its recorded permissions.
-    let resulting_allow = expanded_allow(worker, tools);
-    let mut carried = std::collections::BTreeSet::new();
-    for entry in &bound.require_approval {
-        // Bound entries expand through the BOUND's own bundles, for the
-        // same aliasing reason as the allow intersection. They carry as
-        // plain demands — the worker's own approval defaults time them.
-        for concrete in expanded_names([entry.tool_name().to_string()], &bound.bundles, tools) {
-            if resulting_allow
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(&concrete))
-                && !worker_approval_names.contains(&concrete)
-            {
-                carried.insert(concrete);
-            }
-        }
+    // Keep the worker's timers. For a new review the worker's defaults apply.
+    for entry in &reviews {
+        carried.remove(entry.tool_name());
     }
-    worker.require_approval.extend(
-        carried
-            .into_iter()
-            .map(swage_config::model::RequireApprovalEntry::Simple),
-    );
+    reviews.extend(carried.into_iter().map(RequireApprovalEntry::Simple));
+    worker.allow = allow;
+    worker.deny = denied;
+    worker.require_approval = reviews;
+    worker.bundles.clear();
     config
 }
 
@@ -2050,11 +2016,10 @@ mod tests {
         };
         let applied = apply_task_definition(config, &definition, &tool_names(&[])).unwrap();
         assert_eq!(applied.runtime.tools.permissions.allow, vec!["file_read"]);
+        let shown = record(&applied, Some(reviewing(&applied)), &[]);
         assert_eq!(
-            applied.runtime.tools.permissions.require_approval,
-            vec![swage_config::model::RequireApprovalEntry::Simple(
-                "file_read".into()
-            )]
+            shown["require_approval"],
+            serde_json::json!(["file_read", "web_search"])
         );
         assert_eq!(applied.output.schema, definition.output_schema);
         assert_eq!(applied.output.max_retries, 4);
@@ -2244,17 +2209,22 @@ mod tests {
         let named = ["*", "settings", "channel", "shell"];
         assert_eq!(
             named_without_effect(&named, &allowing(&["*"]), None),
+            [],
+            "a wildcard in the installation's rules reaches every tool"
+        );
+        assert_eq!(
+            named_without_effect(&named, &allowing(&["shell"]), None),
             [
                 ("channel".into(), NotAllowed),
                 ("settings".into(), NotAllowed)
             ]
         );
         assert_eq!(
-            named_without_effect(&named, &allowing(&["*", "settings"]), None),
+            named_without_effect(&named, &allowing(&["shell", "settings"]), None),
             [("channel".into(), NotAllowed)]
         );
         assert_eq!(
-            named_without_effect(&named, &allowing(&["*", "configuration"]), None),
+            named_without_effect(&named, &allowing(&["shell", "configuration"]), None),
             [],
             "a bundle in the installation's rules grants the tools it holds"
         );
@@ -2292,7 +2262,7 @@ mod tests {
             named_without_effect(
                 &["settings"],
                 &install,
-                Some(&scoped_over(&install, Some(&["*"]), None))
+                Some(&scoped_over(&install, Some(&["shell"]), None))
             ),
             [("settings".into(), WithheldByFile)]
         );
@@ -2301,7 +2271,7 @@ mod tests {
             [("scheduling".into(), InstallationBundle)]
         );
         assert_eq!(
-            named_without_effect(&["*", "configuration"], &allowing(&["*"]), None),
+            named_without_effect(&["configuration"], &allowing(&["shell"]), None),
             [
                 ("configuration".into(), InstallationBundle),
                 ("configuration".into(), NotAllowed),
@@ -2309,11 +2279,7 @@ mod tests {
             "naming the bundle's tools leaves them for the installation to allow"
         );
         assert_eq!(
-            named_without_effect(
-                &["*", "configuration"],
-                &allowing(&["*", "configuration"]),
-                None
-            ),
+            named_without_effect(&["configuration"], &allowing(&["*"]), None),
             [("configuration".into(), InstallationBundle)]
         );
         assert_eq!(
@@ -2342,12 +2308,12 @@ mod tests {
         let install = |allow: &[&str]| with_bundles_named_after_tools(allowing(allow));
         for named in [&["*", "settings"][..], &["settings"]] {
             assert_eq!(
-                named_without_effect(named, &install(&["*"]), None),
+                named_without_effect(named, &install(&["file_read"]), None),
                 [("settings".into(), NotAllowed)],
                 "{named:?}"
             );
             assert_eq!(
-                named_without_effect(named, &install(&["*", "settings"]), None),
+                named_without_effect(named, &install(&["file_read", "settings"]), None),
                 [],
                 "{named:?}"
             );
@@ -2466,12 +2432,7 @@ mod tests {
                                 "{tool} by {route} runs unasked: {context}"
                             );
                         }
-                        let recorded = record.allow.iter().any(|name| {
-                            name == tool
-                                || (name == "*"
-                                    && !swage_tool::permission::EXPLICIT_GRANT_TOOLS
-                                        .contains(&tool))
-                        });
+                        let recorded = record.allow.iter().any(|name| name == tool || name == "*");
                         assert_eq!(recorded, given.is_ok(), "{tool} by {route}: {context}");
                     }
                 }
@@ -2507,19 +2468,19 @@ mod tests {
             &'static [ToolWithoutEffectReason],
         );
         let cases: [Case; 9] = [
-            (&["*"], &["settings"], None, None, &[NotAllowed, Denied]),
-            (&["*"], &[], Some(&["*"]), None, &[WithheldByFile]),
+            (&["shell"], &["settings"], None, None, &[NotAllowed, Denied]),
+            (&["*"], &[], Some(&["shell"]), None, &[WithheldByFile]),
             (&["*"], &[], Some(&["*", "settings"]), None, &[]),
             (
                 &["*"],
                 &["settings"],
-                Some(&["*"]),
+                Some(&["shell"]),
                 None,
                 &[WithheldByFile, Denied],
             ),
             (&["*"], &["settings"], Some(&["settings"]), None, &[Denied]),
             (
-                &["*"],
+                &["shell"],
                 &[],
                 None,
                 Some(&["settings"]),
@@ -2572,15 +2533,15 @@ mod tests {
             (&["*"], &["file_*"], &[]),
             (&["*"], &["*"], &[Denied]),
             (&["*"], &["[a-z]*"], &[Denied]),
-            (&["*"], &["file_*", "sh*"], &[Denied]),
+            (&["*"], &["file_*", "sh*", "sett*"], &[Denied]),
             (&["shell"], &[], &[]),
-            // A wildcard does not stand for the one tool granted here.
-            (&["settings"], &[], &[NotAllowed]),
+            // The one tool granted here is not among those there are.
+            (&["channel"], &[], &[NotAllowed]),
             // Lifting this denial would leave the wildcard as it is.
-            (&["settings"], &["shell"], &[NotAllowed]),
-            (&["settings"], &["file_*"], &[NotAllowed]),
+            (&["channel"], &["shell"], &[NotAllowed]),
+            (&["channel"], &["file_*"], &[NotAllowed]),
             (&["shell"], &["shell"], &[NotAllowed]),
-            (&["settings"], &["*"], &[NotAllowed, Denied]),
+            (&["channel"], &["*"], &[NotAllowed, Denied]),
             (&["shell"], &["*"], &[Denied]),
         ];
         let named = |rules: &[ToolWithoutEffectReason]| {
@@ -2600,7 +2561,7 @@ mod tests {
         let install = ruled(&["*"], &["shell"]);
         for (allow, deny, rules) in [
             (None, Some(&["*"][..]), &[WithheldByFile][..]),
-            (Some(&["settings"][..]), None, &[WithheldByFile]),
+            (Some(&["channel"][..]), None, &[WithheldByFile]),
             (Some(&["shell"]), None, &[WithheldByFile]),
             (Some(&["file_read"]), None, &[]),
         ] {
@@ -2621,10 +2582,9 @@ mod tests {
             (&["*"][..], &[][..]),
             (&["**"], &[]),
             (&["[a-z]*"], &[]),
-            (&["file_*", "sh*"], &["*", "settings"]),
-            (&["file_*", "sh*", "settings"], &["*"]),
-            (&["file_*", "sh*", "topic"], &["settings"]),
-            (&["shell"], &["*", "settings"]),
+            (&["file_*", "sh*", "topic", "settings"], &[]),
+            (&["file_*", "sh*", "topic"], &["*"]),
+            (&["shell"], &["*"]),
         ] {
             let mut config = allowing(&["*", "settings"]);
             config.runtime.tools.permissions.deny =
@@ -2653,7 +2613,7 @@ mod tests {
     #[test]
     fn what_a_definition_itself_withholds_is_not_named_without_effect() {
         let applied = under_definition(
-            allowing(&["*"]),
+            allowing(&["topic"]),
             &definition_with(
                 "",
                 None,
@@ -2678,14 +2638,14 @@ mod tests {
     #[test]
     fn a_tool_only_one_side_names_is_neither_allowed_nor_denied() {
         for (install, definition, allowed) in [
-            (vec!["*"], vec!["*", "settings"], vec!["*"]),
-            (vec!["*"], vec!["settings", "topic"], vec!["topic"]),
-            (vec!["*", "settings"], vec!["*"], vec!["*"]),
             (
-                vec!["*", "settings"],
-                vec!["*", "settings"],
-                vec!["*", "settings"],
+                vec!["*"],
+                vec!["settings", "topic"],
+                vec!["settings", "topic"],
             ),
+            (vec!["topic"], vec!["settings", "topic"], vec!["topic"]),
+            (vec!["settings", "topic"], vec!["topic"], vec!["topic"]),
+            (vec!["*", "settings"], vec!["*"], vec!["*"]),
         ] {
             let applied = under_definition(
                 allowing(&install),
@@ -2723,7 +2683,7 @@ mod tests {
                 "keeping".into(),
             )];
 
-        let confined = apply_dispatch_bound(worker, &allowing(&["*"]), &tool_names(&[]));
+        let confined = apply_dispatch_bound(worker, &allowing(&["topic"]), &tool_names(&[]));
         let permissions = super::super::build_permission_config(
             &confined,
             &swage_config::ResolvedConfig::default(),
@@ -2751,9 +2711,10 @@ mod tests {
     fn narrowing_permissions_requires_both_sides_to_grant_security_settings() {
         let name = "security_settings";
         for (worker, bound, expected) in [
-            ("*", "*", false),
-            ("*", name, false),
-            (name, "*", false),
+            ("*", "*", true),
+            ("*", name, true),
+            (name, "topic", false),
+            ("topic", "*", false),
             ("configuration", name, true),
             (name, "configuration", true),
         ] {
@@ -2945,6 +2906,7 @@ mod tests {
         let policy = |preset, skip_questions, sandboxed| TurnCallPolicy {
             session: SessionPolicy {
                 preset,
+                ask_before_changes: false,
                 sandbox_enabled: sandboxed,
                 skip_questions,
                 allow_unanswered_unattended: skip_questions,
@@ -3133,74 +3095,56 @@ mod tests {
         );
     }
 
+    fn reviewing(
+        config: &swage_config::ResolvedConfig,
+    ) -> swage_tool::session_policy::TurnCallPolicy {
+        swage_tool::session_policy::TurnCallPolicy {
+            session: super::super::session_policy(config),
+            attendance: swage_tool::session_policy::TurnAttendance::Attended,
+            sandboxed: true,
+        }
+    }
+
+    /// The record distinguishes starting tools from reviews, including
+    /// the worker's timer. A name carried from another scope is literal
+    /// even when the worker uses it as a bundle label.
     #[test]
-    fn dispatch_bound_removes_approval_for_a_tool_outside_the_intersection() {
-        let mut worker = swage_config::ResolvedConfig::default();
-        worker.runtime.tools.permissions.allow = vec!["shell".into()];
+    fn the_record_keeps_reviews_outside_the_starting_tools() {
+        let names = tool_names(&["mail", "file_read", "file_write", "shell"]);
+        let mut worker = allowing(&["file_read"]);
+        worker.runtime.tools.permissions.bundles = [
+            ("mail".into(), vec!["file_read".into()]),
+            ("changes".into(), vec!["file_write".into()]),
+        ]
+        .into();
         worker.runtime.tools.permissions.require_approval =
-            vec![swage_config::model::RequireApprovalEntry::Simple(
-                "shell".into(),
-            )];
-        assert!(
-            worker
-                .runtime
-                .tools
-                .permissions
-                .require_approval
-                .iter()
-                .any(|entry| entry.tool_name() == "shell")
-        );
-
-        let mut bound = swage_config::ResolvedConfig::default();
-        bound.runtime.tools.permissions.allow = vec!["knowledge_search".into()];
-        bound.runtime.tools.permissions.require_approval =
-            vec![swage_config::model::RequireApprovalEntry::Simple(
-                "shell".into(),
-            )];
-
-        let confined = apply_dispatch_bound(worker, &bound, &tool_names(&[]));
-        assert!(confined.runtime.tools.permissions.allow.is_empty());
-        assert!(
-            confined
-                .runtime
-                .tools
-                .permissions
-                .require_approval
-                .is_empty(),
-            "approval requirements may only decorate effective grants"
-        );
-
-        let permissions = swage_tool::permission::PermissionConfig {
-            allow: confined.runtime.tools.permissions.allow.clone(),
-            deny: confined.runtime.tools.permissions.deny.clone(),
-            bundles: confined
-                .runtime
-                .tools
-                .permissions
-                .bundles
-                .clone()
-                .into_iter()
-                .collect(),
-            require_approval: confined
-                .runtime
-                .tools
-                .permissions
-                .require_approval
-                .iter()
-                .map(|entry| swage_tool::permission::RequireApprovalEntry {
-                    tool_name: entry.tool_name().to_string(),
-                    timeout_secs: None,
-                    timeout_policy: None,
-                })
-                .collect(),
-        };
-        assert!(matches!(
-            swage_tool::permission::check_permission(&permissions, "shell"),
-            Err(swage_core::ToolError::PermissionDenied {
-                reason: swage_core::PermissionDeniedReason::NotAllowed,
-                ..
-            })
-        ));
+            vec![RequireApprovalEntry::WithOptions(RequireApprovalOptions {
+                tool: "changes".into(),
+                timeout: Some(17),
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            })];
+        let mut sender = allowing(&["*"]);
+        sender.runtime.tools.permissions.bundles =
+            [("changes".into(), vec!["mail".into(), "file_write".into()])].into();
+        sender.runtime.tools.permissions.require_approval =
+            vec![RequireApprovalEntry::Simple("changes".into())];
+        let tools = ["mail", "file_write", "shell", "file_read"].map(|name| {
+            std::sync::Arc::new(crate::test_support::NamedTool::new(name))
+                as std::sync::Arc<dyn swage_tool::tool::Tool>
+        });
+        for (allow, starting) in [("*", vec!["file_read"]), ("shell", vec![])] {
+            sender.runtime.tools.permissions.allow = vec![allow.into()];
+            let confined = apply_dispatch_bound(worker.clone(), &sender, &names);
+            let shown = record(&confined, Some(reviewing(&confined)), &tools);
+            assert_eq!(shown["allow"], serde_json::json!(starting));
+            assert_eq!(
+                shown["require_approval"],
+                serde_json::json!([
+                    {"tool":"file_write", "timeout":17,"timeout_policy":"interrupt"},
+                    "mail"
+                ])
+            );
+        }
     }
 
     #[test]
@@ -3230,27 +3174,6 @@ mod tests {
         assert_eq!(
             confined.runtime.tools.permissions.require_approval,
             worker_approvals
-        );
-    }
-
-    #[test]
-    fn a_wildcard_dispatcher_carries_no_demand_for_a_tool_the_worker_cannot_call() {
-        let mut worker = swage_config::ResolvedConfig::default();
-        worker.runtime.tools.permissions.allow = vec!["knowledge_search".into()];
-        worker.runtime.tools.permissions.require_approval = vec![];
-
-        // The default bound allows everything and demands approval for the
-        // high-risk tools; none of them is in the worker's allow set.
-        let bound = swage_config::ResolvedConfig::default();
-        let confined = apply_dispatch_bound(worker, &bound, &tool_names(&[]));
-
-        assert!(
-            confined
-                .runtime
-                .tools
-                .permissions
-                .require_approval
-                .is_empty()
         );
     }
 

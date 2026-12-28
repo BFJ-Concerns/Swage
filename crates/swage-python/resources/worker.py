@@ -69,13 +69,6 @@ def _dispatch_tool(connection, reader, request_id, tool_name, arguments):
 def _make_python_execute_module(connection, reader, request_id):
     module = types.ModuleType("swage")
     module.ToolError = ToolError
-    def shell(command, timeout_secs=None):
-        arguments = {"command": command}
-        if timeout_secs is not None:
-            arguments["timeout_secs"] = timeout_secs
-        return _dispatch_tool(connection, reader, request_id, "shell", arguments)
-
-    module.shell = shell
 
     def call(tool, **arguments):
         return _dispatch_tool(
@@ -83,6 +76,9 @@ def _make_python_execute_module(connection, reader, request_id):
             {key: value for key, value in arguments.items() if value is not None},
         )
 
+    module.shell = lambda command, timeout_secs=None, *, needs=None: call(
+        "shell", command=command, timeout_secs=timeout_secs, needs=needs
+    )
     module.read_file = lambda path, *, start_line=None, line_count=None, offset_bytes=None, max_output_bytes=None, justification=None: call(
         "file_read", justification=justification, path=path, start_line=start_line, line_count=line_count, offset_bytes=offset_bytes,
         max_output_bytes=max_output_bytes

@@ -951,6 +951,15 @@ there is a note, text. An optional field given as null is one left out.
 until the script retires it. For a run that has ended it gives no question, and no
 wait of any kind.
 
+`WorkflowStore::open_workflow_questions` lists a run's open holds and event
+questions together, first asked first by the journal entry that asked each,
+with the answers each takes. Activity's *Waiting on you* shows them in that
+order, and the note beneath a held `workflow_question` call
+(`tool/resource/workflow_question.rs::what_is_answered`) is made from them:
+an event is called an answer only where it is a `decision.answer` the script
+would take for an open question, and otherwise the note says whether a started
+`await_event` names its kind.
+
 `dispositions` is for the build and documentation workflows of the Assembly
 skill, which ask what to do about each finding of a review. `finding` is the
 finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
@@ -1016,6 +1025,9 @@ in any topic, for the person's client and for an agent granted
 feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
 verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
 being `null` where none was given; cancelling the run releases its holds. The
+run detail adds `agent_display_name` to each such source that is an agent
+(`ListedNames::name_answerers`), resolved in the topic of the session that
+answered. The
 raise and the answer are journalled (the `hold` entry, settled by the waiting
 run); each refused answer is stored in `workflow_run_hold_rejections` and
 shown in the hold projection's `rejections`; a replayed `hold` returns its

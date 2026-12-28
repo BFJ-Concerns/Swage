@@ -1,4 +1,4 @@
-//! A remembered skill answer covers a particular bundle. Activation alone
+//! A remembered skill answer covers the skill in its directory. Activation alone
 //! grants no permission to execute it. Only an isolated command calling an
 //! active skill directly can use the answer.
 
@@ -466,7 +466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_covers_only_the_active_bundle_at_the_reviewed_version() {
+    async fn activation_covers_only_the_active_bundle_and_a_script_runs_as_reviewed() {
         let root = tempfile::tempdir().unwrap();
         let (state, session) = crate::test_support::make_state_with_storage_and_root(
             Vec::new(),
@@ -560,7 +560,8 @@ mod tests {
             .review_subject(&state, &session_id, "shell", &call)
             .await
             .unwrap();
-        assert!(!activation.covers(&changed));
+        assert_ne!(changed, activation);
+        assert!(activation.covers(&changed), "trust outlasts the change");
         let mut pending = call.clone();
         assert!(
             files

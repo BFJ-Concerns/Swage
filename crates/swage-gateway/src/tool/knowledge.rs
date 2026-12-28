@@ -1600,11 +1600,11 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_session_can_read_orientation_cards() {
+    fn a_session_that_asks_before_changes_reads_orientation_cards_unasked() {
         use swage_protocol::client::permission::PermissionPreset;
         use swage_tool::{
             permission::{PermissionCheckResult, PermissionConfig},
-            session_policy::{SessionPolicy, TurnAttendance},
+            session_policy::SessionPolicy,
         };
 
         let tool = KnowledgeOrientTool;
@@ -1613,7 +1613,8 @@ mod tests {
             ..Default::default()
         };
         let policy = SessionPolicy {
-            preset: PermissionPreset::ReadOnly,
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: true,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -1621,14 +1622,7 @@ mod tests {
 
         assert_eq!(
             policy
-                .check_call(
-                    &grants,
-                    &tool,
-                    &json!({}),
-                    TurnAttendance::Attended,
-                    true,
-                    |_| false
-                )
+                .check_call(&grants, &tool, &json!({}), true, |_| false)
                 .unwrap(),
             PermissionCheckResult::Allowed
         );

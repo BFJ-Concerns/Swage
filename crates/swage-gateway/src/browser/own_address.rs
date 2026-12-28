@@ -30,7 +30,7 @@ impl OwnPort {
     /// gateway's port at an address of this machine, whatever name it uses.
     /// A name that cannot be looked up is refused at that port, since the
     /// browser may yet find where it leads.
-    pub(super) async fn refusal(&self, url: &Url) -> Option<String> {
+    pub(crate) async fn refusal(&self, url: &Url) -> Option<String> {
         let port = *self.0.get()?;
         if url.port_or_known_default() != Some(port) {
             return None;
@@ -53,7 +53,7 @@ impl OwnPort {
         };
         is_own.then(|| {
             format!(
-                "Blocked destination: {host}:{port} is Swage's own address, which the browser never opens"
+                "Blocked destination: {host}:{port} is Swage's own address, which is never opened to an agent"
             )
         })
     }

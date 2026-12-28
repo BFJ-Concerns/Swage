@@ -56,7 +56,7 @@ struct RecordedStepNotice {
 /// delegated_input_tokens, delegated_output_tokens, isolation_kind,
 /// isolation_detail, failure_message, attendance, delivery, automation,
 /// resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json,
-/// known_cost_microcents
+/// known_cost_microcents, limits_handed_on_json
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     let id: String = row.get(0)?;
     let thread_id: String = row.get(1)?;
@@ -175,6 +175,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
                 },
             )?,
             automation_owned: row.get(21)?,
+            limits_handed_on: crate::sqlite::optional_json(row, 28)?,
         },
         resume_delegation: row.get(22)?,
         created_at: parse_dt(&created)?,
@@ -253,7 +254,7 @@ pub(super) fn thread_turns(
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE thread_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -293,8 +294,8 @@ impl TurnStore for SqliteStorage {
             // queue, which the session's next turn takes first.
             let inserted = conn.execute(
                 &format!("INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
-                                    parent_turn_id, attended, delivery_targets, automation_owned, client_id)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                                    parent_turn_id, attended, delivery_targets, automation_owned, client_id, limits_handed_on_json)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13
                  WHERE ?12 OR NOT {}", session_is_taken(TARGET_SESSION)),
                 params![
                     id.to_string(),
@@ -309,6 +310,7 @@ impl TurnStore for SqliteStorage {
                     attribution.automation_owned,
                     attribution.client_id.map(|id| id.to_string()),
                     turn.state.is_terminal(),
+                    crate::sqlite::json_text(attribution.limits_handed_on.as_ref()),
                 ],
             )?;
 
@@ -357,7 +359,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE id = ?1",
                 params![id.to_string()],
                 row_to_turn,
@@ -423,7 +425,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE parent_turn_id = ?1
                  ORDER BY created_at ASC",
             )?;
@@ -641,7 +643,7 @@ impl TurnStore for SqliteStorage {
                         structured_output, parent_turn_id,
                         delegated_input_tokens, delegated_output_tokens,
                         isolation_kind, isolation_detail, failure_message,
-                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents
+                        attended, delivery_targets, automation_owned, resume_delegation, client_id, step_failure_notices, branch_source_turn_id, provider_failure_json, known_cost_microcents, limits_handed_on_json
                  FROM turns WHERE state IN ('pending', 'processing', 'awaiting_approval', 'delegating') AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![&agent_id], row_to_turn)?;

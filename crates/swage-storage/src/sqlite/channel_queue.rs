@@ -401,6 +401,7 @@ mod tests {
                         attachments: Vec::new(),
                         schedule_run_id: None,
                         channel_message_ids: vec![row.id],
+                        limits_handed_on: None,
                     })
                     .collect(),
             )

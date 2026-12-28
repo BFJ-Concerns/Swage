@@ -27,3 +27,11 @@ export function openedWords(session: { origin: SessionOrigin; agent_display_name
 export function workedRun(worker: SessionWorkflowWorker): string {
   return worker.run_given ? `${worker.run_name}: ${worker.run_given}` : worker.run_name;
 }
+
+/**
+ * A worker's session in a line of its own: what its run calls the work,
+ * then the run, so that the workers of two runs of one workflow read apart.
+ */
+export function workerWords(worker: SessionWorkflowWorker): string {
+  return `${worker.label ?? "Workflow worker"} · ${workedRun(worker)}`;
+}

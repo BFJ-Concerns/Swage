@@ -1808,6 +1808,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_notice_masks_stored_values_before_it_reaches_telegram() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let mut gateway = crate::question::fixture::started().await;
+        gateway.state.telegram = Some(connect_mock_client(base_url).await);
+        let state = &gateway.state;
+        state
+            .storage
+            .upsert_channel_link(swage_storage::NewChannelLink {
+                integration: "telegram".into(),
+                account: "12345".into(),
+                conversation: "777".into(),
+                topic_id: state.topic_store.general_scope().await.unwrap().id,
+                agent_id: gateway.agent_id.clone(),
+                session_id: Some(gateway.session_id),
+                home_target: None,
+            })
+            .await
+            .unwrap();
+        state
+            .storage
+            .registered_secret_values()
+            .replace(vec!["private-value".into()]);
+        crate::question::chats::say(
+            state,
+            gateway.session_id,
+            "The schedule now runs: report private-value",
+        )
+        .await;
+        let sent = telegram.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].text.contains("report"));
+        assert!(!sent[0].text.contains("private-value"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn polling_returns_while_the_channel_turn_is_still_running() {
         let (base_url, telegram) = start_mock_telegram().await;
         let client = connect_mock_client(base_url).await;

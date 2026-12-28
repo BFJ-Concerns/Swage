@@ -21,4 +21,12 @@ then: ScriptFollowUp,
  * How long the script may run, in seconds. Absent, it has as long as
  * its agent's shell commands have.
  */
-timeout_secs?: number | null, };
+timeout_secs?: number | null,
+/**
+ * What the script needs that its agent does not have, each thing by its
+ * name, such as `folder:/srv/notes`. A script has no model behind it to
+ * name what it lacks, so it is named here once, and each run asks for it
+ * before the script starts. A run that cannot have one of them fails
+ * with none of the script run.
+ */
+needs?: Array<string>, };

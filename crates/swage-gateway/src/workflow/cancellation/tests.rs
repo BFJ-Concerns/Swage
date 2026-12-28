@@ -825,8 +825,8 @@ async fn an_agents_stop_is_recorded_against_its_session() {
         tool: "workflow",
         session_id,
         agent_id: "gateway".into(),
-        policy: None,
         turn_id: None,
+        access: None,
         reply_control: None,
     };
     cancel_run(State(state.clone()), caller.into(), Path(run.id))

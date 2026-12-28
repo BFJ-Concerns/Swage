@@ -181,7 +181,10 @@ export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
 /** Who gave an answer, as a reader would say it. */
 export function describeAnswerer(source: WorkflowRunEventSource | null): string {
   if (!source) return "";
-  if (source.surface === "agent") return source.agent_id ? `agent ${source.agent_id}` : "an agent";
+  if (source.surface === "agent") {
+    const name = source.agent_display_name ?? source.agent_id;
+    return name ? `agent ${name}` : "an agent";
+  }
   if (source.surface === "operator") return "a person";
   return source.surface;
 }

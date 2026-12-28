@@ -19,8 +19,10 @@ message where the call gave none. Open a worker to read its reasoning, calls
 and text as it writes them.
 
 A run that has asked a question is under *Waiting on you*, with what it asks
-and a way to its page to answer it. It stays there until somebody answers or
-the run ends. A run parked on anything else, such as a timer, is under
+and a way to its page to answer it. Where it has asked several, they are
+listed first asked first. The row names the agent that started the run, and
+links to the run it is inside where another run started it. It stays there
+until somebody answers or the run ends. A run parked on anything else, such as a timer, is under
 *Waiting workflows*, and so is one the gateway stopped under that has not
 resumed yet, marked *Interrupted*.
 
@@ -36,6 +38,10 @@ beside it to end the run too. If the agent goes on without waiting for the run
 to finish, a message with a link to the run appears when it ends, even while
 the agent is still replying. It does not start another reply. The run page
 names the model that answered each worker call where Swage recorded one.
+
+While a run is still going, its page lists its workers under *Workers so
+far*, each with what it has returned, so that you can read a worker's
+findings before you answer a question about them.
 
 ## Run lifecycle
 
@@ -807,7 +813,8 @@ distinct strings; a hold with fewer is refused when it is raised.
 
 To answer one yourself, open the run's page. Under **Decisions** it shows the
 question with a button for each verdict and a place for a note, and once the
-hold is answered it shows the verdict, the note and who gave them. The card
+hold is answered it shows the verdict, the note and who gave them: a person,
+or the agent by the name you know it by. The card
 for the run in the conversation that started it reads *Waiting for a
 decision* while one is open, and **Activity** lists the run under *Waiting on
 you* with the question.
@@ -815,6 +822,15 @@ you* with the question.
 Where somebody else answers first, or the run ends, the page says that what you
 were writing was not sent, or that the answer you gave did not count, and keeps
 your note there until you discard it.
+
+An answer can be taken though nothing comes back to say so: the connection
+drops, or the gateway meets a fault after recording it. The page then says
+that it could not tell whether the run took your answer, and reads the run
+again. If the run did take it, the page shows it as answered and does not
+call it uncounted. Anything you wrote after pressing is kept and said not to
+have been sent. If the question is still open, answer again. An answer the
+gateway refused, such as one that came too late, is still said plainly to
+have been refused.
 
 The same answer can be sent over HTTP, with the hold's ID and one of its
 verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
@@ -832,8 +848,13 @@ An agent can answer with one of two tools:
   (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
   and a `verdict`). It answers as itself, not for you.
 - `workflow_question` answers one in your place, in any topic, except on a run
-  the agent's own work started. A wildcard never grants it: see [Tools a
-  wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
+  the agent's own work started. See [Tools outside the
+  bundle](agents-and-permissions.md#tools-outside-the-bundle).
+  Where you are asked to allow such a call, the question names the run and
+  says what the run asks. For an event, it says that only where the run
+  would take the event as the answer. Otherwise it says whether the run is
+  waiting for an event of that kind, since one it is not waiting for is kept
+  and may be taken later.
 
 Both tools accept an optional text `note` with the verdict.
 The script does not choose who answers, and an agent's answer is recorded with

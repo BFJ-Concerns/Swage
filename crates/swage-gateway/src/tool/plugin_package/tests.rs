@@ -128,6 +128,7 @@ impl Fixture {
             TurnCallPolicy {
                 session: SessionPolicy {
                     preset: PermissionPreset::Workspace,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: false,
                     allow_unanswered_unattended: false,

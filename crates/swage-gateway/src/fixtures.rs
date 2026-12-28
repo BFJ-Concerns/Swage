@@ -52,6 +52,7 @@ fn workspace_config_with_approvals(require_approval: Vec<RequireApprovalEntry>) 
     let mut config = ResolvedConfig {
         dangerously_skip_permissions: false,
         permission_preset: PermissionPreset::Workspace,
+        ask_before_changes: false,
         ..Default::default()
     };
     config.runtime.tools.permissions.require_approval = require_approval;

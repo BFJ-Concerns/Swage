@@ -6,7 +6,8 @@
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
 //! given. It derives again as well where a path the policy opens has come to
-//! lead somewhere else, which no change to the record tells of. Where the
+//! lead somewhere else, or a missing folder or service has appeared, which
+//! no change to the record tells of. Where the
 //! derivation comes out different, [`TurnSandbox`] starts a sandbox under the
 //! new policy, records the change as a `sandbox_policy_changed` audit event
 //! on the turn, puts the new sandbox in the old one's place and shuts the old
@@ -33,9 +34,12 @@
 //! gives.
 
 use crate::tool::workspace::led_elsewhere;
+use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::access::program::program_reach;
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, build_sandbox_config_with_placement, build_turn_sandbox,
 };
@@ -93,7 +97,10 @@ impl PolicySource {
         } = &*self.access;
         let roots = PolicyRoots::from_environment(&state.config_root)?;
         let placement = state.provider_call_placement_file.as_deref();
-        let folders = self.access.folders().await;
+        let (folders, access) = self.access.folders().await;
+        // Before the policy looks, so that one made meanwhile is derived for
+        // again.
+        let mut absent = absent_from(&folders);
         let mut policy = build_sandbox_config_with_placement(
             agent_config,
             Some(&folders),
@@ -106,10 +113,19 @@ impl PolicySource {
                 policy.read_only_paths.push(path);
             }
         }
+        for service in access.open_services() {
+            if !policy.reachable_sockets.contains(&service) {
+                policy.reachable_sockets.push(service);
+            }
+        }
+        let waiting_services = shut_what_waits(&mut policy, &access, &mut absent);
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
             places: places_told_by(&policy, &folders.read_only_limits),
+            absent,
+            waiting_sockets: sockets_among(&policy, &waiting_services),
+            waiting_services,
             reach: policy,
         })
     }
@@ -154,10 +170,124 @@ impl PolicySource {
     }
 }
 
+/// Shut in `policy` what it opens only because it is inside something the
+/// run was given, and waits for a yes of its own: the folders the person
+/// keeps their own things in, where the run was given what programs keep in
+/// the home folder, a folder they have wait for their yes by name, and a
+/// service that acts as root. A folder hidden from
+/// commands stays hidden: shutting it for writing would show it for reading.
+///
+/// Returns the folders of services that wait, whose sockets are each shut and
+/// whose other files stay in sight. A service can start in one later.
+fn shut_what_waits(
+    policy: &mut swage_sandbox::SandboxConfig,
+    access: &swage_tool::run_access::RunAccess,
+    absent: &mut Vec<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    // A path we cannot mask yet must bring the next call back here once
+    // it exists, even if the person has changed nothing in the meantime.
+    let mut present = |path: &std::path::Path| {
+        let found = path.metadata().ok();
+        if found.is_none() {
+            absent.push(path.to_path_buf());
+        }
+        found
+    };
+    let writes = |path: &std::path::Path| {
+        path.to_str().is_none_or(|path| {
+            access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
+        })
+    };
+    if let Some(home) = access
+        .home
+        .as_ref()
+        .filter(|home| policy.write_paths.contains(home))
+        && let Ok(entries) = std::fs::read_dir(home)
+    {
+        policy.read_only_paths.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .filter(|path| !writes(path) && !policy.masked_paths.contains(path)),
+        );
+    }
+    // What the person has wait for their yes is out of sight until they give
+    // it, whatever folder it is in; a folder in it that they allowed is seen.
+    for folder in access.listed_folders() {
+        let named = |level| Resource::folder(folder.to_string_lossy(), level);
+        if access.standing(&named(LocationAccess::Write)) == Standing::Has
+            || present(folder).is_none()
+        {
+            continue;
+        }
+        if access.standing(&named(LocationAccess::Read)) == Standing::Has {
+            policy.read_only_paths.push(folder.to_path_buf());
+        } else {
+            // Kept for reading as well, it would be shown again.
+            policy.read_only_paths.retain(|shown| shown != folder);
+            if !policy.masked_paths.iter().any(|masked| masked == folder) {
+                policy.masked_paths.push(folder.to_path_buf());
+            }
+        }
+    }
+    let had = |path: &std::path::Path| {
+        path.to_str().is_some_and(|path| {
+            let service = ResourceItem::LocalService { path: path.into() };
+            access.standing(&Resource::here(service)) == Standing::Has
+        })
+    };
+    let mut folders = Vec::new();
+    for listed in &access.asks {
+        if let ResourceItem::LocalService { path } = &listed.item
+            && access.standing(listed) != Standing::Has
+            && let path = std::path::Path::new(path)
+            && let Some(found) = present(path)
+        {
+            let shut = if found.is_dir() {
+                folders.push(path.to_path_buf());
+                sockets_among(policy, &[path.to_path_buf()])
+                    .iter()
+                    .map(|socket| socket.path().to_path_buf())
+                    .filter(|socket| !had(socket))
+                    .collect()
+            } else if found.file_type().is_socket() {
+                // Older kernels rely on the sockets covered at sandbox start.
+                // Give a new socket its own mask even where it was never
+                // granted.
+                vec![path.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+            for path in shut {
+                if !policy.masked_paths.contains(&path) {
+                    policy.masked_paths.push(path);
+                }
+            }
+        }
+    }
+    folders
+}
+
+/// The sockets in `folders` that commands under `policy` could connect to.
+fn sockets_among(
+    policy: &swage_sandbox::SandboxConfig,
+    folders: &[std::path::PathBuf],
+) -> Vec<swage_sandbox::ShownSocket> {
+    (folders.iter())
+        .flat_map(|folder| swage_sandbox::granted_sockets_in(policy, folder))
+        .collect()
+}
+
 /// One derivation from the record.
 struct Derived {
     reach: swage_sandbox::SandboxConfig,
     places: Vec<Place>,
+    absent: Vec<std::path::PathBuf>,
+    waiting_services: Vec<std::path::PathBuf>,
+    waiting_sockets: Vec<swage_sandbox::ShownSocket>,
 }
 
 /// A path the record names, and where it led when the policy was derived.
@@ -195,6 +325,9 @@ impl TurnPolicy {
 #[async_trait::async_trait]
 pub(crate) trait GrantedReach: Send + Sync {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError>;
+
+    /// What `reach` is derived from, for the program to be given more by.
+    fn access(&self) -> &TurnAccess;
 }
 
 #[async_trait::async_trait]
@@ -203,7 +336,12 @@ impl GrantedReach for TurnSandbox {
     /// confines itself is told where that sandbox is switched off too, and
     /// without waiting for a call that is running in it.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        Ok(self.source.derive().await?.reach)
+        let reach = self.source.derive().await?.reach;
+        Ok(program_reach(reach, &self.source.access.now().await))
+    }
+
+    fn access(&self) -> &TurnAccess {
+        &self.source.access
     }
 }
 
@@ -239,11 +377,33 @@ fn places_told_by(
         .collect()
 }
 
+/// The folders the record names that are not there. No policy can open one, or
+/// hold it read-only, until something makes it.
+fn absent_from(folders: &super::TrustedWorkspacePolicy) -> Vec<std::path::PathBuf> {
+    folders
+        .active_workspace
+        .iter()
+        .chain(&folders.attachments)
+        .map(|workspace| &workspace.path)
+        .chain(folders.missing.iter().map(|missing| &missing.path))
+        .chain(&folders.read_only_limits)
+        .chain(folders.remembered_locations.iter().map(|(path, _)| path))
+        .filter(|path| !path.exists())
+        .cloned()
+        .collect()
+}
+
 /// The policy and the sandbox a turn's calls run in, as last derived.
 struct Live {
     /// The paths the policy rests on, as they led when it was derived
     /// ([`places_told_by`]).
     places: Vec<Place>,
+    /// Missing folders and services the policy must reconsider once present.
+    absent: Vec<std::path::PathBuf>,
+    /// The folders of services that wait for the person's yes, and the
+    /// sockets in them that were shut.
+    waiting_services: Vec<std::path::PathBuf>,
+    waiting_sockets: Vec<swage_sandbox::ShownSocket>,
     /// The sockets of hidden places the sandbox was started with
     /// ([`swage_sandbox::reopened_sockets`]).
     shown_sockets: Vec<swage_sandbox::ShownSocket>,
@@ -256,17 +416,20 @@ struct Live {
 }
 
 impl Live {
-    /// Whether every path the policy rests on still leads where it did, and
-    /// the listed folders hold the sockets they held. Nothing tells of a
-    /// folder replaced by a link, and a process started under the policy
-    /// would be given wherever the link leads; nor of a service that starts
-    /// to listen, or starts again, in a folder a command sees nothing but
-    /// the sockets of.
+    /// Whether every path the policy rests on still leads where it did, the
+    /// paths it left out are still absent, and the listed folders hold
+    /// the sockets they held. Nothing tells of a folder replaced by a link,
+    /// and a process started under the policy would be given wherever the
+    /// link leads; nor of a folder that is made, as a file tool makes the one
+    /// it was given to write in; nor of a service that starts to listen, or
+    /// starts again, in a folder a command sees nothing but the sockets of.
     fn is_where_it_was(&self) -> bool {
         self.places
             .iter()
             .all(|place| led_elsewhere(&place.path) == place.led_to)
+            && !self.absent.iter().any(|path| path.exists())
             && self.shown_sockets == swage_sandbox::reopened_sockets(self.policy.sandbox())
+            && self.waiting_sockets == sockets_among(self.policy.reach(), &self.waiting_services)
     }
 }
 
@@ -316,9 +479,7 @@ impl TurnSandbox {
         let ended = CancellationToken::new();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
-        let requested =
-            super::workspace::session_policy(&source.access.config, &source.access.state.config)
-                .requests_sandbox();
+        let requested = super::workspace::session_policy(&source.access.config).requests_sandbox();
         if !requested {
             return Ok(Self {
                 source,
@@ -335,7 +496,13 @@ impl TurnSandbox {
         // Read before the record is, so a change made while this derivation
         // reads leaves the turn behind the count and it derives again.
         let revision = grants.revision();
-        let Derived { reach, places } = source.derive().await?;
+        let Derived {
+            reach,
+            places,
+            absent,
+            waiting_services,
+            waiting_sockets,
+        } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         let build = build_turn_sandbox(
@@ -354,6 +521,9 @@ impl TurnSandbox {
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
                 places,
+                absent,
+                waiting_services,
+                waiting_sockets,
                 shown_sockets,
                 revision,
                 policy,
@@ -405,17 +575,16 @@ impl TurnSandbox {
         self.backend
     }
 
-    /// Cancelled when the turn ends.
-    pub(super) fn ended(&self) -> &CancellationToken {
-        &self.ended
-    }
-
     /// Whether a command is kept from the local sockets the policy does not
     /// name: by the kernel, or by the mounts of a sandbox that has them.
     pub(crate) fn refuses_sockets(&self) -> bool {
-        self.live.is_some()
-            && (self.backend == SandboxBackend::Bubblewrap
-                || swage_sandbox::KernelRefusals::here().socket_paths)
+        let by_its_mounts = match self.backend {
+            SandboxBackend::Bubblewrap => true,
+            // A test's sandbox, where it has one, is bubblewrap's.
+            SandboxBackend::TestHarness => self.runs_tools,
+            SandboxBackend::None | SandboxBackend::Fallback => false,
+        };
+        self.live.is_some() && (by_its_mounts || swage_sandbox::KernelRefusals::here().socket_paths)
     }
 
     /// The hosts the recording proxy has turned the turn's commands away
@@ -444,6 +613,31 @@ impl TurnSandbox {
     /// answer until it ends.
     pub(crate) async fn policy(&self) -> Result<Option<Arc<TurnPolicy>>, swage_core::SandboxError> {
         Ok(self.current().await?.map(|live| Arc::clone(&live.policy)))
+    }
+
+    /// Where a process started on the turn's behalf runs now: under the
+    /// policy a command would, or plainly where the turn has no boundary. A
+    /// process already running under another is started again by its next
+    /// call.
+    pub(crate) async fn process_placement(
+        &self,
+    ) -> Result<crate::plugin::process::ProcessPlacement, swage_core::SandboxError> {
+        use crate::plugin::process::ProcessPlacement;
+        let policy = self.policy().await?;
+        // The process outlives the turn, and its connections do not.
+        let egress = self.egress.clone().map(|setup| swage_sandbox::TurnEgress {
+            setup,
+            ended: self.ended.clone(),
+        });
+        Ok(match (self.backend, policy) {
+            (SandboxBackend::Bubblewrap, Some(policy)) => {
+                ProcessPlacement::sandboxed(policy.reach().clone(), egress)
+            }
+            (SandboxBackend::Fallback, Some(policy)) => {
+                ProcessPlacement::fallback(policy.reach().clone(), egress)
+            }
+            _ => ProcessPlacement::plain(),
+        })
     }
 
     /// The turn's policy and sandbox as the record now gives them, held
@@ -490,7 +684,13 @@ impl TurnSandbox {
                 message: "the turn's sandbox has shut down".into(),
             });
         }
-        let Derived { reach, places } = self.source.derive().await?;
+        let Derived {
+            reach,
+            places,
+            absent,
+            waiting_services,
+            waiting_sockets,
+        } = self.source.derive().await?;
         let same_reach = same_reach(&reach, current.policy.reach());
         let policy = if same_reach {
             Arc::clone(&current.policy)
@@ -498,8 +698,13 @@ impl TurnSandbox {
             Arc::new(self.source.policy(reach).await?)
         };
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
-        if same_reach && shown_sockets == current.shown_sockets {
+        if same_reach
+            && shown_sockets == current.shown_sockets
+            && waiting_sockets == current.waiting_sockets
+        {
+            current.waiting_services = waiting_services;
             current.places = places;
+            current.absent = absent;
             current.revision = revision;
             return Ok(());
         }
@@ -547,7 +752,10 @@ impl TurnSandbox {
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
         current.places = places;
+        current.absent = absent;
         current.shown_sockets = shown_sockets;
+        current.waiting_services = waiting_services;
+        current.waiting_sockets = waiting_sockets;
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced
@@ -715,7 +923,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_dispatcher_mounts_the_placement_read_from_the_held_root() {
-        use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::question::LocationAccess;
+        use swage_protocol::client::resource::Resource;
 
         let scratch = tempfile::tempdir().unwrap();
         let root =
@@ -746,6 +955,7 @@ mod tests {
         .unwrap();
         let mut source = PolicySource {
             access: Arc::new(TurnAccess {
+                place: None,
                 delegated_session: Default::default(),
                 state,
                 config,
@@ -775,24 +985,26 @@ mod tests {
         std::fs::write(&path, replacement).unwrap();
         let alias = root.path().join("alias.toml");
         std::fs::hard_link(&previous, &alias).unwrap();
-        Arc::get_mut(&mut source.access)
-            .unwrap()
-            .config
-            .permission_preset = PermissionPreset::Workspace;
+
         let error = source.derive().await.err().expect("a second name");
         assert!(error.to_string().contains("has another name"), "{error}");
         std::fs::remove_file(alias).unwrap();
 
-        for preset in [PermissionPreset::ReadOnly, PermissionPreset::Workspace] {
-            Arc::get_mut(&mut source.access)
-                .unwrap()
-                .config
-                .permission_preset = preset;
+        for access in [LocationAccess::Write, LocationAccess::Read] {
+            let turn = Arc::get_mut(&mut source.access).unwrap();
+            if access == LocationAccess::Read {
+                turn.agent_config.working_directory_source = None;
+                turn.keep(
+                    Resource::folder(root.path().to_str().unwrap(), access),
+                    &swage_storage::Decision::Taken,
+                )
+                .await;
+            }
             let policy = source.derive().await.unwrap().reach;
-            assert!(policy.read_only_paths.contains(&path), "{preset:?}");
+            assert!(policy.read_only_paths.contains(&path), "{access}");
             assert_eq!(
                 policy.working_directory_is_writable(),
-                preset.allows_changes()
+                access == LocationAccess::Write
             );
             if swage_sandbox::probe_host().is_err() {
                 continue;
@@ -815,19 +1027,71 @@ mod tests {
         }
     }
 
-    /// Nothing tells of a folder replaced by a link while a turn runs, so the
-    /// next command looks: the folder's grant does not follow the link.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_folder_replaced_by_a_link_leaves_a_running_turns_policy() {
+    /// Being given the home folder is being given what programs keep there:
+    /// the person's own folders in it stay shut until each is named, and so
+    /// does a service on the person's list, unless the run was given it. A
+    /// private place in it stays hidden, and is not shown for reading.
+    #[test]
+    fn what_waits_for_a_yes_stays_shut_inside_what_is_open() {
+        use swage_protocol::client::permission::PermissionPreset;
+        use swage_tool::run_access::RunAccess;
+
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let (folder, private) = (root.join("folder"), root.join("private"));
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::create_dir(&private).unwrap();
-        let config = sandboxed_turn_config();
-        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
-        attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
+        let home = fixture.path().canonicalize().unwrap();
+        for folder in [".cache", ".ssh", "Documents", "Pictures"] {
+            std::fs::create_dir(home.join(folder)).unwrap();
+        }
+        let folder = |path: &std::path::Path| {
+            Resource::folder(path.to_str().unwrap(), LocationAccess::Write)
+        };
+        let private = home.join(".ssh");
+        let engine = home.join("engine.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&engine).unwrap();
+        let service = Resource::here(ResourceItem::LocalService {
+            path: engine.to_str().unwrap().to_owned(),
+        });
+        let mut access = RunAccess {
+            preset: PermissionPreset::TakesWhatItNeeds,
+            asks: vec![service.clone(), folder(&private)],
+            own: vec![folder(&home), folder(&home.join("Pictures"))],
+            home: Some(home.clone()),
+            ..RunAccess::default()
+        };
+        let shut = |access: &RunAccess| {
+            let mut policy = swage_sandbox::SandboxConfig::builder()
+                .working_directory(&home)
+                .write_path(&home)
+                .masked_path(&private)
+                .reachable_socket(&engine)
+                .build()
+                .unwrap();
+            shut_what_waits(&mut policy, access, &mut Vec::new());
+            (policy.read_only_paths, policy.masked_paths)
+        };
+        let documents = vec![home.join("Documents")];
+        assert_eq!(
+            shut(&access),
+            (documents.clone(), vec![private.clone(), engine.clone()])
+        );
+        access.own.push(service);
+        assert_eq!(shut(&access), (documents, vec![private.clone()]));
+        // One the person has wait by name is out of sight, not shown for
+        // reading.
+        access.asks.push(folder(&home.join("Documents")));
+        assert_eq!(
+            shut(&access),
+            (Vec::new(), vec![private.clone(), home.join("Documents")])
+        );
+    }
+
+    #[cfg(unix)]
+    async fn turn_in_writable_folder(
+        root: &std::path::Path,
+        folder: &std::path::Path,
+        config: swage_config::ResolvedConfig,
+    ) -> TurnSandbox {
+        let (state, topic_id) = sandboxed_gateway(root, config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, folder, &["read", "write"]).await;
         let source = PolicySource {
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
@@ -837,11 +1101,12 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                place: None,
                 delegated_session: Default::default(),
                 state,
                 config,
                 agent_config: AgentConfig::new("gateway")
-                    .with_workspace(&folder, vec![folder.clone()]),
+                    .with_workspace(folder, vec![folder.to_path_buf()]),
                 session_metadata: None,
                 topic_id: Some(topic_id),
                 active_workspace_attachment_id: None,
@@ -853,7 +1118,97 @@ mod tests {
             skill_files: Default::default(),
             turn_id: None,
         };
-        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        TurnSandbox::start(source, None).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_folder_made_during_a_turn_is_hidden_from_its_next_command() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let private = work.join("private");
+        let mut config = sandboxed_turn_config();
+        config
+            .waits_for_yes
+            .0
+            .push(format!("folder:{}", private.display()).parse().unwrap());
+        let sandbox = turn_in_writable_folder(&root, &work, config).await;
+
+        std::fs::create_dir(&private).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&work));
+        assert!(policy.reach().masked_paths.contains(&private));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_socket_made_during_a_turn_is_hidden_from_its_next_command() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let service = work.join("engine.sock");
+        let mut config = sandboxed_turn_config();
+        config
+            .waits_for_yes
+            .0
+            .push(format!("service:{}", service.display()).parse().unwrap());
+        let sandbox = turn_in_writable_folder(&root, &work, config).await;
+
+        let _listener = std::os::unix::net::UnixListener::bind(&service).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().masked_paths.contains(&service));
+    }
+
+    /// A folder listed for its services has each of them shut, one that starts
+    /// later too, and its ordinary files stay in sight.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_folder_of_sockets_is_shut_socket_by_socket() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let services = work.join("run");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::write(services.join("notes.txt"), "ordinary").unwrap();
+        let bind =
+            |name: &str| std::os::unix::net::UnixListener::bind(services.join(name)).unwrap();
+        let _first = bind("first.sock");
+        let mut config = sandboxed_turn_config();
+        config
+            .waits_for_yes
+            .0
+            .push(format!("service:{}", services.display()).parse().unwrap());
+        let sandbox = turn_in_writable_folder(&root, &work, config).await;
+        let shut = async || {
+            let policy = sandbox.policy().await.unwrap().unwrap();
+            let masked = policy.reach().masked_paths.iter();
+            masked
+                .filter(|path| path.starts_with(&work))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shut().await, [services.join("first.sock")]);
+        let _second = bind("second.sock");
+        assert_eq!(
+            shut().await,
+            ["first.sock", "second.sock"].map(|name| services.join(name))
+        );
+    }
+
+    /// Nothing tells of a folder replaced by a link while a turn runs, so the
+    /// next command looks: the folder's grant does not follow the link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_replaced_by_a_link_leaves_a_running_turns_policy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (folder, private) = (root.join("folder"), root.join("private"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let sandbox = turn_in_writable_folder(&root, &folder, sandboxed_turn_config()).await;
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().write_paths.contains(&folder));
 
@@ -881,28 +1236,33 @@ mod tests {
         let (project, reference) = (root.join("project"), root.join("reference"));
         std::fs::create_dir(&project).unwrap();
         std::fs::create_dir(&reference).unwrap();
+        let kept = project.join("kept");
+        std::fs::create_dir(&kept).unwrap();
         let config = sandboxed_turn_config();
         let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
         attach_working_folder(&state, topic_id, &project, &["read", "write"]).await;
         let attachments = WorkspaceAttachmentService::from_state(state.clone());
-        let attached = attachments
-            .attach_workspace(
-                topic_id,
-                CreateWorkspaceAttachmentRequest {
-                    path: reference.to_string_lossy().into_owned(),
-                    label: None,
-                    set_as_default: false,
-                    active_session_id: None,
-                    permissions: vec!["read".into()],
-                },
-            )
-            .await
-            .unwrap();
-        state
-            .storage
-            .set_workspace_trust(attached.id, false)
-            .await
-            .unwrap();
+        for folder in [&reference, &kept] {
+            let attached = attachments
+                .attach_workspace(
+                    topic_id,
+                    CreateWorkspaceAttachmentRequest {
+                        path: folder.to_string_lossy().into_owned(),
+                        label: None,
+                        set_as_default: false,
+                        active_session_id: None,
+                        permissions: vec!["read".into()],
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .storage
+                .set_workspace_trust(attached.id, false)
+                .await
+                .unwrap();
+        }
+        std::fs::remove_dir(&kept).unwrap();
         let source = PolicySource {
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
@@ -912,6 +1272,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                place: None,
                 delegated_session: Default::default(),
                 state,
                 config,
@@ -943,6 +1304,12 @@ mod tests {
         std::os::unix::fs::symlink(&again, &reference).unwrap();
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().read_only_paths.contains(&again));
+
+        // One that was not there is held read-only once something makes it.
+        assert!(!policy.reach().read_only_paths.contains(&kept));
+        std::fs::create_dir(&kept).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().read_only_paths.contains(&kept));
     }
 
     /// A worker's worktree hangs off the data root as that is configured,
@@ -975,6 +1342,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                place: None,
                 delegated_session: Default::default(),
                 state,
                 config,
@@ -1039,6 +1407,8 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
+                place: None,
             },
         )
         .await
@@ -1086,6 +1456,7 @@ mod tests {
             build.delegated_tools,
             None,
             crate::work_behind::Behind::NOTHING,
+            None,
         );
         attach_working_folder(&state, topic_id, &folder, &["read"]).await;
         let stop = CancellationToken::new();
@@ -1129,6 +1500,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -1142,6 +1514,7 @@ mod tests {
                 turn_id: Some(turn_id),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
         )
         .await
@@ -1249,6 +1622,7 @@ mod tests {
         let sandbox = TurnSandbox::start(
             PolicySource {
                 access: Arc::new(TurnAccess {
+                    place: None,
                     delegated_session: Default::default(),
                     state: state.clone(),
                     config,
@@ -1291,12 +1665,14 @@ mod tests {
                 context: None,
                 timeout_at: None,
                 timeout_policy: Default::default(),
+                place: None,
             })
             .await
             .unwrap();
-        let answer = crate::question::answer_to_keep(&state, &approval, AnswerScope::Session, &[])
+        let answer = crate::question::answers_to_remember(&state, &approval, AnswerScope::Session)
             .await
             .unwrap()
+            .pop()
             .expect("an answer for the session is kept");
         state
             .storage
@@ -1365,6 +1741,7 @@ mod tests {
             let sandbox = TurnSandbox::start(
                 PolicySource {
                     access: Arc::new(TurnAccess {
+                        place: None,
                         delegated_session: Default::default(),
                         state: state.clone(),
                         config,
@@ -1448,6 +1825,7 @@ mod tests {
         let sandbox = TurnSandbox::start(
             PolicySource {
                 access: Arc::new(TurnAccess {
+                    place: None,
                     delegated_session: Default::default(),
                     state: state.clone(),
                     config,

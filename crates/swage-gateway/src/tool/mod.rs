@@ -7,6 +7,7 @@
 pub mod agent_definition;
 pub mod browser;
 mod call_limits;
+pub(crate) mod cut_edges;
 pub mod docs_read;
 mod exact_text_replacement;
 mod file_discovery;
@@ -41,6 +42,7 @@ pub mod skill_activate;
 pub mod surface;
 pub mod task_definition;
 pub mod tool_result_read;
+pub(crate) mod tools_question;
 pub mod url_fetch;
 pub mod web_search;
 pub mod workflow_list;

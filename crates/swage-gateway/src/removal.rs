@@ -67,6 +67,7 @@ pub(crate) async fn delete_conversation(
     )
     .await?;
     let mut stopped_work = stop_work(state, id, "conversation").await?;
+    crate::question::keep_change::undo_unanswered_in(state, &[id]).await?;
     let own_folders = folders::of_session(&state.config_root, &scope, &session);
     ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
@@ -74,6 +75,7 @@ pub(crate) async fn delete_conversation(
         .await?;
     // A schedule's run working in it ended with it.
     crate::schedule::notify_schedules_changed(state);
+    withdraw_questions_about(state, &schedules_deleted).await;
     stopped_work |= stop_work(state, id, "conversation").await?;
     state.turn_ownership.forget_stopped(id);
     let folders = folders::remove(state, own_folders, &HashSet::from([id]), &attached).await;
@@ -166,6 +168,15 @@ async fn schedules_running_in(
         .collect())
 }
 
+/// Close the questions other conversations still have open about `deleted`.
+/// The deletion is done, so a failure here does not fail it.
+async fn withdraw_questions_about(state: &AppState, deleted: &[DeletedSchedule]) {
+    let ids: Vec<_> = deleted.iter().map(|schedule| schedule.id).collect();
+    if let Err(error) = crate::question::for_schedule::withdraw_about(state, &ids).await {
+        tracing::warn!(%error, "could not close the questions about deleted schedules");
+    }
+}
+
 /// How long a topic's deletion waits for the workflow runs in it to end.
 const RUNS_END_WITHIN: Duration = Duration::from_secs(30);
 
@@ -216,7 +227,8 @@ pub(crate) async fn remove_topic(
                 folders::of_session(&state.config_root, &scope, session),
             );
         }
-        let in_topic: HashSet<Uuid> = in_topic.iter().map(|session| session.id).collect();
+        let in_topic: Vec<Uuid> = in_topic.iter().map(|session| session.id).collect();
+        crate::question::keep_change::undo_unanswered_in(state, &in_topic).await?;
         let schedules = schedules_running_in(state, |policy| match policy {
             SessionPolicy::Fresh { topic_id, .. } => *topic_id == Some(id),
             SessionPolicy::Continuation { session_id } => in_topic.contains(session_id),
@@ -235,6 +247,7 @@ pub(crate) async fn remove_topic(
         }
         tokio::time::sleep(RUNS_END_POLL).await;
     };
+    withdraw_questions_about(state, &schedules_deleted).await;
     for session_id in &sessions {
         // A page open on a conversation reads it again on this, as it does
         // for one deleted by itself, and finds it gone.

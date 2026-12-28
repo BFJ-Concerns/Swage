@@ -457,6 +457,45 @@ describe("ActivityPage", () => {
     }
   });
 
+  it("keeps the agent and the parent run beside a run inside another that is stopped on a question", async () => {
+    const overview = makeOverview({ approvals: [] });
+    const run = { name: "research-sweep", state: "running", activity: "Executing", questions: [], started_at: "2026-04-07T12:00:05Z" };
+    overview.workflow_runs = [
+      { ...run, id: "run-1", agent_id: "researcher", agent_display_name: "Researcher", parent_session_id: "conv-1" },
+      {
+        ...run, id: "run-2", name: "fact-check", state: "parked", activity: "Waiting", parent_run_id: "run-1",
+        agent_id: "researcher", agent_display_name: "Researcher",
+        questions: [{ stage: null, asks: "Publish the findings?" }],
+      },
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const [row] = sectionHeaded("Waiting on you").querySelectorAll("li");
+    expect(row.textContent).toContain("Publish the findings?");
+    expect(row.textContent).toContain("Researcher");
+    expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent).toBe("Parent run");
+  });
+
+  it("links a question that a turn waits on to the conversation that asked", async () => {
+    const overview = makeOverview();
+    overview.sessions[0] = {
+      ...overview.sessions[0], agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+      workflow_worker: { run_id: "run-1", run_name: "research-sweep", run_given: "Bridges" },
+    };
+    // The question is the turn's: it names the conversation beside its owner.
+    overview.approvals[0] = {
+      ...overview.approvals[0], agent_id: "__workflow_ephemeral__", conversation_id: "conv-1",
+    } as OperatorOverview["approvals"][number];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const waiting = sectionHeaded("Waiting on you");
+    expect(waiting.querySelector('a[href="/conversations/conv-1"]')?.textContent).toBe("Open session");
+    expect(waiting.textContent).toContain("asked by Workflow worker");
+    expect(waiting.textContent).toContain("Part of research-sweep: Bridges");
+  });
+
   it("names a workflow's worker, and its run, beside what the worker asks", async () => {
     const overview = makeOverview();
     overview.sessions[0] = {
@@ -905,7 +944,10 @@ describe("ActivityPage", () => {
     component = mount(ActivityPage, { target: document.body });
     await settleUi();
 
-    const approve = buttonNamed("Allow shell for this session");
+    const reach = sectionHeaded("Waiting on you").querySelector("select")!;
+    reach.value = "session";
+    flushSync(() => reach.dispatchEvent(new Event("change", { bubbles: true })));
+    const approve = buttonNamed("Allow");
     expect(approve).toBeDefined();
     flushSync(() => approve!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await settleUi();
@@ -924,7 +966,7 @@ describe("ActivityPage", () => {
     component = mount(ActivityPage, { target: document.body });
     await settleUi();
 
-    flushSync(() => buttonNamed("Deny")!.click());
+    flushSync(() => buttonNamed("Don’t allow")!.click());
     await settleUi();
     expect(operatorApi.rejectPendingAction).toHaveBeenCalledWith("approval-1", "denied from the activity page");
     expect(operatorApi.approvePendingAction).not.toHaveBeenCalled();
@@ -954,18 +996,16 @@ describe("ActivityPage", () => {
       (button) => button.textContent?.trim(),
     );
     expect(labels).toEqual([
-      "Allow once",
-      "Allow shell for this session",
-      "Allow shell everywhere",
-      "Deny",
-      "Run without the sandbox for this session",
-      "Deny",
+      "Allow",
+      "Don’t allow",
+      "Run without the sandbox",
+      "Don’t run",
     ]);
     expect(document.querySelector('[aria-label="Call arguments"]')?.textContent).toContain(
       '"command": "make test"',
     );
 
-    const runUnsandboxed = buttonNamed("Run without the sandbox for this session");
+    const runUnsandboxed = buttonNamed("Run without the sandbox");
     flushSync(() => runUnsandboxed!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await settleUi();
     expect(operatorApi.approvePendingAction).toHaveBeenCalledWith(

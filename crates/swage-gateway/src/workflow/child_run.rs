@@ -18,7 +18,7 @@ use super::resumption::ResumeFailure;
 use super::start::{check_workflow_arguments, source_hash};
 
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::{state::AppState, turn::Limits};
 
 /// Who a child run's cancellation names when its parent was cancelled.
 pub(super) const PARENT_CANCELLATION_SOURCE: &str = "parent run cancelled";
@@ -109,6 +109,20 @@ pub(super) async fn complete_workflow_call_entry(
                 }
             };
             let inline_identity = script.inline_identity();
+            // The child is held to what holds its parent, and to what holds
+            // the script it runs.
+            let limits = Limits::from_stored(
+                parent
+                    .as_ref()
+                    .and_then(|parent| parent.limits_handed_on.as_ref()),
+            )
+            .map_err(|error| error.to_string())?;
+            let limits = limits.within(
+                script
+                    .limits(state, topic_id)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
             let parent_budget = parent
                 .as_ref()
                 .map(|parent| parent.budget.clone())
@@ -157,6 +171,7 @@ pub(super) async fn complete_workflow_call_entry(
                         .and_then(|parent| parent.workflow_call_tools.clone()),
                     inherited_worker_placement: parent
                         .and_then(|parent| parent.inherited_worker_placement),
+                    limits_handed_on: limits.stored(),
                 })
                 .await
                 .map_err(|error| error.to_string())?;
