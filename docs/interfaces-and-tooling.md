@@ -2389,7 +2389,9 @@ are three ways to it:
 
 The page is shown as a picture, which you use with a pointer or by touch, and
 below it as a list of the page's own text, fields and buttons, which work
-from a keyboard, with a screen reader or by voice. To type straight onto the
+from a keyboard, with a screen reader or by voice. Fields the website gives no
+names, as with a row of boxes for a code, are numbered there, and the one with
+the cursor says so. To type straight onto the
 picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
 checks do, is in the picture only. A phone's keyboard types in the box under

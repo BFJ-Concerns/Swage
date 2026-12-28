@@ -5525,6 +5525,34 @@ async fn a_secret_is_masked_by_itself_where_the_site_moved_on_to_the_next() {
     pages.host.shutdown().await;
 }
 
+/// Boxes a site gives no names are told apart by their place in their group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_with_no_names_are_told_apart_by_their_place() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/code-row?first-takes-all").await;
+    let shown = view_until(&pages.router, &page, |view| fields(view).count() == 6).await;
+    let places: Vec<_> = fields(&shown).map(|field| field["place"].clone()).collect();
+    let expected: Vec<_> = (1..=6)
+        .map(|number| json!({"number": number, "of": 6}))
+        .collect();
+    assert_eq!(places, expected);
+    close_page(&pages.router, &page, false).await;
+
+    // One the site names goes by its name.
+    let page = pages.open("/pin-and-account").await;
+    let shown = view_until(&pages.router, &page, |view| fields(view).count() == 2).await;
+    assert!(
+        fields(&shown).all(|field| field["place"].is_null()),
+        "{shown}"
+    );
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
 /// The first box of a code often has room for all of it, for a phone to fill
 /// in. Typing goes along such a row, on from a digit taken back too, and the
 /// agent reads none of it.

@@ -3850,7 +3850,9 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   to 20 seconds for a view with another stamp. Frames of other origins and
   closed shadow roots are in the picture alone. `parts_missing` says so of
   such a frame, a file input, a list of more than 400 options and a page of
-  more than 600 parts, and not of a closed shadow root.
+  more than 600 parts, and not of a closed shadow root. A field with no name
+  has its `place` among the boxes of its code, or else among the unnamed fields
+  of its form.
 - Inputs are pointer, wheel, key and text events, or act on a part by its
   `reference`. `text` with `into` gives that field the cursor where it has
   lost it and checks it before each stroke. Both `text` and `fill` follow
