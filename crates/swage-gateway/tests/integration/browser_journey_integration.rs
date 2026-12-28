@@ -325,6 +325,15 @@ impl CrossSiteFixture {
                     ))
                 }),
             )
+            .route("/open-later", get(|| async {
+                Html(r#"<button onclick="open('/window-later', '_blank', 'width=400,height=300')">Private</button>
+                         <button onclick="open('/window-later?public', '_blank', 'width=400,height=300')">Public</button>"#)
+            }))
+            .route("/window-later", get(move || async move {
+                Html(format!(r#"<script>fetch('/hold-input').then(() => {{
+                    location.href = location.search ? 'https://1.1.1.1/landing' : 'http://localhost:{port}/landing';
+                }})</script>"#))
+            }))
             .route(
                 "/later",
                 get(move || async move {
@@ -1241,10 +1250,7 @@ async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
         model_error.contains("this call was refused"),
         "{model_error}"
     );
-    assert!(
-        !model_error.contains("after the last action"),
-        "{model_error}"
-    );
+    assert!(!model_error.contains("allow_hosts"), "{model_error}");
     drop(hold);
 
     let unreadable = turn
@@ -1255,19 +1261,66 @@ async fn a_site_refused_or_unanswered_leaves_the_page_as_it_was() {
     let page = turn.snapshot().await.expect("read the page");
     assert_eq!(page.url, later_url);
     assert!(page.output.contains("Moving on soon"), "{}", page.output);
-    assert!(
-        page.output
-            .starts_with("The page tried to go on to localhost after the last action had finished"),
-        "{}",
-        page.output
-    );
+    assert!(page.output.contains("localhost"), "{}", page.output);
+    assert!(page.output.contains("allow_hosts"), "{}", page.output);
+    assert!(!page.output.contains("browser_navigate"), "{}", page.output);
     let next = turn.snapshot().await.expect("read again");
-    assert!(
-        !next.output.contains("after the last action"),
-        "{}",
-        next.output
-    );
+    assert!(!next.output.contains("allow_hosts"), "{}", next.output);
     assert_eq!(fixture.landed(), 0, "nothing reached the refused site");
+    host.shutdown().await;
+}
+
+/// A window can move on after the click has finished. Only a public
+/// destination can be opened by asking permission in another call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_moving_between_calls_offers_only_a_decision_that_can_help() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    for (button, destination, public) in [
+        ("Private", "localhost", false),
+        ("Public", "https://1.1.1.1/landing", true),
+    ] {
+        let turn = host.turn(button);
+        let (asker, asked) = answer_sites(Err("unexpected question".into()));
+        let hold = host.hold_sites(button, asker, true, unrestricted());
+        let page = turn
+            .navigate(&fixture.url("/open-later"))
+            .await
+            .expect("open page");
+        click_on(&turn, &page.output, button).await;
+        drop(hold);
+        fixture.release_input.notify_one();
+        let report = soon("the window's navigation", async {
+            loop {
+                let read = turn.snapshot().await.expect("read the opener");
+                if read.output.contains(destination) {
+                    break read;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert_eq!(report.url, page.url);
+        assert_eq!(
+            report.output.contains("allow_hosts"),
+            !public,
+            "{}",
+            report.output
+        );
+        assert_eq!(
+            report.output.contains("browser_navigate"),
+            public,
+            "{}",
+            report.output
+        );
+        assert!(asked.lock().expect("questions").is_empty());
+    }
+    assert_eq!(fixture.landed(), 2, "only the two waits reached the server");
     host.shutdown().await;
 }
 

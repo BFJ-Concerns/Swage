@@ -3134,9 +3134,9 @@ impl Hop {
             },
             Some(SiteAuthority::Decided { asker: None, .. }) => HopAuthority::Refuse,
         };
-        match authority {
-            HopAuthority::Check => {}
-            HopAuthority::Refuse => return stopped(SiteRefusal::NoDecision),
+        let permitted = match authority {
+            HopAuthority::Check => true,
+            HopAuthority::Refuse => false,
             HopAuthority::Ask { asker, generation } => {
                 let secrets = combined_secrets(&self.gate, &self.registered_secrets.current());
                 let mut reported_host = host.clone();
@@ -3173,6 +3173,7 @@ impl Hop {
                         {
                             hosts.insert(host.clone());
                         }
+                        true
                     }
                     Some(SiteAnswer::Refused(reason)) => {
                         return stopped(SiteRefusal::Rejected(reason));
@@ -3181,9 +3182,12 @@ impl Hop {
                     None => return stopped(SiteRefusal::Cancelled),
                 }
             }
-        }
+        };
+        // Between calls the request stays blocked. Only suggest asking
+        // about the site if permission could let this address through.
         match check_destination(&parsed, "browser_navigate").await {
-            Ok(()) => None,
+            Ok(()) if permitted => None,
+            Ok(()) => stopped(SiteRefusal::NoDecision),
             Err(ToolError::ExecutionFailed { message, .. }) => {
                 stopped(SiteRefusal::Rejected(message))
             }
