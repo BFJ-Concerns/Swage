@@ -295,6 +295,40 @@ it("keeps what was typed while the box is put away or another conversation is op
   expect(value()!.value).toBe("");
 });
 
+it("restores each conversation’s own login when switching between two unfinished drafts", async () => {
+  function begin(name: string, password: string) {
+    flushSync(() => component.open());
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="Work mail"]')!;
+    input.value = name;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    type(password);
+  }
+
+  await show();
+  begin("mail", "first password");
+  choose("Keep it", "conversation");
+  await showIn("s2");
+  begin("calendar", "second password");
+  await settle();
+
+  await showIn("s1");
+  expect(value()?.value).toBe("first password");
+  type("finished password");
+  await settle();
+  await showIn("s2");
+  expect(value()?.value).toBe("second password");
+  await showIn("s1");
+  vi.mocked(createSeparateLogin).mockResolvedValue({} as never);
+  button("Store login").click();
+  await settle();
+  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({
+    name: "mail", value: "finished password",
+    details: expect.objectContaining({ kept_until: { kind: "conversation", session_id: "s1" } }),
+  }));
+  await showIn("s2");
+  expect(value()?.value).toBe("second password");
+});
+
 it("keeps a login being added unasked while another conversation is open", async () => {
   await show();
   flushSync(() => component.open());

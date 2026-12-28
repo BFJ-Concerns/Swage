@@ -205,11 +205,13 @@
   <div class="login-card float" role="dialog" aria-label="Add a login">
     <h2>Add a login</h2>
     {@render privacy()}
-    <LoginForm
-      start={emptyDraft({ sessionId, anyAgent: false, agents: [agentId] })} {agents} {schedules} compact
-      saveLabel="Store login" save={add} leave={stopAdding}
-      resumed={drafts[sessionId]} onDraft={(draft) => keepDraft(sessionId, draft)}
-    />
+    {#key sessionId}
+      <LoginForm
+        start={emptyDraft({ sessionId, anyAgent: false, agents: [agentId] })} {agents} {schedules} compact
+        saveLabel="Store login" save={add} leave={stopAdding}
+        resumed={drafts[sessionId]} onDraft={(draft) => keepDraft(sessionId, draft)}
+      />
+    {/key}
   </div>
 {/if}
 {#if request}
