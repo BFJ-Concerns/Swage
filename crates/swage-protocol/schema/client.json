@@ -11533,6 +11533,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "store_as_sent": {
+          "description": "Fields of `values` to store as sent. A value equal to the baseline's\nis otherwise taken as unchanged and follows the current section. A\ncaller names a field whose baseline may be out of date for it, as\nafter a save of its own that was never answered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "values": {
           "$ref": "#/$defs/PluginSettingsEdit"
         }

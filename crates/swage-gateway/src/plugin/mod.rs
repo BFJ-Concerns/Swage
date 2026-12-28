@@ -1395,6 +1395,7 @@ mod tests {
                     baseline: None,
                     revision: 1,
                     values: Set(values(Value::Integer(3), Value::Boolean(true))),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1412,6 +1413,7 @@ mod tests {
                     baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([("loud".to_owned(), Value::Boolean(true))])),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1429,7 +1431,8 @@ mod tests {
                     Values {
                         baseline: None,
                         revision: 2,
-                        values: Set(values(Value::Text("b.md".into()), Value::Boolean(true)))
+                        values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
+                        store_as_sent: Vec::new(),
                     },
                     ConfigChangeCaller::OPERATOR_HTTP,
                 )
@@ -1456,6 +1459,7 @@ mod tests {
                     baseline: None,
                     revision: 1,
                     values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, &context).unwrap(),
             )
@@ -1486,6 +1490,7 @@ mod tests {
                         "path".into(),
                         Value::Text("c.md".into()),
                     )])),
+                    store_as_sent: Vec::new(),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1807,6 +1812,7 @@ mod tests {
                         values: swage_protocol::client::plugin::PluginSettingsEdit::Set(
                             BTreeMap::new()
                         ),
+                        store_as_sent: Vec::new(),
                     },
                     crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
                 )

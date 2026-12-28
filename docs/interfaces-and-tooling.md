@@ -4861,9 +4861,12 @@ in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
 values and whether it overrides the default. **Save override** saves
 that model's whole section as its override. **Use default**, shown
-where the model has an override, clears it. If a refresh brings in a change
-hidden by your draft, Swage keeps the override and your draft. Choose
-**Discard edits and reload** to see the saved values before trying again.
+where the model has an override, clears it. If a refresh or a save's answer
+brings in a change hidden by your draft, Swage keeps the override and your
+draft. Choose **Discard edits and reload** to see the saved values before
+trying again. A save that gets no answer may or may not have been stored.
+What it carried stays on screen and goes again with your next save, so a
+field you put back afterwards is stored as you left it.
 Changing **Showing** to another topic keeps your unfinished plugin settings.
 A model switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is
@@ -4884,6 +4887,11 @@ edited fields in `values`. Fields omitted or unchanged from that reading
 keep their latest values. Without a baseline a values object replaces the
 section and must include every declared field. With a catalogue key, send
 `"values": null` and the original baseline to clear an override.
+
+`PUT` also takes `store_as_sent`, a list of fields in `values` to store even
+where the value equals the baseline's. Use it when the reading may be out of
+date for a field you set, as it is after a save of yours that got no answer.
+Settings names each field it sends at the value it first read there.
 
 A different plugin revision, an override removed since the baseline or a
 reset of values changed since that reading causes a conflict (HTTP 409).

@@ -4,17 +4,27 @@
   where it names a catalogue, read from the gateway
   for the revision serving and saved as field edits against that
   revision. A save the gateway refuses — a value outside the declaration, or
-  a revision that no longer serves — says why and keeps the edits. An edit
-  made while a save is in flight is kept rather than replaced by the values
-  that save stored. A form for one catalogue key shows the values the
-  gateway resolves for it, read again whenever `refresh` changes, since a
-  saved default reaches each field the key does not override.
+  a revision that no longer serves — says why and keeps the edits. A save
+  that gets no answer may or may not have been stored, so what it carried
+  stays on screen and goes again with the next save. An edit made while a
+  save is in flight is kept rather than replaced by the values that save
+  stored. A form for one catalogue key shows the values the gateway
+  resolves for it, read again whenever `refresh` changes, since a saved
+  default reaches each field the key does not override.
+
+  What the person has chosen, and the reading each choice started from, is
+  kept by `plugin-settings-edit`.
 -->
 <script lang="ts">
   import { untrack } from "svelte";
+  import { ApiError } from "../api/error";
   import { getPluginSettingsSection, savePluginSettingsSection } from "../api/plugins";
   import type { PluginSettingsSection } from "../protocol/PluginSettingsSection";
   import type { PluginSettingValue } from "../protocol/PluginSettingValue";
+  import {
+    acceptedSave, chooseValue, editSection, hasEdits, prepareReset, prepareSave, refreshed, refusedSave, shownValues,
+    type SectionEdit,
+  } from "../stores/plugin-settings-edit";
   import ChoiceField from "./choices/ChoiceField.svelte";
   import { choicesOf, type SettingsCatalogue, type SettingsChoicesResponse } from "../settings-choices";
 
@@ -31,16 +41,11 @@
 
   let { plugin, section, choices = null, catalogueKey, heading = section.label, refresh = 0, onsave }: Props = $props();
   const id = $props.id();
-  let revision = $state<number | null>(null);
-  let storedValues = $state<Record<string, PluginSettingValue>>({});
-  let overridden = $state<boolean | undefined>();
-  // Only the fields the person edited, shown over the values last read.
-  // A refresh may update fields the draft hides. Only fields on display
-  // can contribute a newer reading to a reset.
-  let editSource: { revision: number; overridden?: boolean } | undefined;
-  const originals = new Map<string, PluginSettingValue>();
-  let draft = $state<Record<string, PluginSettingValue>>({});
-  const values = $derived({ ...storedValues, ...draft });
+  // Null until the section has been read.
+  let edit = $state.raw<SectionEdit | null>(null);
+  const revision = $derived(edit?.reading.revision ?? null);
+  const overridden = $derived(edit?.reading.overridden ?? undefined);
+  const values = $derived(edit ? shownValues(edit) : {});
   let loading = $state(true);
   let saving = $state(false);
   let loadError = $state<string | null>(null);
@@ -49,6 +54,9 @@
   let loadGeneration = 0;
   // The read still in flight, if any.
   let readGeneration: number | null = null;
+  // Counts the fresh reads, so a save's answer knows whether the edits it
+  // was sent from are still the ones on screen.
+  let opened = 0;
   // Counts the person's edits, so a save's answer knows whether the form
   // still shows what it sent.
   let edits = 0;
@@ -66,21 +74,18 @@
     const generation = ++loadGeneration;
     readGeneration = generation;
     if (fresh) {
+      opened += 1;
       loading = true;
       error = null;
       loadError = null;
       saved = false;
-      revision = null;
-      draft = {};
-      originals.clear();
+      edit = null;
     }
     void getPluginSettingsSection(name, requested, key)
       .then((loaded) => {
         if (generation !== loadGeneration) return;
         loadError = null;
-        revision = loaded.revision;
-        storedValues = { ...loaded.values };
-        overridden = loaded.overridden ?? undefined;
+        edit = edit ? refreshed(edit, loaded) : editSection(loaded);
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
@@ -103,21 +108,10 @@
   });
 
   function setValue(field: string, value: PluginSettingValue) {
-    if (revision === null) return;
-    if (!originals.size) editSource = { revision, overridden };
-    if (!originals.has(field)) originals.set(field, storedValues[field]);
-    draft[field] = value;
-    // While a save is pending, returning to the old value can be a new
-    // edit against the submitted value. Settle it when the answer arrives.
-    if (!saving) dropReverted(field);
+    if (!edit) return;
+    edit = chooseValue(edit, field, value);
     edits += 1;
     saved = false;
-  }
-
-  function dropReverted(field: string): void {
-    if (draft[field] !== originals.get(field)) return;
-    delete draft[field];
-    originals.delete(field);
   }
 
   /** What a field chosen from `catalogue` holds nothing as: the plugin's own fallback. */
@@ -135,19 +129,15 @@
   );
 
   async function save(inherit = false) {
-    if (revision === null || saving || (!inherit && invalidIntegers.length > 0)) return;
+    if (!edit || saving || (!inherit && invalidIntegers.length > 0)) return;
     saving = true;
     error = null;
     saved = false;
     const submitted = edits;
-    const sent = { ...values };
-    const source = originals.size && editSource ? editSource : { revision, overridden };
-    const baseline = {
-      revision: source.revision,
-      values: { ...storedValues, ...Object.fromEntries(originals) },
-      overridden: source.overridden,
-    };
-    const target = [plugin, section.name, catalogueKey];
+    const before = edit;
+    const { request, draft } = inherit ? prepareReset(before) : prepareSave(before);
+    edit = draft;
+    const sentFrom = opened;
     // A read still in flight predates this save and must not replace its
     // answer; one started while it runs may be answered on either side of it.
     // Either is read again once the save settles, so the form ends on the
@@ -156,26 +146,25 @@
     const generation = ++loadGeneration;
     let reread = overtaken;
     try {
-      const stored = await savePluginSettingsSection(
-        plugin, section.name, { revision: baseline.revision, baseline, values: inherit ? null : { ...draft } }, catalogueKey,
-      );
-      if (target[0] !== plugin || target[1] !== section.name || target[2] !== catalogueKey) return;
+      const stored = await savePluginSettingsSection(plugin, section.name, request, catalogueKey);
+      // The answer belongs to the edits the save was sent from.
+      if (sentFrom !== opened || !edit) return;
       reread = loadGeneration !== generation;
       loadError = null;
-      revision = stored.revision;
-      storedValues = { ...stored.values };
-      overridden = stored.overridden ?? undefined;
+      edit = acceptedSave(edit, stored);
       onsave?.();
-      editSource = { revision, overridden };
-      originals.clear();
-      for (const [field, value] of Object.entries(draft)) {
-        if (sent[field] === value || storedValues[field] === value) delete draft[field];
-        else originals.set(field, storedValues[field]);
-      }
       saved = edits === submitted;
     } catch (err: unknown) {
-      for (const field of originals.keys()) dropReverted(field);
-      error = err instanceof Error ? err.message : "Could not save plugin settings.";
+      if (sentFrom !== opened || !edit) return;
+      if (err instanceof ApiError) {
+        // The gateway refused, so nothing was written. Anything else it
+        // answers leaves that unknown, as no answer does.
+        if (err.status >= 400 && err.status < 500) edit = refusedSave(before, edit);
+        error = err.message;
+      } else {
+        error = "No answer came back, so these settings may or may not have been saved. "
+          + "Your edits are still here. Save again to be sure of them.";
+      }
       reread &&= loadGeneration === generation;
     } finally {
       saving = false;
@@ -274,7 +263,7 @@
     <p class="notice error" role="alert">
       <span>{error}</span>
       <button type="button" class="btn small" onclick={() => load(plugin, section.name, catalogueKey, true)}>
-        {Object.keys(draft).length ? "Discard edits and reload" : "Reload"}
+        {edit && hasEdits(edit) ? "Discard edits and reload" : "Reload"}
       </button>
     </p>
   {/if}

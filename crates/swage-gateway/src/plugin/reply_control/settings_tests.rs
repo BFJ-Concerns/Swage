@@ -863,3 +863,72 @@ async fn discarding_a_model_override_masks_a_secret_that_rotated_to_its_value() 
         .expect("discard was recorded");
     assert!(!discarded.metadata.to_string().contains(material));
 }
+
+/// One request to the plugin routes, answered with its status and body.
+async fn plugins_http(
+    state: &AppState,
+    method: &str,
+    suffix: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    use tower::ServiceExt;
+    let response = crate::server::build_router(state.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/api/{suffix}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_named_to_be_stored_as_sent_is_stored_though_it_equals_the_reading() {
+    use axum::http::StatusCode;
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    let notes = "plugins/reply-notes/settings/notes";
+    let reading = plugins_http(state, "GET", notes, Value::Null).await.1;
+    assert_eq!(reading["values"]["destination"], "reply-notes.md");
+    let save = |destination: &str| {
+        json!({
+            "revision": reading["revision"], "baseline": reading,
+            "values": { "destination": destination },
+        })
+    };
+
+    // A save whose answer its caller never got, so the caller still holds
+    // its first reading when it puts the value back.
+    let (status, _) = plugins_http(state, "PUT", notes, save("withdrawn.md")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut back = save("reply-notes.md");
+    back["store_as_sent"] = json!(["destination"]);
+    let (status, stored) = plugins_http(state, "PUT", notes, back).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["values"]["destination"], "reply-notes.md");
+    assert_eq!(
+        plugins_http(state, "GET", notes, Value::Null).await.1,
+        stored
+    );
+
+    // A caller that sends back a field as it read it, and does not name
+    // it, leaves what another editor has since stored there.
+    let (status, _) = plugins_http(state, "PUT", notes, save("theirs.md")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, stored) = plugins_http(state, "PUT", notes, save("reply-notes.md")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["values"]["destination"], "theirs.md");
+}

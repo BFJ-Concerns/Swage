@@ -188,6 +188,13 @@ pub struct SavePluginSettingsSection {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub baseline: Option<PluginSettingsSectionValues>,
+    /// Fields of `values` to store as sent. A value equal to the baseline's
+    /// is otherwise taken as unchanged and follows the current section. A
+    /// caller names a field whose baseline may be out of date for it, as
+    /// after a save of its own that was never answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub store_as_sent: Vec<String>,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.

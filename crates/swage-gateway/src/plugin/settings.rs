@@ -291,12 +291,13 @@ impl PluginService {
                     ));
                 }
                 if let Some(values) = &mut values {
-                    // The form supplies its edits. Older callers can
-                    // also include fields unchanged from the reading.
+                    // A caller supplies its edits. One that sends back a
+                    // field as it read it, without naming it to be stored,
+                    // leaves what the section holds for it now.
                     for (name, latest) in &current.values {
-                        if !values.contains_key(name)
-                            || values.get(name) == baseline.values.get(name)
-                        {
+                        let as_read = values.get(name) == baseline.values.get(name)
+                            && !request.store_as_sent.contains(name);
+                        if !values.contains_key(name) || as_read {
                             values.insert(name.clone(), latest.clone());
                         }
                     }
