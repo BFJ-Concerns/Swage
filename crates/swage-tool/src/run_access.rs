@@ -337,6 +337,18 @@ impl RunAccess {
         })
     }
 
+    /// This account without the patterns of sites it was given. Commands may
+    /// be given one, and the browser opens only a site named in full.
+    pub fn without_site_patterns(&self) -> Self {
+        let named_in_full = |held: &Resource| !matches!(&held.item, ResourceItem::Site { host } if host.starts_with("*."));
+        let mut account = self.clone();
+        account.held.retain(named_in_full);
+        account.own.retain(named_in_full);
+        account.handed_on =
+            (self.handed_on.as_ref()).map(|by| Box::new(by.without_site_patterns()));
+        account
+    }
+
     /// This account with nothing on the person's list, here or in the limits
     /// handed to the run.
     fn without_the_list(&self) -> Self {

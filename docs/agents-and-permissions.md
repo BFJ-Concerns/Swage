@@ -781,8 +781,9 @@ no scheme, port, path or `*`. A topic's own list stands in place of the
 install's. Swage's own address is refused whatever the list says. A listed
 site is also open to `url_fetch` and, where the sandbox's network is `proxy`,
 to commands. A whole host listed under `sandbox.egress_hosts` opens in the
-browser in the same way. An agent you grant `security_settings` can change
-the list for you.
+browser in the same way. A site you also put on the list of [what waits for
+your yes](#what-waits-for-your-yes) is asked about first all the same. An
+agent you grant `security_settings` can change the list for you.
 
 ### Asking before changes
 

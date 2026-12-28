@@ -976,6 +976,16 @@ impl TurnAccess {
         self.now().await.standing(&site) == Standing::Has
     }
 
+    /// Whether the settings name `host` in full as a site to open unasked, in
+    /// the browser's list or the commands'. The person's own list still has
+    /// it wait for their yes.
+    pub(crate) fn settings_open_site(&self, host: &str) -> bool {
+        let host = swage_protocol::client::resource::site_host(host);
+        (self.config.runtime.tools.browser.allow_hosts.iter())
+            .chain(&self.config.sandbox.egress_hosts)
+            .any(|listed| swage_protocol::client::resource::site_host(listed) == host)
+    }
+
     /// Whether requests go to a model that judges them in the person's
     /// place.
     fn has_a_judge(&self) -> bool {

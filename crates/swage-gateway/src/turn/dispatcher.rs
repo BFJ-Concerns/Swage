@@ -1378,7 +1378,7 @@ pub(crate) fn apply_worker_placement_permission(
     });
 }
 
-/// Have the browser decide afresh, for the turn that starts, the sites its
+/// Have the browser decide afresh, for the work that starts, the sites its
 /// page in `session_id` may be on. What an earlier turn took ended with that
 /// turn, and none of it was decided for work another agent hands the
 /// conversation. What the person allowed for longer stands.
@@ -1841,6 +1841,10 @@ pub(crate) async fn build_gateway_dispatcher(
     if let (Some(session_id), Some(_)) = (session_id, turn_id) {
         let placement = Arc::new(turn_sandbox.process_placement().await?);
         state.plugins.hold_to(session_id, &placement).await;
+    }
+    // A plugin's control acts in a conversation outside any turn, and no turn's
+    // sites are its own.
+    if let Some(session_id) = session_id {
         forget_sites(state, session_id).await;
     }
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
