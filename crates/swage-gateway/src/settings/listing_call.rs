@@ -57,9 +57,9 @@ pub(super) fn key_refused(endpoint: &str, status: impl std::fmt::Display) -> Api
 
 /// A listing `endpoint` keeps from the key it was sent, which may still run
 /// its models.
-pub(super) fn listing_withheld(endpoint: &str, status: u16) -> ApiError {
+pub(super) fn listing_withheld(endpoint: &str, reason: &str) -> ApiError {
     listing_failure(format!(
-        "{endpoint} does not let this key list its models (HTTP {status}). The key may still \
+        "{endpoint} does not let this key list its models ({reason}). The key may still \
          run them: add the ones you use by their ids"
     ))
 }
@@ -318,6 +318,59 @@ impl ListingCall {
         }
     }
 
+    /// Check every page before decoding it. Google may omit models on
+    /// an empty page, so an error envelope would otherwise pass as empty.
+    pub(super) async fn page<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        keyed: bool,
+    ) -> Result<T, ApiError> {
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(self.failed_status(response, keyed).await);
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|error| self.unreadable(error))?;
+        if let Some(error) = swage_provider::http::reply_error(&body) {
+            if swage_provider::http::identifies_key_failure(error) {
+                return Err(key_refused(
+                    &self.endpoint,
+                    "the provider reported an authentication error",
+                ));
+            }
+            if error["code"] == 403
+                || error["code"] == "403"
+                || error["status"] == "PERMISSION_DENIED"
+            {
+                return Err(self.forbidden(keyed, "permission denied"));
+            }
+            return Err(listing_failure(format!(
+                "model discovery at {} returned an error instead of a list of models",
+                self.endpoint
+            )));
+        }
+        serde_json::from_value(body).map_err(|_| {
+            listing_failure(format!(
+                "model discovery at {} answered with an unreadable listing",
+                self.endpoint
+            ))
+        })
+    }
+
+    fn forbidden(&self, keyed: bool, reason: &str) -> ApiError {
+        if keyed {
+            listing_withheld(&self.endpoint, reason)
+        } else {
+            key_refused(&self.endpoint, reason)
+        }
+        .caused_by(swage_core::ProviderError::HttpError {
+            status: 403,
+            body: String::new(),
+        })
+    }
+
     /// A reply with a failure status. Its body is read so that what stands
     /// around the call reads it whole, and may stop the call there, and
     /// where the status alone does not say whether the key is what the
@@ -327,10 +380,20 @@ impl ListingCall {
     /// it to a request with no key asks for one.
     pub(super) async fn failed_status(&self, response: reqwest::Response, keyed: bool) -> ApiError {
         let status = response.status();
-        let said = if matches!(
-            status,
-            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::FORBIDDEN
-        ) || swage_provider::http::reply_is_wrapped(&response)
+        // Also inspect a JSON error returned by a proxy under another
+        // status, without waiting for an unrelated server failure body.
+        let json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        let said = if (json && status != reqwest::StatusCode::UNAUTHORIZED)
+            || matches!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::FORBIDDEN
+            )
+            || swage_provider::http::reply_is_wrapped(&response)
         {
             match swage_provider::http::failure_text(response, &self.address).await {
                 Ok(said) => said,
@@ -343,15 +406,7 @@ impl ListingCall {
             return key_refused(&self.endpoint, format_args!("HTTP {status}"));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            return if keyed {
-                listing_withheld(&self.endpoint, status.as_u16())
-            } else {
-                key_refused(&self.endpoint, format_args!("HTTP {status}"))
-            }
-            .caused_by(swage_core::ProviderError::HttpError {
-                status: status.as_u16(),
-                body: String::new(),
-            });
+            return self.forbidden(keyed, &format!("HTTP {status}"));
         }
         listing_failure(format!(
             "model discovery at {} returned HTTP {status}",

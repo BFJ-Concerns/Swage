@@ -2974,7 +2974,7 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
             listing_call::key_refused("the provider's server", format_args!("HTTP {status}"))
         }
         ProviderError::HttpError { status: 403, .. } => {
-            listing_call::listing_withheld("The provider's server", 403).caused_by(
+            listing_call::listing_withheld("The provider's server", "HTTP 403").caused_by(
                 ProviderError::HttpError {
                     status: 403,
                     body: String::new(),
@@ -3656,14 +3656,7 @@ async fn discover_openai_compatible_models(
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
-    let response = call.send(request).await?;
-    if !response.status().is_success() {
-        return Err(call.failed_status(response, api_key.is_some()).await);
-    }
-    let body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| call.unreadable(error))?;
+    let body: serde_json::Value = call.page(request, api_key.is_some()).await?;
     let models = model_listing::read_listing(&body).ok_or_else(|| {
         listing_call::listing_failure(format!(
             "model discovery at {endpoint} answered without a list of models"

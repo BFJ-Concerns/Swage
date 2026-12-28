@@ -99,14 +99,7 @@ pub(super) async fn discover_models(
         if let Some(after_id) = cursor {
             request = request.query(&[("after_id", after_id)]);
         }
-        let response = call.send(request).await?;
-        if !response.status().is_success() {
-            return Err(call.failed_status(response, api_key.is_some()).await);
-        }
-        let page: Page = response
-            .json()
-            .await
-            .map_err(|error| call.unreadable(error))?;
+        let page: Page = call.page(request, api_key.is_some()).await?;
         models.extend(page.data.into_iter().map(|model| DiscoveredModel {
             listed: model.listed(),
             id: model.id,
