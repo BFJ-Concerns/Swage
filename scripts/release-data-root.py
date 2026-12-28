@@ -461,6 +461,16 @@ def call_for(tool, arguments):
     return f"Call {tool} with {json.dumps(arguments)}"
 
 
+def answer_waiting(gateway, answer, scope="once"):
+    """Give every question that waits for the person the same answer, and say
+    what each was about."""
+    waiting = gateway.call("GET", "/api/approvals")["approvals"]
+    for question in waiting:
+        gateway.call("POST", f"/api/approvals/{question['id']}",
+                     {"decision": answer, "scope": scope})
+    return [question["subject"] for question in waiting]
+
+
 def attended_call(gateway, conversation, tool, arguments, answer="rejected", scope="once"):
     """Have the model make one call in a turn somebody attends, who gives every
     question the same answer. What was asked about, and what the conversation
@@ -469,10 +479,7 @@ def attended_call(gateway, conversation, tool, arguments, answer="rejected", sco
     before = len(messages(gateway, conversation))
 
     def settled():
-        for question in gateway.call("GET", "/api/approvals")["approvals"]:
-            asked.append(question["subject"])
-            gateway.call("POST", f"/api/approvals/{question['id']}",
-                         {"decision": answer, "scope": scope})
+        asked.extend(answer_waiting(gateway, answer, scope))
         said = messages(gateway, conversation)[before:]
         return said and said[-1] == ("assistant", ANSWER)
 
@@ -600,14 +607,28 @@ def held_back(gateway, work, limits, upgraded):
         def is_made():
             return any(work.rglob(made))
 
+        def tools(asked):
+            return [subject.get("tool") for subject in asked]
+
+        due = ["file_write"] if upgraded else []
         take_turn(gateway, conversation, call_for(*write))
         expect("with nobody there, a file was made", is_made(), False)
+        # The question that turn left waits in the same conversation as the
+        # next one's own. It is settled, and the conversation told, before
+        # anybody attends.
+        before = len(messages(gateway, conversation))
+        left = tools(answer_waiting(gateway, "rejected"))
+        expect("with nobody there, asked about", left, due)
+        if left:
+            wait_for("the conversation to be told of a refusal", TURN_LIMIT,
+                     lambda: len(messages(gateway, conversation)) > before)
+        expect("a file the person refused with nobody there was made", is_made(), False)
         asked, _ = attended_call(gateway, conversation, *write)
-        expect("asked about", [subject.get("tool") for subject in asked],
-               ["file_write"] if upgraded else [])
+        expect("asked about", tools(asked), due)
         expect("a file was made", is_made(), False)
         if upgraded:
-            attended_call(gateway, conversation, *write, "approved")
+            asked, _ = attended_call(gateway, conversation, *write, "approved")
+            expect("asked again about", tools(asked), due)
             expect("a file the person allowed was made", is_made(), True)
             for file in work.rglob(made):
                 file.unlink()
