@@ -351,6 +351,8 @@ export function createStreamingStore(
   options?: StreamingStoreOptions,
 ): StreamingStore & {
   streamFor(conversationId: string | null): ConversationStreamState;
+  /** Whether a record shows that the turn running now has ended, or that
+   *  its messages went back to the queue before it reached the agent. */
   recordedTurnEnding(conversationId: string): (messages: MessageView[], turnId?: string) => boolean;
   handleServerEvent(event: ServerEvent, conversationId?: string, recovering?: boolean): void;
   reconcileWaitingSends: NonNullable<StreamingStore["reconcileWaitingSends"]>;
@@ -369,6 +371,8 @@ export function createStreamingStore(
    * says whether its messages arrived, even those last saved as waiting.
    */
   takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, sender?: SendingPage): WaitingSend[];
+  /** The gateway refused, on this page's connection, a message another page sent. */
+  refusedElsewhere(kept: KeptSend, reason: string, readAt?: number): void;
   /** How many changes the kept sends have seen, for `takeUpKeptSends`. */
   readonly keptSendChanges: number;
   /** Whether this page has the send `clientId` of `conversationId`. */
@@ -442,6 +446,10 @@ export function createStreamingStore(
     activeTurnGeneration: number;
     /** The running turn, once an event has named it. */
     runningTurnId: string | null;
+    /** The last turn here that began with messages from the queue. Those are
+     *  recorded before it is announced, so a later record with nothing of the
+     *  turn says that a Stop put them back before the agent had them. */
+    queuedTurnId?: string;
     /** A turn whose record was read before the socket delivered its ending. */
     recoveredTurnId?: string;
     /**
@@ -784,6 +792,11 @@ export function createStreamingStore(
 
   function isTerminal(message: Pick<MessageView, "turn_state">): boolean {
     return message.turn_state != null && !runningStates.has(message.turn_state);
+  }
+
+  function recordShowsEnded(stream: InternalStreamState, turnId: string, messages: readonly MessageView[]): boolean {
+    const rows = messages.filter((row) => row.turn_id === turnId);
+    return rows.some(isTerminal) || (rows.length === 0 && stream.queuedTurnId === turnId);
   }
 
   function ownsTurn(stream: InternalStreamState, turnId: string): boolean {
@@ -1354,6 +1367,7 @@ export function createStreamingStore(
             // starting, as far as this view is concerned — no client called
             // startTurn for it.
             options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
+            stream.queuedTurnId = event.turn_id;
             observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, beganAt(event), recovering);
             break;
 
@@ -1518,7 +1532,7 @@ export function createStreamingStore(
       const approvalTurnId = stream && !request ? get(stream.pendingApprovalsStore).find(isTurnQuestion)?.turn_id : undefined;
       return (messages, turnId) => {
         const id = turnId ?? runningTurnId ?? recordedRequestFor(request, messages)?.turn_id ?? approvalTurnId;
-        return !!id && messages.some((row) => row.turn_id === id && isTerminal(row));
+        return !!stream && !!id && recordShowsEnded(stream, id, messages);
       };
     },
 
@@ -1549,7 +1563,7 @@ export function createStreamingStore(
       ));
       if (turnId) stream.runningTurnId = turnId;
       const terminal = turnId
-        ? recoveredMessages.some((row) => row.turn_id === turnId && isTerminal(row))
+        ? recordShowsEnded(stream, turnId, recoveredMessages)
         : !request && latest && isTerminal(latest) && (latest.role === "assistant" || latest.origin === "platform");
       if (terminal || isQueued) {
         if (terminal && turnId) stream.recoveredTurnId = turnId;
@@ -1650,6 +1664,11 @@ export function createStreamingStore(
         );
       }
       return waiting;
+    },
+
+    refusedElsewhere(kept, reason, readAt): void {
+      streamStateFor(kept.conversation_id);
+      ledger.refusedElsewhere(kept, reason, readAt);
     },
 
     get keptSendChanges(): number {
@@ -1785,10 +1804,9 @@ export function createStreamingStore(
       if (!conversationId) return;
       const stream = streams.get(conversationId);
       if (stream?.saving.current.size) stream.saving.current = new Set();
-      if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
       // The gateway knows nothing of a message still waiting for its
       // connection, and there may be no turn beside it for the gateway to
-      // stop.
+      // stop: the turn it was sent behind can end while nothing is connected.
       options?.connectionStore?.takeBackMessages?.(conversationId, NOT_SENT_STOPPED);
       if (!stream?.isStreamingState.current && !hasProcessingRequest(conversationId)) return;
       const generation = stream?.activeTurnGeneration;

@@ -80,8 +80,9 @@ if (!setUpToDiffer("miner.first", "miner.second"))
 //     where both are.
 //   - mined_wants: every want either reader extracted, with its verbatim quote.
 //   - mining_gaps: legs that failed, could not fully read their transcript, or
-//     twice returned zero wants (a zero-want leg is retried once before the gap
-//     is recorded — a commission conversation that voices nothing is rare
+//     twice returned zero wants (a zero-want leg is retried once and answers
+//     by the retry, so an incomplete first read leaves no gap where the retry
+//     read the transcript whole and found wants — a commission conversation that voices nothing is rare
 //     enough that an empty pool is presumed a mining failure until confirmed) —
 //     while non-empty, the exclusion diff is NOT the two-reader union it claims;
 //     re-run the failed legs, confirm a genuinely wantless transcript with the
@@ -342,53 +343,35 @@ const runMineLegs = (legs, retry) =>
     }),
   );
 const mined = await runMineLegs(mineLegs, false);
+// A leg that found no wants is read once more, and its last reading is what
+// says both whether the transcript is covered and whether a gap remains.
+const againAt = mined.flatMap((m, i) => (m && m.result && m.result.wants.length === 0 ? [i] : []));
+if (againAt.length) {
+  log(`${againAt.length} zero-want leg(s) — retrying once before recording a gap`);
+  const retried = await runMineLegs(againAt.map((i) => mineLegs[i]), true);
+  againAt.forEach((i, n) => { mined[i] = retried[n]; });
+}
 const mining_gaps = [];
 const minedWants = [];
-const zeroWantLegs = [];
 // Who read each transcript whole and found wants in it, leg by leg.
 const minedBy = [];
 mined.forEach((m, i) => {
-  const leg = m || mineLegs[i];
+  const { path, reader } = mineLegs[i];
+  const retried = againAt.includes(i);
   const r = m && m.result;
+  if (r) for (const w of r.wants) minedWants.push({ ...w, reader });
+  const gaps = [];
   if (!r) {
-    mining_gaps.push({ path: leg.path, reader: leg.reader, gap: "worker collapsed; leg produced nothing" });
-    return;
+    gaps.push(`worker collapsed${retried ? " on the zero-want retry" : ""}; leg produced nothing`);
+  } else {
+    if (r.read_complete !== true)
+      gaps.push(`incomplete read${retried ? " on retry" : ""}: ${r.read_note || "no detail given"}`);
+    if (r.wants.length === 0)
+      gaps.push("zero wants twice from this transcript — confirm the conversation genuinely voices none before treating the exclusion diff as complete");
   }
-  if (r.read_complete !== true) {
-    mining_gaps.push({ path: leg.path, reader: leg.reader, gap: `incomplete read: ${r.read_note || "no detail given"}` });
-  }
-  if (r.wants.length === 0) {
-    zeroWantLegs.push({ path: leg.path, reader: leg.reader });
-    return;
-  }
-  if (r.read_complete === true) minedBy.push(m);
-  for (const w of r.wants) minedWants.push({ ...w, reader: leg.reader });
+  if (gaps.length) mining_gaps.push({ path, reader, gap: gaps.join("; ") });
+  else minedBy.push(m);
 });
-if (zeroWantLegs.length) {
-  log(`${zeroWantLegs.length} zero-want leg(s) — retrying once before recording a gap`);
-  const retried = await runMineLegs(zeroWantLegs, true);
-  retried.forEach((m, i) => {
-    const leg = (m && { path: m.path, reader: m.reader }) || zeroWantLegs[i];
-    const r = m && m.result;
-    if (!r) {
-      mining_gaps.push({ path: leg.path, reader: leg.reader, gap: "worker collapsed on the zero-want retry; leg produced nothing" });
-      return;
-    }
-    if (r.read_complete !== true) {
-      mining_gaps.push({ path: leg.path, reader: leg.reader, gap: `incomplete read on retry: ${r.read_note || "no detail given"}` });
-    }
-    if (r.wants.length === 0) {
-      mining_gaps.push({
-        path: leg.path,
-        reader: leg.reader,
-        gap: "zero wants twice from this transcript — confirm the conversation genuinely voices none before treating the exclusion diff as complete",
-      });
-      return;
-    }
-    if (r.read_complete === true) minedBy.push(m);
-    for (const w of r.wants) minedWants.push({ ...w, reader: leg.reader });
-  });
-}
 log(
   `${minedWants.length} want(s) mined (pre-dedup, both readers)` +
     (mining_gaps.length ? `; ${mining_gaps.length} leg gap(s) — the pool is NOT the two-reader union` : ""),

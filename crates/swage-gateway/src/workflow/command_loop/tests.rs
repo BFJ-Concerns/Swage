@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
-    StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage,
-    WorkflowJournalEntryKind,
+    PostWorkflowRunEventRequest, StartInlineWorkflowRunRequest, StartWorkflowRunRequest,
+    WorkflowBudget, WorkflowCallUsage, WorkflowJournalEntryKind,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SqliteStorage, Storage,
@@ -1652,4 +1652,148 @@ async fn timer_won_wait_is_journalled_and_replays_the_same_winner() {
             .count(),
         1
     );
+}
+
+/// Taken up again, a run gives a decision or an event back in the order the
+/// script first had it, though what finished before it was asked for later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_run_passes_a_wait_that_a_later_call_finished_before() {
+    for held in [true, false] {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        crate::test_support::register_test_agent(storage.as_ref(), "worker").await;
+        let (state, provider) = scripted_state(&storage, vec![scripted_text_output("looked")]);
+        let wait = if held {
+            r#"hold({ content: "Ship the release?", verdicts: ["ship", "hold"] })"#
+        } else {
+            r#"awaitEvent({ kinds: ["operator.decision"] })"#
+        };
+        let source = format!(
+            r#"
+            const order = [];
+            await Promise.all([
+                {wait}.then(() => order.push("decision")),
+                agent("look", {{ agent: "worker" }}).then(() => order.push("worker")),
+            ]);
+            return order;
+            "#
+        );
+        let Json(started) = start_inline_run(
+            State(state.clone()),
+            Path(topic.id),
+            Json(StartInlineWorkflowRunRequest {
+                source,
+                args: Value::Null,
+                budget: None,
+            }),
+        )
+        .await
+        .expect("start");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !storage
+                .list_workflow_journal(started.id)
+                .await
+                .expect("journal")
+                .iter()
+                .any(|entry| entry.kind == "agent_call" && entry.status == "completed")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker finishes first");
+        if held {
+            let hold = wait_for_open_hold(&storage, started.id).await;
+            answer_open_hold(&state, hold).await;
+        } else {
+            crate::workflow::run_event::post_run_event(
+                State(state.clone()),
+                crate::config_change::RouteCaller::default(),
+                Path(started.id),
+                Json(PostWorkflowRunEventRequest {
+                    kind: "operator.decision".into(),
+                    payload: serde_json::json!({"verdict": "ship"}),
+                }),
+            )
+            .await
+            .expect("post");
+        }
+        let finished = wait_for_run_state(&storage, started.id, "completed").await;
+        let order = Some(serde_json::json!(["worker", "decision"]));
+        assert_eq!(finished.final_output, order);
+
+        storage
+            .update_workflow_run_state(started.id, "interrupted", None, None, None)
+            .await
+            .expect("simulate restart");
+        resume_run(State(state.clone()), Path(started.id))
+            .await
+            .expect("resume");
+        let again = wait_for_run_state(&storage, started.id, "completed").await;
+        assert_eq!(again.final_output, order, "held: {held}");
+        assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+    }
+}
+
+/// A script that is stopped before it asks again for what finished first
+/// leaves nothing waiting for it, or the run could never record its ending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_wait_lets_a_stopped_run_end() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let (state, _) = scripted_state(&storage, vec![]);
+    let run = storage
+        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .await
+        .expect("run");
+    let hold = decision_hold("ship it, or hold it?");
+    let raised = serde_json::json!({
+        "action": "raise", "content": hold.content, "verdicts": hold.verdicts,
+    });
+    for (seq, kind, request) in [
+        (0, "hold", raised),
+        (1, "agent_call", serde_json::json!({"prompt": "look"})),
+    ] {
+        storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run.id,
+                seq,
+                kind: kind.into(),
+                args_hash: journal_args_hash(&request),
+                request,
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .expect("journal entry");
+    }
+    let entries = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal");
+    for kind in ["agent_call", "hold"] {
+        let entry = entries.iter().find(|entry| entry.kind == kind).unwrap();
+        storage
+            .complete_workflow_journal_entry(entry.id, serde_json::json!({"verdict": "ship"}))
+            .await
+            .expect("complete");
+    }
+    let replay = storage
+        .list_workflow_journal(run.id)
+        .await
+        .expect("journal");
+    let (tx, task) = spawn_event_loop(state, run.id, run.topic_id, replay);
+    let (reply, _waiting) = oneshot::channel();
+    tx.send(HostCommand::Hold {
+        request: hold,
+        cancellation: CancellationToken::new(),
+        reply,
+    })
+    .expect("raise the hold");
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the loop ends with its script")
+        .expect("command loop");
 }

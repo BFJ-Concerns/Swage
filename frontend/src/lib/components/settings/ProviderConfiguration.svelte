@@ -495,9 +495,9 @@
           </div>
         </details>
       {:else if program.signInArguments}
-        <ProgramAuthentication providerId={id} {program} bind:command={provider.command} bind:ownSetup={() => provider.program_setup ?? false, (chosen) => provider.program_setup = chosen} {saved} state={signInState} error={signInError} {oncheck} />
+        <ProgramAuthentication providerId={id} {program} bind:command={provider.command} bind:ownSetup={() => provider.program_setup ?? false, (chosen) => provider.program_setup = chosen} saved={saved && !draftHeld} state={signInState} error={signInError} {oncheck} />
       {:else}
-        <CodexProviderAuthentication providerId={id} {program} {saved} state={signInState} attempt={signInAttempt} error={signInError} {onbegin} {oncheck} {oncopy} {onend} />
+        <CodexProviderAuthentication providerId={id} {program} saved={saved && !draftHeld} state={signInState} attempt={signInAttempt} error={signInError} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}

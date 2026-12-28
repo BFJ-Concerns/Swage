@@ -3928,11 +3928,17 @@ take the paths of a native turn. A program's driver is a `Worker`
 everything else is shared:
 
 - **Steps.** `model_call` before-steps run once a turn, over the whole
-  context, before anything is handed over. A step that takes out all there was
-  to answer fails the turn. Where a step changed what was said before the
-  prompt, the program's kept conversation is neither resumed nor kept. An
+  context, before the program is started. What the turn is to answer is told
+  apart from what was said before it (`request.rs`): a step that takes out all
+  there was to answer fails the turn, and no message that an earlier turn
+  answered takes its place. Where a step changed what was said before the
+  prompt, or took out a note that corrects what the program goes by, the
+  program's kept conversation is neither resumed nor kept. An
   after-step's text is held until the steps return; a required step that failed
   leaves a reply neither shown nor stored.
+- **Prompt.** A program that starts afresh is asked every message the turn
+  answers, those that waited for it together included, and is given the rest
+  as what was said before.
 - **Conversation.** `threads.program_conversation_json` keeps the program's
   conversation id, the setup it was held under (provider, command, folders and
   what the driver's `opens_with` adds), the last turn it served, and what was
@@ -3941,7 +3947,8 @@ everything else is shared:
   when that is the thread's previous turn, the setup is unchanged, the
   conversation has not [opened
   afresh](agents-and-permissions.md#what-a-conversation-opens-with) in a way
-  that leaves the program behind, and the driver can still go on with it
+  that leaves the program behind, every note of what has changed since reached
+  the context, and the driver can still go on with it
   (`kept_conversation`, `Worker::still_has`); a program that finds its
   conversations by folder (`keeps_by_folder`) never does where the session's
   tools run on a paired remote device. A resume that fails before anything
@@ -4035,8 +4042,15 @@ with, or null: Codex keeps the last effort it was given, and answers
   refusal is taken for the end of the turn only once `turn/started` has been
   read; before, the interrupt is sent again until Codex takes it, for as long as
   one request may take.
-- What Codex still did not stop is recorded as `installed_program_not_stopped`,
-  with its `turns`, `commands_on_threads` and `may_have_started_a_turn`; where
+- `turn/started` on the turn's thread names the turn that was asked for as well
+  as the answer to `turn/start` does, and a Stop goes by whichever comes first:
+  it does not wait for the answer for a turn that Codex has said it began. A
+  `turn/start` that Codex has yet to be sent is withdrawn by a Stop, and is
+  never sent (`swage_codex::Withdrawal`).
+- What Codex did not say that it stopped is recorded as
+  `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
+  `may_have_started_a_turn`. That includes what was going on when Codex itself
+  went, since a command can outlive it. Where
   it is all stopped after that, `installed_program_stopped` says so. Codex tells
   of a command it ended in the words of one that failed, so what failed from the
   moment Codex was asked to stop, as what was cut off, is recorded as cancelled
@@ -4058,8 +4072,11 @@ with, or null: Codex keeps the last effort it was given, and answers
   the record as it is heard. A gateway that is shutting down does not
   wait: where Codex has not stopped within a moment of the shutdown, what it
   has told by then and `installed_program_not_stopped` are recorded before the
-  gateway is gone. Where it has yet to answer `turn/start`, what it has told of
-  a turn on the thread is taken for that turn's.
+  gateway is gone.
+- A question that runs out of time ends the turn as interrupted, unless a Stop
+  was accepted while Codex was stopping: the turn is then cancelled.
+- An item on the thread of an agent Codex started is recorded under
+  `<thread id>/<item id>`, since Codex can give items of two threads one id.
 - Codex's error output goes to the gateway's debug log with stored secrets
   masked. Of a line on its output that is no JSON, only the length is logged.
 
@@ -8371,8 +8388,9 @@ The gateway looks for runs to resume every 5 seconds. Each pass first ends the
 `parked` runs not yet due that are owed an ending. It then takes every
 `interrupted` run, and after them every `parked` run whose `wake_at` has come:
 each is ended if it is owed an ending, or set to `running` and continued by
-replaying its journal. A run whose engine cannot be prepared returns to
-`interrupted` for the next pass and gets no account.
+replaying its journal. A run that cannot be read back once it is `running`, or
+whose engine cannot be prepared, returns to `interrupted` for the next pass and
+gets no account.
 
 Only a run that cannot be resumed at all (its source or script version is
 gone) gets an `interrupted_without_resume` account; a pass that fails on a
@@ -8446,7 +8464,8 @@ entry records a `decision.answer` with its nonce, an offered verdict and, if
 there is a note, text. An optional field given as null is one left out.
 `workflow_run_status` gives the newest unanswered question as
 `latest_decision_seq`, and shows `answered` on the event, which stays readable
-until the script retires it.
+until the script retires it. For a run that has ended it gives no question, and no
+wait of any kind.
 
 `dispositions` is for the build and documentation workflows of the Assembly
 skill, which ask what to do about each finding of a review. `finding` is the
@@ -8608,8 +8627,9 @@ so a dropped connection cannot leave a cancellation half-written.
 - **A run owed an ending.** `resumption::owed_ending` names the runs owed
   an ending instead of a resume: one carrying `ending_reached` is owed that
   ending; one carrying `cancellation_requested` is owed a cancellation; and
-  a composed child whose parent has ended, or carries
-  `cancellation_requested`, `drain_stop_requested` or `ending_reached`, is
+  a composed child whose parent has ended, carries
+  `cancellation_requested`, `drain_stop_requested` or `ending_reached`, or is
+  `interrupted` with its source or script version gone, is
   owed a cancellation in its parent's name. The wake pass, a resume and a
   parent replaying its child end such a run with it
   (`resumption::end_owed_ending`, through

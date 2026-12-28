@@ -789,7 +789,7 @@ impl GatewayDelegatedContextAssembler {
             .record(
                 &self.state,
                 super::summary_took_over(&assembly_report.compaction_applied),
-                &assembly_report,
+                (&assembly_report, &output.messages),
             )
             .await
             .map_err(AgentError::StorageFailed)?;

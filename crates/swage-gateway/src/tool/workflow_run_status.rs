@@ -97,7 +97,8 @@ async fn run_value(
     request: &WorkflowRunStatusRequest,
 ) -> Result<Value, String> {
     let worker_id = request.worker_id;
-    let pending = state
+    let ended = is_terminal_run_state(&run.state);
+    let mut pending = state
         .storage
         .list_pending_workflow_run_events(run.id)
         .await
@@ -107,6 +108,11 @@ async fn run_value(
         .answered_workflow_questions(run.id)
         .await
         .map_err(|error| error.to_string())?;
+    // Nobody can answer an ended run, so it lists no question left open. One
+    // named by its sequence can still be read.
+    if ended && request.event_seq.is_none() {
+        pending.retain(|event| !is_question(event) || answered.contains(&event.seq));
+    }
     // The store returns pending events in sequence order. A sequence cursor
     // remains valid as deliveries remove events from earlier pages.
     let (events, next_before) = if let Some(seq) = request.event_seq {
@@ -136,7 +142,7 @@ async fn run_value(
     let latest_decision = pending
         .iter()
         .rev()
-        .find(|event| is_question(event) && !answered.contains(&event.seq));
+        .find(|event| !ended && is_question(event) && !answered.contains(&event.seq));
     let mut entries = state
         .storage
         .list_workflow_journal(run.id)
@@ -144,7 +150,7 @@ async fn run_value(
         .map_err(|error| error.to_string())?;
     let waiting_for = entries
         .iter()
-        .filter(|entry| entry.kind == "await_event" && entry.status == "started")
+        .filter(|entry| !ended && entry.kind == "await_event" && entry.status == "started")
         .filter_map(|entry| entry.request.get("kinds").and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
@@ -156,7 +162,7 @@ async fn run_value(
         .await
         .map_err(|error| error.to_string())?
         .into_iter()
-        .filter(|hold| hold.state == "open")
+        .filter(|hold| !ended && hold.state == "open")
         .collect::<Vec<_>>();
     let open_hold_count = holds.len();
     let holds = holds
@@ -243,13 +249,13 @@ async fn run_value(
         "holds": holds,
         "open_hold_count": open_hold_count,
         "awaited_event_kinds": waiting_for,
-        "timer_wake_at": run.timer_wake_at,
+        "timer_wake_at": run.timer_wake_at.filter(|_| !ended),
         "run_id": run.id,
         "script_name": run.script_name.as_deref().map(excerpt),
         "carrying_skill": run.carrying_skill.as_deref().map(excerpt),
         "task": run.task.as_deref().map(excerpt),
         "state": run.state,
-        "ended": is_terminal_run_state(&run.state),
+        "ended": ended,
         "wake_at": run.wake_at.map(|at| at.to_rfc3339()),
         "created_at": run.created_at.to_rfc3339(),
         "error_message": run.error_message.as_deref().map(excerpt),
@@ -1007,6 +1013,63 @@ mod tests {
         let again = row().await;
         assert_eq!(again["latest_decision_seq"], fresh);
         assert_eq!(again["pending_events"][0]["answered"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_run_asks_for_nothing() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = session_in(&storage, topic.id).await;
+        let context = context_for(
+            crate::test_support::state(storage.clone()),
+            storage.clone(),
+            session,
+        );
+        for ending in ["completed", "failed", "cancelled"] {
+            let run = run_in(&storage, topic.id, "build-verify").await;
+            post(
+                &storage,
+                run,
+                "decision.needed",
+                json!({"nonce":"land-1","options":["land","park"]}),
+            )
+            .await;
+            post(&storage, run, "build.report", json!({"built": 3})).await;
+            let request = json!({"kinds":["decision.answer"]});
+            storage
+                .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+                    run_id: run,
+                    seq: 1,
+                    kind: "await_event".into(),
+                    args_hash: swage_workflow::journal_args_hash(&request),
+                    request,
+                    effect_kind: None,
+                    idempotency_key: None,
+                    target_kind: None,
+                })
+                .await
+                .unwrap();
+            let row = async || {
+                WorkflowRunStatusTool
+                    .execute(json!({"run_id": run}), &context)
+                    .await
+                    .unwrap()["runs"][0]
+                    .clone()
+            };
+            let open = row().await;
+            assert_eq!(open["latest_decision_seq"], 1);
+            assert_eq!(open["pending_event_count"], 2);
+
+            storage
+                .update_workflow_run_state(run, ending, None, None, None)
+                .await
+                .unwrap();
+            let ended = row().await;
+            assert!(ended["latest_decision_seq"].is_null(), "{ended}");
+            assert_eq!(ended["awaited_event_kinds"], json!([]), "{ended}");
+            assert_eq!(ended["pending_event_count"], 1, "{ended}");
+            assert_eq!(ended["pending_events"][0]["kind"], "build.report");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
