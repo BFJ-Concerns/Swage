@@ -390,3 +390,84 @@ async fn a_missing_final_comparison_falls_back_to_the_parts_in_reply_order() {
     );
     assert!(!serde_json::to_string(&changes).unwrap().contains("drawn"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requeued_request_shows_only_the_rewrites_of_its_current_admission() {
+    use swage_storage::model::{NewQueuedTurnInput, NewThread};
+    use swage_storage::store::ThreadStore;
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let db = &state.storage;
+    let topic = storage.general_scope().await.unwrap();
+    let session = db
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &**db,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    let request = db
+        .enqueue_turn_input(NewQueuedTurnInput {
+            own_turn: true,
+            requested_model: None,
+            turn_options: None,
+            skill_names: vec![],
+            delivery_targets: vec![],
+            attended: false,
+            client_id: None,
+            session_id: session.id,
+            thread_id: thread.id,
+            origin: swage_storage::MessageOrigin::User,
+            content: "input".into(),
+            attachments: vec![],
+            schedule_run_id: None,
+            channel_message_ids: vec![],
+        })
+        .await
+        .unwrap();
+    for to in ["cancelled", "current"] {
+        let batch = db
+            .drain_queued_turn_inputs(session.id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.turn.id, request.id);
+        db.create_audit_event(
+            InboundRewrite {
+                plugin: "tidy".into(),
+                location: "message_inbound".into(),
+                from: "input".into(),
+                to: to.into(),
+            }
+            .into_audit_event(session.id, request.id),
+        )
+        .await
+        .unwrap();
+        if to == "cancelled" {
+            db.restore_unadmitted_queue(request.id)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    let shown = turn_changes(&state, request.id, &[], true).await.unwrap();
+    assert_eq!(
+        shown.iter().map(|change| &change.after).collect::<Vec<_>>(),
+        [&json!("current")]
+    );
+}

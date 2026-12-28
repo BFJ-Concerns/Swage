@@ -62,6 +62,22 @@ pub(crate) async fn turn_changes(
     }
     // Stable, so events of one kind stamped alike stay as they were written.
     events.sort_by_key(|event| event.created_at);
+    // An API request retains its reserved id when admission is cancelled
+    // and the message goes back in the queue. Its next turn has a new
+    // creation time. Keep the abandoned rewrites in the audit trail alone.
+    if events
+        .iter()
+        .any(|event| event.event_kind == InboundRewrite::EVENT_KIND)
+        && let Some(turn) = state
+            .storage
+            .get_turn(turn_id)
+            .await
+            .map_err(GatewayError::Storage)?
+    {
+        events.retain(|event| {
+            event.event_kind != InboundRewrite::EVENT_KIND || event.created_at >= turn.created_at
+        });
+    }
     let tools: HashMap<String, String> = state
         .storage
         .list_tool_calls_by_turn(turn_id)
