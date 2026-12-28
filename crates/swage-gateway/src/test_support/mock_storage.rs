@@ -6505,6 +6505,26 @@ impl swage_storage::store::SecretStore for MockStorage {
         request: swage_storage::NewLoginRequest,
         replaces: Option<Uuid>,
     ) -> Result<(swage_storage::LoginRequest, bool), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(previous) = replaces {
+            db.login_requests.retain(|old| {
+                old.id != previous || old.state != swage_storage::LoginRequestState::Waiting
+            });
+            db.login_request_schedules.remove(&previous);
+        }
+        let mut request = request;
+        let put_right = db.login_requests.iter().position(|waiting| {
+            waiting.state == swage_storage::LoginRequestState::Waiting
+                && waiting.session_id == request.session_id
+                && waiting.agent_id == request.agent_id
+                && waiting.asks_for(&request.name)
+                && request.puts_right(waiting)
+        });
+        if let Some(at) = put_right {
+            let earlier = db.login_requests.remove(at);
+            db.login_request_schedules.remove(&earlier.id);
+            request.username = request.username.or(earlier.username);
+        }
         let schedule_ids = request.schedule_ids;
         let request = swage_storage::LoginRequest {
             id: Uuid::new_v4(),
@@ -6521,13 +6541,6 @@ impl swage_storage::store::SecretStore for MockStorage {
             created_at: chrono::Utc::now(),
             settled_at: None,
         };
-        let mut db = self.db.lock().await;
-        if let Some(previous) = replaces {
-            db.login_requests.retain(|old| {
-                old.id != previous || old.state != swage_storage::LoginRequestState::Waiting
-            });
-            db.login_request_schedules.remove(&previous);
-        }
         if let Some(waiting) = db.login_requests.iter_mut().find(|waiting| {
             waiting.state == swage_storage::LoginRequestState::Waiting
                 && waiting.session_id == request.session_id

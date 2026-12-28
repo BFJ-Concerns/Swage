@@ -1039,7 +1039,7 @@ impl SecretStore for SqliteStorage {
 
     async fn create_login_request(
         &self,
-        request: NewLoginRequest,
+        mut request: NewLoginRequest,
         replaces: Option<Uuid>,
     ) -> Result<(LoginRequest, bool), StorageError> {
         let id = Uuid::new_v4();
@@ -1073,7 +1073,17 @@ impl SecretStore for SqliteStorage {
             };
             let schedule_ids = serde_json::to_string(&request.schedule_ids)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            if let Some(waiting) = asked_already {
+            if let Some(waiting) = &asked_already
+                && request.puts_right(waiting)
+            {
+                // Under a new id, so that what was entered for the first
+                // cannot answer this one.
+                tx.execute(
+                    "DELETE FROM login_requests WHERE id = ?1",
+                    [waiting.id.to_string()],
+                )?;
+                request.username = request.username.or_else(|| waiting.username.clone());
+            } else if let Some(waiting) = asked_already {
                 tx.execute(
                     "UPDATE login_requests SET turn_id = ?2, schedule_ids_json = ?3 WHERE id = ?1",
                     params![

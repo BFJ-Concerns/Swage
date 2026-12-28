@@ -7,11 +7,17 @@ import type { SecretResponse } from "./SecretResponse";
  */
 export type WaitingLoginRequest = {
 /**
- * The login of the same name the person already has, which the agent that
- * asked may not use. The agent is not told of it. `allow_stored_login`
- * lets the agent use it.
+ * The login of the same name the person already has, which does not settle
+ * the request: the agent that asked may not use it, or it is not what the
+ * agent asked for.
  */
-already_stored?: SecretResponse | null, id: string, session_id: string, turn_id?: string | null,
+already_stored?: SecretResponse | null,
+/**
+ * Whether `already_stored` is of the kind asked for and can be used where
+ * the agent needs it. `allow_stored_login` then lets the agent use it.
+ * Where it is false, the login the person enters needs another name.
+ */
+already_stored_fits: boolean, id: string, session_id: string, turn_id?: string | null,
 /**
  * The agent that asked, which is among those that may use the login once
  * it is stored.

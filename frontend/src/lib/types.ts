@@ -267,6 +267,7 @@ const serverEventKinds = {
   session_updated: true,
   session_materials_changed: true,
   schedules_changed: true,
+  logins_changed: true,
   workflow_run_updated: true,
   agent_definitions_changed: true,
   settings_changed: true,

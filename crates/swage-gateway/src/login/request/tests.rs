@@ -1102,3 +1102,187 @@ async fn a_saved_login_is_answered_as_saved_where_settling_other_requests_fails(
     assert_eq!(status, StatusCode::OK, "{settled}");
     assert_eq!(settled["state"], "stored");
 }
+
+/// A login of the name asked for, entered in Settings and not in the box.
+async fn entered_in_settings(
+    state: &AppState,
+    name: &str,
+    kind: &str,
+    site: Option<&str>,
+) -> Value {
+    let request = json!({
+        "name": name,
+        "material_kind": kind,
+        "owner_kind": "operator",
+        "backend_kind": "managed",
+        "scope_kind": if site.is_some() { "site" } else { "global" },
+        "scope_id": site,
+        "value": VALUE,
+    });
+    let (status, created) = call(state, "POST", "/api/secrets", request).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    created
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_would_be_refused_where_it_is_needed_settles_no_request() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    const HERE: &str = "https://mail.example.org";
+    const ELSEWHERE: &str = "https://example.com";
+    for (site, kind, stored_for) in [
+        (Some(HERE), "password", Some(ELSEWHERE)),
+        (None, "password", Some(ELSEWHERE)),
+        (Some(HERE), "totp_secret", None),
+    ] {
+        let (state, session_id) = make_state_with_session(Vec::new()).await;
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+        let mut wanted = mail(session_id);
+        wanted.site = site.map(str::to_owned);
+        wanted.material_kind = kind.into();
+        let request = ask(&state, wanted.clone()).await.unwrap();
+        let other = entered_in_settings(&state, "mail", "password", stored_for).await;
+
+        let waiting = waiting_with(&state).await;
+        assert_eq!(waiting[0]["id"], request.id.to_string(), "{waiting}");
+        assert_eq!(waiting[0]["already_stored"]["id"], other["id"]);
+        assert_eq!(waiting[0]["already_stored_fits"], false);
+        assert!(told(&state, session_id).await.is_empty());
+        assert_eq!(ask(&state, wanted).await.unwrap().id, request.id);
+        let uri = format!("/api/login-requests/{}/allow", request.id);
+        let shown = json!({ "secret_id": other["id"] });
+        let (status, refused) = call(&state, "POST", &uri, shown).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+        // The one the person enters for it goes by a name of its own.
+        let entered = json!({
+            "name": "the other mail",
+            "value": if kind == "password" { VALUE } else { "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }, // gitleaks:allow
+            "material_kind": kind,
+            "site": site,
+        });
+        let uri = format!("/api/login-requests/{}/store", request.id);
+        let (status, settled) = call(&state, "POST", &uri, entered).await;
+        assert_eq!(status, StatusCode::OK, "{settled}");
+        let heard = told(&state, session_id).await;
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].contains("login:the other mail"), "{heard:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_for_any_website_or_the_one_asked_for_settles_a_request() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    const SITE: &str = "https://mail.example.org";
+    for stored_for in [None, Some(SITE)] {
+        let (state, session_id) = make_state_with_session(Vec::new()).await;
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+        let mut wanted = mail(session_id);
+        wanted.site = Some(SITE.into());
+        ask(&state, wanted).await.unwrap();
+        entered_in_settings(&state, "Mail", "password", stored_for).await;
+        let heard = told(&state, session_id).await;
+        assert_eq!(heard.len(), 1, "{heard:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_puts_its_request_right_has_the_person_asked_for_what_it_now_wants() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    let mut wanted = mail(session_id);
+    let mut asked = ask(&state, wanted.clone()).await.unwrap();
+    for (kind, username, site) in [
+        (
+            "password",
+            Some("ada@example.org"),
+            Some("https://mail.example.org"),
+        ),
+        (
+            "token",
+            Some("ada@example.org"),
+            Some("https://mail.example.org"),
+        ),
+        (
+            "token",
+            Some("grace@example.org"),
+            Some("https://mail.example.org"),
+        ),
+    ] {
+        wanted.material_kind = kind.into();
+        wanted.username = username.map(str::to_owned);
+        wanted.site = site.map(str::to_owned);
+        let right = ask(&state, wanted.clone()).await.unwrap();
+        let waiting = waiting_with(&state).await;
+        assert_eq!(waiting.as_array().unwrap().len(), 1, "one box: {waiting}");
+        assert_eq!(waiting[0]["id"], right.id.to_string());
+        assert_eq!(waiting[0]["material_kind"], kind);
+        assert_eq!(waiting[0]["username"], json!(username));
+        assert_eq!(waiting[0]["site"], json!(site));
+
+        // What was typed for the first asking answers it, and not this one.
+        let entered = json!({ "name": "mail", "value": VALUE, "material_kind": "password" });
+        let uri = format!("/api/login-requests/{}/store", asked.id);
+        let (status, refused) = call(&state, "POST", &uri, entered).await;
+        assert!(!status.is_success(), "{refused}");
+        asked = right;
+    }
+    // Saying less than before puts nothing right.
+    wanted.username = None;
+    let again = ask(&state, wanted).await.unwrap();
+    assert_eq!(again.id, asked.id);
+    assert_eq!(again.username.as_deref(), Some("grace@example.org"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_told_what_its_login_of_the_name_is_kept_for() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    entered_in_settings(&state, "mail", "password", Some("https://example.com")).await;
+    let refused = ask(&state, mail(session_id)).await.unwrap_err().to_string();
+    assert!(refused.contains("https://example.com"), "{refused}");
+    assert!(waiting_with(&state).await.as_array().unwrap().is_empty());
+}
+
+/// A page with a login form open learns that the list has changed, whatever
+/// changed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_change_to_the_logins_is_announced() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    let mut events = state.broadcast.subscribe();
+    let mut announced = || {
+        let mut heard = false;
+        while let Ok(event) = events.try_recv() {
+            heard |= serde_json::to_value(&event).unwrap()["type"] == "logins_changed";
+        }
+        heard
+    };
+    let login = entered_in_settings(&state, "bank", "password", None).await;
+    assert!(announced(), "stored");
+    let uri = format!("/api/secrets/{}", login["id"].as_str().unwrap());
+    for (method, at, body) in [
+        (
+            "PUT",
+            "/details",
+            json!({ "name": "savings", "details": {} }),
+        ),
+        ("POST", "/rotate", json!({ "value": "another-value" })),
+        ("POST", "/revoke", Value::Null),
+        ("POST", "/restore", Value::Null),
+        ("DELETE", "", Value::Null),
+    ] {
+        let (status, answer) = call(&state, method, &format!("{uri}{at}"), body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(announced(), "{method} {at}");
+    }
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    let entered = json!({ "name": "mail", "value": VALUE, "material_kind": "password" });
+    let uri = format!("/api/login-requests/{}/store", request.id);
+    let (status, settled) = call(&state, "POST", &uri, entered).await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert!(announced(), "entered for a request");
+}

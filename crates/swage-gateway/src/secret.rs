@@ -98,6 +98,10 @@ const KINDS_SWAGE_PRESENTS: &[(&str, &str)] = &[
     ("oauth_refresh_token", "a sign-in's token"),
 ];
 
+/// Why a login added by itself is refused.
+const WOULD_ANSWER: &str = "An agent is waiting for a login with that name. Give this login a \
+     different name or answer the request.";
+
 /// The owner of a secret an installed program keeps for itself.
 const HARNESS_OWNER: &str = "harness";
 
@@ -428,7 +432,7 @@ impl SecretManager {
                 .create_secret_answering(secret, request)
                 .await?
                 .ok_or_else(|| GatewayError::ValidationError(match request {
-                    LoginAnswer::Separate => "An agent is waiting for a login with that name. Give this login a different name or answer the request.".into(),
+                    LoginAnswer::Separate => WOULD_ANSWER.into(),
                     _ => "This request was already answered or the login expired while it was being saved. Check Logins.".into(),
                 }))
         })
@@ -486,8 +490,14 @@ impl SecretManager {
             ));
         }
         refuse_an_agents_name(&request.owner_kind)?;
-        self.save_prepared(prepare_secret_creation(request)?, LoginAnswer::Separate)
-            .await
+        let prepared = prepare_secret_creation(request)?;
+        // The store asks again as it saves. Asked first, nothing is put in the
+        // person's own password store to be taken out again.
+        let waiting = self.storage.waiting_login_requests(None).await?;
+        if waiting.iter().any(|asked| prepared.would_answer(asked)) {
+            return Err(GatewayError::ValidationError(WOULD_ANSWER.into()));
+        }
+        self.save_prepared(prepared, LoginAnswer::Separate).await
     }
 
     /// The login and the answer become visible in the same local write.
@@ -681,11 +691,11 @@ impl SecretManager {
         id: Uuid,
     ) -> Result<Option<(swage_storage::LoginRequest, String)>, GatewayError> {
         let _turn = self.retention.take_turn(id).await;
-        let Some(login) = self.usable_logins().await?.into_iter().find(|login| {
-            login.id == id
-                && [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str())
-                && same_login_name(&login.name, &request.name)
-        }) else {
+        let usable = self.usable_logins().await?;
+        let Some(login) = usable
+            .into_iter()
+            .find(|login| login.id == id && crate::login::request::fits(login, request))
+        else {
             return Ok(None);
         };
         let mut details = login.details.clone();

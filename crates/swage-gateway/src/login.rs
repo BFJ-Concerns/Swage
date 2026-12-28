@@ -133,6 +133,7 @@ async fn remove_ended_following(
             }
             ended = &mut sweep => {
                 follow_sweep(ended);
+                announce_logins_changed(&state);
                 finished = true;
             }
             () = tokio::time::sleep(interval) => {}
@@ -153,6 +154,13 @@ fn follow_sweep(ended: Result<(), tokio::task::JoinError>) {
     if let Err(error) = ended {
         tracing::error!(%error, "removing logins that have reached their end broke off");
     }
+}
+
+/// Tell every page that shows logins, or waits for one, to read them again.
+pub(crate) fn announce_logins_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::LoginsChanged);
 }
 
 /// `record` as an agent names it and the person is asked about it.

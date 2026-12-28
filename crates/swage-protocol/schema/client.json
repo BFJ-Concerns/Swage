@@ -13642,6 +13642,19 @@
           "type": "object"
         },
         {
+          "description": "A stored login or another secret was added, changed or removed. Refetch\nthose on display, and the logins agents are waiting for.",
+          "properties": {
+            "type": {
+              "const": "logins_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A session row may have changed or entered or left a list, or what\nthe session holds beside its messages changed: its model, its\neffort, its branches. Refetch session lists to read the current rows\nfrom the gateway, and in a view of the session, what it shows of\nthose.",
           "properties": {
             "session_id": {
@@ -18607,7 +18620,11 @@
               "type": "null"
             }
           ],
-          "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+          "description": "The login of the same name the person already has, which does not settle\nthe request: the agent that asked may not use it, or it is not what the\nagent asked for."
+        },
+        "already_stored_fits": {
+          "description": "Whether `already_stored` is of the kind asked for and can be used where\nthe agent needs it. `allow_stored_login` then lets the agent use it.\nWhere it is false, the login the person enters needs another name.",
+          "type": "boolean"
         },
         "created_at": {
           "format": "date-time",
@@ -18680,7 +18697,8 @@
         "purpose",
         "material_kind",
         "state",
-        "created_at"
+        "created_at",
+        "already_stored_fits"
       ],
       "type": "object"
     },

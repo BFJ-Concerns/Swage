@@ -1341,6 +1341,24 @@ impl LoginRequest {
     pub fn asks_for(&self, name: &str) -> bool {
         self.name.trim().to_lowercase() == name.trim().to_lowercase()
     }
+
+    /// Whether a login serves what it asks for: one of its name and kind, that
+    /// can be used where the agent needs it. One kept for a website is typed
+    /// there alone, and one at the `global` scope on any site and by any
+    /// program.
+    pub fn is_served_by(
+        &self,
+        name: &str,
+        material_kind: &str,
+        (scope_kind, scope_id): (&str, Option<&str>),
+    ) -> bool {
+        let where_needed = match scope_kind {
+            "global" => true,
+            "site" => self.site.is_some() && self.site.as_deref() == scope_id,
+            _ => false,
+        };
+        where_needed && self.asks_for(name) && self.material_kind == material_kind
+    }
 }
 
 /// Whose waiting requests a listing gives.
@@ -1364,10 +1382,14 @@ pub struct LoginRequestListResponse {
 pub struct WaitingLoginRequest {
     #[serde(flatten)]
     pub request: LoginRequest,
-    /// The login of the same name the person already has, which the agent that
-    /// asked may not use. The agent is not told of it. `allow_stored_login`
-    /// lets the agent use it.
+    /// The login of the same name the person already has, which does not settle
+    /// the request: the agent that asked may not use it, or it is not what the
+    /// agent asked for.
     pub already_stored: Option<SecretResponse>,
+    /// Whether `already_stored` is of the kind asked for and can be used where
+    /// the agent needs it. `allow_stored_login` then lets the agent use it.
+    /// Where it is false, the login the person enters needs another name.
+    pub already_stored_fits: bool,
 }
 
 /// Let the agent that asked for a login use one the person already has.

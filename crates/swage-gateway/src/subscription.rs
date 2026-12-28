@@ -179,6 +179,7 @@ impl SubscriptionState {
             | ServerEvent::SessionUpdated { .. }
             | ServerEvent::SessionMaterialsChanged { .. }
             | ServerEvent::SchedulesChanged
+            | ServerEvent::LoginsChanged
             | ServerEvent::WorkflowRunUpdated { .. }
             | ServerEvent::AgentDefinitionsChanged
             | ServerEvent::SettingsChanged

@@ -479,6 +479,9 @@ pub enum ServerEvent {
     WorkflowRunUpdated { run_id: Uuid },
     /// A schedule or its run history changed. Refetch the schedules on display.
     SchedulesChanged,
+    /// A stored login or another secret was added, changed or removed. Refetch
+    /// those on display, and the logins agents are waiting for.
+    LoginsChanged,
     /// A session row may have changed or entered or left a list, or what
     /// the session holds beside its messages changed: its model, its
     /// effort, its branches. Refetch session lists to read the current rows

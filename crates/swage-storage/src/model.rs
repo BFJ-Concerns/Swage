@@ -734,7 +734,11 @@ pub enum LoginAnswer {
 impl NewSecretRecord {
     pub fn would_answer(&self, request: &LoginRequest) -> bool {
         request.state == LoginRequestState::Waiting
-            && request.asks_for(&self.name)
+            && request.is_served_by(
+                &self.name,
+                &self.material_kind,
+                (&self.scope_kind, self.scope_id.as_deref()),
+            )
             && self
                 .details
                 .agents
@@ -756,6 +760,16 @@ pub struct NewLoginRequest {
     pub site: Option<String>,
     /// The schedules whose run is asking.
     pub schedule_ids: Vec<Uuid>,
+}
+
+impl NewLoginRequest {
+    /// Whether it asks for something else than `earlier`, a request under the
+    /// same name. An agent that leaves out the user name has not changed it.
+    pub fn puts_right(&self, earlier: &LoginRequest) -> bool {
+        self.material_kind != earlier.material_kind
+            || self.site != earlier.site
+            || (self.username.is_some() && self.username != earlier.username)
+    }
 }
 
 /// The owner of a secret whose value is an agent's: an agent gave it, or had
