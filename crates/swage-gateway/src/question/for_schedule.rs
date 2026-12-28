@@ -16,7 +16,7 @@ use swage_protocol::client::question::{
 };
 use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 use swage_protocol::client::schedule::SessionPolicy;
-use swage_storage::{ApprovalRequest, MessageOrigin, NewApprovalRequest, Schedule};
+use swage_storage::{ApprovalRequest, NewApprovalRequest, Schedule};
 use swage_tool::run_access::RunAccess;
 use uuid::Uuid;
 
@@ -182,6 +182,51 @@ async fn open_about(
         .collect())
 }
 
+/// The question can show an excerpt, so even equal prompts may describe
+/// different work. Keep the identity of the whole definition with it.
+fn about(schedule: &Schedule) -> Value {
+    use sha2::{Digest, Sha384};
+    let definition = serde_json::to_vec(&(&schedule.message, &schedule.script, &schedule.gate))
+        .expect("schedule instructions, script and check serialise as JSON");
+    serde_json::json!({"schedule_work": Sha384::digest(definition).as_slice()})
+}
+
+impl Asker {
+    fn from_question(conversation: Uuid, question: &ApprovalRequest) -> Self {
+        Self {
+            conversation,
+            agent_id: question.agent_id.clone(),
+            // The call supplied with the earlier question can show the
+            // old script. Only a fresh call describes this edit.
+            call: (None, None),
+            place: question.place.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// A refusal stays a refusal across an edit. If the person reconsiders,
+/// put the current work before them without counting the old card's yes.
+pub(super) async fn still_current(
+    state: &AppState,
+    conversation: Uuid,
+    question: &ApprovalRequest,
+) -> Result<bool, GatewayError> {
+    let QuestionSubject::ScheduleNeeds { schedule_id, needs } = &question.subject else {
+        return Ok(true);
+    };
+    let Some(schedule) = state.storage.get_schedule(*schedule_id).await? else {
+        return Ok(false);
+    };
+    if question.context.as_ref() == Some(&about(&schedule)) {
+        return Ok(true);
+    }
+    let conversation =
+        super::notice::conversation(state, Some(conversation), Some(&schedule)).await?;
+    let asker = Asker::from_question(conversation, question);
+    put_together(state, &schedule, needs, Some(asker)).await?;
+    Ok(false)
+}
+
 /// Put one question for everything `schedule` waits for, `more` included, in
 /// place of the one open about it, and return what it asks for. `None` where
 /// the question that is open already says and asks all of it, or where there
@@ -219,23 +264,21 @@ async fn put_together(
                 needs.push(need.clone());
             }
         }
-        let script = schedule.script.as_ref().map(|script| &*script.command);
-        let prompt = wording::schedule_needs(&schedule.message, script, &needs);
+        if needs.is_empty() {
+            return Ok(None);
+        }
+        let context = Some(about(schedule));
         let says_it_all = needs.len() == before
-            && matches!(&earlier[..], [(_, question)] if question.prompt == prompt);
-        if needs.is_empty() || says_it_all {
+            && matches!(&earlier[..], [(_, question)] if question.context == context);
+        if says_it_all {
             return Ok(None);
         }
         let asker = match (&asker, earlier.last()) {
             (Some(asker), _) => asker.clone(),
-            (None, Some((conversation, question))) => Asker {
-                conversation: *conversation,
-                agent_id: question.agent_id.clone(),
-                call: (question.tool_name.clone(), question.tool_arguments.clone()),
-                place: question.place.clone().unwrap_or_default(),
-            },
+            (None, Some((conversation, question))) => Asker::from_question(*conversation, question),
             (None, None) => return Ok(None),
         };
+        let prompt = wording::schedule_needs(schedule, &needs);
         let subject = QuestionSubject::ScheduleNeeds {
             schedule_id: schedule.id,
             needs,
@@ -249,7 +292,7 @@ async fn put_together(
             tool_name: asker.call.0,
             tool_arguments: asker.call.1,
             hook_name: None,
-            context: None,
+            context,
             timeout_at: None,
             timeout_policy: Default::default(),
             place: Some(asker.place),
@@ -425,61 +468,26 @@ async fn runs_as(
     })
 }
 
-/// Tell the person, in the conversation of `session_id` that changed
-/// `schedule` from `before`, that it does something else now and keeps what
-/// they allowed it. Nothing is said of a schedule that was allowed nothing,
-/// or that only lost its script.
+/// Tell the person what changed and what they can take back.
 pub(crate) async fn say_kept(
     state: &AppState,
-    session_id: Uuid,
+    session_id: Option<Uuid>,
     before: &Schedule,
     schedule: &Schedule,
 ) -> Result<(), GatewayError> {
-    let command = |schedule: &Schedule| {
-        schedule
-            .script
-            .as_ref()
-            .map(|script| script.command.clone())
-    };
-    let script = command(schedule).filter(|script| Some(script) != command(before).as_ref());
-    let has_new_instructions = schedule.message != before.message;
-    if !has_new_instructions && script.is_none() {
+    if schedule.message == before.message
+        && schedule.script == before.script
+        && schedule.gate == before.gate
+    {
         return Ok(());
     }
     let allowed = allowed(state, schedule.id).await?;
     if allowed.is_empty() {
         return Ok(());
     }
-    let conversation = crate::resumption::conversation_of(state, session_id).await?;
-    let Some(session) = state.storage.get_session(conversation).await? else {
-        return Ok(());
-    };
-    let thread = crate::thread_selection::resolve_thread_for_session(
-        state.storage.as_ref(),
-        conversation,
-        None,
-    )
-    .await?;
-    let content = wording::schedule_keeps(
-        &schedule.message,
-        has_new_instructions,
-        script.as_deref(),
-        &allowed,
-    );
-    super::chats::say(state, conversation, &content).await;
-    crate::service::append_platform_message(
-        state,
-        crate::service::PlatformMessage {
-            session_id: conversation,
-            thread_id: thread.id,
-            turn_id: None,
-            agent_id: session.agent_id,
-            origin: MessageOrigin::Platform,
-            content,
-        },
-    )
-    .await?;
-    Ok(())
+    let conversation = super::notice::conversation(state, session_id, Some(schedule)).await?;
+    let content = wording::schedule_keeps(before, schedule, &allowed);
+    super::notice::tell(state, conversation, content).await
 }
 
 #[cfg(test)]

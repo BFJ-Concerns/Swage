@@ -479,14 +479,12 @@ pub(crate) async fn update_schedule_change(
     )
     .await
     .map_err(ScheduleChangeError::Applied)?;
-    if let Some(session_id) = session_id {
-        let changed = get_schedule(state, schedule_id)
-            .await
-            .map_err(ScheduleChangeError::Applied)?;
-        crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
-            .await
-            .map_err(ScheduleChangeError::Applied)?;
-    }
+    let changed = get_schedule(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
+    crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)

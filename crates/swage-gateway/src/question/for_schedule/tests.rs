@@ -360,3 +360,135 @@ async fn a_helper_has_what_was_allowed_its_agent_task_and_schedule() {
     let had = ["one", "two", "three", "four"].map(|name| answers.cover(&tool(name)));
     assert_eq!(had, [true, true, true, false]);
 }
+
+async fn asking_about_script(gateway: &Fixture) -> Uuid {
+    id_of(
+        &call(
+            gateway,
+            json!({
+                "action": "create", "message": "Check the photos",
+                "timing": "every", "every": "every 1 days",
+                "session": "fresh", "agent_id": gateway.agent_id,
+                "runs_need": ["administrator"], "script": "echo photos", "script_then": "wake_agent"
+            }),
+        )
+        .await,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_a_scripts_needs_or_follow_up_tells_the_person_each_time() {
+    let gateway = started().await;
+    let id = asking_about_script(&gateway).await;
+    gateway.say("yes").await;
+    for (field, value) in [
+        ("script_needs", json!(["folder:/srv/photos"])),
+        ("script_then", json!("deliver_output")),
+        ("script_timeout_secs", json!(45)),
+    ] {
+        let before = gateway.told().await.len();
+        call(
+            &gateway,
+            json!({"action": "update", "schedule_id": id, (field): value}),
+        )
+        .await;
+        let told = gateway.told().await;
+        assert!(told.len() > before, "no notice about {field}");
+        let notice = told.last().unwrap();
+        assert!(
+            notice.contains("/srv/photos") || notice.contains("Schedules"),
+            "{notice}"
+        );
+        assert!(notice.contains("administrator"), "{notice}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_schedule_change_is_shown_in_full_or_says_where_to_read_it() {
+    let gateway = started().await;
+    let id = id_of(&made(&gateway, &["administrator"]).await);
+    gateway.say("yes").await;
+    let message = format!("{}Then check the letters.", "Check the photos. ".repeat(8));
+    call(
+        &gateway,
+        json!({"action": "update", "schedule_id": id, "message": message}),
+    )
+    .await;
+    let told = gateway.told().await;
+    let notice = told.last().unwrap();
+    assert!(
+        notice.contains("letters") || notice.contains("Schedules"),
+        "{notice}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_from_a_schedules_run_reaches_the_conversation_that_made_it() {
+    use swage_storage::{SessionOrigin, SessionStore, ThreadStore, TopicStore};
+    let gateway = started().await;
+    let schedule_id = asking_about_script(&gateway).await;
+    gateway.say("yes").await;
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let run = gateway
+        .storage
+        .create_session(swage_storage::NewSession {
+            origin: SessionOrigin::ScheduleRun { schedule_id },
+            ..swage_storage::fixtures::new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::model::NewThread {
+            session_id: run.id,
+            agent_id: run.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    crate::schedule::update_schedule_change(
+        &gateway.state,
+        schedule_id,
+        swage_protocol::client::schedule::UpdateScheduleRequest {
+            message: Some("Check the letters".into()),
+            ..Default::default()
+        },
+        "schedule",
+        Some(crate::work_behind::AskedIn::session(run.id)),
+        Limits::NONE,
+    )
+    .await
+    .unwrap();
+    let told = gateway.told().await;
+    assert!(
+        told.iter()
+            .any(|text| text.contains("letters") && text.contains("administrator")),
+        "{told:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allowing_a_refused_schedule_after_an_edit_needs_a_fresh_yes() {
+    let gateway = started().await;
+    let id = asking_about_script(&gateway).await;
+    gateway.say("don't allow").await;
+    let [old] = refused(&gateway.state).await.unwrap().try_into().unwrap();
+    call(
+        &gateway,
+        json!({"action": "update", "schedule_id": id, "script": "echo letters"}),
+    )
+    .await;
+    let decision =
+        serde_json::from_value(json!({"decision": "approved", "scope": "schedule"})).unwrap();
+    let result = crate::approval_scope::decide_approval(&gateway.state, &old, decision).await;
+    assert!(result.is_err());
+    assert!(allowed(&gateway.state, id).await.unwrap().is_empty());
+    let [current] = gateway.waiting().await.try_into().unwrap();
+    assert!(
+        current.prompt.contains("echo letters"),
+        "{}",
+        current.prompt
+    );
+    gateway.say("yes").await;
+    assert_eq!(allowed(&gateway.state, id).await.unwrap().len(), 1);
+}

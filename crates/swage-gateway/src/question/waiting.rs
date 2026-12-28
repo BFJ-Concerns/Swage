@@ -339,6 +339,11 @@ pub(crate) async fn decide(
         .ok_or_else(|| ApiError::not_found("question owner", question.id))?;
     let conversation = conversation_of(state, asked_in).await?;
     if approved {
+        if !super::for_schedule::still_current(state, conversation, question).await? {
+            return Err(ApiError::conflict(
+                "This schedule changed. Nothing was allowed. Review the new question in the conversation that asked.".into()
+            ));
+        }
         super::login_at_answer(state, &question.subject).await?;
     }
     let remember = if approved {

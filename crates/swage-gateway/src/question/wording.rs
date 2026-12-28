@@ -80,38 +80,61 @@ pub(crate) async fn in_words(
     question
 }
 
-/// The question whether every run of the schedule that says `instructions`,
-/// and starts with `script`, may have `needs`.
-pub(crate) fn schedule_needs(
-    instructions: &str,
-    script: Option<&str>,
-    needs: &[Resource],
-) -> String {
-    let schedule = quoted(instructions);
+/// A short name is enough only where the person knows where to read the rest.
+fn schedule_name(instructions: &str) -> String {
+    let name = quoted(instructions);
+    if name == format!("“{instructions}”") {
+        name
+    } else {
+        format!("{name} (full instructions on the Schedules page)")
+    }
+}
+
+pub(crate) fn schedule_needs(schedule: &swage_storage::Schedule, needs: &[Resource]) -> String {
+    let name = schedule_name(&schedule.message);
     let mut question = match needs {
         [one] => format!(
-            "Let the schedule {schedule} {}, every time it runs?",
+            "Let the schedule {name} {}, every time it runs?",
             resource_words(one)
         ),
         needs => format!(
-            "Let the schedule {schedule} do these, every time it runs?\n\n{}",
+            "Let the schedule {name} do these, every time it runs?\n\n{}",
             each_on_a_line(needs.iter().map(resource_words))
         ),
     };
-    if let Some(script) = script {
-        question.push_str(&format!(
-            "\n\nEach run starts with this script:\n\n{}",
-            shown_script(script)
-        ));
-    }
+    describe_run(&mut question, schedule);
     question
+}
+
+/// A question and a notice describe the same work, including the parts of
+/// a script that can change without a single edit to its command.
+fn describe_run(text: &mut String, schedule: &swage_storage::Schedule) {
+    use swage_storage::ScriptFollowUp;
+    if let Some(script) = &schedule.script {
+        text.push_str("\n\nEach run starts with this script.\n\n");
+        text.push_str(&shown_script(&script.command));
+        text.push_str("\n\n");
+        if !script.needs.is_empty() {
+            text.push_str(&format!("The script needs {}. ", script.needs.join(", ")));
+        }
+        if let Some(seconds) = script.timeout_secs {
+            let unit = if seconds == 1 { "second" } else { "seconds" };
+            text.push_str(&format!("It can run for up to {seconds} {unit}. "));
+        }
+        text.push_str(match script.then {
+            ScriptFollowUp::DeliverOutput => "Swage delivers the output directly.",
+            ScriptFollowUp::WakeAgent => "The script can wake the agent with its output.",
+        });
+    }
+    if schedule.gate.is_some() {
+        text.push_str("\n\nA check decides whether to wake the agent. See the Schedules page for the full check.");
+    }
 }
 
 /// How much of a schedule's script a question shows, in characters.
 const SCRIPT_SHOWN: usize = 1_500;
 
 fn shown_script(script: &str) -> String {
-    let script = script.trim();
     let left_out = script.chars().count().saturating_sub(SCRIPT_SHOWN);
     if left_out == 0 {
         return script.to_owned();
@@ -124,30 +147,44 @@ fn shown_script(script: &str) -> String {
     )
 }
 
-/// What the person reads when a schedule's instructions change, or the script
-/// it starts with, which is then given as `script`.
+/// What the person reads when a schedule keeps a yes across a change.
 pub(crate) fn schedule_keeps(
-    instructions: &str,
-    new_instructions: bool,
-    script: Option<&str>,
+    before: &swage_storage::Schedule,
+    schedule: &swage_storage::Schedule,
     allowed: &[QuestionSubject],
 ) -> String {
-    let schedule = quoted(instructions);
-    let changed = if new_instructions {
-        format!("This schedule has new instructions, and keeps what you allowed it: {schedule}")
+    let name = schedule_name(&schedule.message);
+    let changed = if schedule.message != before.message {
+        format!("This schedule has new instructions, and keeps what you allowed it: {name}")
+    } else if schedule.script.as_ref().is_some_and(|script| {
+        before
+            .script
+            .as_ref()
+            .is_none_or(|was| was.command != script.command)
+    }) {
+        format!("The schedule {name} has a new script, and keeps what you allowed it.")
     } else {
-        format!("The schedule {schedule} has a new script, and keeps what you allowed it.")
+        format!("The schedule {name} has changed, and keeps what you allowed it.")
     };
     let mut told = format!(
         "{changed}\n\n{}\n\nYou can take any of these back at any time.",
         each_on_a_line(allowed.iter().map(allowed_words))
     );
-    if let Some(script) = script {
-        told.push_str(&format!(
-            "\n\nEach run now starts with this script:\n\n{}",
-            shown_script(script)
-        ));
+    if before.script.is_some() && schedule.script.is_none() {
+        told.push_str("\n\nIt no longer runs a script.");
     }
+    if let (Some(was), Some(now)) = (&before.script, &schedule.script) {
+        if !was.needs.is_empty() && now.needs.is_empty() {
+            told.push_str("\n\nThe script no longer requests any extra access.");
+        }
+        if was.timeout_secs.is_some() && now.timeout_secs.is_none() {
+            told.push_str("\n\nThe usual time limit for commands now applies.");
+        }
+    }
+    if before.gate.is_some() && schedule.gate.is_none() {
+        told.push_str("\n\nIt no longer checks whether the agent needs to wake.");
+    }
+    describe_run(&mut told, schedule);
     told
 }
 
