@@ -9026,6 +9026,11 @@
           "cause": {
             "type": "string"
           },
+          "key_failure": {
+            "default": false,
+            "description": "True only when the key was unavailable or the provider refused it.",
+            "type": "boolean"
+          },
           "model": {
             "type": "string"
           },

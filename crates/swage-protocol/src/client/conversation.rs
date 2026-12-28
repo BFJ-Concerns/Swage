@@ -542,6 +542,10 @@ impl std::str::FromStr for MessageOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ProviderFailure {
+    /// True only when the key was unavailable or the provider refused it.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub key_failure: bool,
     pub provider_id: Option<String>,
     pub model: String,
     pub cause: String,

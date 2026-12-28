@@ -92,6 +92,7 @@ impl AgentError {
             _ => return None,
         };
         Some(swage_protocol::client::conversation::ProviderFailure {
+            key_failure: true,
             provider_id,
             model: model.to_owned(),
             cause: error.to_string(),

@@ -409,6 +409,54 @@ async fn each_ending_is_told_in_words_for_the_person() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
+    use swage_core::ProviderError;
+    let mut wrong = Vec::new();
+    for (chunk, key) in [
+        (
+            StreamChunk::ProviderFailure(ProviderError::Auth {
+                provider: "local".into(),
+            }),
+            true,
+        ),
+        (
+            StreamChunk::ProviderFailure(ProviderError::KeyUnavailable {
+                message: "private detail".into(),
+            }),
+            true,
+        ),
+        (
+            StreamChunk::ProviderFailure(ProviderError::AfterRedirect("private detail".into())),
+            false,
+        ),
+        (
+            StreamChunk::ProviderFailure(ProviderError::NotConnected(
+                "No sign-in connected".into(),
+            )),
+            false,
+        ),
+        (
+            StreamChunk::ProviderCallStopped {
+                message: "private detail".into(),
+                sent: false,
+            },
+            false,
+        ),
+    ] {
+        let chat = Chat::open().await;
+        let state = gateway(vec![vec![chunk.clone()]]);
+        send(&state, &chat, "hello").await.unwrap();
+        let received = chat.received();
+        assert_eq!(received.len(), 1);
+        if received[0].contains("key") != key {
+            wrong.push((chunk, received[0].clone()));
+        }
+        assert!(!received[0].contains("private detail"));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_answer_cut_short_is_sent_with_why() {
     let chat = Chat::open().await;
     let state = gateway(vec![vec![

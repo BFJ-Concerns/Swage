@@ -3099,6 +3099,7 @@ impl Agent {
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
+                            let key_failure = error.is_key_failure();
                             let failure = AgentError::ProviderFailed(error);
                             let failed = if show_cause {
                                 let (provider_id, model) = serving_route.unwrap_or_else(|| (
@@ -3106,6 +3107,7 @@ impl Agent {
                                     request.model.clone().unwrap_or_else(|| self.provider.model_id().to_owned()),
                                 ));
                                 AgentEvent::ProviderFailure(swage_protocol::client::conversation::ProviderFailure {
+                                    key_failure,
                                     cause: message.clone(),
                                     provider_id,
                                     model,

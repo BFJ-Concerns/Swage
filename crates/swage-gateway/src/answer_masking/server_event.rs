@@ -278,6 +278,7 @@ mod tests {
             code: "agent_error".into(),
             message: "Cannot use private-value".into(),
             provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
+                key_failure: true,
                 provider_id: Some("provider-private-value".into()),
                 model: "model-private-value".into(),
                 cause: "Failed private-value".into(),
