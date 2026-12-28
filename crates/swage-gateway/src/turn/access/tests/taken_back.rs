@@ -88,3 +88,69 @@ async fn a_thing_taken_off_the_list_at_once_is_asked_about_no_longer() {
     assert_eq!(turn.write("later", needs).await.unwrap()["success"], true);
     turn.end().await;
 }
+
+/// A program is told once what it may reach, and holds itself to it: a listed
+/// service though it may have the machine and its network, and a listed place
+/// that is not there yet, which it could make or find made while it works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_told_of_all_that_is_on_the_list() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let service = root.join("engine.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&service).unwrap();
+    let absent = [root.join("later.sock"), root.join("private/later")];
+    let list = |config: &mut swage_config::ResolvedConfig| {
+        config.waits_for_yes.0 = [
+            format!("service:{}", service.display()),
+            format!("service:{}", absent[0].display()),
+            format!("folder:{}", absent[1].display()),
+        ]
+        .map(|name| name.parse().unwrap())
+        .to_vec();
+    };
+    for preset in [
+        PermissionPreset::UnrestrictedButAsks,
+        PermissionPreset::TakesWhatItNeeds,
+    ] {
+        let Some(turn) = turn_with(preset, None, None, list).await else {
+            return;
+        };
+        let reach = turn.reach.as_ref().unwrap().reach().await.unwrap();
+        for shut in absent.iter().chain([&service]) {
+            assert!(
+                reach.masked_paths.contains(shut),
+                "{preset:?}: {}",
+                shut.display()
+            );
+        }
+        turn.end().await;
+    }
+}
+
+/// So is a program that does work handed on, of what its sender would have
+/// waited for, though the conversation it works in was given the service.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_is_told_of_a_service_on_the_list_of_whoever_handed_on_the_work() {
+    let place = tempfile::tempdir().unwrap();
+    let service = place.path().canonicalize().unwrap().join("engine.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&service).unwrap();
+    let name = format!("service:{}", service.display());
+    let given = |config: &mut swage_config::ResolvedConfig| {
+        config.sandbox.local_sockets = vec![service.display().to_string()];
+    };
+    for listed in [false, true] {
+        let sender = Limits::of(RunAccess {
+            // It has every service but those on its list.
+            preset: PermissionPreset::UnrestrictedButAsks,
+            asks: listed.then(|| name.parse().unwrap()).into_iter().collect(),
+            ..RunAccess::default()
+        });
+        let preset = PermissionPreset::TakesWhatItNeeds;
+        let Some(turn) = turn_under(sender, preset, None, None, given).await else {
+            return;
+        };
+        let reach = turn.reach.as_ref().unwrap().reach().await.unwrap();
+        assert_eq!(reach.masked_paths.contains(&service), listed);
+        turn.end().await;
+    }
+}

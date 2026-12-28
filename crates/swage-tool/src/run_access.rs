@@ -323,6 +323,20 @@ impl RunAccess {
         account
     }
 
+    /// Whether nothing at `path` is kept from the run: neither the folder or
+    /// file, to write in, nor a local service that listens there. Whoever
+    /// uncovers a path a policy hides asks this, since the policy does not
+    /// say which of the two it was hidden as.
+    pub fn has_all_at(&self, path: &Path) -> bool {
+        path.to_str().is_some_and(|path| {
+            let folder = Resource::folder(path, LocationAccess::Write);
+            let service = Resource::here(ResourceItem::LocalService { path: path.into() });
+            [folder, service]
+                .iter()
+                .all(|thing| self.standing(thing) == Standing::Has)
+        })
+    }
+
     /// This account with nothing on the person's list, here or in the limits
     /// handed to the run.
     fn without_the_list(&self) -> Self {
@@ -349,6 +363,19 @@ impl RunAccess {
                 listed.push(Path::new(path));
             }
         }
+        listed
+    }
+
+    /// The local services of this machine on the person's list, here or in
+    /// the limits handed to the run.
+    pub fn listed_services(&self) -> Vec<Resource> {
+        let mut listed = (self.handed_on.as_deref())
+            .map(Self::listed_services)
+            .unwrap_or_default();
+        let services = (self.asks.iter()).filter(|listed| {
+            listed.machine.is_none() && matches!(listed.item, ResourceItem::LocalService { .. })
+        });
+        once(&mut listed, services.cloned());
         listed
     }
 

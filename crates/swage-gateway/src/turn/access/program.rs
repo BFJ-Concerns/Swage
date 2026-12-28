@@ -505,7 +505,7 @@ pub(in crate::turn) fn program_reach(
     };
     let machine = PathBuf::from("/");
     if has(&machine) {
-        reach.masked_paths.retain(|path| !has(path));
+        reach.masked_paths.retain(|path| !access.has_all_at(path));
         reach.substituted_files.retain(|file| !has(&file.path));
         if !reach.write_paths.contains(&machine) {
             reach.write_paths.push(machine);

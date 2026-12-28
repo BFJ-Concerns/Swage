@@ -118,12 +118,19 @@ impl PolicySource {
                 policy.reachable_sockets.push(service);
             }
         }
-        let waiting_services = shut_what_waits(&mut policy, &access, &mut absent);
+        let Shut {
+            waiting_services,
+            not_there,
+        } = shut_what_waits(&mut policy, &access);
+        // One that cannot be masked yet must bring the next call back here
+        // once it exists, though the person has changed nothing meanwhile.
+        absent.extend(not_there.iter().cloned());
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
             places: places_told_by(&policy, &folders.read_only_limits),
             absent,
+            waiting_not_there: not_there,
             waiting_sockets: sockets_among(&policy, &waiting_services),
             waiting_services,
             reach: policy,
@@ -177,21 +184,19 @@ impl PolicySource {
 /// service that acts as root. A folder hidden from
 /// commands stays hidden: shutting it for writing would show it for reading.
 ///
-/// Returns the folders of services that wait, whose sockets are each shut and
-/// whose other files stay in sight. A service can start in one later.
+/// What the run that handed on the work would have had to ask for is shut as
+/// the run's own list is.
 fn shut_what_waits(
     policy: &mut swage_sandbox::SandboxConfig,
     access: &swage_tool::run_access::RunAccess,
-    absent: &mut Vec<std::path::PathBuf>,
-) -> Vec<std::path::PathBuf> {
+) -> Shut {
     use std::os::unix::fs::FileTypeExt as _;
 
-    // A path we cannot mask yet must bring the next call back here once
-    // it exists, even if the person has changed nothing in the meantime.
+    let mut not_there = Vec::new();
     let mut present = |path: &std::path::Path| {
         let found = path.metadata().ok();
         if found.is_none() {
-            absent.push(path.to_path_buf());
+            not_there.push(path.to_path_buf());
         }
         found
     };
@@ -240,9 +245,9 @@ fn shut_what_waits(
         })
     };
     let mut folders = Vec::new();
-    for listed in &access.asks {
+    for listed in access.listed_services() {
         if let ResourceItem::LocalService { path } = &listed.item
-            && access.standing(listed) != Standing::Has
+            && access.standing(&listed) != Standing::Has
             && let path = std::path::Path::new(path)
             && let Some(found) = present(path)
         {
@@ -268,7 +273,19 @@ fn shut_what_waits(
             }
         }
     }
-    folders
+    Shut {
+        waiting_services: folders,
+        not_there,
+    }
+}
+
+/// What [`shut_what_waits`] leaves for later.
+struct Shut {
+    /// The folders of services that wait, whose sockets are each shut and
+    /// whose other files stay in sight. A service can start in one later.
+    waiting_services: Vec<std::path::PathBuf>,
+    /// The listed folders and services that wait and are not there to mask.
+    not_there: Vec<std::path::PathBuf>,
 }
 
 /// The sockets in `folders` that commands under `policy` could connect to.
@@ -286,6 +303,8 @@ struct Derived {
     reach: swage_sandbox::SandboxConfig,
     places: Vec<Place>,
     absent: Vec<std::path::PathBuf>,
+    /// Those of them that wait for the person's yes ([`Shut::not_there`]).
+    waiting_not_there: Vec<std::path::PathBuf>,
     waiting_services: Vec<std::path::PathBuf>,
     waiting_sockets: Vec<swage_sandbox::ShownSocket>,
 }
@@ -335,8 +354,17 @@ impl GrantedReach for TurnSandbox {
     /// Derived afresh, not read from the turn's own sandbox: a program that
     /// confines itself is told where that sandbox is switched off too, and
     /// without waiting for a call that is running in it.
+    ///
+    /// The turn's own sandbox is made again when a listed place that was not
+    /// there appears. A program is told once, as its turn starts, so what it
+    /// is told names those places too.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        let reach = self.source.derive().await?.reach;
+        let Derived {
+            mut reach,
+            waiting_not_there,
+            ..
+        } = self.source.derive().await?;
+        reach.masked_paths.extend(waiting_not_there);
         Ok(program_reach(reach, &self.source.access.now().await))
     }
 
@@ -502,6 +530,7 @@ impl TurnSandbox {
             absent,
             waiting_services,
             waiting_sockets,
+            ..
         } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
@@ -690,6 +719,7 @@ impl TurnSandbox {
             absent,
             waiting_services,
             waiting_sockets,
+            ..
         } = self.source.derive().await?;
         let same_reach = same_reach(&reach, current.policy.reach());
         let policy = if same_reach {
@@ -1065,7 +1095,7 @@ mod tests {
                 .reachable_socket(&engine)
                 .build()
                 .unwrap();
-            shut_what_waits(&mut policy, access, &mut Vec::new());
+            shut_what_waits(&mut policy, access);
             (policy.read_only_paths, policy.masked_paths)
         };
         let documents = vec![home.join("Documents")];
