@@ -1073,8 +1073,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "fetch-v8"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "sha2",
  "tempfile",
@@ -1086,6 +1095,17 @@ name = "find-msvc-tools"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b73573e6edcd2af0cdf47bd6cb58f0b3839491263c314eaad1ccf24430e1de"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.9.1",
+ "zlib-rs",
+]
 
 [[package]]
 name = "fluent-uri"
@@ -2046,6 +2066,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
+ "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -2380,6 +2411,19 @@ name = "pkg-config"
 version = "0.3.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
+
+[[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "polyval"
@@ -3185,6 +3229,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
 name = "simd_cesu8"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3365,7 +3415,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3389,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "swage-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3416,7 +3466,7 @@ dependencies = [
 
 [[package]]
 name = "swage-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "futures",
@@ -3435,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "swage-codex"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3451,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "swage-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "libc",
@@ -3467,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "swage-context"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3490,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "swage-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -3510,7 +3560,7 @@ dependencies = [
 
 [[package]]
 name = "swage-device"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3530,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "swage-gateway"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3552,6 +3602,7 @@ dependencies = [
  "mime",
  "mime_guess",
  "percent-encoding",
+ "png",
  "pulldown-cmark",
  "rand 0.10.2",
  "regex",
@@ -3597,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "swage-hook"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -3610,7 +3661,7 @@ dependencies = [
 
 [[package]]
 name = "swage-isolate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "deno_core",
@@ -3623,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "swage-outbound-tls"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "foreign-types",
@@ -3649,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "swage-plugin"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3670,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "swage-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -3683,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "swage-provider"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3720,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "swage-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -3738,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "swage-safety"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -3747,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "swage-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3768,7 +3819,7 @@ dependencies = [
 
 [[package]]
 name = "swage-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm-siv",
  "async-trait",
@@ -3793,7 +3844,7 @@ dependencies = [
 
 [[package]]
 name = "swage-tool"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3815,7 +3866,7 @@ dependencies = [
 
 [[package]]
 name = "swage-workflow"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -4551,7 +4602,7 @@ dependencies = [
  "fslock",
  "gzip-header",
  "home",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
  "paste",
  "temporal_capi",
  "which 6.0.3",
@@ -5009,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "regex",
  "serde_json",
@@ -5122,6 +5173,12 @@ dependencies = [
  "quote",
  "syn 3.0.3",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

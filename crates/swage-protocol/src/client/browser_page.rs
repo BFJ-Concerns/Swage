@@ -74,11 +74,18 @@ pub struct BrowserPageViewQuery {
 pub struct BrowserPageView {
     /// Names this view: two with the same stamp show the same.
     pub stamp: String,
-    /// The address of the page shown.
+    /// The address of the page shown, or the one that was asked for where that
+    /// did not open. Empty where it is not known.
     pub address: String,
     pub title: String,
+    /// Names the page or the window shown, for the inputs done on it.
+    pub window: String,
     /// Whether this is a window the page opened, over the page itself.
     pub popup: bool,
+    /// Private input has ruled out pictures for the agent until this page closes.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_pictures_withheld: bool,
     /// The page as a picture. Absent while it cannot be drawn, as when it is
     /// waiting on a `dialog`.
     pub picture: Option<BrowserPagePicture>,
@@ -90,7 +97,7 @@ pub struct BrowserPageView {
     /// A message the page is showing, which waits for an answer before
     /// anything else on the page can be used.
     pub dialog: Option<BrowserPageDialog>,
-    /// Why the last address asked for did not open.
+    /// Why the address asked for did not open.
     pub problem: Option<String>,
 }
 
@@ -198,6 +205,9 @@ pub struct BrowserPageDialog {
     /// Tells this message from any other of the page's, for the answer to
     /// name it by.
     pub id: u32,
+    /// The origin that is asking, such as `https://example.org`: that of the
+    /// page, or of a frame in it. Absent where it could not be told.
+    pub site: Option<String>,
     pub kind: BrowserPageDialogKind,
     pub message: String,
     /// What the page suggests as the answer, for a `prompt`.
@@ -220,8 +230,13 @@ pub enum BrowserPageDialogKind {
 /// Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The
 /// first that cannot be done ends them, and the answer says how far they got.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct BrowserPageInputRequest {
     pub inputs: Vec<BrowserPageInput>,
+    /// The `window` of the view these were done on. They reach that one alone:
+    /// where it has closed, nothing that was meant for it is done to what is
+    /// beneath. Without it they are for whatever is on top as they arrive.
+    pub window: Option<String>,
 }
 
 /// How far the inputs of a [`BrowserPageInputRequest`] got, so that only what
@@ -232,8 +247,12 @@ pub struct BrowserPageInputResponse {
     /// How many of them the page took whole, from the first.
     pub done: u32,
     /// Where the one after those is a `text`, how many of its characters the
-    /// page took, counted as Unicode code points.
+    /// page has confirmed, counted as Unicode code points. A page that was slow
+    /// to answer may have taken more.
     pub typed: u32,
+    /// The field the rest of that text goes in, where it was named. A code in
+    /// several boxes goes on in the one it had reached.
+    pub resume: Option<String>,
     /// Why the rest were not carried out, in words for the person. Absent
     /// where all of them were.
     pub stopped: Option<String>,
@@ -260,6 +279,8 @@ pub enum BrowserPageInput {
     /// Press a key that types nothing, such as `Enter` or `ArrowDown`, or a
     /// combination such as Control with `a`, named as a keyboard event's
     /// `key` is.
+    /// After a `text` or a `fill` it is for the field that was typed in, and
+    /// is not pressed where the page has moved the cursor out of that.
     Key {
         key: String,
         #[serde(default)]
@@ -276,7 +297,9 @@ pub enum BrowserPageInput {
         meta: bool,
     },
     /// Type where the page's cursor is, or in the field `into` names, which
-    /// is given the cursor first where it has lost it.
+    /// is given the cursor first where it has lost it. Typing stops where the
+    /// page moves the cursor to anything but the next box of a code. So does
+    /// one `text` that follows another where the page moved it in between.
     Text {
         text: String,
         into: Option<String>,
@@ -359,6 +382,13 @@ impl std::fmt::Debug for BrowserPageInput {
     }
 }
 
+/// What the agent can see once the person has finished with the page.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
+pub struct CloseBrowserPageResponse {
+    /// The page was handed back with pictures withheld until it closes.
+    pub agent_pictures_withheld: bool,
+}
+
 /// The person is done with a page: `POST /api/browser-pages/{id}/close`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
 pub struct CloseBrowserPageRequest {
@@ -380,6 +410,7 @@ mod tests {
     fn what_was_typed_is_in_no_debug_output() {
         let typed = "correct-horse-battery";
         let request = BrowserPageInputRequest {
+            window: None,
             inputs: vec![
                 BrowserPageInput::Text {
                     text: typed.into(),

@@ -608,7 +608,9 @@ The recent-sessions list covers topics and the general scope, newest message
 first. It omits memory-curation sessions with no attended session. Each
 session is named by the first message a person sent in it. Automated sessions
 are grouped by their source conversation, schedule or workflow run, and show
-their latest message.
+their latest message. A workflow's worker is shown by the name its workflow
+gave the work, where it gave one, and says which run it is part of and what
+that run was given.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
 stays beside the open session. Narrow it to one topic with the **All topics**
@@ -878,8 +880,10 @@ images](#models-that-read-images)), and whether its provider can resolve the
 specific URL form the client submitted. A model that reads no images refuses
 the turn outright with "the selected model does not read images", so a
 text-only model behind a provider that carries images refuses an image at
-intake rather than failing the turn at the model call. A provider that reads
-images but cannot resolve the reference — for example, a web URL sent to a
+intake rather than failing the turn at the model call. Where a check of
+Swage's own found that the model reads none, the refusal says so, and that you
+can set **Reads images** on the model's row in **Settings → Providers** if it
+is wrong. A provider that reads images but cannot resolve the reference — for example, a web URL sent to a
 Google provider that only accepts inline data or Google File API URIs — is
 also refused, with a message advising a base64 `data:` URL instead. `POST
 /api/turns` answers a refusal with a 422 validation error and records no turn.
@@ -990,9 +994,10 @@ Swage already holds, and **Use no key** leaves the provider without one. A
 stored key is never shown again. When the provider refuses the key, the field
 says so in place of its stored mark, and a new key goes in the same field.
 Swage learns of a refusal as it reads the provider's models: most providers
-answer a key they do not know with HTTP 401 or 403, Google answers HTTP 400
-and says the key is not valid, and OpenRouter, which lists its models for any
-key, is asked about the key itself. An address that wants a key where the
+answer a key they do not know with HTTP 401, Google answers HTTP 400 and says
+the key is not valid, and OpenRouter, which lists its models for any key, is
+asked about the key itself. HTTP 403 alone does not count: some keys may run
+models and not list them, and the models then need adding by id. An address that wants a key where the
 provider has none says so beside the models, as a step not yet taken.
 
 Codex, Antigravity and Claude subscription run each turn in the installed
@@ -1035,9 +1040,15 @@ tells you what to check.
 
 A save that changes your providers, models or generation presets is refused if
 it would break a topic's or an agent's own `config.toml` that loads today, for
-example by removing a provider it uses or switching off the model it names as
-its default. The refusal names each such file and setting, so you can correct
-them first.
+example by removing a provider it uses, switching off the model it names as
+its default, or choosing a diagnosis model that the file switches off. The
+refusal names each such file and setting, so you can correct them first.
+
+**Settings → Security** shows what is running under **In force now**. If
+`config.toml` holds other checks, because you edited it by hand, the page lists
+what each becomes at the next restart, and the controls below show what the
+file holds. A save that is refused says so beside the button and changes
+nothing in force.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -1296,7 +1307,9 @@ not asked.
 
 A model's row in **Settings → Providers** says what was found and where each
 answer came from. **Check again** asks everything afresh, for example after a
-server was upgraded. Your own answer always wins over what a check found.
+server was upgraded, and says how many requests it sent and why any of
+them failed. A failure can be an answer in itself, as from a model that takes
+no tools. Your own answer always wins over what a check found.
 Answers belong to the server and account that supplied them. Replacing
 the key starts fresh even if the name of the key stays the same. Each API
 keeps its own answers. If a check stops partway through, answers already
@@ -1304,7 +1317,10 @@ obtained still count.
 
 A check never guesses. Where the requests failed, or the replies could not
 settle a question, the model's row says **Unknown**, and the setting inside it
-**Not known**, with the answer Swage goes by meanwhile. A server that reports
+**Not known**, with the answer Swage goes by meanwhile. A provider that refuses
+the picture it is shown settles that its model reads none only where it says
+that it takes no pictures. Any other refusal may be of that one picture, so
+whether the model reads images stays **Not known**. A server that reports
 no token counts, for one, can leave the reasoning questions open. Questions
 whose requests failed are asked again when the model is used half an hour or
 more later, or a minute later for which API it answers; the rest wait for
@@ -1583,6 +1599,17 @@ again:
 - when the gateway starts, in the background, and every hour after that,
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
+
+A closed provider's heading says what last stopped Swage using it, in place of
+where its key comes from: **Key refused**, **Key needed** where it has none,
+**Key unavailable** where the key could not be read, or **Cannot connect**.
+Reading a listing and sending a message both count. Many servers list their
+models to anyone, so a key refused for a message is called good again only once
+a message is answered or the key is replaced, whatever happens to the server
+meanwhile. A listing that is slow, stopped by a plugin or not open to your key
+says nothing against the provider, as it may still answer messages. Open the
+provider to read what went wrong. Swage starts afresh each time the gateway
+does.
 
 A Google provider reads the Gemini API's listing (`GET /v1beta/models`) and
 offers the models that serve `generateContent`, with their display name and
@@ -2365,13 +2392,32 @@ the picture. If the box names a field, **Send** puts the cursor back there.
 When a website asks for a code in a row of matching boxes and moves the
 cursor along as you type, you can send the whole code from the first box.
 Before each keystroke, Swage checks that the cursor is still in the
-field or has moved to the next box of a code it recognises. If the
-cursor has moved anywhere else, typing stops.
+field or has moved to the next box of a code it recognises. It recognises
+boxes for one character each that are limited to one or ask for digits, also
+where the first has room for the whole code. In a row of plain text boxes it
+can't tell a code from an ordinary form, so click each box before you type in
+it. If the cursor has moved anywhere else, typing stops. That goes for what
+you type straight onto the picture too: Swage gives the keyboard back, so that
+the rest of a password you are still typing goes nowhere, and you go on by
+clicking the field you want. A website that moves the cursor between ordinary
+fields, such as the parts of a licence key, stops you at each part.
+
+A key you press after typing, such as Enter, is for the field you typed in. If
+the website has moved the cursor out of it, to a button that pays for instance,
+Swage does not press the key and says so. Check the page, then press the key
+again if you want it where the cursor is now. Swage can't see where the cursor
+goes between fields inside a part of the page that belongs to another website.
 
 If the page stops taking what you type, because it showed a message or closed
 the window for instance, Swage says so. The box under the picture gets back
-the part that did not get there. What you typed straight onto the picture is
-not given back, so look at the page to see how much of it arrived.
+the part that did not get there, and names the box of a code that it goes on
+in. Where the page was too slow to confirm the last of it, the box gets that
+back as well, though it may have arrived. What you typed straight onto the
+picture is not given back, so look at the page to see how much of it arrived.
+
+What you do in a window the website has opened is done in that window. If it
+closes before a key or a click reaches it, Swage says so and does not pass it
+to the page beneath.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
@@ -2553,12 +2599,18 @@ new module, and any of it discarded. All of this is kept in the open page,
 so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes the
-module and its notes from the surface at once, and there is no undo.
+module and its notes from the surface at once. A line where it stood says what
+was deleted, with **Undo**, which puts it back in its place with its notes.
+**Remove** on a note works the same way. The line stays until you undo or
+dismiss it, also while the pane is closed or another surface is open. A reload
+of the page takes it away.
 
 The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
+Until then an agent that has the `surface` tool can put a deleted module or a
+removed note back for you.
 
 ### The shared library
 
@@ -3363,6 +3415,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_unreachable` | 502 | No connection to the upstream model provider's server could be made |
 | `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |

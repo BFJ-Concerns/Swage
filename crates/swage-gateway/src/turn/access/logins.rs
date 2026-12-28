@@ -745,6 +745,7 @@ mod tests {
             .await
             .unwrap();
         let turn = TurnAccess {
+            delegated_session: Default::default(),
             state,
             config: swage_config::ResolvedConfig {
                 permission_preset: PermissionPreset::TakesWhatItNeeds,

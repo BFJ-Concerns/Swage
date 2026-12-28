@@ -795,7 +795,9 @@ no images where the session model's `reads_images` answer is false (see
    scheme. This pass runs over all references before the provider is
    consulted, so a refused scheme is the refusal given.
 2. **Provider capability.** An `image_url` when `vision()` is `false` is
-   refused (`the selected model does not read images`); one whose URL form the provider cannot resolve
+   refused (`the selected model does not read images`, and where the answer's
+   source is `check`, that a check found it and where a person overrules it:
+   `WorkflowCapabilities::images_refused`); one whose URL form the provider cannot resolve
    (`WorkflowCapabilities::accepts_image_reference`) is refused with a
    message advising a base64 `data:` URL instead.
 
@@ -946,17 +948,20 @@ that run an installed program (Codex, Antigravity, Claude subscription), when
 a saved provider's section is opened in Settings (a closed one is not asked),
 on **Refresh models**, and by `settings`' `discover_provider_models` (`POST
 /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
-where the configured key could not be read locally, 502 `provider_error` where
-the provider cannot be read, 500 `internal_error` where Codex could not be
+where the configured key could not be read locally, 502
+`provider_unreachable` where its server could not be connected to, 502
+`provider_error` where the provider cannot be read otherwise, a 403 to a key
+included, 500 `internal_error` where Codex could not be
 started or asked and 503 `provider_runtime_unavailable` where Antigravity or
 Claude Code could not, and 502 `provider_refused_key` where its endpoint
-answered 401 or 403, answered 400 with a code, type, status or reason that
+answered 401, answered 403 to a request with no key or with a code that names
+the key, answered 400 with a code, type, status or reason that
 names a refused key (`invalid_api_key`, `authentication_error`,
 `UNAUTHENTICATED`, Google's `API_KEY_INVALID` and `API_KEY_EXPIRED` among
 them) or an `INVALID_ARGUMENT` whose message names the API key, or its adapter
 reported an authentication failure; an `openrouter` provider with a key is
-also asked at `<base>/key`, since its listing answers any key, and a 401 or
-403 there is the same refusal). No read changes an owner setting or
+also asked at `<base>/key`, since its listing answers any key, and a 401
+there, or a 403 that names the key, is the same refusal). No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
 `settings`, with the calling session, for `discover_provider_models`, and
@@ -1108,6 +1113,17 @@ A listing refused with `provider_refused_key` is said at the key field (**Key
 refused**) while the provider has a key, and beside the models as a key not
 yet entered while it has none. A local failure to read the configured key
 (`provider_key_unavailable`) appears at the key field as **Key unavailable**.
+The heading, closed too, takes what last stopped the gateway using the provider
+from the settings reading's `provider_problems` (`key_refused`,
+`key_unavailable`, `not_reached`, by provider id): **Key refused** (**Key
+needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
+memory for the provider's address and key (`provider_standing.rs`), noted by
+listing reads and completions, each trouble apart from the others. A listing
+read clears all but a refusal a completion met, which an answered completion or
+a replaced key clears. A listing that times out, is stopped by a provider
+wrapper or answers 403 notes nothing, but for a key whose completions are
+forbidden too. A 401 to a listing counts for nothing once a completion is
+answered in spite of it, until a listing is read.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -1457,9 +1473,12 @@ Swage finds what neither a person nor a listing says by asking the model.
 - **Images and tools.** A two-colour picture whose colours must be named; two
   tool calls asked for at once with `parallel_tool_calls` true where the API
   takes it. A refusal counts as a no only where the same request without the
-  picture or the tool is answered. A turn's own Responses requests carry
-  `parallel_tool_calls: false`; its Chat Completions requests do not carry the
-  field.
+  picture or the tool is answered. A refusal of the picture must also say that
+  the model or endpoint takes none (`image_refusal.rs`); any other is "could
+  not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
+  its Chat Completions requests do not carry the field.
+- **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
+  `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose
   `model_check`, made outside a session and naming the session that set it off.
   The wording of a check's requests is chosen and recorded for each check at the
@@ -2247,6 +2266,10 @@ and `{position}`. Position 0 is first and a position past the end moves
 it to the end. The response is the reordered surface. Use
 `DELETE /api/surfaces/{surface_id}/modules/{module_id}` to remove a module
 and its notes. The response gives `deleted` and `annotations_removed`.
+`POST /api/surfaces/{surface_id}/modules/{module_id}/restore`, without a body,
+puts a removed module back with its notes, under the same ids and in its old
+place among the modules that remain, from the `surface_module_deleted` audit
+event. It returns the surface, and does nothing to a module that is there.
 
 ### The shared library
 
@@ -2354,8 +2377,11 @@ The working view hides resolved notes.
 
 `DELETE /api/surface-annotations/{annotation_id}` removes the live
 annotation and returns `{deleted: true}`. The
-`surface_annotation_deleted` audit event retains `prior_body` and
-`prior_tags`.
+`surface_annotation_deleted` audit event retains `prior_body`, `prior_tags`
+and the whole note as `removed`, from which
+`POST /api/surfaces/{surface_id}/annotations/{annotation_id}/restore` puts it
+back while its module is there. It takes no body and returns the
+`SurfaceAnnotationView`.
 
 ### Surface addresses
 
@@ -2861,8 +2887,9 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_unreachable` | 502 | No connection to the provider's server |
 | `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
-| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
+| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401, 400 naming the key as not valid, or 403 to a request without one; OpenRouter's `/key` answered 401; or any 403 that names the key) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |

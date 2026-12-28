@@ -534,6 +534,29 @@ describe("surfaces store", () => {
     expect(store.activeSurface?.modules).toEqual([]);
   });
 
+  it("puts a deleted module and a removed note back, and shows them", async () => {
+    const back = surfaceBody("# Draft");
+    const gone = { ...back, modules: [] };
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return jsonResponse(back);
+      if (!url.endsWith(SURFACE_ID)) return jsonResponse(listBody);
+      return jsonResponse(fetchMock.mock.calls.some(([, sent]) => sent?.method === "POST") ? back : gone);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.openSurface(SURFACE_ID);
+    expect(store.activeSurface?.modules).toEqual([]);
+
+    await store.restoreModule(SURFACE_ID, MODULE_ID);
+    expect(store.activeSurface?.modules.map((module) => module.id)).toEqual([MODULE_ID]);
+    await store.restoreAnnotation(SURFACE_ID, ANNOTATION_ID);
+
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => url)).toEqual([
+      `/api/surfaces/${SURFACE_ID}/modules/${MODULE_ID}/restore`,
+      `/api/surfaces/${SURFACE_ID}/annotations/${ANNOTATION_ID}/restore`,
+    ]);
+  });
+
   it("ignores surface_updated for a surface that is not open", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(listBody));
     vi.stubGlobal("fetch", fetchMock);

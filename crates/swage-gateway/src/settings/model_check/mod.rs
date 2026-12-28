@@ -16,10 +16,12 @@
 //! ([`swage_protocol::client::settings::Checked`]). A check that could not
 //! tell writes that, and never the answer it would have guessed.
 //!
-//! [`asking`] sends a check's requests and reads the replies. [`when`]
+//! [`asking`] sends a check's requests and reads the replies, and
+//! [`image_refusal`] a refusal of the one that shows a picture. [`when`]
 //! decides that a model is to be asked, and what.
 
 mod asking;
+mod image_refusal;
 mod when;
 
 use crate::provider_keys::ProviderKeys;

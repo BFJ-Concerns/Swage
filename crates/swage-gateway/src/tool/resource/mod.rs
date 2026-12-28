@@ -77,6 +77,7 @@ mod channel;
 mod conversation;
 mod conversation_turn;
 mod definition;
+mod own_work;
 mod pending_question;
 #[cfg(test)]
 mod recorded_acts_tests;
@@ -107,6 +108,8 @@ use swage_tool::{
     session_policy::CallEffect,
     tool::{AboutOtherTools, Tool, ToolDisplayHints},
 };
+
+pub(crate) use own_work::refuse_own_work;
 
 use crate::config_change::AgentCaller;
 
@@ -267,6 +270,16 @@ impl Tool for ResourceTool {
 
     fn approval_action_argument(&self) -> Option<&str> {
         Some(OPERATION)
+    }
+
+    async fn approval_note(&self, params: &Value, context: &dyn ToolContext) -> Option<String> {
+        if self.kind != workflow_question::WORKFLOW_QUESTION.resource.kind() {
+            return None;
+        }
+        let state =
+            super::require_gateway_state(context, self.kind, "This tool needs a gateway session.")
+                .ok()?;
+        workflow_question::what_is_answered(state, params).await
     }
 
     async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {

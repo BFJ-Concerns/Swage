@@ -254,8 +254,27 @@ async fn read_launch_config(
     }
 }
 
-/// Build the initial adapters with the same check queue the gateway will
-/// start. Without plugin providers these adapters stay in use after startup.
+/// What every provider's adapter is built with and tells how its calls went.
+#[derive(Default)]
+struct ProviderWatch {
+    checks: Arc<ModelChecks>,
+    corrections: Arc<HeldCorrections>,
+    standings: Arc<crate::provider_standing::ProviderStandings>,
+}
+
+impl ProviderWatch {
+    fn of(state: &crate::state::AppState) -> Self {
+        Self {
+            checks: Arc::clone(&state.model_checks),
+            corrections: Arc::clone(&state.model_corrections),
+            standings: Arc::clone(&state.provider_standings),
+        }
+    }
+}
+
+/// Build the initial adapters with the check queue the gateway will start and
+/// the record of how providers answer that it will read. Without plugin
+/// providers these adapters stay in use after startup.
 /// Keep the file startup read alive for every sandbox derived from this state.
 pub(crate) async fn gateway_state(
     storage: Arc<swage_storage::SqliteStorage>,
@@ -266,14 +285,12 @@ pub(crate) async fn gateway_state(
     root: PathBuf,
     placement_file: swage_sandbox::HeldFile,
 ) -> crate::state::AppState {
-    let checks = Arc::new(ModelChecks::default());
-    let corrections = Arc::new(HeldCorrections::default());
+    let watch = ProviderWatch::default();
     let provider = create_provider_with_retry(
         &config,
         keys,
         &(storage.clone() as Arc<dyn swage_storage::store::Storage>),
-        &checks,
-        &corrections,
+        &watch,
         None,
         call_wrapper,
         swage_provider::retry::RetryConfig::default(),
@@ -288,8 +305,10 @@ pub(crate) async fn gateway_state(
         None,
         root,
     );
-    state.model_checks = checks;
-    state.model_corrections = corrections;
+    state.model_checks = watch.checks;
+    state.model_corrections = watch.corrections;
+    watch.standings.announce_on(state.broadcast.clone());
+    state.provider_standings = watch.standings;
     state.provider_call_placement_file = Some(Arc::new(placement_file));
     state
 }
@@ -1972,8 +1991,7 @@ async fn selected_model_provider_now(
         &config,
         &keys,
         &state.storage,
-        &state.model_checks,
-        &state.model_corrections,
+        &ProviderWatch::of(state),
         Some((state, false)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
@@ -2172,8 +2190,7 @@ pub(crate) async fn unretried_provider_with_keys(
             }),
         &state.secret_manager,
         &state.storage,
-        &state.model_checks,
-        &state.model_corrections,
+        &ProviderWatch::of(state),
         Some((state, false)),
         config,
         Some(&limits),
@@ -2346,8 +2363,7 @@ pub(crate) async fn create_provider(
         config,
         keys,
         storage,
-        &Arc::default(),
-        &HeldCorrections::default(),
+        &ProviderWatch::default(),
         None,
         None,
         swage_provider::retry::RetryConfig::default(),
@@ -2367,8 +2383,7 @@ pub(crate) async fn create_state_provider(
         config,
         keys,
         &state.storage,
-        &state.model_checks,
-        &state.model_corrections,
+        &ProviderWatch::of(state),
         Some((state, true)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
@@ -2380,8 +2395,7 @@ async fn create_provider_with_retry(
     config: &swage_config::ResolvedConfig,
     keys: &crate::provider_keys::ProviderKeys,
     storage: &Arc<dyn swage_storage::store::Storage>,
-    checks: &Arc<ModelChecks>,
-    corrections: &HeldCorrections,
+    watch: &ProviderWatch,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
     retry: swage_provider::retry::RetryConfig,
@@ -2508,8 +2522,7 @@ async fn create_provider_with_retry(
                         }),
                     keys.secret_manager(),
                     storage,
-                    checks,
-                    corrections,
+                    watch,
                     plugin_host,
                     config,
                     limits.as_deref(),
@@ -2525,8 +2538,7 @@ async fn create_provider_with_retry(
                     Err(reason),
                     keys.secret_manager(),
                     storage,
-                    checks,
-                    corrections,
+                    watch,
                     plugin_host,
                     config,
                     limits.as_deref(),
@@ -2555,8 +2567,7 @@ async fn recorded_completion_adapter(
     provider_config: Result<swage_provider::ProviderConfig, swage_core::ProviderError>,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
-    checks: &Arc<ModelChecks>,
-    corrections: &HeldCorrections,
+    watch: &ProviderWatch,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
     limits: Option<&crate::state::RouteOutputLimits>,
@@ -2579,14 +2590,17 @@ async fn recorded_completion_adapter(
                 .map(|key| crate::model_connection::key_mark(key.expose_secret()));
             let connection = swage_config::ModelConnection::of(endpoint, model, key)
                 .over(swage_config::CheckApi::of(&serving.protocol));
-            pending = Some(PendingChecks::new(checks, connection.account.clone()));
+            pending = Some(PendingChecks::new(
+                &watch.checks,
+                connection.account.clone(),
+            ));
             concrete_provider(
                 model_key,
                 config.provider_endpoint_chosen_by(provider_id, endpoint),
                 endpoint,
                 &serving.protocol,
                 provider_config
-                    .with_corrections(corrections.of(connection))
+                    .with_corrections(watch.corrections.of(connection))
                     .with_provider_id(provider_id)
                     .with_reasoning_replay(serving.reasoning_replay)
                     .with_instruction_layout(serving.instruction_layout)
@@ -2612,6 +2626,7 @@ async fn recorded_completion_adapter(
         secret_manager.clone(),
     )
     .with_provider_id(provider_id)
+    .with_standing(watch.standings.of(provider_id, endpoint))
     .refusing_supplied_reasoning(serving.refused_reasoning);
     Box::new(match pending {
         Some(checks) => recording.with_pending_checks(checks),
@@ -3943,8 +3958,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             retry,
@@ -4389,8 +4403,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -4424,8 +4437,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -4465,8 +4477,7 @@ mod tests {
                 &crate::provider_keys::ProviderKeys::new(&secret_manager),
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
-                &Arc::default(),
-                &HeldCorrections::default(),
+                &ProviderWatch::default(),
                 None,
                 None,
                 no_retry(),
@@ -4526,8 +4537,7 @@ mod tests {
                 &crate::provider_keys::ProviderKeys::new(&secret_manager),
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
-                &Arc::default(),
-                &HeldCorrections::default(),
+                &ProviderWatch::default(),
                 None,
                 None,
                 no_retry(),
@@ -4563,8 +4573,7 @@ mod tests {
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&allow_storage)
                 as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -4696,8 +4705,7 @@ mod tests {
                         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
                     )),
                     &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
-                    &Arc::default(),
-                    &HeldCorrections::default(),
+                    &ProviderWatch::default(),
                     None,
                     None,
                     no_retry(),
@@ -4815,8 +4823,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -4904,8 +4911,7 @@ mod tests {
             &config,
             &keys,
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -5011,8 +5017,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -5127,8 +5132,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -5228,8 +5232,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),
@@ -5304,8 +5307,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
-            &Arc::default(),
-            &HeldCorrections::default(),
+            &ProviderWatch::default(),
             None,
             None,
             no_retry(),

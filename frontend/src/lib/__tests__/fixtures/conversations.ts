@@ -11,6 +11,7 @@ export function makeConversationSummary(
   return {
     id: "conv-1",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     created_at: "2026-04-07T12:00:00Z",
     last_activity: "2026-04-07T12:00:00Z",
     message_preview: "Earlier message",

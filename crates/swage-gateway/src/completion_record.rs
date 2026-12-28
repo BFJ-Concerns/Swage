@@ -79,6 +79,7 @@ use swage_storage::store::Storage;
 use swage_storage::{NewModelCall, PromptCacheObservation};
 
 use crate::prompt_cache::{CacheScope, CallToJudge, Judgement, RequestOpening};
+use crate::provider_standing::ProviderStanding;
 use crate::secret::SecretManager;
 use crate::settings::model_check::PendingChecks;
 
@@ -86,6 +87,7 @@ use crate::settings::model_check::PendingChecks;
 pub struct RecordingProvider {
     provider_id: Option<String>,
     checks: Option<PendingChecks>,
+    standing: Option<ProviderStanding>,
     inner: Arc<dyn LlmProvider>,
     recorder: CompletionRecorder,
     refused_reasoning: Option<RefusedReasoning>,
@@ -115,6 +117,7 @@ impl RecordingProvider {
         Self {
             provider_id: None,
             checks: None,
+            standing: None,
             inner,
             recorder: CompletionRecorder {
                 storage,
@@ -130,9 +133,25 @@ impl RecordingProvider {
         self
     }
 
+    /// Tell `standing` whether the provider answers.
+    #[must_use]
+    pub(crate) fn with_standing(mut self, standing: ProviderStanding) -> Self {
+        self.standing = Some(standing);
+        self
+    }
+
     fn failed(&self, error: &ProviderError) {
         if let Some(checks) = &self.checks {
             checks.failed(error);
+        }
+        if let Some(standing) = &self.standing {
+            standing.failed(error);
+        }
+    }
+
+    fn answered(&self) {
+        if let Some(standing) = &self.standing {
+            standing.answered();
         }
     }
 
@@ -910,6 +929,8 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
 /// A provider stream that records its completion when it ends.
 struct RecordingStream {
     checks: Option<PendingChecks>,
+    /// Taken once the stream has said whether the provider answers.
+    standing: Option<ProviderStanding>,
     inner: Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
     /// Withdraws what the stream has yet to send.
     withdrawal: tokio_util::sync::CancellationToken,
@@ -973,6 +994,22 @@ impl Stream for RecordingStream {
                     && let Some(checks) = &this.checks
                 {
                     checks.failed(error);
+                }
+                match chunk {
+                    StreamChunk::ProviderFailure(error) => {
+                        if let Some(standing) = this.standing.take() {
+                            standing.failed(error);
+                        }
+                    }
+                    StreamChunk::Delta { .. }
+                    | StreamChunk::Reasoning { .. }
+                    | StreamChunk::ToolUse { .. }
+                    | StreamChunk::Done { .. } => {
+                        if let Some(standing) = this.standing.take() {
+                            standing.answered();
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(account) = this.pending.account() {
                     account.take_chunk(chunk);
@@ -1074,6 +1111,7 @@ impl LlmProvider for RecordingProvider {
             .inner
             .complete_reporting(request, &report)
             .await
+            .inspect(|_| self.answered())
             .inspect_err(|error| self.failed(error));
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
@@ -1137,6 +1175,7 @@ impl LlmProvider for RecordingProvider {
             .inner
             .complete_with_tools_reporting(request, &report)
             .await
+            .inspect(|_| self.answered())
             .inspect_err(|error| self.failed(error));
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
@@ -1199,6 +1238,7 @@ impl LlmProvider for RecordingProvider {
         });
         Box::pin(RecordingStream {
             checks: self.checks.clone(),
+            standing: self.standing.clone(),
             inner,
             withdrawal,
             read: false,

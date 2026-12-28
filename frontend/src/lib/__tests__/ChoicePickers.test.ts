@@ -99,6 +99,26 @@ describe("the field that finds a choice", () => {
     expect(onpick).toHaveBeenCalledExactlyOnceWith("web_search");
   });
 
+  it("takes the match of what was typed before the installation's offer was read, and what was typed where nothing matches", () => {
+    for (const [words, taken] of [["on the machine", "shell"], ["browser_*", "browser_*"]]) {
+      const offer = writable<SettingsChoice[] | null>(null);
+      const source = fromStore(offer);
+      const onchange = vi.fn();
+      component = mount(ChoiceList, { target: document.body, props: {
+        id: "deny", label: "Deny", values: [], emptyWords: "None.", allowOther: true, onchange,
+        get choices() { return source.current ?? []; }, get known() { return source.current !== null; },
+      } });
+      flushSync();
+      typeInto(field(), words);
+      offer.set(tools);
+      flushSync();
+      press(field(), "Enter");
+      expect(onchange).toHaveBeenLastCalledWith([taken]);
+      unmount(component);
+      component = undefined;
+    }
+  });
+
   it.each(["opened", "moved", "typed"] as const)("does not redirect Enter when a choice disappears (%s)", mode => {
     const list = writable(tools);
     const source = fromStore(list);

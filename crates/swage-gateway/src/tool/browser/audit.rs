@@ -181,6 +181,8 @@ impl BrowserAudit {
                 "target_name": target.map(|target| &target.name),
                 "navigated": receipt.navigated,
                 "message_box": receipt.message_box,
+                "answered_window_open": receipt.answered_window_open,
+                "pictures_withheld": receipt.pictures_withheld,
                 "artifacts": {"full_snapshot": artifacts[0], "screenshot": artifacts[1]},
             }),
         }
@@ -355,6 +357,7 @@ mod tests {
             navigated: Some(false),
             message_box: Some(BrowserPageDialog {
                 id: 1,
+                site: Some("https://example.test".into()),
                 kind: BrowserPageDialogKind::Leaving,
                 message: String::new(),
                 suggestion: None,

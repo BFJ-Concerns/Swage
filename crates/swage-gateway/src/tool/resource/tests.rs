@@ -1839,3 +1839,55 @@ pub(super) async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
     );
     (state, session_id, home)
 }
+
+/// What becomes of `call` in a session that reviews calls, before anybody
+/// has answered: what the person would be told beneath the question, or the
+/// refusal where they are asked nothing.
+pub(super) async fn put_to_the_person(
+    state: &AppState,
+    session_id: Uuid,
+    kind: &str,
+    call: Value,
+) -> Result<Option<String>, String> {
+    let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+    let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+        None,
+        ws_tx,
+        None,
+        Arc::clone(&state.secret_manager),
+        Arc::clone(&state.storage) as Arc<dyn Storage>,
+        Some(state.clone()),
+    );
+    let tools = crate::tool::ToolDispatcher::allow_all([resource_tool(kind)]);
+    let dispatcher = crate::tool::ToolDispatcher::new(
+        Arc::clone(tools.registry()),
+        // Standing in for the person takes a grant made by name.
+        swage_tool::permission::PermissionConfig {
+            allow: vec![kind.into()],
+            ..Default::default()
+        },
+        Arc::default(),
+        Default::default(),
+        Arc::default(),
+        false,
+    )
+    .with_call_policy(swage_tool::session_policy::TurnCallPolicy {
+        session: SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        },
+        attendance: TurnAttendance::Attended,
+        sandboxed: false,
+    })
+    .with_execution_strategy(Arc::new(strategy));
+    let context = context(state, session_id).with_call_admission(Default::default());
+    match dispatcher.dispatch(kind, call, &context, "gateway").await {
+        Err(ToolError::RequiresApproval { call }) => Ok(dispatcher
+            .approval_note(kind, &call.arguments, &context)
+            .await),
+        Err(refused) => Err(refused.to_string()),
+        Ok(done) => panic!("nobody was asked: {:?}", done.result),
+    }
+}

@@ -1875,6 +1875,8 @@ async fn coordinate_turn(
     // standing text (orientation, memory) asks which tools this turn will offer.
     let remembered_answers =
         crate::question::SessionAnswers::load(state, Some(session_id), None).await;
+    let withdrawable_paths =
+        configuration::withdrawable_paths(&tool_root, &allowed_paths, &remembered_answers);
     append_remembered_write_locations(
         &mut allowed_paths,
         &remembered_answers,
@@ -1887,6 +1889,7 @@ async fn coordinate_turn(
         &tool_root,
         allowed_paths,
     );
+    agent_config.withdrawable_paths = withdrawable_paths;
     let output_directory = configuration::session_tool_output_directory(
         &state.config_root,
         &scope,

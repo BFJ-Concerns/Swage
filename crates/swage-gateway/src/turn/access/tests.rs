@@ -479,6 +479,7 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
         let mut config = sandboxed_turn_config();
         config.permission_preset = PermissionPreset::Unrestricted;
         let access = TurnAccess {
+            delegated_session: Default::default(),
             state: turn.state.clone(),
             config,
             agent_config: AgentConfig::new("gateway")
@@ -1234,6 +1235,7 @@ async fn a_list_of_logins_that_cannot_be_read_gives_none() {
             .await;
         let bank = turn.login(bank).await;
         let access = TurnAccess {
+            delegated_session: Default::default(),
             state: turn.state.clone(),
             config: {
                 let mut config = sandboxed_turn_config();

@@ -127,9 +127,10 @@ the whole prior and new state; expand **Full state before and after** to read
 them.
 
 **API.** `POST /api/operator/agent-definitions` and `PUT
-/api/operator/agent-definitions/{agent_id}` each save a whole definition,
-creating it or replacing the one with that id at that scope without a refusal;
-an optional field left out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}` each save a whole definition; an
+optional field left out is cleared. `POST` creates one, and answers 409 where
+the scope already has a definition of that id, changing nothing. `PUT`
+replaces the one with that id at that scope, or creates it. `DELETE
 /api/operator/agent-definitions/{agent_id}` (`topic_id` in the query for a
 topic's) deletes one and answers with `schedules_without_agent`. A complete
 `POST` body:
@@ -202,7 +203,7 @@ parameters and body schema and runs nothing.
 | `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env`, `file` or `command` secret, a login in the person's own password store included, by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | The questions in Activity's *Waiting on you*. See [Answering another conversation's question](#answering-another-conversations-question) |
-| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
+| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `restore_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `restore_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, the calling agent's id as `actor` and the calling session. Answering a run is `workflow_hold`'s and `run_event_post`'s in the agent's own topic, and `workflow_question`'s in any. |
 | `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | What a workflow run in any topic waits for. See [Answering a workflow run](#answering-a-workflow-run) |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
@@ -407,7 +408,9 @@ Effort menu has the same action with source `operator_http`.
 `conversation_turn` changes nothing in the calling agent's own work: any
 session that shares a lineage with it answers 409, except a conversation the
 agent only opened with `conversation`, which it may send to
-(`stand_in::refuse_sending_to_own_work`). A session that reviews
+(`stand_in::refuse_sending_to_own_work`). It is refused before the person is
+asked about it, as every stand-in's call on the agent's own work is
+(`tool/resource/own_work.rs`). A session that reviews
 actions reviews every change it makes, sandboxed or not. Each is recorded in
 the conversation acted in as `agent_stood_in`: a message once it is accepted,
 naming the `turn`; a control before its script runs, naming the reply's
@@ -1234,6 +1237,15 @@ the browser types one. The file tools, the dispatcher's grants and review, the
 browser's sites, local sockets, a plugin's process and the programs that run a
 turn still decide by the rules under
 [permission presets](#permission-presets).
+
+A file tool runs in the gateway, so it reads the session's folders at each
+call instead (`turn::session_folders`, kept on `GatewayToolContext::folders`):
+the attached and trusted ones, or a placed worker's directory where
+`reauthorise_session_worker_placement` still allows it. The turn's
+configuration names those of its `allowed_paths` that can be taken away
+(`AgentConfig::withdrawable_paths`), and a call's own context carries only the
+others, so a location the person allowed keeps its place among them when an
+attachment at the same path goes.
 
 #### Refusing what acts as the person
 

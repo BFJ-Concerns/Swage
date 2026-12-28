@@ -7,7 +7,7 @@ use chromiumoxide::error::CdpError;
 use chromiumoxide::keys::{KeyDefinition, get_key_definition};
 use chromiumoxide::{Command, Page};
 
-use super::reading::{Boxes, CursorField, FieldKind};
+use super::reading::{Boxes, CursorField, FieldKind, FieldTold};
 
 /// The keys held down with another, as Chromium's input commands count them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,6 +126,9 @@ fn strokes(
 pub(super) struct Typed {
     run: String,
     runs: Vec<String>,
+    /// What the field the run went into holds with it, where that is more
+    /// than the run.
+    whole: Option<Whole>,
     /// Whether the field with the cursor has changed since it was last read.
     changed: bool,
     anything: bool,
@@ -134,10 +137,19 @@ pub(super) struct Typed {
     boxed: Option<(String, bool)>,
     /// The short runs typed one after the other in fields that do not tell of
     /// each other. They may be the characters of one code.
-    pieces: String,
+    pieces: Vec<String>,
     /// Whether some of it could be in a picture of the page with nothing to
     /// tell that it is: it is too short to look for, or a frame has it.
     unseen: bool,
+}
+
+/// A field that was typed in with something in it already. The page may go on
+/// as it takes the last character, with no time to read the field again.
+struct Whole {
+    reference: String,
+    before: String,
+    typed: String,
+    after: String,
 }
 
 /// Runs shorter than this are too common in a page's own words to look for
@@ -146,6 +158,17 @@ pub(super) struct Typed {
 const SHORTEST_SOUGHT: usize = 4;
 
 impl Typed {
+    pub(super) fn continuing(pictures_withheld: bool) -> Self {
+        Self {
+            unseen: pictures_withheld,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn pictures_withheld(&self) -> bool {
+        self.unseen
+    }
+
     /// `text` was typed in `field`.
     pub(super) fn add(&mut self, text: &str, field: &CursorField) {
         if field.kind == FieldKind::Open {
@@ -153,9 +176,18 @@ impl Typed {
             self.end_code();
             return;
         }
-        if let Some(edited) = &field.edited {
-            self.keep(edited);
-        }
+        let field_known = field.parts.first().map(|part| &part.reference);
+        self.leave_whole_unless(field_known);
+        self.whole = field
+            .around
+            .clone()
+            .zip(field_known)
+            .map(|((before, after), reference)| Whole {
+                reference: reference.clone(),
+                before,
+                typed: text.to_owned(),
+                after,
+            });
         match &field.boxes {
             Some(boxes) => self.over_boxes(&boxes.clone().with(text)),
             None => self.end_boxes(),
@@ -164,7 +196,7 @@ impl Typed {
         // A box for each digit of a code shows the digit by itself.
         self.unseen |= field.framed
             || field.boxes.is_some()
-            || field.room.is_some_and(|room| room < SHORTEST_SOUGHT);
+            || field.limit.is_some_and(|limit| limit < SHORTEST_SOUGHT);
         self.changed = true;
         self.run.push_str(text);
     }
@@ -172,6 +204,11 @@ impl Typed {
     /// A character was taken back.
     pub(super) fn rub_out(&mut self) {
         self.run.pop();
+        if let Some(whole) = &mut self.whole
+            && whole.typed.pop().is_none()
+        {
+            whole.before.pop();
+        }
         self.changed = true;
     }
 
@@ -195,8 +232,23 @@ impl Typed {
         let Some(value) = &field.kept else {
             return;
         };
+        // It tells for itself what it holds, and for no other.
+        self.leave_whole_unless(field.parts.first().map(|part| &part.reference));
+        self.whole = None;
         self.anything |= !value.is_empty();
-        if !value.trim().is_empty() {
+        let length = value.trim().chars().count();
+        if length > 0 && field.boxes.is_some() {
+            // The boxes are looked for together.
+            if self.run.trim().chars().count() < SHORTEST_SOUGHT {
+                self.run.clear();
+            }
+            return;
+        }
+        if length == 1 && self.run.trim().chars().count() <= 1 {
+            self.run = value.trim().to_owned();
+            return;
+        }
+        if length > 0 {
             // The run may be no more than what put the value right.
             let run = std::mem::take(&mut self.run);
             self.keep(&run);
@@ -204,12 +256,25 @@ impl Typed {
         self.keep_and_judge(value);
     }
 
+    /// Keep what the field typed in last holds, unless it is `field`.
+    fn leave_whole_unless(&mut self, field: Option<&String>) {
+        if let Some(whole) = self.whole.take_if(|whole| Some(&whole.reference) != field) {
+            self.keep(&format!("{}{}{}", whole.before, whole.typed, whole.after));
+        }
+    }
+
     /// What is typed next goes somewhere else.
     pub(super) fn end_run(&mut self) {
+        self.leave_whole_unless(None);
         let run = std::mem::take(&mut self.run);
         let piece = run.trim();
-        if (1..SHORTEST_SOUGHT).contains(&piece.chars().count()) {
-            self.pieces.push_str(piece);
+        let length = piece.chars().count();
+        // The boxes of a code are looked for together.
+        if self.boxed.is_some() && length < SHORTEST_SOUGHT {
+            return;
+        }
+        if (1..SHORTEST_SOUGHT).contains(&length) {
+            self.pieces.push(piece.to_owned());
         } else if !piece.is_empty() {
             self.end_pieces();
         }
@@ -229,18 +294,18 @@ impl Typed {
     fn end_boxes(&mut self) {
         if let Some((code, _)) = self.boxed.take() {
             self.keep(&code);
-            // On Back the site may restore a digit in a box with no
-            // declared length, long after this group disappeared.
-            for digit in code.chars() {
-                self.keep(&digit.to_string());
-            }
         }
     }
 
     fn end_pieces(&mut self) {
         let pieces = std::mem::take(&mut self.pieces);
-        if pieces.chars().count() >= SHORTEST_SOUGHT {
-            self.keep(&pieces);
+        let code = pieces.concat();
+        if code.chars().count() >= SHORTEST_SOUGHT {
+            self.keep(&code);
+            // Nothing tells that the fields belong together, so each of them
+            // is known by its own character if the page shows it again.
+            self.runs
+                .extend(pieces.into_iter().filter(|piece| is_one_character(piece)));
         }
     }
 
@@ -255,9 +320,10 @@ impl Typed {
         self.keep(value);
     }
 
+    /// One character by itself is as likely a number of the page's own.
     fn keep(&mut self, run: &str) {
         let run = run.trim();
-        if !run.is_empty() && !self.runs.iter().any(|kept| kept == run) {
+        if !run.is_empty() && !is_one_character(run) && !self.runs.iter().any(|kept| kept == run) {
             self.runs.push(run.to_owned());
         }
     }
@@ -277,6 +343,10 @@ impl Typed {
     }
 }
 
+fn is_one_character(text: &str) -> bool {
+    text.chars().count() == 1
+}
+
 /// The passwords and codes typed on a page that was handed back.
 pub(super) struct Hidden {
     values: Vec<String>,
@@ -292,16 +362,19 @@ impl Hidden {
             .filter(|value| value.chars().count() >= SHORTEST_SOUGHT)
     }
 
-    /// A field that is kept holds `value`, which may be one character of a
-    /// code the page spread over several.
-    pub(super) fn found_in_field(&mut self, value: &str) {
+    /// A field that is kept holds `value`, which may be part of a code the
+    /// page spread over several.
+    pub(super) fn found_in_field(&mut self, value: &str, field: &FieldTold) {
         let value = value.trim();
-        if !value.is_empty()
-            && value.chars().count() < SHORTEST_SOUGHT
-            && self.values.iter().any(|typed| typed.contains(value))
+        let length = value.chars().count();
+        if (1..SHORTEST_SOUGHT).contains(&length)
+            && (holds_one_of(&self.values, value, field)
+                || length > 1 && self.values.iter().any(|typed| typed.contains(value)))
         {
             self.unseen = true;
-            self.values.push(value.to_owned());
+            if length > 1 {
+                self.values.push(value.to_owned());
+            }
         }
     }
 
@@ -310,31 +383,66 @@ impl Hidden {
     }
 }
 
-/// Whether a field that takes `room` characters and holds `value` holds one
-/// of `values`, or a character of one in a box of its own.
-pub(super) fn holds_one_of(values: &[String], value: &str, room: Option<usize>) -> bool {
+/// Whether `field`, which holds `value`, holds one of `values`, or a character
+/// of one in a box of its own. A number that shares a digit with a code is not
+/// such a box.
+pub(super) fn holds_one_of(values: &[String], value: &str, field: &FieldTold) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && values.iter().any(|hidden| {
+            hidden == value
+                || field.limit == Some(1) && hidden.contains(value)
+                || field
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| in_order(code, hidden))
+        })
+}
+
+/// Whether [`holds_one_of`] could be so of a field that holds `value`, whatever
+/// the field tells of itself.
+pub(super) fn may_hold_one_of(values: &[String], value: &str) -> bool {
     let value = value.trim();
     !value.is_empty()
         && values
             .iter()
-            .any(|hidden| hidden == value || room == Some(1) && hidden.contains(value))
+            .any(|hidden| hidden == value || is_one_character(value) && hidden.contains(value))
+}
+
+/// Whether `code`, which boxes hold together, is `hidden` or enough of it to
+/// tell it from other numbers: the page may have filled only some of the
+/// boxes again.
+fn in_order(code: &str, hidden: &str) -> bool {
+    let code: Vec<char> = code.chars().filter(|one| !one.is_whitespace()).collect();
+    let mut length = 0;
+    let mut hidden = hidden.chars().inspect(|_| length += 1);
+    let found = code.iter().all(|one| hidden.any(|other| other == *one));
+    hidden.for_each(drop);
+    found && length > 1 && code.len() >= length.min(SHORTEST_SOUGHT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::person::reading::FieldPart;
 
     const KEPT: CursorField = CursorField {
         kind: FieldKind::Kept,
+        parts: Vec::new(),
         kept: None,
-        edited: None,
-        room: None,
+        around: None,
+        limit: None,
         framed: false,
         boxes: None,
     };
     const OPEN: CursorField = CursorField {
         kind: FieldKind::Open,
-        ..KEPT
+        parts: Vec::new(),
+        kept: None,
+        around: None,
+        limit: None,
+        framed: false,
+        boxes: None,
     };
 
     #[test]
@@ -417,7 +525,8 @@ mod tests {
         });
         let hidden = typed.finish();
         assert!(!hidden.unseen, "the password is long enough to look for");
-        assert_eq!(hidden.into_values(), ["huntr2", "e", "hunter2"]);
+        // The one letter that put it right is in too many fields to look for.
+        assert_eq!(hidden.into_values(), ["huntr2", "hunter2"]);
     }
 
     #[test]
@@ -432,7 +541,7 @@ mod tests {
         assert_eq!(unseen("hunter2", &KEPT), (false, 1));
         assert_eq!(unseen("428", &KEPT), (true, 0));
         let boxed = CursorField {
-            room: Some(1),
+            limit: Some(1),
             ..KEPT
         };
         assert_eq!(unseen("493817", &boxed), (true, 1));
@@ -447,11 +556,10 @@ mod tests {
     fn boxed(values: [&str; 6], at: usize) -> CursorField {
         CursorField {
             kept: Some(values[at].into()),
-            room: Some(1),
+            limit: Some(1),
             boxes: Some(Boxes {
                 values: values.map(str::to_owned).to_vec(),
                 at,
-                row: Vec::new(),
             }),
             ..KEPT
         }
@@ -518,26 +626,95 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_field_drawn_again_is_known_by_what_it_holds() {
-        let values = ["493817".to_owned(), "428".to_owned()];
-        assert!(holds_one_of(&values, "428", None));
-        assert!(holds_one_of(&values, "9", Some(1)));
-        // A quantity is no digit of a code.
-        assert!(!holds_one_of(&values, "9", None));
-        assert!(!holds_one_of(&values, "", Some(1)));
+    /// A field of a page drawn again, which takes `limit` characters and is
+    /// one of the boxes that hold `code`.
+    fn drawn(limit: Option<usize>, code: Option<&str>) -> FieldTold {
+        FieldTold {
+            kind: FieldKind::Kept,
+            limit,
+            code: code.map(str::to_owned),
+        }
     }
 
     #[test]
-    fn a_code_spread_over_fields_with_no_limit_is_known_by_its_pieces() {
+    fn a_field_drawn_again_is_known_by_what_it_holds() {
+        let values = ["493817".to_owned(), "428".to_owned()];
+        let alone = drawn(None, None);
+        assert!(holds_one_of(&values, "428", &alone));
+        assert!(holds_one_of(&values, "9", &drawn(Some(1), None)));
+        assert!(holds_one_of(&values, "9", &drawn(None, Some("493817"))));
+        assert!(holds_one_of(&values, "9", &drawn(None, Some("9381"))));
+        assert!(holds_one_of(&values, "2", &drawn(None, Some("428"))));
+        // A quantity is no digit of a code, and neither is one of several.
+        assert!(!holds_one_of(&values, "9", &alone));
+        assert!(!holds_one_of(&values, "9", &drawn(None, Some("912"))));
+        assert!(!holds_one_of(&values, "3", &drawn(None, Some("3"))));
+        assert!(!holds_one_of(&values, "", &drawn(Some(1), None)));
+    }
+
+    #[test]
+    fn a_code_the_page_spreads_over_fields_is_known_by_its_pieces() {
         let mut typed = Typed::default();
         typed.add("493817", &KEPT);
         let mut hidden = typed.finish();
-        hidden.found_in_field("2");
+        hidden.found_in_field("2", &drawn(None, None));
+        hidden.found_in_field("3", &drawn(None, None));
         assert!(!hidden.unseen, "the page's own");
-        hidden.found_in_field("9");
+        hidden.found_in_field("9", &drawn(None, Some("493817")));
         assert!(hidden.unseen);
-        assert!(holds_one_of(&hidden.into_values(), "9", None));
+
+        let mut typed = Typed::default();
+        typed.add("493817", &KEPT);
+        let mut hidden = typed.finish();
+        hidden.found_in_field("493", &drawn(None, None));
+        assert!(hidden.unseen);
+        assert!(holds_one_of(
+            &hidden.into_values(),
+            "493",
+            &drawn(None, None)
+        ));
+    }
+
+    /// One digit is all a person types in many a field that is no code's.
+    #[test]
+    fn a_digit_typed_by_itself_is_not_looked_for_elsewhere() {
+        for tells in [true, false] {
+            let mut typed = Typed::default();
+            typed.add("4", &KEPT);
+            if tells {
+                typed.held(&CursorField {
+                    kept: Some("4".into()),
+                    ..KEPT
+                });
+            }
+            typed.end_run();
+            let values = typed.finish().into_values();
+            assert!(!holds_one_of(&values, "4", &drawn(None, None)));
+        }
+    }
+
+    #[test]
+    fn what_a_field_held_before_is_part_of_what_was_typed() {
+        let holding = |before: &str, after: &str| CursorField {
+            parts: vec![FieldPart {
+                reference: "1-a-1".into(),
+                room: None,
+            }],
+            around: Some((before.into(), after.into())),
+            ..KEPT
+        };
+        // A key at a time, one of them taken back.
+        let mut typed = Typed::default();
+        typed.add("49", &KEPT);
+        typed.end_run();
+        typed.add("3", &holding("49", ""));
+        typed.add("9", &holding("493", ""));
+        typed.rub_out();
+        typed.add("817", &holding("493", ""));
+        let hidden = typed.finish();
+        let sought: Vec<_> = hidden.sought().collect();
+        assert!(sought.contains(&&"493817".to_owned()), "{sought:?}");
+        assert!(!sought.contains(&&"4939".to_owned()), "{sought:?}");
     }
 
     #[test]

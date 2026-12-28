@@ -26,6 +26,7 @@ use swage_storage::{SessionActivity, SessionListing, SessionOrigin};
 use crate::{
     session_lineage::{Root, root_of},
     state::AppState,
+    workflow::ListedNames,
 };
 
 pub async fn list_recent_sessions(
@@ -42,16 +43,31 @@ pub async fn list_recent_sessions(
             (topic.id, (topic.client_topic_id(), name))
         })
         .collect();
-    let project = |activity: &SessionActivity| -> RecentSession {
+    let mut names = ListedNames::new(state);
+    let mut project = async |activity: &SessionActivity| -> Result<RecentSession, GatewayError> {
         let (topic_id, topic_name) = scopes
             .get(&activity.session.topic_id)
             .cloned()
             .unwrap_or((None, "General".to_string()));
-        RecentSession {
+        let workflow_worker = match activity.session.origin {
+            SessionOrigin::WorkflowWorker { run_id } => {
+                let turn = activity
+                    .active_turn
+                    .as_ref()
+                    .or(activity.latest_turn.as_ref());
+                names.worker(run_id, turn.map(|turn| turn.id)).await?
+            }
+            _ => None,
+        };
+        Ok(RecentSession {
             id: activity.session.id,
             topic_id,
             topic_name,
             agent_id: activity.session.agent_id.clone(),
+            agent_display_name: names
+                .agent(&activity.session.agent_id, activity.session.topic_id)
+                .await?,
+            workflow_worker,
             origin: wire_origin(&activity.session.origin),
             created_at: activity.session.created_at,
             last_activity: activity.last_activity,
@@ -69,7 +85,7 @@ pub async fn list_recent_sessions(
                     .as_ref()
                     .is_some_and(|turn| turn.state == swage_storage::TurnState::AwaitingApproval),
             archived_at: activity.session.archived_at,
-        }
+        })
     };
 
     let listed = state.storage.list_recent_sessions(listing).await?;
@@ -98,12 +114,15 @@ pub async fn list_recent_sessions(
         }
         match (&root, &activity.session.origin) {
             (Root::Conversation(id), SessionOrigin::Direct) if *id == activity.session.id => {
-                conversations.insert(*id, project(activity));
+                conversations.insert(*id, project(activity).await?);
             }
-            _ => groups
-                .get_mut(&root)
-                .expect("group inserted above")
-                .push(project(activity)),
+            _ => {
+                let session = project(activity).await?;
+                groups
+                    .get_mut(&root)
+                    .expect("group inserted above")
+                    .push(session);
+            }
         }
     }
 
@@ -115,7 +134,7 @@ pub async fn list_recent_sessions(
                 let session = match conversations.remove(&id) {
                     Some(session) => session,
                     None => match state.storage.get_session_activity(id).await? {
-                        Some(activity) => project(&activity),
+                        Some(activity) => project(&activity).await?,
                         // The root conversation was deleted after its
                         // children were opened; the children stand alone
                         // rather than vanish.
@@ -123,7 +142,9 @@ pub async fn list_recent_sessions(
                             entries.extend(automated.into_iter().map(|session| {
                                 RecentSessionsEntry {
                                     last_activity: session.last_activity,
-                                    source: RecentSessionsSource::Conversation { session },
+                                    source: RecentSessionsSource::Conversation {
+                                        session: Box::new(session),
+                                    },
                                     automated: Vec::new(),
                                 }
                             }));
@@ -131,7 +152,9 @@ pub async fn list_recent_sessions(
                         }
                     },
                 };
-                RecentSessionsSource::Conversation { session }
+                RecentSessionsSource::Conversation {
+                    session: Box::new(session),
+                }
             }
             Root::Schedule(id) => RecentSessionsSource::Schedule {
                 id,
@@ -398,6 +421,97 @@ mod tests {
             .unwrap();
         assert_eq!(row(&response)["latest_turn_state"], "cancelled");
         assert_eq!(row(&response)["has_running_turn"], false);
+    }
+
+    /// Two runs one conversation started, given the same instructions: each
+    /// worker says which run is its own and what that run calls its work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workflows_workers_are_named_and_told_apart_by_their_run() {
+        use swage_storage::{NewTurn, NewWorkflowJournalIntent, TurnState, TurnStore};
+        let (state, storage) = make_state();
+        let general = storage.general_scope().await.unwrap();
+        let conversation = open(&storage, general.id, SessionOrigin::Direct).await;
+        say(&storage, conversation, "Compare two places").await;
+
+        let mut expected = std::collections::HashMap::new();
+        for (place, label) in [("Bath", Some("Read the sources")), ("Wells", None)] {
+            let run = storage
+                .create_workflow_run(NewWorkflowRun {
+                    dispatching_session_id: Some(conversation),
+                    inline_workflow_name: Some("survey".into()),
+                    args: serde_json::json!({ "place": place }),
+                    ..swage_storage::fixtures::new_workflow_run(general.id)
+                })
+                .await
+                .expect("run");
+            let worker = storage
+                .create_session(NewSession {
+                    origin: SessionOrigin::WorkflowWorker { run_id: run.id },
+                    agent_id: swage_config::RESERVED_WORKFLOW_AGENT_ID.into(),
+                    ..swage_storage::fixtures::new_session(general.id)
+                })
+                .await
+                .expect("session")
+                .id;
+            say(&storage, worker, "Inspect the evidence").await;
+            let thread = storage.list_by_session(worker).await.unwrap()[0].id;
+            let turn = storage
+                .create_turn(NewTurn {
+                    thread_id: thread,
+                    agent_id: swage_config::RESERVED_WORKFLOW_AGENT_ID.into(),
+                    state: TurnState::Completed,
+                    user_input: None,
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap();
+            let entry = storage
+                .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                    run_id: run.id,
+                    seq: 1,
+                    kind: "agent_call".into(),
+                    args_hash: "1".into(),
+                    request: serde_json::json!({ "label": label }),
+                    effect_kind: None,
+                    idempotency_key: None,
+                    target_kind: None,
+                })
+                .await
+                .unwrap();
+            storage
+                .open_workflow_call_attempt(entry.id, serde_json::json!({}))
+                .await
+                .unwrap();
+            storage
+                .resolve_workflow_call_attempt(
+                    entry.id,
+                    serde_json::json!({ "turn_id": turn.id, "session_id": worker }),
+                )
+                .await
+                .unwrap();
+            expected.insert(worker, (run.id, place, label));
+        }
+
+        let response = list_recent_sessions(&state, SessionListing::default())
+            .await
+            .unwrap();
+        let [entry] = &response.entries[..] else {
+            panic!("one conversation holds both: {:?}", entry_ids(&response));
+        };
+        assert_eq!(entry.automated.len(), 2);
+        for session in &entry.automated {
+            let (run_id, place, label) = expected[&session.id];
+            assert_eq!(session.agent_display_name, "Workflow worker");
+            let worker = session.workflow_worker.as_ref().expect("it names its run");
+            assert_eq!(worker.run_id, run_id);
+            assert_eq!(worker.run_name, "survey");
+            assert_eq!(worker.run_given.as_deref(), Some(place));
+            assert_eq!(worker.label.as_deref(), label);
+        }
+        let RecentSessionsSource::Conversation { session } = &entry.source else {
+            panic!("a conversation")
+        };
+        assert_eq!(session.workflow_worker, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

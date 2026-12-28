@@ -39,14 +39,26 @@ pub(super) struct MessageBox {
     /// one.
     pub(super) number: u32,
     pub(super) shown: BrowserPageDialog,
+    /// Only for explaining blocked calls. Reading or answering always
+    /// checks the site again, and a later box has its own decision.
+    pub(super) refusal: Mutex<Option<super::StoppedNavigation>>,
     /// Its own address, or the site it inherits for an inline document.
     pub(super) url: Option<String>,
     /// Only an actual web address is a destination for a stored login.
     pub(super) document_url: String,
+    /// Whether a frame of the page or window is asking, and not that itself.
+    framed: bool,
     /// The page's document when it opened, where that was seen to load.
     pub(super) document: Option<LoaderId>,
     /// The page or window that is showing it.
     window: TargetId,
+}
+
+impl MessageBox {
+    /// The address of `window`, where that is itself asking.
+    pub(super) fn page_address(&self, window: &TargetId) -> Option<String> {
+        (self.window == *window && !self.framed).then(|| self.document_url.clone())
+    }
 }
 
 /// The boxes that one page and the windows it has opened are showing. A
@@ -242,9 +254,12 @@ impl MessageBoxes {
         };
         let opened = Arc::new(MessageBox {
             number,
-            shown: shown(number, event),
+            refusal: Mutex::default(),
+            shown: shown(number, event, url.as_deref()),
             url,
             document_url: event.url.clone(),
+            // A page's main frame has the page's own id.
+            framed: event.frame_id.as_ref() != window.as_ref(),
             document,
             window: window.clone(),
         });
@@ -271,6 +286,12 @@ impl MessageBoxes {
         self.open.borrow().last().cloned()
     }
 
+    /// The state of the separate window that asked, after the answer
+    /// and the resulting page changes. A frame in the main page is not one.
+    pub(super) fn window_still_open(&self, answered: &MessageBox) -> Option<bool> {
+        (answered.window != self.page).then(|| self.seen().windows.contains_key(&answered.window))
+    }
+
     /// Resolves with the box to answer next, once there is one that opened
     /// after the one numbered `after`.
     pub(super) async fn opens(&self, after: Option<u32>) -> Arc<MessageBox> {
@@ -287,6 +308,12 @@ impl MessageBoxes {
             Some(open) => open,
             None => std::future::pending().await,
         }
+    }
+
+    /// Resolves once no box is open.
+    pub(super) async fn all_answered(&self) {
+        // The sender lasts as long as this does.
+        let _ = self.open.subscribe().wait_for(Vec::is_empty).await;
     }
 
     /// Carry out `use_of_page`, given up where the page is showing a box or
@@ -454,9 +481,16 @@ impl ListenedPages {
     }
 }
 
-fn shown(number: u32, event: &EventJavascriptDialogOpening) -> BrowserPageDialog {
+fn shown(
+    number: u32,
+    event: &EventJavascriptDialogOpening,
+    url: Option<&str>,
+) -> BrowserPageDialog {
     BrowserPageDialog {
         id: number,
+        site: url
+            .and_then(super::destination_of)
+            .map(|destination| destination.site),
         kind: match event.r#type {
             DialogType::Alert => BrowserPageDialogKind::Alert,
             DialogType::Confirm => BrowserPageDialogKind::Confirm,
@@ -617,14 +651,17 @@ mod tests {
     fn open(kind: BrowserPageDialogKind, message: &str) -> MessageBox {
         MessageBox {
             number: 3,
+            refusal: Mutex::default(),
             shown: BrowserPageDialog {
                 id: 3,
+                site: Some("https://example.test".into()),
                 kind,
                 message: message.into(),
                 suggestion: None,
             },
             url: Some("https://example.test/".into()),
             document_url: "https://example.test/".into(),
+            framed: false,
             document: None,
             window: TargetId::new("page"),
         }

@@ -243,18 +243,15 @@ pub(crate) fn check_attachment_support(
         }
     }
     for MessageAttachment::ImageUrl { url } in attachments {
-        let reason = if !capabilities.vision() {
-            Some("the selected model does not read images")
-        } else if !capabilities.accepts_image_reference(url) {
-            Some(
-                "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL",
-            )
-        } else {
-            None
-        };
+        let reason = capabilities.images_refused().or_else(|| {
+            (!capabilities.accepts_image_reference(url)).then(|| {
+                "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL"
+                    .to_owned()
+            })
+        });
         if let Some(reason) = reason {
             return Err(AttachmentRefusal {
-                reason: reason.into(),
+                reason,
                 refused_scheme: None,
             });
         }

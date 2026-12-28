@@ -8,11 +8,12 @@
 use std::time::Instant;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use swage_protocol::client::browser_page::{
     BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse, BrowserPageSummary,
-    BrowserPageViewQuery, CloseBrowserPageRequest, OpenBrowserPageRequest,
+    BrowserPageViewQuery, CloseBrowserPageRequest, CloseBrowserPageResponse,
+    OpenBrowserPageRequest,
 };
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::question::QuestionSubject;
@@ -118,7 +119,7 @@ pub async fn use_browser_page(
     let page = browser(&state).await?.person_page(id).await?;
     // A client going away cannot take back an input Chromium has.
     // Finish accounting for what was typed and which buttons are down.
-    to_its_end(async move { Ok(Json(page.act(request.inputs).await?)) }).await
+    to_its_end(async move { Ok(Json(page.act(request.inputs, request.window).await?)) }).await
 }
 
 /// `POST /api/browser-pages/{id}/close` — the person is done with a page. An
@@ -127,7 +128,7 @@ pub async fn close_browser_page(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(request): Json<CloseBrowserPageRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<CloseBrowserPageResponse>, ApiError> {
     to_its_end(async move {
         let closed = browser(&state)
             .await?
@@ -137,7 +138,9 @@ pub async fn close_browser_page(
         if closed.ending == Ending::NotReturned {
             return Err(ApiError::new(ErrorCode::NotFound, NOT_RETURNED));
         }
-        Ok(StatusCode::NO_CONTENT)
+        Ok(Json(CloseBrowserPageResponse {
+            agent_pictures_withheld: closed.agent_pictures_withheld,
+        }))
     })
     .await
 }

@@ -82,6 +82,7 @@
     {id}
     label={`Add to ${label}`}
     choices={remaining}
+    {known}
     {allowOther}
     takeOnLeave={allowOther}
     otherVerb="Add"

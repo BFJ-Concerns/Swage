@@ -29,8 +29,12 @@
   ];
 
   type Field = Extract<BrowserPagePart, { kind: "field" }>;
-  /** What was typed for one field, or for wherever the cursor is where no field was known to have it. */
-  type Draft = { text: string; field: Field | null };
+  /**
+   * What was typed for one field, or for wherever the cursor is where no field
+   * was known to have it. `secret` once the page has hidden that field, and
+   * for as long as the draft lasts.
+   */
+  type Draft = { text: string; field: Field | null; secret: boolean };
 
   // What the page has not been given, the first of it shown. There is more
   // than one where the page gave some back after the next was begun.
@@ -44,18 +48,22 @@
   // The field as the page has it now, or as it was last.
   const into = $derived(own ? fields.find((field) => field.reference === own.reference) ?? own : focused);
   const gone = $derived(own !== null && !fields.some((field) => field.reference === own.reference));
-  // Hidden from the screen for as long as it was ever to be.
-  const secret = $derived(Boolean(own?.secret || into?.secret));
+  const secret = $derived(Boolean(draft?.secret || own?.secret || into?.secret));
   const label = $derived(into?.label ? `Type in “${into.label}” on the page` : "Type where the page’s cursor is");
 
   // Typed before the page showed which field has the cursor.
   $effect(() => {
     if (draft && !draft.field && focused) drafts = [{ ...draft, field: focused }, ...drafts.slice(1)];
   });
+  // A page may hide its field for no more than a while. What was hidden then
+  // stays off the screen.
+  $effect.pre(() => {
+    if (draft && secret && !draft.secret) drafts = [{ ...draft, secret: true }, ...drafts.slice(1)];
+  });
 
   function write(text: string): void {
     const rest = drafts.slice(1);
-    drafts = text ? [{ text, field: draft ? draft.field : focused }, ...rest] : rest;
+    drafts = text ? [{ text, field: draft ? draft.field : focused, secret }, ...rest] : rest;
   }
 
   function key(name: string): BrowserPageInput {
@@ -65,16 +73,22 @@
   async function type(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!draft || gone) return;
-    const { text, field } = draft;
+    const { text, field, secret } = draft;
     drafts = drafts.slice(1);
     const left = await onInput({ kind: "text", text, into: field?.reference });
     // What the page did not take is given back, before anything typed since.
+    // A code goes on in the box it had reached.
     for (const input of left) {
       if (input.kind !== "text") continue;
+      const back: Draft = {
+        text: input.text,
+        field: fields.find((one) => one.reference === input.into) ?? (field && { ...field, reference: input.into ?? field.reference }),
+        secret,
+      };
       const [next, ...rest] = drafts;
       drafts = next && next.field?.reference === field?.reference
-        ? [{ text: input.text + next.text, field }, ...rest]
-        : [{ text: input.text, field }, ...drafts];
+        ? [{ ...back, text: back.text + next.text, secret: secret || next.secret }, ...rest]
+        : [back, ...drafts];
     }
   }
 </script>

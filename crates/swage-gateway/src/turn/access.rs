@@ -63,6 +63,9 @@ pub(crate) struct TurnAccess {
     pub(super) topic_id: Option<Uuid>,
     pub(super) active_workspace_attachment_id: Option<Uuid>,
     pub(super) session_id: Option<Uuid>,
+    /// A delegated sandbox is provisioned before its session exists. Its
+    /// placement is checked against that session as soon as it is bound.
+    pub(super) delegated_session: std::sync::OnceLock<Uuid>,
     /// What the run that handed this turn its work could use, as it was kept
     /// with the work (`RunAccess::hand_on`).
     pub(super) handed_on: Option<RunAccess>,
@@ -494,11 +497,13 @@ impl TurnAccess {
             attachments.unwrap_or_default(),
             self.active_workspace_attachment_id,
         );
-        apply_worker_placement_permission(
-            &mut policy,
-            &self.agent_config,
-            self.session_metadata.as_ref(),
-        );
+        if super::worker_placement_metadata_present(self.session_metadata.as_ref()) {
+            apply_worker_placement_permission(
+                &mut policy,
+                &self.agent_config,
+                self.placement_access().await,
+            );
+        }
         // The attachments were looked at as they were read; a placed worker's
         // directory is the one its session recorded.
         policy.active_workspace.take_if(|grant| {
@@ -522,6 +527,49 @@ impl TurnAccess {
             attachments_known,
         );
         (policy, answers)
+    }
+
+    /// A worktree can be outside the folder that authorised it. Its path
+    /// alone cannot tell whether the source still allows writes.
+    async fn placement_access(&self) -> Option<LocationAccess> {
+        let access = |write| {
+            if write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            }
+        };
+        let Some(session_id) = self
+            .session_id
+            .or_else(|| self.delegated_session.get().copied())
+        else {
+            // Provisioning only. bind_placement checks the child session
+            // before the worker can make its first call.
+            let write = self
+                .session_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            return Some(access(write));
+        };
+        let session = match self.state.storage.get_session(session_id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "cannot read the session a worker's placement is recorded in");
+                return None;
+            }
+        };
+        match super::reauthorise_session_worker_placement(&self.state, &session).await {
+            Ok(placement) => placement
+                .filter(|place| place.path == self.agent_config.working_directory)
+                .map(|place| access(place.can_write)),
+            Err(error) => {
+                tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
+                None
+            }
+        }
     }
 
     fn account(

@@ -19,10 +19,12 @@ use serde_json::{Value, json};
 use swage_protocol::client::browser_page::BrowserPagePart;
 use tracing::debug;
 
+const KNOWN_CONTROLS: &str = include_str!("known_controls.js");
 const READ_PARTS: &str = include_str!("read_parts.js");
 const USE_PART: &str = include_str!("use_part.js");
 const CURSOR_FIELD: &str = include_str!("cursor_field.js");
 const FIELD_KIND: &str = include_str!("field_kind.js");
+const CODE_BOXES: &str = include_str!("code_boxes.js");
 const WORLD: &str = "swage";
 
 /// The most parts of a page one view carries. A page with more is told as
@@ -98,9 +100,17 @@ async fn read_document(
     room: usize,
 ) -> Result<DocumentReading, CdpError> {
     let context = world_in(page, frame).await?;
-    let read = format!("({READ_PARTS})({}, {room}, {FIELD_KIND})", context.inner());
+    let read = format!(
+        "({READ_PARTS})({}, {room}, {FIELD_KIND})",
+        controls_of(context)
+    );
     let read = run(page, context, read, false).await?;
     Ok(serde_json::from_value(read)?)
+}
+
+/// What the world `context` keeps about its document's controls, as a script.
+fn controls_of(context: ExecutionContextId) -> String {
+    format!("({KNOWN_CONTROLS})({})", context.inner())
 }
 
 async fn world_in(page: &Page, frame: &FrameId) -> Result<ExecutionContextId, CdpError> {
@@ -133,16 +143,29 @@ impl FieldKind {
 /// The field that has the page's cursor.
 pub(super) struct CursorField {
     pub(super) kind: FieldKind,
+    /// The field, and those after it that one code goes on in. For one in a
+    /// document no script can enter it is the frame that is known. Empty where
+    /// the cursor is in no field.
+    pub(super) parts: Vec<FieldPart>,
     /// What it holds, for one that is kept from the agent and tells.
     pub(super) kept: Option<String>,
-    /// What typing at the selection will leave if the page submits at once.
-    pub(super) edited: Option<String>,
+    /// What of that is before the selection and after it, so on either side
+    /// of what is typed next.
+    pub(super) around: Option<(String, String)>,
     /// The most characters it takes, for one that is kept and has a limit.
-    pub(super) room: Option<usize>,
+    pub(super) limit: Option<usize>,
     /// Whether it is in a frame of the page, whether or not that can be read.
     pub(super) framed: bool,
     /// The fields a code is spread over, where this is one of them.
     pub(super) boxes: Option<Boxes>,
+}
+
+/// A field that typing goes to or goes on in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(super) struct FieldPart {
+    pub(super) reference: String,
+    /// How many more characters it takes, where that is known.
+    pub(super) room: Option<usize>,
 }
 
 /// Fields that each hold one character of a code, in the page's order.
@@ -151,8 +174,6 @@ pub(super) struct Boxes {
     pub(super) values: Vec<String>,
     /// The one that has the cursor.
     pub(super) at: usize,
-    /// References in order from the box the person started in.
-    pub(super) row: Vec<String>,
 }
 
 impl Boxes {
@@ -184,15 +205,16 @@ impl CursorField {
     /// site.
     pub(super) const UNTOLD: Self = Self {
         kind: FieldKind::Kept,
+        parts: Vec::new(),
         kept: None,
-        edited: None,
-        room: None,
+        around: None,
+        limit: None,
         framed: true,
         boxes: None,
     };
 }
 
-pub(super) async fn cursor_field(page: &Page, text: &str) -> Result<CursorField, CdpError> {
+pub(super) async fn cursor_field(page: &Page) -> Result<CursorField, CdpError> {
     let tree = page
         .execute(GetFrameTreeParams::default())
         .await?
@@ -200,42 +222,52 @@ pub(super) async fn cursor_field(page: &Page, text: &str) -> Result<CursorField,
         .frame_tree;
     let documents = std::iter::once((&tree.frame.id, false))
         .chain(frames_inside(&tree).into_iter().map(|frame| (frame, true)));
+    let mut untold = CursorField::UNTOLD;
     for (frame, framed) in documents {
         // A frame can go while the page is being read.
         let Ok(context) = world_in(page, frame).await else {
             continue;
         };
-        let asked = format!("({CURSOR_FIELD})({FIELD_KIND})");
+        let asked = format!(
+            "({CURSOR_FIELD})({}, {FIELD_KIND}, {CODE_BOXES})",
+            controls_of(context)
+        );
         let mut field = run(page, context, asked, false).await?;
-        if !matches!(field["kind"].as_str(), Some("elsewhere" | "frame")) {
-            return Ok(CursorField {
-                kind: FieldKind::told(field.get("kind")),
-                edited: field["around"][0]
-                    .as_str()
-                    .zip(field["around"][1].as_str())
-                    .filter(|_| !text.is_empty())
-                    .map(|(before, after)| format!("{before}{text}{after}")),
-                kept: field["value"].as_str().map(str::to_owned),
-                room: room_told(&field),
-                framed,
-                boxes: serde_json::from_value(field["boxes"].take()).unwrap_or_default(),
-            });
+        let parts = serde_json::from_value(field["parts"].take()).unwrap_or_default();
+        match field["kind"].as_str() {
+            Some("elsewhere") => {}
+            // The innermost frame that can be told of, unless what is in it
+            // can be read.
+            Some("frame") => untold.parts = parts,
+            _ => {
+                return Ok(CursorField {
+                    kind: FieldKind::told(field.get("kind")),
+                    parts,
+                    around: serde_json::from_value(field["around"].take()).unwrap_or_default(),
+                    kept: field["value"].as_str().map(str::to_owned),
+                    limit: limit_told(&field),
+                    framed,
+                    boxes: serde_json::from_value(field["boxes"].take()).unwrap_or_default(),
+                });
+            }
         }
     }
-    Ok(CursorField::UNTOLD)
+    Ok(untold)
 }
 
-fn room_told(field: &Value) -> Option<usize> {
-    field["room"]
+fn limit_told(field: &Value) -> Option<usize> {
+    field["limit"]
         .as_u64()
-        .and_then(|room| usize::try_from(room).ok())
+        .and_then(|limit| usize::try_from(limit).ok())
 }
 
 /// A field of the page's own document, asked its kind.
 pub(super) struct FieldTold {
     pub(super) kind: FieldKind,
     /// The most characters it takes, where it sets a limit.
-    pub(super) room: Option<usize>,
+    pub(super) limit: Option<usize>,
+    /// What the boxes of a code hold together, where it is one of them.
+    pub(super) code: Option<String>,
 }
 
 /// Ask `field`, of the page's own document, for its kind in Swage's world of
@@ -260,7 +292,8 @@ pub(super) async fn field_told(page: &Page, main: &FrameId, field: BackendNodeId
         let ask = CallFunctionOnParams::builder()
             .function_declaration(format!(
                 "function () {{ return {{ kind: ({FIELD_KIND})(this), \
-                 room: this.maxLength > 0 ? this.maxLength : null }}; }}"
+                 limit: this.maxLength > 0 ? this.maxLength : null, \
+                 code: ({CODE_BOXES})(this, {FIELD_KIND})?.group.map((box) => box.value).join(\"\") }}; }}"
             ))
             .object_id(object)
             .return_by_value(true)
@@ -277,7 +310,8 @@ pub(super) async fn field_told(page: &Page, main: &FrameId, field: BackendNodeId
     };
     FieldTold {
         kind: FieldKind::told(told.get("kind")),
-        room: room_told(&told),
+        limit: limit_told(&told),
+        code: told["code"].as_str().map(str::to_owned),
     }
 }
 
@@ -302,13 +336,19 @@ async fn run(
 }
 
 /// What to do with a control.
+#[derive(Clone, Copy)]
 pub(super) enum Act<'a> {
+    /// Bring it into view and give it the cursor, to be used next.
+    Ready,
     Press,
     Fill(&'a str),
     Choose(u32),
     /// Tell whether the cursor is in it, and do nothing to it: [`Next::Type`]
     /// where it is.
     Ask,
+    /// Tell the same, and where it is have typing replace what the field
+    /// holds.
+    AskToReplace,
     /// Give it the cursor, as it stands.
     Enter,
 }
@@ -318,6 +358,8 @@ pub(super) enum Act<'a> {
 pub(super) enum Next {
     /// Nothing.
     Done,
+    /// Use the control, whose value is set in one go where `whole`.
+    Use { whole: bool },
     /// Type in the field, over what is selected there.
     Type,
     /// Press the key named, which uses the control as from a keyboard.
@@ -326,6 +368,9 @@ pub(super) enum Next {
     Elsewhere,
     /// The control is no longer on the page.
     Gone,
+    /// Answer the message that the page showed before the control had
+    /// answered.
+    Message,
 }
 
 /// Act on the control `reference` names. An error is one of the control's
@@ -335,10 +380,12 @@ pub(super) async fn act(page: &Page, reference: &str, act: Act<'_>) -> Result<Ne
         return Ok(Next::Gone);
     };
     let (name, value) = match act {
+        Act::Ready => ("ready", Value::Null),
         Act::Press => ("press", Value::Null),
         Act::Fill(text) => ("fill", json!(text)),
         Act::Choose(position) => ("choose", json!(position)),
         Act::Ask => ("ask", Value::Null),
+        Act::AskToReplace => ("ask to replace", Value::Null),
         Act::Enter => ("enter", Value::Null),
     };
     let script = format!(
@@ -350,6 +397,8 @@ pub(super) async fn act(page: &Page, reference: &str, act: Act<'_>) -> Result<Ne
     let answer = run(page, ExecutionContextId::new(control.context), script, true).await?;
     Ok(match answer.as_str() {
         Some("done") => Next::Done,
+        Some("ready") => Next::Use { whole: false },
+        Some("ready whole") => Next::Use { whole: true },
         Some("type") => Next::Type,
         Some("elsewhere") => Next::Elsewhere,
         Some("Enter") => Next::Key("Enter"),
@@ -399,7 +448,6 @@ mod tests {
         let boxes = |values: &[&str], at| Boxes {
             values: values.iter().map(|value| (*value).to_owned()).collect(),
             at,
-            row: Vec::new(),
         };
         let one = boxes(&["4", "9", "", "8"], 2).with("3");
         assert_eq!((one.together().as_str(), one.full()), ("4938", true));

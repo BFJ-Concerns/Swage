@@ -4,6 +4,7 @@
   import { readPluginListing } from "../../api/plugins";
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
+  import type { ProviderProblem } from "../../protocol/ProviderProblem";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import type { SignInMethod } from "../../protocol/SignInMethod";
   import { ApiError } from "../../api/error";
@@ -63,9 +64,11 @@
   let openProviders = $state<string[]>([]);
   interface Listing {
     source: string;
+    /** Which reading of the settings stood when the listing's answer came. */
+    reading?: number;
     count?: number;
     note?: string;
-    refused?: boolean;
+    problem?: ProviderProblem;
     keyUnavailable?: string;
     error?: string;
   }
@@ -234,10 +237,30 @@
     }
   });
 
+  // What the page holds about a provider goes with it, however it went. A
+  // later provider of the same name starts closed, and is asked for nothing.
+  $effect(() => {
+    const gone = (id: string) => !settings.providers[id];
+    const known = [...openProviders, ...addedOnThisVisit, ...Object.keys(listings), ...Object.keys(signInByProvider)];
+    if (!known.some(gone)) return;
+    openProviders = openProviders.filter(id => !gone(id));
+    addedOnThisVisit = addedOnThisVisit.filter(id => !gone(id));
+    for (const id of known.filter(gone)) {
+      pending.delete(id);
+      signInChecks.delete(id);
+      clearTimeout(signInPolls.get(id));
+      signInPolls.delete(id);
+      delete listings[id];
+      delete signInByProvider[id];
+    }
+  });
+
+  // A sign-in can answer after the page is left, when nothing is watching.
+  let left = false;
   onDestroy(() => {
+    left = true;
     pending.clear();
     signInChecks.clear();
-    signInStarts.clear();
     for (const poll of signInPolls.values()) clearTimeout(poll);
     signInPolls.clear();
   });
@@ -300,6 +323,17 @@
     return listings[id]?.source === discoverySource(id) ? listings[id] : undefined;
   }
 
+  /** What stops a provider being used: as its listing has just told an open section, until the settings are read again, and otherwise as the gateway last found of the saved one. */
+  function providerProblem(id: string): ProviderProblem | undefined {
+    const read = currentListing(id);
+    const listing = !(id in savedProviders) || (openProviders.includes(id) && read?.reading === readings) ? read : undefined;
+    if (listing?.problem) return listing.problem;
+    if (id in baseUrlDrafts || discoveryWaitingForSave(id)) return undefined;
+    const noted = settings.provider_problems?.[id];
+    // A listing given to anyone says nothing of the key.
+    return listing?.count !== undefined && noted !== "key_refused" ? undefined : noted;
+  }
+
   /** The other providers, by name, that use the saved key this one uses. */
   function keySharedWith(id: string, providers: SettingsResponse["providers"]): string[] {
     const reference = providers[id]?.api_key_secret_ref;
@@ -353,17 +387,23 @@
       const response = await discoverModels(id, undefined, discoveryDraft);
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       listings[id].count = response.models.length;
+      listings[id].reading = readings;
     } catch (err) {
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
+      listings[id].reading = readings;
       if (err instanceof ApiError && err.is("provider_key_unavailable")) {
+        listings[id].problem = "key_unavailable";
         listings[id].keyUnavailable = reason;
       } else if (!installedProgram(provider.protocol) && err instanceof ApiError && err.is("provider_refused_key")) {
         // An installed program has no address or key here to give.
-        if (hasKey(provider)) listings[id].refused = true;
+        if (hasKey(provider)) listings[id].problem = "key_refused";
         else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
-      } else if (hasKey(provider)) listings[id].error = reason;
-      else listings[id].note = `Could not load models from this provider: ${reason}`;
+      } else {
+        if (err instanceof ApiError && err.is("provider_unreachable")) listings[id].problem = "not_reached";
+        if (hasKey(provider)) listings[id].error = reason;
+        else listings[id].note = `Could not load models from this provider: ${reason}`;
+      }
     }
   }
 
@@ -467,10 +507,12 @@
         ? [response.auth_url, null]
         : [response.verification_url, { code: response.user_code, verificationUrl: response.verification_url }];
       window.open(page, "_blank", "noopener,noreferrer");
+      // The person asked to open the page even if they have since left Settings.
+      if (left) return;
       signInAttempts[id] = { deviceCode };
       pollSignInState(id, Date.now() + SIGN_IN_LASTS_MS);
     } catch (err) {
-      if (signInStarts.get(id) === start) signInErrors[id] = wordsOf(err, "Could not start sign-in.");
+      if (!left && signInStarts.get(id) === start) signInErrors[id] = wordsOf(err, "Could not start sign-in.");
     }
   }
 
@@ -487,6 +529,7 @@
     signInChecks.set(id, check);
     try {
       const state = await signOutProvider(id);
+      if (left) return;
       for (const other of sharing) void loadSignInState(other);
       if (signInChecks.get(id) !== check) return;
       signInByProvider[id] = state;
@@ -592,7 +635,11 @@
     const { [id]: _dropped, ...drafts } = baseUrlDrafts;
     baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
-      if (settings.models[modelId].provider_id === id) removeModel(modelId);
+      if (settings.models[modelId].provider_id !== id) continue;
+      // Settling a held model can put its saved row back, still under this
+      // provider, and that one goes with the provider too.
+      discardHeld("models", modelId);
+      if (settings.models[modelId]?.provider_id === id) removeModel(modelId);
     }
     endAttempt(id);
     signInChecks.delete(id);
@@ -600,9 +647,6 @@
     delete signInErrors[id];
     delete settings.providers[id];
     if (settings.default_provider === id) settings.default_provider = defaultModel?.provider_id ?? "";
-    selectProvider(id, false);
-    pending.delete(id);
-    delete listings[id];
   }
 
   function addManualModel(providerId: string, value: string): string | null {
@@ -685,7 +729,7 @@
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} reviewReason={keysAwaitingReview[id]} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
-        signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} problem={providerProblem(id)} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

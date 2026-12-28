@@ -234,6 +234,16 @@ pub async fn list(
             })
         })
         .flatten();
+    let mut names = crate::workflow::ListedNames::new(state);
+    let mut owners = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        owners.push(ModelCallSession {
+            id: session.id,
+            agent_display_name: names.agent(&session.agent_id, session.topic_id).await?,
+            agent_id: session.agent_id,
+            origin: crate::recent_sessions::wire_origin(&session.origin),
+        });
+    }
     let pricing = state.active_config().runtime.pricing;
     Ok(ModelCallListResponse {
         calls: page
@@ -241,14 +251,7 @@ pub async fn list(
             .into_iter()
             .map(|call| view(call, &pricing))
             .collect(),
-        sessions: sessions
-            .into_iter()
-            .map(|session| ModelCallSession {
-                id: session.id,
-                agent_id: session.agent_id,
-                origin: crate::recent_sessions::wire_origin(&session.origin),
-            })
-            .collect(),
+        sessions: owners,
         totals: ModelCallTotals {
             calls: page.totals.calls,
             input_tokens: page.totals.input_tokens,

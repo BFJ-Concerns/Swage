@@ -22,6 +22,7 @@ import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
 import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
+import type { CloseBrowserPageResponse } from "./CloseBrowserPageResponse";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDeletionResponse } from "./ConversationDeletionResponse";
@@ -688,6 +689,16 @@ export async function deleteSurfaceModule(surfaceId: string, moduleId: string): 
   return request<DeleteSurfaceModuleResponse>("DELETE", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}`);
 }
 
+/** Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands. */
+export async function restoreSurfaceModule(surfaceId: string, moduleId: string): Promise<SurfaceResponse> {
+  return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/restore`);
+}
+
+/** Put a removed note back on its module as it was. Refused where the module is no longer on the surface. */
+export async function restoreSurfaceAnnotation(surfaceId: string, annotationId: string): Promise<SurfaceAnnotationView> {
+  return request<SurfaceAnnotationView>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/annotations/${encodeURIComponent(annotationId)}/restore`);
+}
+
 /** Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order. */
 export async function moveSurfaceModule(surfaceId: string, moduleId: string, body: MoveSurfaceModuleRequest): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/position`, body);
@@ -910,8 +921,8 @@ export async function useBrowserPage(id: string, body: BrowserPageInputRequest):
 }
 
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */
-export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<void> {
-  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
+export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<CloseBrowserPageResponse> {
+  return request<CloseBrowserPageResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */

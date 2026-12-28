@@ -21,7 +21,7 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         takes. An address, such as a provider's or the search backend's `base_url`, reads as \
         its origin alone, so name one only to change it. Some of what it returns is reported \
         and cannot be set: `revision`, `listed_model_counts`, `model_effort_choices`, \
-        `agent_set_addresses`, `sandbox`, `restart_required`, `can_restart`, a provider's \
+        `agent_set_addresses`, `provider_problems`, `sandbox`, `restart_required`, `can_restart`, a provider's \
         `has_credential`, and a model's `listed`, `missing_from_listing` and `from_listing`. A \
         change naming one of those to set it, or a name that is no setting, is refused. \
         `change_settings` changes only what its body names and keeps everything else as it \

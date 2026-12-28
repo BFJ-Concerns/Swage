@@ -30,7 +30,7 @@ use super::{
     browser_page::{
         BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
         BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
-        OpenBrowserPageRequest,
+        CloseBrowserPageResponse, OpenBrowserPageRequest,
     },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
@@ -1965,6 +1965,54 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "restore_surface_module",
+            method: Method::Post,
+            path: "/api/surfaces/{surface_id}/modules/{module_id}/restore",
+            path_parameters: vec![
+                Parameter {
+                    name: "surface_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "module_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SurfaceResponse>(),
+            },
+        },
+        Route {
+            operation_id: "restore_surface_annotation",
+            method: Method::Post,
+            path: "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore",
+            path_parameters: vec![
+                Parameter {
+                    name: "surface_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "annotation_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Put a removed note back on its module as it was. Refused where the module is no longer on the surface.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SurfaceAnnotationView>(),
+            },
+        },
+        Route {
             operation_id: "move_surface_module",
             method: Method::Post,
             path: "/api/surfaces/{surface_id}/modules/{module_id}/position",
@@ -2658,8 +2706,8 @@ pub fn routes() -> Vec<Route> {
 
             request: schema::<CloseBrowserPageRequest>(),
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<CloseBrowserPageResponse>(),
             },
         },
         Route {

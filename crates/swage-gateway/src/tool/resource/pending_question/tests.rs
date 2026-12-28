@@ -7,7 +7,7 @@ use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubje
 use swage_storage::{NewApprovalRequest, NewTurn, TurnState};
 use uuid::Uuid;
 
-use super::super::tests::{context, resource_tool, sqlite_state_with_session};
+use super::super::tests::{context, put_to_the_person, resource_tool, sqlite_state_with_session};
 use crate::state::AppState;
 
 /// A question a turn in `session_id` is waiting on, with its waiter.
@@ -191,12 +191,14 @@ async fn an_agent_cannot_answer_a_question_its_own_work_raised() {
 
     for asking in [session_id, opened] {
         let (question, _waiter) = waiting_question(&state, asking).await;
+        let call = json!({"operation": "answer_pending_question", "path": {"id": question},
+                          "body": {"decision": "rejected"}});
+        let refused = put_to_the_person(&state, session_id, "pending_question", call.clone())
+            .await
+            .expect_err("nobody is asked to allow it");
+        assert!(refused.contains("belongs to your own work"), "{refused}");
         let error = tool
-            .execute(
-                json!({"operation": "answer_pending_question", "path": {"id": question},
-                       "body": {"decision": "rejected"}}),
-                &context,
-            )
+            .execute(call, &context)
             .await
             .expect_err("its own work's question is the person's");
         assert!(

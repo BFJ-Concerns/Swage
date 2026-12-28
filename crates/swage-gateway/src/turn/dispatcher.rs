@@ -7,8 +7,8 @@ use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, LeakDetector, Mutex, Path, PathBuf,
     RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool, ToolDispatcher,
     TrustedWorkspacePath, TrustedWorkspacePolicy, TurnAccess, Uuid,
-    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, build_gateway_advertisement_filter,
-    build_permission_config, mpsc, worker_placement_metadata_present,
+    build_gateway_advertisement_filter, build_permission_config, mpsc,
+    worker_placement_metadata_present,
 };
 use swage_provider::attribution::CompletionAttribution;
 
@@ -1342,24 +1342,18 @@ pub(super) fn grant_remembered_locations(
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
-    session_metadata: Option<&serde_json::Value>,
+    access: Option<LocationAccess>,
 ) {
-    if !worker_placement_metadata_present(session_metadata) {
-        return;
-    }
-    let can_write = session_metadata
-        .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     let place = sandbox_path(&agent_config.working_directory);
     // Asked again here, as a folder can be made read-only while the worker's
     // turn runs.
-    let can_write = can_write && policy.nearest_attachment_allows_write(&place) != Some(false);
+    let can_write = access == Some(LocationAccess::Write)
+        && policy.nearest_attachment_allows_write(&place) != Some(false);
     policy.attachments.extend(policy.active_workspace.take());
     policy
         .attachments
         .retain(|attached| attached.path != place && attached.path.starts_with(&place));
-    policy.active_workspace = Some(TrustedWorkspacePath {
+    policy.active_workspace = access.map(|_| TrustedWorkspacePath {
         path: agent_config.working_directory.clone(),
         is_trusted: true,
         can_read: true,
@@ -1740,6 +1734,7 @@ pub(crate) async fn build_gateway_dispatcher(
     )?;
     // What the turn may use, for everything here that opens something to it.
     let access = Arc::new(TurnAccess {
+        delegated_session: Default::default(),
         state: state.clone(),
         config: config.clone(),
         agent_config: agent_config.clone(),
@@ -1858,6 +1853,7 @@ pub(crate) async fn build_gateway_dispatcher(
         call_hook,
         advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
         device,
+        working_directory_source: agent_config.working_directory_source,
         process_placement,
         turn_sandbox,
         inner_strategy,
@@ -1953,6 +1949,10 @@ impl DelegatedTools {
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
+        self.environment
+            .turn_sandbox
+            .bind_placement(session.id)
+            .await?;
         // The build had no session to hold to its placement; this is it.
         self.environment
             .state
@@ -2003,6 +2003,8 @@ struct DispatcherEnvironment {
     permissions: swage_tool::permission::PermissionConfig,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     device: Option<crate::device::RegisteredDevice>,
+    /// Where the turn's working folder came from.
+    working_directory_source: Option<super::ToolRootSource>,
     call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
     process_placement: Arc<crate::plugin::process::ProcessPlacement>,
@@ -2034,6 +2036,7 @@ impl DispatcherEnvironment {
                 Arc::clone(&state.storage),
                 Some(state.clone()),
             )
+            .with_working_folder_from(self.working_directory_source)
             .with_skill_files(self.skill_files.clone())
             .with_access(Arc::clone(&self.access))
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
@@ -2577,8 +2580,11 @@ mod tests {
         )
         .unwrap();
         let effective = super::super::load_session_config(&state, &scope, "gateway").unwrap();
-        let agent_config =
-            AgentConfig::new("gateway").with_workspace(root.path(), vec![root.path().to_owned()]);
+        let agent_config = AgentConfig::new("gateway").with_tool_root(
+            root.path(),
+            vec![root.path().to_owned()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
         let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
         let build = build_gateway_dispatcher(
             &state,
@@ -3127,6 +3133,7 @@ mod tests {
         .unwrap();
         PolicySource {
             access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
                 state: state.clone(),
                 config,
                 agent_config,

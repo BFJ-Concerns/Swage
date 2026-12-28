@@ -357,6 +357,30 @@ impl TurnSandbox {
         })
     }
 
+    /// Use the same placement record as the child's file tools. Check it
+    /// before the first call too, since the attachment may have changed
+    /// between choosing a directory and starting this sandbox.
+    pub(super) async fn bind_placement(
+        &self,
+        session_id: Uuid,
+    ) -> Result<(), swage_core::SandboxError> {
+        let access = &self.source.access;
+        if !super::worker_placement_metadata_present(access.session_metadata.as_ref()) {
+            return Ok(());
+        }
+        if *access.delegated_session.get_or_init(|| session_id) != session_id {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "the worker's folder belongs to another session".into(),
+            });
+        }
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        let mut current = live.write().await;
+        self.derive_again(&mut current, self.grants.revision())
+            .await
+    }
+
     /// How the turn is isolated, settled when it started and the same for
     /// the whole turn.
     pub(super) fn isolation(&self) -> &ExecutionIsolation {
@@ -686,6 +710,7 @@ mod tests {
         .unwrap();
         let mut source = PolicySource {
             access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
                 state,
                 config,
                 agent_config: AgentConfig::new("worker").with_tool_root(
@@ -776,6 +801,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
                 state,
                 config,
                 agent_config: AgentConfig::new("gateway")
@@ -850,6 +876,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
                 state,
                 config,
                 agent_config: AgentConfig::new("gateway")
@@ -912,6 +939,7 @@ mod tests {
             )
             .unwrap(),
             access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
                 state,
                 config,
                 agent_config: AgentConfig::new("worker")
@@ -1085,6 +1113,7 @@ mod tests {
         let sandbox = TurnSandbox::start(
             PolicySource {
                 access: Arc::new(TurnAccess {
+                    delegated_session: Default::default(),
                     state: state.clone(),
                     config,
                     agent_config,
@@ -1200,6 +1229,7 @@ mod tests {
             let sandbox = TurnSandbox::start(
                 PolicySource {
                     access: Arc::new(TurnAccess {
+                        delegated_session: Default::default(),
                         state: state.clone(),
                         config,
                         agent_config,
@@ -1282,6 +1312,7 @@ mod tests {
         let sandbox = TurnSandbox::start(
             PolicySource {
                 access: Arc::new(TurnAccess {
+                    delegated_session: Default::default(),
                     state: state.clone(),
                     config,
                     agent_config,

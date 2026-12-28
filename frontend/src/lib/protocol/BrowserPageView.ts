@@ -12,13 +12,22 @@ export type BrowserPageView = {
  */
 stamp: string,
 /**
- * The address of the page shown.
+ * The address of the page shown, or the one that was asked for where that
+ * did not open. Empty where it is not known.
  */
 address: string, title: string,
+/**
+ * Names the page or the window shown, for the inputs done on it.
+ */
+window: string,
 /**
  * Whether this is a window the page opened, over the page itself.
  */
 popup: boolean,
+/**
+ * Private input has ruled out pictures for the agent until this page closes.
+ */
+agent_pictures_withheld?: boolean,
 /**
  * The page as a picture. Absent while it cannot be drawn, as when it is
  * waiting on a `dialog`.
@@ -39,6 +48,6 @@ parts_missing: boolean,
  */
 dialog?: BrowserPageDialog | null,
 /**
- * Why the last address asked for did not open.
+ * Why the address asked for did not open.
  */
 problem?: string | null, };
