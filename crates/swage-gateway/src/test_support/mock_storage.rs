@@ -5038,6 +5038,12 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         })
     }
 
+    async fn channel_delivery_summaries(
+        &self,
+    ) -> Result<Vec<swage_storage::store::ChannelDeliverySummary>, StorageError> {
+        Ok(Vec::new())
+    }
+
     async fn list_delivery_records(
         &self,
     ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {

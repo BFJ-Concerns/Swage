@@ -119,6 +119,21 @@ describe("Channels settings", () => {
     ]).slice(0, 2)).toEqual([["Status", "degraded"], ["Problem", problem]]);
   });
 
+  it("distinguishes unconfirmed replies from the connection and confirmed deliveries", async () => {
+    mockLists(undefined, undefined, {
+      status: "polling",
+      uncertain_replies: { count: 2, latest_at: link.linked_at, conversation: "chat-42" },
+    });
+    openChannels();
+    await vi.waitFor(() => expect(document.body).toHaveTextContent("polling"));
+    const statuses = document.querySelector('[aria-label="Channel statuses"]');
+    expect(statuses).toHaveTextContent("Deliveries7");
+    expect(statuses).toHaveTextContent("Unconfirmed replies2");
+    expect(statuses).toHaveTextContent("chat-42");
+    expect(statuses).toHaveTextContent(new Date(link.linked_at).toLocaleString());
+    expect(statuses).toHaveTextContent(/may have arrived/i);
+  });
+
   it("follows recovery and loss of contact while a link code stays on screen", async () => {
     vi.useFakeTimers();
     const status = { status: "degraded", problem: "Token refused" };

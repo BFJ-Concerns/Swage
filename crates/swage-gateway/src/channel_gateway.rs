@@ -136,6 +136,7 @@ pub async fn read_delivery_log(state: &AppState, query: DeliveryLogQuery) -> Del
                     turn_id: record.turn_id,
                     target,
                     content: record.content,
+                    status: record.status,
                     delivered_at: record.delivered_at,
                 })
             })
@@ -143,14 +144,11 @@ pub async fn read_delivery_log(state: &AppState, query: DeliveryLogQuery) -> Del
     }
 }
 
-pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListResponse {
+pub async fn list_channel_statuses(
+    state: &AppState,
+) -> Result<ChannelStatusListResponse, GatewayError> {
+    let deliveries = state.storage.channel_delivery_summaries().await?;
     let routes = state.channel_routes.lock().await;
-    let deliveries = state
-        .storage
-        .list_delivery_records()
-        .await
-        .unwrap_or_default();
-
     let channels = [
         ExternalChannelIntegration::DevDm,
         ExternalChannelIntegration::DevThread,
@@ -162,24 +160,14 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             .keys()
             .filter(|origin| origin.integration == integration)
             .count();
-        let matching_deliveries: Vec<&swage_storage::DeliveryRecord> = deliveries
-            .iter()
-            .filter(|delivery| {
-                delivery.status == "sent"
-                    && matches!(
-                        parse_delivery_target(delivery.target.clone()),
-                        Some(DeliveryTarget::Channel {
-                            integration: target_integration,
-                            ..
-                        }) if target_integration == integration
-                    )
+        let summary = |status: &str| {
+            deliveries.iter().find(|row| {
+                row.integration == integration.as_metadata_value() && row.status == status
             })
-            .collect();
-        let delivery_count = matching_deliveries.len();
-        let last_delivery_at = matching_deliveries
-            .iter()
-            .map(|delivery| delivery.delivered_at)
-            .max();
+        };
+        let sent = summary("sent");
+        let delivery_count = sent.map_or(0, |row| row.count);
+        let last_delivery_at = sent.map(|row| row.latest);
         let telegram = state
             .telegram
             .as_ref()
@@ -201,12 +189,19 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             route_count,
             delivery_count,
             last_delivery_at,
+            uncertain_replies: summary("uncertain").map(|row| {
+                swage_protocol::channel::UncertainReplies {
+                    count: row.count,
+                    latest_at: row.latest,
+                    conversation: row.conversation.clone(),
+                }
+            }),
             problem,
         }
     })
     .collect();
 
-    ChannelStatusListResponse { channels }
+    Ok(ChannelStatusListResponse { channels })
 }
 
 async fn handle_inbound(
@@ -770,7 +765,12 @@ pub async fn deliver_to_targets(
                 Err(failure) => {
                     let error_text = reason_words(&failure.error);
                     delivery_failure.get_or_insert(failure.error);
-                    ("failed", Some(error_text))
+                    let status = if failure.unanswered {
+                        "uncertain"
+                    } else {
+                        "failed"
+                    };
+                    (status, Some(error_text))
                 }
             };
 
@@ -792,6 +792,14 @@ pub async fn deliver_to_targets(
                 "failed to record delivery attempt"
             );
             recording_failure.get_or_insert(record_error);
+        }
+        if status == "uncertain"
+            && attribution.schedule_run.is_none()
+            && let (Some(session), Some(turn)) = (session_id, attribution.turn_id)
+            && let Err(error) = reply::announce_uncertain(state, session, turn, target).await
+        {
+            tracing::warn!(%session, %turn, %error, "could not tell the conversation about an unconfirmed reply");
+            recording_failure.get_or_insert(error);
         }
     }
     // Keep the original error for callers that need the cause of a failed send.
@@ -1972,7 +1980,7 @@ mod tests {
             .expect("sent delivery record")
             .delivered_at;
 
-        let statuses = list_channel_statuses(&state).await;
+        let statuses = list_channel_statuses(&state).await.unwrap();
         let dev_dm = statuses
             .channels
             .iter()

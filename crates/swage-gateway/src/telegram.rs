@@ -879,6 +879,7 @@ mod tests {
         sent_changed: Arc<Notify>,
         offsets: Arc<Mutex<Vec<Option<i64>>>>,
         fail_send: Arc<AtomicBool>,
+        lose_answer: Arc<AtomicBool>,
     }
 
     impl MockTelegramState {
@@ -980,6 +981,9 @@ mod tests {
             }
             state.sent.lock().unwrap().push(body);
             state.sent_changed.notify_one();
+            if state.lose_answer.load(Ordering::SeqCst) {
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
             Json(json!({
                 "ok": true,
                 "result": { "message_id": 1 }
@@ -1224,6 +1228,76 @@ mod tests {
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].status, "sent");
         assert_eq!(deliveries[0].content, "telegram reply");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_telegram_took_without_confirming_is_uncertain() {
+        let (base_url, telegram) = start_mock_telegram().await;
+        let client = connect_mock_client(base_url).await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(
+            storage.clone(),
+            MockProvider::new(vec![MockProvider::text_round("telegram reply")]),
+            client.clone(),
+        );
+        Box::pin(link_chat(&state, &client, &telegram, 1, 777)).await;
+        let mut events = state.broadcast.subscribe();
+        telegram.lose_answer.store(true, Ordering::SeqCst);
+        telegram.push_update(2, 777, "hello");
+        Box::pin(poll_once(&state, &client)).await.unwrap();
+        telegram.wait_for_reply("777", "telegram reply").await;
+        let deliveries = wait_for_delivery(&storage).await;
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, "uncertain");
+        let session_id = deliveries[0].session_id.unwrap();
+        let log = crate::channel_gateway::read_delivery_log(
+            &state,
+            swage_protocol::channel::DeliveryLogQuery { session_id },
+        )
+        .await;
+        assert_eq!(log.deliveries[0].status, "uncertain");
+        let channels = crate::channel_gateway::list_channel_statuses(&state)
+            .await
+            .unwrap();
+        let channel = channels
+            .channels
+            .iter()
+            .find(|c| c.integration == "telegram")
+            .unwrap();
+        assert_eq!(channel.delivery_count, 0);
+        assert_eq!(channel.last_delivery_at, None);
+        let uncertain = channel.uncertain_replies.as_ref().unwrap();
+        assert_eq!(uncertain.count, 1);
+        assert_eq!(uncertain.conversation, "777");
+        assert_eq!(uncertain.latest_at, deliveries[0].delivered_at);
+        let notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let crate::websocket::ServerEvent::MessageAppended {
+                    session_id: id,
+                    message,
+                } = events.recv().await.unwrap()
+                    && id == session_id
+                    && message.content.contains("may have arrived")
+                {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(notice.turn_id, deliveries[0].turn_id);
+        assert_eq!(notice.origin, swage_storage::MessageOrigin::Platform);
+        assert!(notice.content.contains("777"));
+        let messages = state
+            .storage
+            .list_messages_by_thread(notice.thread_id)
+            .await
+            .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.id == notice.id && m.content == notice.content)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1821,6 +1895,7 @@ mod tests {
         .expect("the client settles");
         let status = crate::channel_gateway::list_channel_statuses(state)
             .await
+            .unwrap()
             .channels
             .into_iter()
             .find(|channel| channel.integration == "telegram")

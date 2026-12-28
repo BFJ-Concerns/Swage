@@ -106,6 +106,15 @@
                   <div><dt>Routes</dt><dd>{channel.route_count}</dd></div>
                   <div><dt>Deliveries</dt><dd>{channel.delivery_count}</dd></div>
                   <div><dt>Last delivery</dt><dd>{channel.last_delivery_at ? new Date(channel.last_delivery_at).toLocaleString() : "None"}</dd></div>
+                  {#if channel.uncertain_replies}
+                    {@const replies = channel.uncertain_replies}
+                    <div><dt>Unconfirmed replies</dt><dd>{replies.count}</dd></div>
+                    <div>
+                      <dt>Last unconfirmed reply</dt>
+                      <dd>Chat {replies.conversation} · {new Date(replies.latest_at).toLocaleString()}.
+                        The reply may have arrived. Check the chat before sending it again.</dd>
+                    </div>
+                  {/if}
                 </dl>
               </article>
             </li>

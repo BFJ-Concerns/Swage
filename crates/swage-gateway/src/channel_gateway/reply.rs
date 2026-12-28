@@ -158,3 +158,37 @@ fn shortened(reason: &str) -> String {
         None => reason.to_owned(),
     }
 }
+
+/// Keep the notice on the thread the reply came from, even if the person
+/// has since opened a different one. Never include a webhook URL here.
+pub(super) async fn announce_uncertain(
+    state: &AppState,
+    session_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    target: &super::DeliveryTarget,
+) -> Result<(), swage_core::GatewayError> {
+    let Some(turn) = state.storage.get_turn(turn_id).await? else {
+        return Ok(());
+    };
+    let destination = match target {
+        super::DeliveryTarget::Channel {
+            integration: super::ExternalChannelIntegration::Telegram,
+            conversation,
+            ..
+        } => format!("Telegram chat {conversation}"),
+        super::DeliveryTarget::Webhook { .. } => "the web address".into(),
+        _ => "the destination".into(),
+    };
+    crate::service::append_platform_message(
+        state,
+        crate::service::PlatformMessage {
+            session_id,
+            thread_id: turn.thread_id,
+            turn_id: Some(turn_id),
+            agent_id: turn.agent_id,
+            origin: swage_storage::MessageOrigin::Platform,
+            content: format!("The reply to {destination} may have arrived. Swage received no confirmation, so sending it again could leave two copies."),
+        },
+    ).await?;
+    Ok(())
+}

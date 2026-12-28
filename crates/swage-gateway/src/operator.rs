@@ -24,7 +24,7 @@ pub use swage_protocol::hosting::{
 
 pub async fn operator_overview(state: &AppState) -> Result<OperatorOverviewResponse, GatewayError> {
     let presence = snapshot_presence(state).await;
-    let channels = list_channel_statuses(state).await;
+    let channels = list_channel_statuses(state).await?;
     let approvals = list_pending_approvals(state).await?;
     let schedules = list_schedules(state).await?;
     let devices = list_devices(state).await;
