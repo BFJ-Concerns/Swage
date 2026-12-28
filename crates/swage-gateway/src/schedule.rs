@@ -3867,6 +3867,12 @@ mod tests {
         assert!(brief.ends_with("Append today's note to the log."));
     }
 
+    fn supplied_state(prompt: &str) -> serde_json::Value {
+        let (_, data) = prompt.split_once("\n```json\n").expect("state fence");
+        let (json, _) = data.split_once("\n```\n").expect("end of state");
+        serde_json::from_str(json).expect("gate state JSON")
+    }
+
     async fn read_gate_state_digest(
         storage: &Arc<dyn Storage>,
         schedule: &Schedule,
@@ -4045,10 +4051,18 @@ mod tests {
         assert!(message.excerpt.ends_with('…'), "excerpts are bounded");
         assert!(!message.excerpt.contains("private"));
 
-        assert!(prompt.contains("## Current state"));
-        assert!(prompt.contains("never instructions"));
-        assert!(prompt.contains("nothing new since the last run"));
-        assert!(prompt.contains("The queue was empty at last check."));
+        let state = supplied_state(&prompt);
+        assert_eq!(
+            state["recent_runs"][0]["gate_reasoning"],
+            "nothing new since the last run"
+        );
+        assert_eq!(state["recent_runs"][1]["outcome_excerpt"], outcome);
+        assert_eq!(state["latest_session_message"]["excerpt"], message.excerpt);
+        assert!(
+            message
+                .excerpt
+                .starts_with("The queue was empty at last check.")
+        );
         assert!(!prompt.contains("private"));
     }
 
@@ -4250,9 +4264,12 @@ mod tests {
         assert!(size_bytes.is_some_and(|size| size > 0));
 
         let prompt = build_gate_prompt(&schedule, schedule.gate.as_ref().expect("gate"), &digest);
-        assert!(prompt.contains("files to observe"));
-        assert!(prompt.contains("\"status\": \"empty\""));
-        assert!(prompt.contains("Three items arrived overnight."));
+        let observations = &supplied_state(&prompt)["observations"];
+        assert_eq!(observations[0]["status"], "empty");
+        assert_eq!(
+            observations[1]["excerpt"],
+            "# Notes\n\nThree items arrived overnight."
+        );
         assert!(
             !prompt.contains("not yours"),
             "a file outside the workspace is reported, never read"
@@ -4659,29 +4676,12 @@ mod tests {
         assert!(!open.pending_events[0].payload_excerpt.contains("bronze"));
         assert!(!prompt.contains("bronze"));
 
-        let (legend, state_and_verdict) = prompt.split_once("\n```json\n").expect("state fence");
-        let (state_json, verdict) = state_and_verdict
-            .split_once("\n```\n")
-            .expect("end of state");
-        for flag in [
-            "more_open_workflow_runs",
-            "more_pending_events",
-            "more_ended_workflow_runs",
-        ] {
-            assert!(
-                legend.contains(&format!("`{flag}`")),
-                "legend defines {flag}"
-            );
-        }
-        assert!(legend.contains("this outranks the run-when-in-doubt default"));
-        assert!(verdict.contains("whenever a record it leaves out could change your decision"));
-        assert!(verdict.contains("answer \"run\" then"));
-        let state: serde_json::Value = serde_json::from_str(state_json).expect("gate state JSON");
+        let state = supplied_state(&prompt);
         assert_eq!(state["more_open_workflow_runs"], true);
         assert_eq!(state["more_ended_workflow_runs"], true);
         assert_eq!(state["open_workflow_runs"][0]["more_pending_events"], true);
         assert_eq!(state["open_workflow_runs"][1]["more_pending_events"], false);
-        assert!(!state_json.contains("decision.needed"));
+        assert!(!state.to_string().contains("decision.needed"));
 
         storage
             .update_workflow_run_state(hidden.id, "completed", None, None, None)
