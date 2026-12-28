@@ -149,11 +149,14 @@ pub(super) async fn check_tool_rules(
     }
     for (before, after) in readings {
         // The rules follow a renamed bundle. What its tools become in the
-        // same save is an edit of its own, as it is without the rename.
+        // same save is an edit of its own, as it is without the rename. An
+        // empty bundle keeps its new tools here: with none, a rule already
+        // waiting under the new name would seem to gain nothing.
         let mut after = after.clone();
         for (from, to) in renames.iter() {
             if let (Some(members), Some(moved)) =
                 (before.bundles.get(from), after.bundles.get_mut(to))
+                && !members.is_empty()
             {
                 moved.clone_from(members);
             }

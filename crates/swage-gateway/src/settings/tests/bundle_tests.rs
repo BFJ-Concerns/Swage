@@ -1350,6 +1350,20 @@ async fn a_bundle_said_to_take_a_removed_ones_name_is_saved_where_no_rule_is_in_
     }
 }
 
+/// An allow rule waiting under the new name gives nothing yet, so a rename
+/// that would make it give a tool is refused, new tools and all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_bundle_renamed_and_filled_does_not_wake_a_waiting_allow_rule() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, "[tools.bundles]\nreading=[]\n");
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(topic.join("config.toml"), "[tools]\nallow=['looking']").unwrap();
+    let mut edit = bundle_draft(&state, &[("looking", &["file_read"])]);
+    edit.renamed_bundles = Some([("reading".into(), "looking".into())].into());
+    refused(&state, edit, "tools.allow", "looking").await;
+}
+
 /// Nothing is left half renamed where the settings cannot be written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_that_cannot_be_saved_leaves_every_rule_as_it_was() {
