@@ -62,15 +62,81 @@ impl Limits {
     /// Those stored with a piece of work. Work whose limits cannot be read is
     /// not done without them.
     pub(crate) fn from_stored(stored: Option<&Value>) -> Result<Self, GatewayError> {
-        stored
-            .map(|stored| serde_json::from_value(stored.clone()))
-            .transpose()
-            .map(Self)
-            .map_err(|error| {
-                GatewayError::ConfigError(format!(
-                    "the limits kept with this work cannot be read: {error}"
-                ))
+        Ok(Self::accounts(stored)?
+            .into_iter()
+            .fold(Self::NONE, Self::within))
+    }
+
+    /// A schedule can have limits from both sides of a remembered answer.
+    /// Keep those apart until the run checks whether that answer still stands.
+    fn accounts(stored: Option<&Value>) -> Result<Vec<Self>, GatewayError> {
+        let Some(stored) = stored else {
+            return Ok(Vec::new());
+        };
+        let accounts = match stored {
+            Value::Array(accounts) if !accounts.is_empty() => accounts.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        accounts
+            .iter()
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map(Self::of)
+                    .map_err(|error| {
+                        GatewayError::ConfigError(format!(
+                            "the limits kept with this work cannot be read: {error}"
+                        ))
+                    })
             })
+            .collect()
+    }
+
+    /// Combine handovers unless a live answer was given in between. In that
+    /// case it can open the earlier limits, but only as far as the later
+    /// agent could go. Never write the answer itself into either account.
+    pub(crate) fn kept_with_schedule(
+        self,
+        stored: Option<&Value>,
+        answers: &crate::question::SessionAnswers,
+    ) -> Result<Option<Value>, GatewayError> {
+        let mut groups: Vec<Self> = Vec::new();
+        let mut last = None;
+        for limits in Self::accounts(stored)?.into_iter().chain([self]) {
+            let Some(access) = &limits.0 else { continue };
+            // The answers newer than a handover form a suffix by date.
+            let reaching = answers.reaching(access).count();
+            if last == Some(reaching)
+                && let Some(previous) = groups.last_mut()
+            {
+                *previous = std::mem::take(previous).within(limits);
+            } else {
+                groups.push(limits);
+                last = Some(reaching);
+            }
+        }
+        Ok(match groups.as_slice() {
+            [] => None,
+            [one] => one.stored(),
+            many => Some(Value::Array(many.iter().filter_map(Self::stored).collect())),
+        })
+    }
+
+    /// Apply still-remembered answers at firing time, before meeting the
+    /// limits of each later agent that changed or resumed the schedule.
+    pub(crate) async fn for_run(
+        state: &AppState,
+        schedule: &swage_storage::Schedule,
+        answers: &crate::question::SessionAnswers,
+    ) -> Result<Self, GatewayError> {
+        let mut limits = Self::NONE;
+        for account in Self::accounts(schedule.limits_handed_on.as_ref())? {
+            let account = account
+                .for_schedule(schedule.id)
+                .with_answers_since(state, answers)
+                .await?;
+            limits = limits.within(account);
+        }
+        Ok(limits)
     }
 
     pub(crate) fn stored(&self) -> Option<Value> {
@@ -112,7 +178,7 @@ impl Limits {
     /// which would reach the work by itself but for being older than the
     /// limits they are about to meet. `answers` are those that apply where
     /// the work is done.
-    pub(crate) async fn with_answers_since(
+    async fn with_answers_since(
         mut self,
         state: &AppState,
         answers: &crate::question::SessionAnswers,

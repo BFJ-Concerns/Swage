@@ -305,20 +305,33 @@ struct RunsAs {
     switched_off: bool,
 }
 
-/// The limits the schedule was left with, and what the person has allowed its
-/// runs since: as they stand to meet the limits of an agent that changes the
-/// schedule, resumes it or runs it.
+/// Keep the limits of the agent changing or resuming this schedule. A
+/// person resuming it hands on nothing. A person's edit makes it their own.
+pub(crate) async fn keep_limits(
+    state: &AppState,
+    schedule: &Schedule,
+    limits: Limits,
+) -> Result<Option<Value>, GatewayError> {
+    if limits == Limits::NONE || schedule.limits_handed_on.is_none() {
+        return Ok(limits.stored());
+    }
+    let runs = runs_in(state, schedule).await?;
+    let answers = super::SessionAnswers::load_at(state, &runs.place).await;
+    limits.kept_with_schedule(schedule.limits_handed_on.as_ref(), &answers)
+}
+
+/// Only the run takes up remembered answers. Forget therefore reaches
+/// every later run, even across edits and pauses.
 pub(crate) async fn limits_now(
     state: &AppState,
     schedule: &Schedule,
 ) -> Result<Limits, GatewayError> {
-    let kept = Limits::from_stored(schedule.limits_handed_on.as_ref())?;
-    if kept == Limits::NONE {
-        return Ok(kept);
+    if schedule.limits_handed_on.is_none() {
+        return Ok(Limits::NONE);
     }
     let runs = runs_in(state, schedule).await?;
     let answers = super::SessionAnswers::load_at(state, &runs.place).await;
-    kept.with_answers_since(state, &answers).await
+    Limits::for_run(state, schedule, &answers).await
 }
 
 /// Where a schedule's runs work.

@@ -3022,3 +3022,220 @@ async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
     assert_eq!(calls.load(Ordering::SeqCst), 5);
     server.abort();
 }
+
+/// What the check and script are handed on the next firing, read from
+/// the saved schedule, before any separate rule of the target applies.
+async fn next_run_access(state: &AppState, schedule_id: Uuid) -> crate::turn::HandedOn {
+    let schedule = crate::schedule::get_schedule(state, schedule_id)
+        .await
+        .unwrap();
+    let work = HandedWork {
+        limits: crate::question::for_schedule::limits_now(state, &schedule)
+            .await
+            .unwrap()
+            .for_schedule(schedule_id),
+        behind: crate::work_behind::of_schedule(state, &schedule)
+            .await
+            .unwrap(),
+    };
+    let (access, _) = crate::turn::handed_on_at(state, command_place(&schedule), &work)
+        .await
+        .unwrap()
+        .unwrap();
+    access
+}
+
+/// A schedule keeps the answer while it is remembered. Neither resuming it
+/// nor editing it gives the next run a copy that survives Forget.
+async fn forget_after_schedule_change(resume: bool) {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+    use swage_storage::ApprovalStore;
+
+    // The maker has to ask for commands. The target has no separate
+    // review rule that could hide a permission stranded in the handover.
+    let fixture = fixture(0, |_| {}).await;
+    crate::security_settings::record_install_settings_in_force(&fixture.state)
+        .await
+        .unwrap();
+    let shell = Resource::here(ResourceItem::Tool {
+        name: "shell".into(),
+    });
+    let maker = RunAccess {
+        preset: PermissionPreset::TakesWhatItNeeds,
+        asks: vec![shell.clone()],
+        ..Default::default()
+    };
+    let schedule_id = crate::schedule::create_schedule_change(
+        &fixture.state,
+        request("echo ready", ScriptFollowUp::DeliverOutput),
+        ScheduleCreator::User,
+        "test",
+        None,
+        Limits::of(maker.hand_on()),
+    )
+    .await
+    .unwrap()
+    .id;
+    let remembered_for = if resume {
+        RememberedFor::Schedule { schedule_id }
+    } else {
+        RememberedFor::Agent {
+            agent_id: "gateway".into(),
+        }
+    };
+    fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(&shell),
+                remembered_for,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    if resume {
+        crate::schedule::pause_schedule(&fixture.state, schedule_id)
+            .await
+            .unwrap();
+        crate::schedule::resume_schedule(&fixture.state, schedule_id)
+            .await
+            .unwrap();
+    } else {
+        let editor = RunAccess {
+            held: vec![shell.clone()],
+            ..maker
+        };
+        crate::schedule::update_schedule_change(
+            &fixture.state,
+            schedule_id,
+            wire::UpdateScheduleRequest {
+                message: Some("Check the queue.".into()),
+                ..Default::default()
+            },
+            "test",
+            None,
+            Limits::of(editor.hand_on()),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        next_run_access(&fixture.state, schedule_id)
+            .await
+            .standing(&shell),
+        Standing::Has
+    );
+    let run = fixture.run(schedule_id).await;
+    assert!(run.script.unwrap().problem.is_none());
+    let [answer] = fixture
+        .storage
+        .every_remembered_answer()
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    fixture
+        .storage
+        .forget_answer(answer.id, "operator_http", None)
+        .await
+        .unwrap();
+    let run = fixture.run(schedule_id).await;
+    assert_eq!(
+        next_run_access(&fixture.state, schedule_id)
+            .await
+            .standing(&shell),
+        Standing::MustAsk,
+        "the next run still has the forgotten permission"
+    );
+    assert!(
+        run.script.unwrap().problem.is_some(),
+        "the script still ran after Forget"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_schedule_answer_stops_the_script_after_resume() {
+    forget_after_schedule_change(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_an_agent_answer_stops_the_script_after_an_edit() {
+    forget_after_schedule_change(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_schedules_check_loses_access_when_the_answer_is_forgotten() {
+    use swage_protocol::client::question::{
+        LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+    };
+    use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+    use swage_storage::ApprovalStore;
+
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let folder = fixture._dir.path().canonicalize().unwrap();
+    let resources = [
+        Resource::folder(folder.to_str().unwrap(), LocationAccess::Read),
+        Resource::here(ResourceItem::Site {
+            host: "photos.example".into(),
+        }),
+        Resource::here(ResourceItem::Login {
+            id: Some(Uuid::new_v4()),
+            name: "Photos".into(),
+        }),
+    ];
+    let maker = RunAccess {
+        asks: resources.to_vec(),
+        ..Default::default()
+    };
+    let schedule_id = crate::schedule::create_schedule_change(
+        state,
+        request("echo ready", ScriptFollowUp::DeliverOutput),
+        ScheduleCreator::User,
+        "test",
+        None,
+        Limits::of(maker.hand_on()),
+    )
+    .await
+    .unwrap()
+    .id;
+    for resource in &resources {
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::for_resource(resource),
+                    remembered_for: RememberedFor::Schedule { schedule_id },
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    crate::schedule::pause_schedule(state, schedule_id)
+        .await
+        .unwrap();
+    crate::schedule::resume_schedule(state, schedule_id)
+        .await
+        .unwrap();
+    for expected in [Standing::Has, Standing::MustAsk] {
+        let access = next_run_access(state, schedule_id).await;
+        assert_eq!(
+            resources
+                .each_ref()
+                .map(|resource| access.standing(resource)),
+            [expected; 3]
+        );
+        for stored in fixture.storage.every_remembered_answer().await.unwrap() {
+            fixture
+                .storage
+                .forget_answer(stored.id, "operator_http", None)
+                .await
+                .unwrap();
+        }
+    }
+}

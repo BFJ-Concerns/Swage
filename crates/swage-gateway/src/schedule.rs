@@ -503,8 +503,7 @@ async fn resolve_update_schedule(
     limits: Limits,
 ) -> Result<(NewSchedule, UpdateSchedule), GatewayError> {
     let existing = get_schedule(state, schedule_id).await?;
-    let kept = crate::question::for_schedule::limits_now(state, &existing).await?;
-    let limits = limits.after_changing(kept).stored();
+    let limits = crate::question::for_schedule::keep_limits(state, &existing, limits).await?;
 
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
@@ -671,9 +670,11 @@ pub(crate) async fn resume_schedule_change(
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     let mut intended = resolve_resume_schedule(state, schedule_id).await?;
-    let existing = get_schedule(state, schedule_id).await?;
-    let kept = crate::question::for_schedule::limits_now(state, &existing).await?;
-    intended.limits_handed_on = kept.within(limits).stored();
+    if limits != Limits::NONE {
+        let existing = get_schedule(state, schedule_id).await?;
+        intended.limits_handed_on =
+            crate::question::for_schedule::keep_limits(state, &existing, limits).await?;
+    }
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
