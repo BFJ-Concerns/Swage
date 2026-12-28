@@ -823,52 +823,48 @@ impl CallWrapper for InstallCallWrapper {
                     return Err(said_by(&wrapper, stopped));
                 }
                 Ok((RequestDecision::Rewrite { body, headers }, _)) => {
-                    let set = headers.clone();
                     let replaces_body = body.is_some();
                     let given = request.body.clone();
-                    // What each header it sets held before: the value an
-                    // earlier wrapper gave it, or the one it was handed.
-                    let replaced = set
-                        .keys()
-                        .filter_map(|name| {
-                            let earlier = admitted
-                                .headers
-                                .get(name.as_str())
-                                .and_then(|value| value.to_str().ok());
-                            let value = earlier.or_else(|| {
-                                request
-                                    .headers
-                                    .get(&name.to_ascii_lowercase())
-                                    .map(String::as_str)
-                            })?;
-                            Some((name.clone(), value.to_owned()))
-                        })
-                        .collect();
                     // A replacement identical to the body it was given
                     // changes nothing, and is not what a refusal answers.
                     let changes_body = body
                         .as_ref()
                         .is_some_and(|body| bytes_of(body) != bytes_of(&request.body));
-                    if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
-                        return Err(wrapped.stop_request(placed, answered(&wrapper, what)).await);
-                    }
+                    let set = match rewrite(&mut request, &mut admitted, body, &headers) {
+                        Ok(set) => set,
+                        Err(what) => {
+                            return Err(wrapped
+                                .stop_request(placed, answered(&wrapper, what))
+                                .await);
+                        }
+                    };
                     let mut event = record.of(placed).rewritten(
                         replaces_body.then_some(&request.body),
-                        &set,
+                        &headers,
                         &record.secret_values(),
                     );
                     event.metadata["location"] = json!(wrapper.function);
                     let proposed = event.clone();
+                    if set.len() != headers.len()
+                        && let Some(sent) = event.metadata["headers"].as_object_mut()
+                    {
+                        let names: std::collections::HashSet<_> =
+                            set.iter().map(|header| header.name).collect();
+                        sent.retain(|name, _| names.contains(name.as_str()));
+                    }
                     let secrets = record.secret_values();
                     if let Some((before, after)) =
-                        request_change(&given, &request.body, &replaced, &set, &secrets)
+                        request_change(&given, &request.body, &set, &secrets)
                     {
                         event.metadata["change"] = json!({ "before": before, "after": after });
                     }
                     rewrites.push(RequestRewrite {
                         placed: placed.clone(),
                         event: event.clone(),
-                        headers: set.keys().map(|name| name.to_ascii_lowercase()).collect(),
+                        headers: set
+                            .iter()
+                            .map(|header| header.name.to_ascii_lowercase())
+                            .collect(),
                         changes_body,
                     });
                     // The proposal says what the wrapper answered; what it
@@ -925,34 +921,58 @@ impl CallWrapper for InstallCallWrapper {
     }
 }
 
+/// One effective header assignment, with the spelling the wrapper used.
+struct HeaderEdit<'a> {
+    name: &'a str,
+    before: Option<String>,
+    after: &'a str,
+}
+
 /// Take a `rewrite` answer into the request the next wrapper is handed and
 /// into what is sent; or say what in it cannot be sent.
-fn rewrite(
+fn rewrite<'a>(
     request: &mut ProviderCallRequest,
     admitted: &mut Admitted,
     body: Option<CallBytes>,
-    headers: std::collections::BTreeMap<String, String>,
-) -> Result<(), &'static str> {
-    for (name, value) in &headers {
-        let (Ok(name), Ok(value)) = (
+    headers: &'a std::collections::BTreeMap<String, String>,
+) -> Result<Vec<HeaderEdit<'a>>, &'static str> {
+    // Validate every entry. HTTP header names ignore case, so only the
+    // last assignment in the answer's map order reaches the next wrapper,
+    // the transport and the comparison. The proposal keeps every spelling.
+    let mut effective = HeaderMap::default();
+    for (name, value) in headers {
+        let (Ok(key), Ok(parsed)) = (
             HeaderName::try_from(name.as_str()),
             HeaderValue::from_str(value),
         ) else {
             return Err("a header that cannot be sent");
         };
-        admitted.headers.insert(name, value);
+        effective.insert(key, (name, value, parsed));
     }
     if let Some(body) = body {
         let bytes = bytes_of(&body).ok_or("a body that is not valid base64")?;
         request.body = call_bytes(&bytes);
         admitted.body = Some(bytes);
     }
-    request.headers.extend(
-        headers
-            .into_iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value)),
-    );
-    Ok(())
+    let mut edits = Vec::with_capacity(effective.len());
+    for (key, (name, value, parsed)) in &effective {
+        let visible = request
+            .headers
+            .insert(key.as_str().to_owned(), (*value).clone());
+        // An earlier wrapper's full value can be masked in the copy
+        // handed to this one. Compare before masking the record.
+        let before = admitted
+            .headers
+            .insert(key.clone(), parsed.clone())
+            .and_then(|previous| previous.to_str().ok().map(str::to_owned))
+            .or(visible);
+        edits.push(HeaderEdit {
+            name,
+            before,
+            after: value,
+        });
+    }
+    Ok(edits)
 }
 
 fn answered(wrapper: &ServingWrapper, what: &str) -> String {
@@ -1797,8 +1817,7 @@ pub(crate) fn bytes_of(bytes: &CallBytes) -> Option<Bytes> {
 fn request_change(
     given: &CallBytes,
     passed: &CallBytes,
-    replaced: &std::collections::BTreeMap<String, String>,
-    headers: &std::collections::BTreeMap<String, String>,
+    headers: &[HeaderEdit<'_>],
     secrets: &[String],
 ) -> Option<(serde_json::Value, serde_json::Value)> {
     let json =
@@ -1819,15 +1838,14 @@ fn request_change(
             crate::turn::changes::what_changed(&masked(given), &masked(passed))
                 .unwrap_or_else(hidden);
     }
-    for (name, value) in headers {
-        let replaced = replaced.get(name);
-        if replaced == Some(value) {
+    for header in headers {
+        if header.before.as_deref() == Some(header.after) {
             continue;
         }
-        if let Some(replaced) = replaced {
-            before["headers"][name] = json!(replaced);
+        if let Some(replaced) = &header.before {
+            before["headers"][header.name] = json!(replaced);
         }
-        after["headers"][name] = json!(value);
+        after["headers"][header.name] = json!(header.after);
     }
     if after == json!({}) {
         return None;

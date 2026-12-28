@@ -2319,7 +2319,9 @@ async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
 
     let app = Router::new().route(
         "/",
-        post(|| async {
+        post(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["x-mode"], "normal");
+            assert_eq!(headers["x-route"], "final");
             axum::body::Body::from_stream(futures::stream::unfold(0, |sent| async move {
                 let part = *["first ", "second "].get(sent)?;
                 // Apart, so that each reaches the wrappers as a part.
@@ -2331,13 +2333,20 @@ async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    // Each sets the same header; `holds` decides which parts wait for the end.
+    // Both wrappers return two spellings of x-mode and x-route. The last
+    // spelling applied wins, just as it does at the endpoint above.
     let script = |name: &str, holds: &str| {
         format!(
             r#"
         let held = "";
         swage.provide.providerWrapper("{name}", {{
-            request() {{ return {{ action: "rewrite", headers: {{ "X-Note": "same" }} }}; }},
+            request(request) {{
+                return {{ action: "rewrite", headers: {{
+                    ...request.headers, "X-Mode": "brief", "X-Note": "same",
+                    "X-Route": "discarded",
+                    "x-route": "{name}" === "sealed" ? "first" : "final"
+                }} }};
+            }},
             reply({{ part }}) {{
                 if (part.kind === "body" && {holds}) {{
                     held += part.bytes.text;
@@ -2383,7 +2392,10 @@ async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
                     state.provider_call_wrapper().as_ref(),
                     "hosted",
                     "",
-                    reqwest::Client::new().post(url).body("request"),
+                    reqwest::Client::new()
+                        .post(url)
+                        .header("x-mode", "normal")
+                        .body("request"),
                 )
                 .await
                 .unwrap()
@@ -2394,6 +2406,14 @@ async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
         )
         .await;
     assert_eq!(reply, "second first ");
+    for proposal in events(&storage, super::PROPOSED_EVENT).await {
+        assert_eq!(proposal.metadata["headers"]["X-Route"], "discarded");
+    }
+    for sent in events(&storage, REWRITTEN_EVENT).await {
+        let headers = &sent.metadata["headers"];
+        assert!(headers.get("X-Route").is_none(), "{headers}");
+        assert_eq!(headers["x-mode"], "normal");
+    }
 
     let changes = crate::turn::changes::turn_changes(&state, turn_id, &[], false)
         .await
@@ -2410,7 +2430,13 @@ async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
                 &plugin("sealed-calls"),
                 TurnChangePart::Request,
                 &json!({}),
-                &json!({ "headers": { "X-Note": "same" } }),
+                &json!({ "headers": { "X-Note": "same", "x-route": "first" } }),
+            ),
+            (
+                &plugin("attested-calls"),
+                TurnChangePart::Request,
+                &json!({ "headers": { "x-route": "first" } }),
+                &json!({ "headers": { "x-route": "final" } }),
             ),
             (
                 &plugin("attested-calls"),
