@@ -22,7 +22,7 @@
 
   let { placement, canRestart, restarting, readings, onrestart }: Props = $props();
 
-  // The latest reading supplies the restart status and the list shown after undo.
+  // The last reading supplies the restart status and the saved list.
   let held = $state<ProviderWrapperSettings | null>(null);
   let edit = $state<{ original: ProviderWrapperChoice[]; choices: ProviderWrapperChoice[] } | null>(null);
   let adding = $state("");
@@ -45,8 +45,21 @@
     adding = "";
   }
 
-  function change(choices: ProviderWrapperChoice[], original = edit?.original ?? choicesIn(held?.saved ?? [])) {
-    edit = keysOf(choices) === keysOf(original) ? null : { original, choices };
+  function editAgainst(original: ProviderWrapperChoice[], choices: ProviderWrapperChoice[]) {
+    return keysOf(choices) === keysOf(original) ? null : { original, choices };
+  }
+
+  function change(choices: ProviderWrapperChoice[]): void {
+    if (!held || busy) return;
+    edit = editAgainst(edit?.original ?? choicesIn(held.saved), choices);
+    if (edit) return;
+
+    // Hand edits send no notification. Once the draft is undone, only a
+    // fresh read can say what a restart would use or offer that restart.
+    held = null;
+    adding = "";
+    problem = "";
+    void load();
   }
 
   let reading = 0;
@@ -109,7 +122,7 @@
       let next = 0;
       combined = combined.map(choice => local.has(id(choice)) ? ordered[next++] : choice);
     }
-    change(combined, choicesIn(live.saved));
+    edit = editAgainst(choicesIn(live.saved), combined);
     held = live;
     adding = "";
   }

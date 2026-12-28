@@ -418,7 +418,7 @@ describe("SettingsPage: providers", () => {
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
-  it("shows the latest next-start list as soon as a wrapper draft is undone", async () => {
+  it.each(["a hand edit", "a notified save"])("shows the next-start list after undoing a wrapper addition following %s", async (source) => {
     const a = { plugin: "first", wrapper: "a", revision: 1 };
     const b = { plugin: "second", wrapper: "b", revision: 1 };
     const listing = { file: "provider-calls.toml", saved: [], restart_required: false, offered: [a, b] };
@@ -435,11 +435,61 @@ describe("SettingsPage: providers", () => {
     await flushUi();
     buttonNamed("Add wrapper").click();
     await flushUi();
-    revision.update(n => n + 1);
+    if (source === "a notified save") revision.update(n => n + 1);
     await flushUi();
     document.querySelector<HTMLButtonElement>('[aria-label="Remove a · first"]')!.click();
     await flushUi();
     expect(document.querySelector('[aria-label="Saved provider call wrappers"]')?.textContent).toContain("b · second");
+    expect(document.body.textContent).toContain("Restart Swage to apply it");
+    expect(settingsApi.saveProviderWrappers).not.toHaveBeenCalled();
+  });
+
+  it("withholds a stale restart on undoing a wrapper removal until the file can be read again", async () => {
+    const a = { plugin: "first", wrapper: "a", revision: 1 };
+    const saved = { file: "provider-calls.toml", saved: [a], restart_required: true, offered: [a] };
+    const pending = Promise.withResolvers<typeof saved>();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...emptySettings(), can_restart: true });
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValueOnce(saved)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({ ...saved, saved: [], restart_required: false });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const panel = document.querySelector<HTMLElement>('[aria-label="Provider call wrappers"]')!;
+    expect(buttonNamed("Restart Swage").disabled).toBe(false);
+    panel.querySelector<HTMLButtonElement>('[aria-label="Remove a · first"]')!.click();
+    await flushUi();
+    const choices = panel.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    choose(choices, choices.options[1].value);
+    await flushUi();
+    buttonNamed("Add wrapper").click();
+    await flushUi();
+    expect(panel.textContent).not.toContain("Restart Swage");
+    expect(panel.querySelector('[aria-label="Saved provider call wrappers"]')).toBeNull();
+    pending.reject(new Error("List unavailable"));
+    await flushUi();
+    expect(panel.textContent).toContain("List unavailable");
+    panel.querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
+    await flushUi();
+    expect(panel.textContent).not.toContain("List unavailable");
+    expect(panel.textContent).not.toContain("Restart Swage");
+    expect(panel.textContent).toMatch(/Next start.*\bNone\b/s);
+    expect(settingsApi.saveProviderWrappers).not.toHaveBeenCalled();
+  });
+
+  it("shows a hand edit that became unreadable while undoing a wrapper reorder", async () => {
+    const a = { plugin: "first", wrapper: "a", revision: 1 };
+    const b = { plugin: "second", wrapper: "b", revision: 1 };
+    const saved = { file: "provider-calls.toml", saved: [a, b], restart_required: true, offered: [a, b] };
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValueOnce(saved)
+      .mockResolvedValue({ ...saved, saved: [], restart_required: false, problem: "Unfinished hand edit", unreadable_revision: "second" });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    for (const name of ["b · second", "a · first"]) {
+      document.querySelector<HTMLButtonElement>(`[aria-label="Move ${name} up"]`)!.click();
+      await flushUi();
+    }
+    expect(document.body.textContent).toContain("Unfinished hand edit");
+    expect(buttonNamed("Replace unreadable file").disabled).toBe(false);
     expect(settingsApi.saveProviderWrappers).not.toHaveBeenCalled();
   });
 
