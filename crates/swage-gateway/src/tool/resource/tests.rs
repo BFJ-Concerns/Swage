@@ -356,6 +356,36 @@ pub(super) async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storag
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_can_replace_only_the_unreadable_wrapper_file_it_read() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let unfinished = "[[wrappers]]\n# private work in progress\nplugin = ";
+    std::fs::write(&path, unfinished).unwrap();
+    let mut save = json!({
+        "operation": "save_provider_wrappers",
+        "body": {"replaces": [], "wrappers": []}
+    });
+    tool.execute(save.clone(), &context).await.unwrap_err();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unfinished);
+    let read = tool
+        .execute(json!({"operation": "get_provider_wrappers"}), &context)
+        .await
+        .unwrap();
+    assert!(read["problem"].is_string());
+    assert!(!read.to_string().contains("private work"));
+    save["body"]["replace_unreadable"] = read["unreadable_revision"].clone();
+    let saved = tool.execute(save, &context).await.unwrap();
+    assert!(saved["problem"].is_null());
+    assert_eq!(saved["saved"], json!([]));
+    let changes = changes_by(&state, "settings").await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, Some(session_id));
+    assert!(!changes[0].metadata.to_string().contains("private work"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
     let (state, session_id, _home) = configured_state().await;
     let tool = resource_tool("settings");

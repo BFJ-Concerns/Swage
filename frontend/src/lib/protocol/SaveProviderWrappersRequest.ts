@@ -14,4 +14,10 @@ wrappers: Array<ProviderWrapperChoice>,
  * The saved list this one was made from, as it was read. Given, the
  * save is refused where another list has been saved since.
  */
-replaces?: Array<ProviderWrapperChoice> | null, };
+replaces?: Array<ProviderWrapperChoice> | null,
+/**
+ * Only when the person chooses to overwrite the unreadable file, copy
+ * unreadable_revision from that reading and send replaces: [] alongside the
+ * complete wrappers list. A changed or repaired file invalidates the request.
+ */
+replace_unreadable?: string | null, };

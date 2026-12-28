@@ -418,6 +418,55 @@ describe("SettingsPage: providers", () => {
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
+  it("shows the latest next-start list as soon as a wrapper draft is undone", async () => {
+    const a = { plugin: "first", wrapper: "a", revision: 1 };
+    const b = { plugin: "second", wrapper: "b", revision: 1 };
+    const listing = { file: "provider-calls.toml", saved: [], restart_required: false, offered: [a, b] };
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValueOnce(listing)
+      .mockResolvedValue({ ...listing, saved: [b], restart_required: true });
+    const revision = writable(0);
+    const readings = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { tab: "providers", get settingsRevision() { return readings.current; } },
+    });
+    await flushUi();
+    const choices = document.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    choose(choices, choices.options[1].value);
+    await flushUi();
+    buttonNamed("Add wrapper").click();
+    await flushUi();
+    revision.update(n => n + 1);
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove a · first"]')!.click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Saved provider call wrappers"]')?.textContent).toContain("b · second");
+    expect(settingsApi.saveProviderWrappers).not.toHaveBeenCalled();
+  });
+
+  it("only replaces a malformed file on a separate choice against the reading shown", async () => {
+    const wrapper = { plugin: "first", wrapper: "a", revision: 1 };
+    const valid = { file: "provider-calls.toml", saved: [], restart_required: false, offered: [wrapper] };
+    vi.mocked(settingsApi.fetchProviderWrappers).mockResolvedValueOnce(valid)
+      .mockResolvedValue({ ...valid, problem: "Unfinished hand edit", unreadable_revision: "second" });
+    vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(new Error("The list changed."))
+      .mockResolvedValue({ ...valid, saved: [wrapper], restart_required: true });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const choices = document.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
+    choose(choices, choices.options[1].value);
+    await flushUi();
+    buttonNamed("Add wrapper").click();
+    await flushUi();
+    buttonNamed("Save").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenCalledExactlyOnceWith([wrapper], []);
+    expect(document.body.textContent).toContain("Unfinished hand edit");
+    buttonNamed("Replace unreadable file").click();
+    await flushUi();
+    expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([wrapper], [], "second");
+    expect(document.body.textContent).not.toContain("Unfinished hand edit");
+  });
+
   it("keeps local wrapper removals and moves alongside a new remote revision and addition", async () => {
     const wrap = (name: string) => ({ plugin: name, wrapper: name, revision: 1 });
     const [a, b, c, d] = ["a", "b", "c", "d"].map(wrap);
