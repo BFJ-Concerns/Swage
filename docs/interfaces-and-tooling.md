@@ -4656,6 +4656,27 @@ that differs from the active list, the page offers **Restart Swage** (see
 file and the wrappers in force, with the paths each reads from the provider
 and how long it keeps the answers.
 
+You can edit the file by hand while Swage runs, and a save from Settings
+does not write over an edit it can see. Swage reads the file again just
+before it writes, and checks it once more afterwards. If the file has
+changed, or your editor has put a new file in its place, your edit stays as
+you made it and the save is refused with a message that says what the file
+now lists. The page keeps the change you were making, combined with the
+file's list, for you to check and save again.
+
+One case is not caught. Swage has to write this file in place, so an editor
+that also writes it in place can land its text in the instant between
+Swage's last look and its write. Swage then writes over that edit and
+reports the save as made. An editor that saves by putting a new file at the
+path cannot lose an edit this way. To rule the case out with any editor,
+hold the file's lock while you edit, for example with
+`flock ~/.swage/provider-calls.toml nano ~/.swage/provider-calls.toml`.
+Swage takes the same lock to save, and for as long as another program holds
+it Swage saves nothing and says the file is locked. The lock covers the file
+it was taken on: where your editor saves by putting a new file at the path,
+that new file is not locked, and a save from Settings made from what the
+editor saved goes through.
+
 If Swage cannot read the list, finish or repair the file and choose
 **Reload list**. To discard its contents instead, check the list on the
 page and choose **Replace unreadable file**. Even an empty list will replace
