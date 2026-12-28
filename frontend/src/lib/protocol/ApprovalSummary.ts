@@ -15,4 +15,13 @@ offered: Array<AnswerScope>, tool_name?: string | null,
 /**
  * That call's parsed arguments, shown with the question.
  */
-tool_arguments?: unknown, prompt: string, timeout_at?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });
+tool_arguments?: unknown, prompt: string, timeout_at?: string | null,
+/**
+ * The turn whose call met the question, which it keeps when the question
+ * is left to its conversation.
+ */
+asked_in_turn?: string | null,
+/**
+ * The schedule whose work asks.
+ */
+schedule_id?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });

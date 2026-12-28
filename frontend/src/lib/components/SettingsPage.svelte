@@ -106,6 +106,10 @@
   let conflicts = $state<Conflict[]>([]);
   // Models nothing here changed, kept for a provider removed elsewhere.
   let modelsToRestore = $state<string[]>([]);
+  // The preset each model held here was given, where that preset has gone.
+  let presetsLost = $state<Record<string, string>>({});
+  // How often a provider saved elsewhere has taken the place of a draft.
+  let providerReplacements = $state<Record<string, number>>({});
   const edits = $state<RowEdits>({
     efforts: {}, manualModels: {}, bundleNames: {},
     bundleHeld: name => conflicts.some(row => row.group === "bundles" && row.id === name),
@@ -136,7 +140,7 @@
   let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  let unreadableNumbers = $state({});
+  let unreadableNumbers = $state<Record<string, object>>({});
   const refusedEditsShown = $derived(unfinishedRows || conflicts.length > 0 || Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
@@ -341,10 +345,11 @@
     return found;
   }
 
-  // Whether what the page shows of a preset is not yet what a save sends.
+  // Whether what the page shows of a preset is not yet what a save sends,
+  // a number half typed or unreadable in its field included.
   function presetWaits(id: string, current: SettingsResponse, last: SettingsResponse): boolean {
     const preset = current.generation_presets[id];
-    return Boolean(preset) && (id in metadataDrafts || presetRefused(id, preset, last));
+    return Boolean(preset) && (id in metadataDrafts || id in unreadableNumbers || untakenField?.dataset.preset === id || presetRefused(id, preset, last));
   }
 
   function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
@@ -678,9 +683,23 @@
     conflicts = held;
     adopt();
     for (const putBack of restore) putBack();
+    releaseMissingPresets(draft, live);
     const heldBundles = new Set(held.filter(row => row.group === "bundles").map(row => row.id));
     bundleRules.adopt(live.tools, Object.keys(draft.tools.bundles), heldBundles, sentRules);
     Object.assign(draft.tools, bundleRules.lists());
+  }
+
+  // A model here can name a preset that has gone. Nobody chose what a later
+  // preset of that name holds for it, so it goes back to its saved preset.
+  function releaseMissingPresets(draft: SettingsResponse, live: SettingsResponse): void {
+    for (const [id, model] of Object.entries(draft.models)) {
+      const binding = model.generation_preset;
+      const saved = live.models[id]?.generation_preset;
+      if (!binding || binding === saved || Object.hasOwn(draft.generation_presets, binding)) continue;
+      draft.models[id] = { ...model, generation_preset: saved };
+      if (!live.models[id]) presetsLost[id] = binding;
+    }
+    for (const id of Object.keys(presetsLost)) if (!draft.models[id] || live.models[id]) delete presetsLost[id];
   }
 
   function takeSavedRow(page: SettingsResponse, last: SettingsResponse, { group, id }: Conflict): void {
@@ -775,6 +794,8 @@
     }
     if (!keep) {
       const models = putBack(settings, saved, [row]);
+      if (group === "providers" && saved.providers[id]) providerReplacements[id] = (providerReplacements[id] ?? 0) + 1;
+      for (const key of models) delete presetsLost[key];
       if (group === "generation_presets") delete metadataDrafts[id];
       for (const key of models) delete edits.efforts[key];
       if (group === "providers") {
@@ -814,6 +835,12 @@
     return listed(parts) || "no parameter";
   }
 
+  // What a restored model comes back without.
+  function presetsMissing(models: string[]): string {
+    return models.filter(id => presetsLost[id] && !settings?.models[id]?.generation_preset)
+      .map(id => ` Model ${id} comes back without its preset “${presetsLost[id]}”, which was removed too.`).join("");
+  }
+
   // What saving the draft would overwrite, or what restoring it brings back.
   function consequence({ group, id }: Conflict): string {
     if (!settings || !saved) return "";
@@ -829,7 +856,7 @@
           + (models.length ? `, for its ${models.length === 1 ? "model" : "models"} ${someOf(models)} too.` : ".");
       }
       const models = modelsToRestore.filter(key => settings?.models[key]?.provider_id === id).sort();
-      return `Restoring it saves ${addressWords(draft, baseUrlDrafts[id])} again${models.length ? `, with ${models.length === 1 ? "its model" : "its models"} ${someOf(models)}` : ""}. Models from its listing come back once Swage reads the listing.`;
+      return `Restoring it saves ${addressWords(draft, baseUrlDrafts[id])} again${models.length ? `, with ${models.length === 1 ? "its model" : "its models"} ${someOf(models)}` : ""}. Models from its listing come back once Swage reads the listing.${presetsMissing(models)}`;
     }
     if (group === "generation_presets") {
       const current = saved.generation_presets[id];
@@ -837,7 +864,7 @@
     }
     if (group === "models") {
       const current = saved.models[id];
-      return current ? `The saved one is ${current.model_id} on provider “${current.provider_id}”, which yours would replace.` : "";
+      return current ? `The saved one is ${current.model_id} on provider “${current.provider_id}”, which yours would replace.` : presetsMissing([id]).trim();
     }
     const current = saved.tools.bundles[id];
     return current ? `The saved bundle holds ${current.length ? someOf(current) : "no tools"}, which yours would replace.` : "";
@@ -1060,16 +1087,18 @@
     }
   }
 
-  // A Security save changes the sandbox and the approval list and nothing
-  // else: take those from the server and leave every other edit as it is,
+  // A Security save changes the sandbox, the approval list and the sites the
+  // browser opens, and nothing else: take those from the server and leave every other edit as it is,
   // still unsaved where it was unsaved.
   async function securitySaved(): Promise<void> {
     const fresh = await fetchSettings();
     if (settings && saved) {
       settings.sandbox = fresh.sandbox;
       settings.tools.require_approval = fresh.tools.require_approval;
+      settings.tools.browser.allow_hosts = fresh.tools.browser.allow_hosts;
       saved.sandbox = fresh.sandbox;
       saved.tools.require_approval = fresh.tools.require_approval;
+      saved.tools.browser.allow_hosts = fresh.tools.browser.allow_hosts;
     }
     await onSettingsSaved?.();
   }
@@ -1301,7 +1330,7 @@
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
-        {heldProviders} {discardHeld} {keysAwaitingReview} onreviewkey={reviewKey}
+        {heldProviders} replacements={providerReplacements} {discardHeld} {keysAwaitingReview} onreviewkey={reviewKey}
         {restarting}
         onrestart={() => void restart()}
       />

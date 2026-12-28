@@ -384,10 +384,14 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
     crate::resumption::take_up(
         state,
         request.session_id,
-        request.turn_id,
-        &schedules,
-        &told,
-        request.id,
+        crate::resumption::Answered {
+            kind: "login_request",
+            id: request.id,
+            asked_in: request.turn_id,
+            schedules: &schedules,
+            asked_at: Vec::new(),
+            word: &told,
+        },
     )
     .await?;
     state.storage.finish_login_answer(request.id).await?;

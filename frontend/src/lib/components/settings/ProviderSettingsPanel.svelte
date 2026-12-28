@@ -31,6 +31,8 @@
     isPersisting: boolean;
     error: string | null;
     heldProviders: ReadonlySet<string>;
+    /** How often each name has passed to another provider while the page held a draft of the last. */
+    replacements?: Readonly<Record<string, number>>;
     discardHeld: (group: "providers" | "models", id: string) => boolean;
     keysAwaitingReview: Record<string, KeyReviewReason>;
     onreviewkey: (id: string, use: boolean) => void;
@@ -54,7 +56,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
-    heldProviders, discardHeld, keysAwaitingReview, onreviewkey,
+    heldProviders, replacements = {}, discardHeld, keysAwaitingReview, onreviewkey,
     baseUrlDrafts = $bindable({}),
     gatewayRun,
     readings = 0,
@@ -217,41 +219,65 @@
   // its section, and so is one added on this visit, which opens as it is
   // added, and one holding an address the page refused, which is there to
   // be corrected.
-  const linkedProvider = untrack(() => focusProvider && settings.providers[focusProvider] ? focusProvider : null);
+  let linkedProvider = $state(untrack(() => focusProvider && settings.providers[focusProvider] ? focusProvider : null));
   let addedOnThisVisit = $state<string[]>([]);
   onMount(() => {
-    if (!linkedProvider) return;
-    selectProvider(linkedProvider, true);
+    const linked = linkedProvider;
+    if (!linked) return;
+    selectProvider(linked, true);
     void tick().then(() => Array.from(document.querySelectorAll<HTMLElement>("[data-provider-id]"))
-      .find((section) => section.dataset.providerId === linkedProvider)?.scrollIntoView?.({ block: "start" }));
+      .find((section) => section.dataset.providerId === linked)?.scrollIntoView?.({ block: "start" }));
   });
+
+  // What the page holds about a provider goes with it, however it went. A
+  // later provider of the same name starts closed, and is asked for nothing.
+  // This comes before the effects that ask, so that none of them still
+  // follows the provider that went.
+  $effect(() => {
+    const present = new Set(providerIds);
+    const known = [...openProviders, ...addedOnThisVisit, ...Object.keys(listings),
+      ...Object.keys(signInByProvider), ...Object.keys(signInAttempts), ...Object.keys(signInErrors),
+      ...pending.keys(), ...signInChecks.keys(), ...signInStarts.keys(), ...(linkedProvider ? [linkedProvider] : [])];
+    untrack(() => { for (const id of known) if (!present.has(id)) forgetProvider(id); });
+  });
+  const replacementsSeen = new Map(untrack(() => Object.entries(replacements)));
+  $effect(() => {
+    for (const [id, count] of Object.entries(replacements)) {
+      if (replacementsSeen.get(id) === count) continue;
+      replacementsSeen.set(id, count);
+      untrack(() => forgetProvider(id));
+    }
+  });
+  // A draft waiting for a decision may no longer be the provider saved under
+  // its name, so nothing is known of its sign-in until that is settled.
+  $effect(() => {
+    for (const id of heldProviders) untrack(() => forgetSignIn(id));
+  });
+
+  function forgetProvider(id: string): void {
+    openProviders = openProviders.filter(other => other !== id);
+    addedOnThisVisit = addedOnThisVisit.filter(other => other !== id);
+    if (linkedProvider === id) linkedProvider = null;
+    pending.delete(id);
+    delete listings[id];
+    forgetSignIn(id);
+  }
+
+  function forgetSignIn(id: string): void {
+    endAttempt(id);
+    signInChecks.delete(id);
+    delete signInByProvider[id];
+    delete signInErrors[id];
+  }
 
   // Someone may have signed in to a provider's program already, so each one
   // is asked once its provider is saved, and again once a change to what it
   // is run as has been: its closed heading says whether anyone is.
   $effect(() => {
     for (const [id, saved] of Object.entries(savedProviders)) {
-      if (!installedProgram(saved.protocol)) continue;
+      if (!installedProgram(saved.protocol) || heldProviders.has(id)) continue;
       const run = programRun(saved);
       untrack(() => { if (signInChecks.get(id)?.run !== run) void loadSignInState(id); });
-    }
-  });
-
-  // What the page holds about a provider goes with it, however it went. A
-  // later provider of the same name starts closed, and is asked for nothing.
-  $effect(() => {
-    const gone = (id: string) => !settings.providers[id];
-    const known = [...openProviders, ...addedOnThisVisit, ...Object.keys(listings), ...Object.keys(signInByProvider)];
-    if (!known.some(gone)) return;
-    openProviders = openProviders.filter(id => !gone(id));
-    addedOnThisVisit = addedOnThisVisit.filter(id => !gone(id));
-    for (const id of known.filter(gone)) {
-      pending.delete(id);
-      signInChecks.delete(id);
-      clearTimeout(signInPolls.get(id));
-      signInPolls.delete(id);
-      delete listings[id];
-      delete signInByProvider[id];
     }
   });
 
@@ -429,7 +455,7 @@
   async function loadSignInState(id: string): Promise<void> {
     const provider = settings.providers[id];
     const saved = savedProviders[id];
-    if (!provider || !installedProgram(provider.protocol) || !saved) return;
+    if (!provider || !installedProgram(provider.protocol) || !saved || heldProviders.has(id)) return;
     const check = { run: programRun(saved) };
     signInChecks.set(id, check);
     try {
@@ -641,10 +667,7 @@
       discardHeld("models", modelId);
       if (settings.models[modelId]?.provider_id === id) removeModel(modelId);
     }
-    endAttempt(id);
-    signInChecks.delete(id);
-    delete signInByProvider[id];
-    delete signInErrors[id];
+    forgetProvider(id);
     delete settings.providers[id];
     if (settings.default_provider === id) settings.default_provider = defaultModel?.provider_id ?? "";
   }
@@ -722,7 +745,7 @@
     {#if providerIds.length === 0}
       <p class="settings-group-lead">Swage needs a provider before it can answer a message: a service that runs models, such as OpenAI or Anthropic, or a server of your own. Add one, give it its key, and its models are ready to use.</p>
     {/if}
-    {#each providerIds as id (id)}
+    {#each providerIds as id (`${replacements[id] ?? 0} ${id}`)}
       {@const provider = settings.providers[id]}
       <ProviderConfiguration
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}

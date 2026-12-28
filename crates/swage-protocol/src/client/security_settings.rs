@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::access::AccessGateMode;
 use super::permission::PermissionPreset;
+use super::resource::WaitsForYes;
 use super::settings::{RequireApprovalEntry, SandboxNetwork};
 
 /// The scope a set of security settings belongs to.
@@ -47,9 +48,11 @@ pub enum SecurityCheck {
     /// The token a client must carry to reach a gateway bound beyond
     /// loopback. Install-wide: it admits a client before any topic is chosen.
     AccessGate,
-    /// The preset a new session starts under: workspace asks at the
-    /// boundary and runs sandboxed.
+    /// The preset a new session starts under, relaxed where it is freer than
+    /// the one a new install starts on.
     SessionPreset,
+    /// What waits for the person's yes before an agent has it.
+    WaitsForYes,
     /// The local sockets a sandboxed command is kept from: all but its own
     /// and the few every command needs.
     LocalSockets,
@@ -84,9 +87,19 @@ pub struct EffectiveSecurityChecks {
     pub access_gate: AccessGateMode,
     /// The preset a new session in the scope starts under.
     pub permission_preset: PermissionPreset,
+    /// What waits for the person's yes before an agent has it, each by its
+    /// name, such as `administrator`; `private` is the
+    /// private places together. Where the list applies, changes to the list
+    /// or to how freely agents run also wait without being listed.
+    #[schemars(with = "Vec<String>")]
+    #[ts(type = "Array<string>")]
+    pub waits_for_yes: Vec<WaitsForYes>,
+    /// Whether what an agent would change in a new session in the scope
+    /// waits for the person's yes.
+    pub ask_before_changes: bool,
     /// Whether `dangerously_skip_permissions` is set for the scope or the
-    /// gateway: questions are skipped, while the grants still decide every
-    /// call.
+    /// gateway: questions are skipped, and what waited for a yes is had
+    /// without one. A tool denied by name stays denied.
     pub questions_skipped: bool,
     /// The local sockets a sandboxed command may connect to beyond its own,
     /// each a socket or a folder of them, by absolute path or from `~/`.
@@ -95,6 +108,11 @@ pub struct EffectiveSecurityChecks {
     /// asked, each an exact host or `*.suffix`. Read only while
     /// `sandbox_network` is `proxy`.
     pub egress_hosts: Vec<String>,
+    /// The sites an agent's browser opens without the person being asked,
+    /// each a host exactly as an address names it, on a private network or
+    /// this machine included. The gateway's own address is refused whatever
+    /// is listed.
+    pub browser_hosts: Vec<String>,
     /// The gateway's environment variables, by name, that every command
     /// started for an agent is also given. The install's alone, set in its
     /// configuration file and read when the gateway starts.
@@ -124,6 +142,15 @@ pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub permission_preset: Option<PermissionPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<String>>")]
+    #[ts(optional = nullable, type = "Array<string> | null")]
+    pub waits_for_yes: Option<Vec<WaitsForYes>>,
+    /// Where this is absent and `permission_preset` is not, the scope's
+    /// preset stands alone and nothing waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub ask_before_changes: Option<bool>,
     /// Replaces the list the scope beneath gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -132,6 +159,10 @@ pub struct SecurityOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub egress_hosts: Option<Vec<String>>,
+    /// Replaces the list the scope beneath gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub browser_hosts: Option<Vec<String>>,
 }
 
 /// A scope's security settings as the settings surface reads them.
@@ -144,12 +175,29 @@ pub struct SecuritySettingsResponse {
     pub effective: EffectiveSecurityChecks,
     pub overrides: SecurityOverrides,
     pub relaxed: Vec<RelaxedCheck>,
-    /// The install's checks as its configuration file has them, where a
-    /// hand edit left it otherwise than `effective`. They take effect when
-    /// the gateway next starts.
+    /// The tools a session in the scope asks about before they run, under any
+    /// preset but `unrestricted`: `effective.require_approval` with bundles
+    /// expanded and tools the scope denies left out, and the tools that
+    /// always ask. Absent from a record made before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
-    pub after_restart: Option<EffectiveSecurityChecks>,
+    pub tools_asked_about: Option<Vec<RequireApprovalEntry>>,
+    /// The install's checks as its configuration file has them, where a
+    /// hand edit left them, or the tools asked about, otherwise than they
+    /// run. They take effect when the gateway next starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub after_restart: Option<ChecksAfterRestart>,
+}
+
+/// The install's checks as the gateway will run them once it next starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+pub struct ChecksAfterRestart {
+    #[serde(flatten)]
+    pub checks: EffectiveSecurityChecks,
+    /// The tools a session will ask about, as
+    /// `SecuritySettingsResponse::tools_asked_about` gives them now.
+    pub tools_asked_about: Vec<RequireApprovalEntry>,
 }
 
 /// Changes to a scope's security overrides. Absent fields leave stored
@@ -159,7 +207,7 @@ pub struct SecuritySettingsResponse {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct SaveSecuritySettingsRequest {
-    /// Original approval rules, sockets or hosts for lists edited on the page.
+    /// Original entries for each list being edited or reset.
     /// Only differences from the supplied lists are applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_baseline: Option<SecurityOverrides>,
@@ -199,6 +247,22 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub permission_preset: Option<Option<PermissionPreset>>,
+    /// The edited list. Supply its original entries in list_baseline to keep unrelated changes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[schemars(with = "Option<Vec<String>>")]
+    #[ts(optional = nullable, type = "Array<string> | null")]
+    pub waits_for_yes: Option<Option<Vec<WaitsForYes>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional = nullable)]
+    pub ask_before_changes: Option<Option<bool>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -213,6 +277,13 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub egress_hosts: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_override"
+    )]
+    #[ts(optional = nullable)]
+    pub browser_hosts: Option<Option<Vec<String>>>,
 }
 
 // Serde calls this only for a present field, preserving explicit null as

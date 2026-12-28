@@ -10,7 +10,8 @@ mod protocol;
 mod supervisor;
 
 pub use client::{
-    AppServerClient, ClientError, ServerEvent, ServerRequest, ThreadEvent, ThreadEvents,
+    AppServerClient, Asked, ClientError, ServerEvent, ServerRequest, ThreadEvent, ThreadEvents,
+    Withdrawal,
 };
 pub use protocol::*;
 pub use supervisor::{

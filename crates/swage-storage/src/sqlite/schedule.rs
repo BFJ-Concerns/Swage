@@ -219,7 +219,7 @@ fn json_column<T: serde::Serialize>(value: Option<&T>) -> Result<Option<String>,
 const SCHEDULE_COLUMNS: &str = "id, message, status, kind, expression, session_policy, topic_id, \
      agent_id, session_id, delivery_json, gate_model, gate_criteria, next_run_at, last_run_at, \
      created_at, updated_at, creator_kind, creator_agent_id, gate_observations, \
-     script_json";
+     limits_handed_on_json, script_json";
 
 fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     let id: String = row.get(0)?;
@@ -241,7 +241,7 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     let creator_kind: String = row.get(16)?;
     let creator_agent_id: Option<String> = row.get(17)?;
     let gate_observations: Option<String> = row.get(18)?;
-    let script: Option<String> = row.get(19)?;
+    let script: Option<String> = row.get(20)?;
 
     Ok(Schedule {
         id: parse_uuid(&id)?,
@@ -259,7 +259,8 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
             )
         })?,
         gate: gate_from_columns(gate_model, gate_criteria, gate_observations)?,
-        script: json_from_column(19, script)?,
+        limits_handed_on: super::optional_json(row, 19)?,
+        script: json_from_column(20, script)?,
         next_run_at: parse_optional_dt(next_run_at)?,
         last_run_at: parse_optional_dt(last_run_at)?,
         created_at: parse_dt(&created_at)?,
@@ -354,9 +355,9 @@ impl ScheduleStore for SqliteStorage {
                  (id, message, status, kind, expression, session_policy, topic_id, agent_id,
                   session_id, creator_kind, creator_agent_id, delivery_json, gate_model,
                   gate_criteria, next_run_at, last_run_at, created_at, updated_at,
-                  gate_observations, script_json)
+                  gate_observations, limits_handed_on_json, script_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                  ?17, ?17, ?18, ?19)",
+                  ?17, ?17, ?18, ?19, ?20)",
                 params![
                     id.to_string(),
                     &schedule.message,
@@ -376,6 +377,7 @@ impl ScheduleStore for SqliteStorage {
                     &last_run_at,
                     &now_str,
                     &gate_observations,
+                    super::json_text(schedule.limits_handed_on.as_ref()),
                     &script_json,
                 ],
             )?;
@@ -390,6 +392,7 @@ impl ScheduleStore for SqliteStorage {
                 creator: schedule.creator,
                 delivery_routing: schedule.delivery_routing,
                 gate: schedule.gate,
+                limits_handed_on: schedule.limits_handed_on,
                 script: schedule.script,
                 next_run_at: schedule.next_run_at,
                 last_run_at: schedule.last_run_at,
@@ -476,6 +479,8 @@ impl ScheduleStore for SqliteStorage {
             .transpose()?;
         let gate = update.gate.flatten();
         let (gate_model, gate_criteria, gate_observations) = gate_columns(gate.as_ref());
+        let limits_set = update.limits_handed_on.is_some();
+        let limits = super::json_text(update.limits_handed_on.flatten().as_ref());
         let script_json = json_column(update.script.flatten().as_ref())?;
         let next_run_at = update.next_run_at.map(serialise_optional_dt);
         let last_run_at = update.last_run_at.map(serialise_optional_dt);
@@ -497,11 +502,12 @@ impl ScheduleStore for SqliteStorage {
                      gate_model = CASE WHEN ?11 THEN ?12 ELSE gate_model END,
                      gate_criteria = CASE WHEN ?11 THEN ?13 ELSE gate_criteria END,
                      gate_observations = CASE WHEN ?11 THEN ?20 ELSE gate_observations END,
-                     script_json = CASE WHEN ?21 THEN ?22 ELSE script_json END,
+                     limits_handed_on_json = CASE WHEN ?21 THEN ?22 ELSE limits_handed_on_json END,
+                     script_json = CASE WHEN ?23 THEN ?24 ELSE script_json END,
                      next_run_at = CASE WHEN ?14 THEN ?15 ELSE next_run_at END,
                      last_run_at = CASE WHEN ?16 THEN ?17 ELSE last_run_at END,
                      updated_at = ?18
-                 WHERE id = ?19 AND (?23 IS NULL OR delivery_json = ?23)",
+                 WHERE id = ?19 AND (?25 IS NULL OR delivery_json = ?25)",
                     params![
                         message_set,
                         &message,
@@ -523,6 +529,8 @@ impl ScheduleStore for SqliteStorage {
                         &updated_at,
                         &id_text,
                         &gate_observations,
+                        limits_set,
+                        &limits,
                         script_set,
                         &script_json,
                         &expected_delivery,
@@ -640,6 +648,36 @@ impl ScheduleStore for SqliteStorage {
                 row_to_schedule_run,
             )
             .optional()
+        })
+        .await
+    }
+
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT MIN(runs.schedule_id) FROM schedule_runs AS runs
+                     JOIN turns ON turns.id = runs.turn_id
+                     JOIN threads ON threads.id = turns.thread_id
+                     WHERE threads.session_id = ?1 AND runs.state = 'running'
+                       AND turns.state IN {}
+                     HAVING COUNT(DISTINCT runs.schedule_id) = 1",
+                    super::turn::LIVE_TURN_STATES
+                ),
+                params![session_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|id| {
+                Uuid::parse_str(&id).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()
         })
         .await
     }
@@ -1039,6 +1077,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1078,6 +1117,7 @@ mod tests {
             command: command.into(),
             then: ScriptFollowUp::WakeAgent,
             timeout_secs: Some(30),
+            needs: Vec::new(),
         };
         let gate = GateConfig {
             model: "small".into(),
@@ -1151,6 +1191,7 @@ mod tests {
                 command: "./check.sh".into(),
                 then: ScriptFollowUp::WakeAgent,
                 timeout_secs: None,
+                needs: Vec::new(),
             },
             started_at: Utc::now(),
             ended_at: None,
@@ -1521,6 +1562,7 @@ mod tests {
             script: None,
             next_run_at: Some(Utc::now()),
             last_run_at: None,
+            limits_handed_on: None,
         }
     }
 
@@ -2208,5 +2250,59 @@ mod tests {
                 .state,
             ScheduleRunState::Pending
         );
+    }
+
+    /// A schedule is at work in a session only while the turn under way is its
+    /// run's, and no other schedule's as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_schedule_at_work_is_the_one_whose_run_has_the_turn_under_way() {
+        let (storage, topic_id, session_id) = make_storage_with_session().await;
+        let thread_id = Uuid::new_v4();
+        let turns = [Uuid::new_v4(), Uuid::new_v4()];
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                     VALUES (?1, ?2, 'a', 'now', 'now')",
+                    params![thread_id.to_string(), session_id.to_string()],
+                )?;
+                for (turn, state) in turns.iter().zip(["completed", "processing"]) {
+                    conn.execute(
+                        "INSERT INTO turns (id, thread_id, agent_id, state, created_at)
+                         VALUES (?1, ?2, 'a', ?3, 'now')",
+                        params![turn.to_string(), thread_id.to_string(), state],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let running = async |turn_id| {
+            let schedule = storage
+                .create_schedule(fresh_schedule(topic_id))
+                .await
+                .unwrap();
+            let run = NewScheduleRun::pending(schedule.id, ScheduleRunTrigger::Tick, None);
+            let run = storage.create_schedule_run(run).await.unwrap();
+            let runs = ScheduleRunUpdate {
+                state: Some(ScheduleRunState::Running),
+                session_id: Some(session_id),
+                turn_id: Some(turn_id),
+                ..Default::default()
+            };
+            storage.update_schedule_run(run.id, runs).await.unwrap();
+            schedule.id
+        };
+        // Its turn is over and its output still being sent.
+        running(turns[0]).await;
+        assert_eq!(storage.schedule_at_work(session_id).await.unwrap(), None);
+        let at_work = running(turns[1]).await;
+        assert_eq!(
+            storage.schedule_at_work(session_id).await.unwrap(),
+            Some(at_work)
+        );
+        // One turn that takes two schedules' briefs is neither's.
+        running(turns[1]).await;
+        assert_eq!(storage.schedule_at_work(session_id).await.unwrap(), None);
     }
 }

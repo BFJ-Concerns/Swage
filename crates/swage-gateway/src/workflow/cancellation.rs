@@ -336,16 +336,28 @@ pub(super) async fn end_without_engine(
 ) -> Result<Option<WorkflowRun>, ApiError> {
     let id = run.id;
     let completed = outcome.state == "completed";
-    let claimed = finalise_workflow_run(state, id, &budget_wire(&run.budget), outcome)
-        .await
-        .map_err(internal)?;
-    let ended = state
-        .storage
-        .get_workflow_run(id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    let written = swage_storage::WorkflowRunRecord {
+        state: outcome.state.into(),
+        final_output: outcome.output.clone(),
+        handover: outcome.handover.clone(),
+        error_message: outcome.error.clone(),
+        wake_at: None,
+        timer_wake_at: None,
+        ..run.clone()
+    };
+    let claimed = Box::pin(finalise_workflow_run(
+        state,
+        id,
+        &budget_wire(&run.budget),
+        outcome,
+    ))
+    .await
+    .map_err(internal)?;
+    let read = state.storage.get_workflow_run(id).await;
     if !claimed {
+        let ended = read
+            .map_err(internal)?
+            .ok_or_else(|| ApiError::not_found("workflow run", id))?;
         // A completed run may already have swept while the stale claim was
         // present. Repeating its owner cleanup after withdrawing the claim
         // is idempotent; a running generation performs the cleanup itself
@@ -358,6 +370,20 @@ pub(super) async fn end_without_engine(
     if completed {
         state.worktree_host.cleanup_owner(id).await;
     }
+    // The ending is written, so the caller has one to tell of whether or not
+    // the run can be read back: what this function was given then stands in.
+    let ended = match read {
+        Ok(Some(ended)) => ended,
+        unread => {
+            if let Err(error) = unread {
+                tracing::warn!(run_id = %id, %error, "could not read back a workflow run that has ended");
+            }
+            swage_storage::WorkflowRunRecord {
+                completed_at: Some(chrono::Utc::now()),
+                ..written
+            }
+        }
+    };
     run_wire(ended).map(Some)
 }
 

@@ -50,6 +50,7 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
     about_other_tools: &[],
     operations: &["answer_workflow_run_hold", "post_workflow_run_event"],
     admits: &["answer_workflow_run_hold", "post_workflow_run_event"],
+    limits: |_, _| false,
 };
 
 /// What a person asked to allow an answer is told: which run it goes to, and

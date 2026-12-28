@@ -8,4 +8,4 @@
  * writes that way into their configuration, so an install that upgrades
  * keeps what it had.
  */
-export type PermissionPreset = "workspace" | "read_only" | "takes_what_it_needs" | "unrestricted_but_asks" | "unrestricted";
+export type PermissionPreset = "workspace" | "takes_what_it_needs" | "unrestricted_but_asks" | "unrestricted";

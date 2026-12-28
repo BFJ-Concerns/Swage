@@ -13,9 +13,10 @@ use async_trait::async_trait;
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use serde_json::{Value, json};
 use swage_core::{ToolError, tool_result_reference};
+use swage_protocol::client::resource::Resource;
 use swage_tool::context::ToolContext;
 use tokio::io::AsyncWriteExt;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
@@ -67,7 +68,10 @@ impl Tool for UrlFetchTool {
          back as they are, and any other kind of content is refused. The page is taken as \
          served, without running its scripts, so a page that builds itself in the browser \
          comes back with little in it; the `browser_*` tools, where they are offered, read \
-         such a page. An address on this machine or a private network is refused. A \
+         such a page. Fetching an address on this machine or a private network, such as a \
+         development server's, asks for its site: you have it at once, or the call asks the \
+         person and waits for the answer. The call also checks public sites on the person's \
+         `waits_for_yes` list for their permission. Swage's own address is never opened. A \
          redirect is followed, each address it leads to meeting the same checks as the one \
          given, and `final_url` in the result is the address that answered in the end. The \
          call fails, naming the address it stopped at, when a redirect leads to a refused \
@@ -123,7 +127,7 @@ impl Tool for UrlFetchTool {
         let offset_bytes = optional_offset_bytes(&params, self.name())?;
 
         let parsed_url = parse_fetch_url(&url, self.name())?;
-        ensure_url_target_is_safe(&parsed_url, self.name()).await?;
+        let first = self.allow(&parsed_url, &params, ctx).await?;
 
         let client = fetch_client(&parsed_url).map_err(|message| ToolError::ExecutionFailed {
             name: self.name().to_owned(),
@@ -135,7 +139,7 @@ impl Tool for UrlFetchTool {
             max_output_bytes: call_limits::page_size(&params, self.name(), self.max_output_bytes)?,
         };
         let mut value = call
-            .fetch_and_retain(client, parsed_url, url, offset_bytes, ctx)
+            .fetch_and_retain(client, (parsed_url, first), url, offset_bytes, &params, ctx)
             .await
             .map_err(ToolError::after_execution)?;
         if let Some(follow) = value.get_mut("follow_up") {
@@ -164,13 +168,70 @@ fn fetch_client(url: &reqwest::Url) -> Result<reqwest::Client, String> {
     })
 }
 
+/// Where an address a run may fetch leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Public,
+    /// This machine or a private network, on a site the run has.
+    Private,
+}
+
 impl UrlFetchTool {
+    /// Public sites are open unless the person listed one to wait for a yes.
+    /// A private destination always needs the run's access, and the gateway's
+    /// own address is nobody's. Each redirect is a fresh decision.
+    async fn allow(
+        &self,
+        url: &reqwest::Url,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Result<Destination, ToolError> {
+        let blocked = private_destination(url, self.name()).await?;
+        let gateway = ctx
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>();
+        let (Some(access), Some(host)) = (gateway.and_then(|g| g.access()), url.host_str()) else {
+            return match blocked {
+                Some(private) => Err(self.fetch_error(private.words)),
+                None => Ok(Destination::Public),
+            };
+        };
+        let site = Resource::site(host);
+        let destination = match blocked {
+            None if !access.now().await.waits_for_a_yes(&site) => return Ok(Destination::Public),
+            None => Destination::Public,
+            Some(private) => {
+                let Some(state) = gateway.and_then(|g| g.app_state()) else {
+                    return Err(self.fetch_error(private.words));
+                };
+                if let Some(port) = state.gateway_port {
+                    let own = crate::browser::OwnPort::default();
+                    own.serve(port);
+                    if let Some(refusal) = own.refusal(url).await {
+                        return Err(self.fetch_error(refusal));
+                    }
+                }
+                Destination::Private
+            }
+        };
+        let call = crate::turn::NamingCall {
+            tool: self,
+            arguments: params,
+            ctx,
+            here: true,
+        };
+        access.obtain(&[site], call).await?;
+        Ok(destination)
+    }
+
     async fn fetch_response(
         &self,
         client: &reqwest::Client,
-        mut url: reqwest::Url,
+        (mut url, mut destination): (reqwest::Url, Destination),
+        params: &Value,
+        ctx: &dyn ToolContext,
     ) -> Result<reqwest::Response, ToolError> {
-        let deadline = Instant::now() + self.timeout;
+        let mut deadline = Instant::now() + self.timeout;
         let mut redirects = 0;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -189,9 +250,11 @@ impl UrlFetchTool {
                     };
                     self.fetch_error(message)
                 })?;
-            ensure_connected_peer_is_safe(response.remote_addr(), self.name()).map_err(
-                |error| self.fetch_error(format!("Connection to {url} refused: {error}")),
-            )?;
+            if destination == Destination::Public {
+                ensure_connected_peer_is_safe(response.remote_addr(), self.name()).map_err(
+                    |error| self.fetch_error(format!("Connection to {url} refused: {error}")),
+                )?;
+            }
 
             let Some(target) = redirect_target(&response, self.name())? else {
                 return Ok(response);
@@ -201,12 +264,20 @@ impl UrlFetchTool {
                     "Too many redirects at {url} (limit {MAX_REDIRECTS}); next address: {target}"
                 )));
             }
-            timeout_at(
-                deadline,
-                ensure_redirect_target_is_safe(&url, &target, self.name()),
-            )
-            .await
-            .map_err(|_| self.fetch_error(self.timeout_message(&target)))??;
+            // A person may be asked about where it leads, and their time is
+            // not the fetch's.
+            let asked = Instant::now();
+            destination = match self.allow(&target, params, ctx).await {
+                Ok(destination) => destination,
+                Err(refusal @ ToolError::ResourceRefused { .. }) => return Err(refusal),
+                Err(error) => {
+                    let reason = redirect_refusal_reason(error);
+                    return Err(self.fetch_error(format!(
+                        "Redirect from {url} to {target} refused: {reason}"
+                    )));
+                }
+            };
+            deadline += asked.elapsed();
             url = target;
             redirects += 1;
         }
@@ -226,12 +297,13 @@ impl UrlFetchTool {
     async fn fetch_and_retain(
         &self,
         client: reqwest::Client,
-        parsed_url: reqwest::Url,
+        first: (reqwest::Url, Destination),
         url: String,
         offset_bytes: usize,
+        params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        let mut response = self.fetch_response(&client, parsed_url).await?;
+        let mut response = self.fetch_response(&client, first, params, ctx).await?;
         let final_url = response.url().to_string();
         let status = response.status();
         if !status.is_success() {
@@ -378,22 +450,6 @@ fn redirect_target(
         failure(format!("redirect to {target} refused: {reason}"))
     })?;
     Ok(Some(target))
-}
-
-async fn ensure_redirect_target_is_safe(
-    from: &reqwest::Url,
-    target: &reqwest::Url,
-    tool_name: &str,
-) -> Result<(), ToolError> {
-    ensure_url_target_is_safe(target, tool_name)
-        .await
-        .map_err(|error| {
-            let reason = redirect_refusal_reason(error);
-            ToolError::ExecutionFailed {
-                name: tool_name.to_owned(),
-                message: format!("Redirect from {from} to {target} refused: {reason}"),
-            }
-        })
 }
 
 fn redirect_refusal_reason(error: ToolError) -> String {
@@ -612,6 +668,7 @@ fn ensure_fetch_scheme(url: &reqwest::Url, tool_name: &str) -> Result<(), ToolEr
     }
 }
 
+/// Refuse an address that leads to this machine or a private network.
 pub(crate) async fn ensure_url_target_is_safe(
     parsed_url: &reqwest::Url,
     tool_name: &str,
@@ -624,8 +681,34 @@ pub(crate) async fn ensure_url_target_is_safe(
 pub(crate) async fn check_url_target(
     parsed_url: &reqwest::Url,
     tool_name: &str,
-    local: impl Fn(String) -> String + Copy,
+    local: impl Fn(String) -> String,
 ) -> Result<(), ToolError> {
+    match private_destination(parsed_url, tool_name).await? {
+        None => Ok(()),
+        Some(private) => Err(ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: if private.established {
+                local(private.words)
+            } else {
+                private.words
+            },
+        }),
+    }
+}
+
+/// How an address leads to this machine or a private network.
+struct PrivateDestination {
+    words: String,
+    /// Whether it is known to, and not only taken to where Swage cannot tell.
+    established: bool,
+}
+
+/// How `parsed_url` leads to this machine or a private network; `None` for a
+/// public address.
+async fn private_destination(
+    parsed_url: &reqwest::Url,
+    tool_name: &str,
+) -> Result<Option<PrivateDestination>, ToolError> {
     let host = parsed_url
         .host()
         .ok_or_else(|| ToolError::InvalidParameters {
@@ -642,16 +725,16 @@ pub(crate) async fn check_url_target(
 
     // An address literal is checked as written; only a name is looked up.
     let host = match host {
-        url::Host::Ipv4(ip) => return ensure_public_ip(IpAddr::V4(ip), tool_name, local),
-        url::Host::Ipv6(ip) => return ensure_public_ip(IpAddr::V6(ip), tool_name, local),
+        url::Host::Ipv4(ip) => return Ok(private_address(IpAddr::V4(ip))),
+        url::Host::Ipv6(ip) => return Ok(private_address(IpAddr::V6(ip))),
         url::Host::Domain(host) => host,
     };
 
     if is_blocked_hostname(host) {
-        return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_owned(),
-            message: local(format!("Blocked private or metadata destination: {host}")),
-        });
+        return Ok(Some(PrivateDestination {
+            words: format!("Blocked private or metadata destination: {host}"),
+            established: true,
+        }));
     }
 
     let resolved = tokio::net::lookup_host((host, port))
@@ -664,7 +747,9 @@ pub(crate) async fn check_url_target(
     let mut saw_address = false;
     for addr in resolved {
         saw_address = true;
-        ensure_public_ip(addr.ip(), tool_name, local)?;
+        if let Some(private) = private_address(addr.ip()) {
+            return Ok(Some(private));
+        }
     }
 
     if !saw_address {
@@ -674,7 +759,7 @@ pub(crate) async fn check_url_target(
         });
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn is_blocked_hostname(host: &str) -> bool {
@@ -683,28 +768,36 @@ fn is_blocked_hostname(host: &str) -> bool {
         .any(|blocked| host.eq_ignore_ascii_case(blocked))
 }
 
-fn ensure_public_ip(
-    ip: IpAddr,
-    tool_name: &str,
-    local: impl FnOnce(String) -> String,
-) -> Result<(), ToolError> {
+fn private_address(ip: IpAddr) -> Option<PrivateDestination> {
     if swage_provider::endpoint_reach::is_private_or_metadata_address(ip) {
-        return Err(ToolError::ExecutionFailed {
-            name: tool_name.to_owned(),
-            message: local(format!("Blocked private or metadata destination: {ip}")),
+        return Some(PrivateDestination {
+            words: format!("Blocked private or metadata destination: {ip}"),
+            established: true,
         });
     }
-    let message = match swage_provider::own_addresses::leads_here(ip) {
-        Ok(false) => return Ok(()),
-        Ok(true) => local(format!("Blocked destination on this machine: {ip}")),
-        Err(error) => format!(
-            "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
-        ),
-    };
-    Err(ToolError::ExecutionFailed {
-        name: tool_name.to_owned(),
-        message,
-    })
+    match swage_provider::own_addresses::leads_here(ip) {
+        Ok(false) => None,
+        Ok(true) => Some(PrivateDestination {
+            words: format!("Blocked destination on this machine: {ip}"),
+            established: true,
+        }),
+        Err(error) => Some(PrivateDestination {
+            words: format!(
+                "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
+            ),
+            established: false,
+        }),
+    }
+}
+
+fn ensure_public_ip(ip: IpAddr, tool_name: &str) -> Result<(), ToolError> {
+    match private_address(ip) {
+        None => Ok(()),
+        Some(private) => Err(ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: private.words,
+        }),
+    }
 }
 
 fn ensure_connected_peer_is_safe(
@@ -718,7 +811,7 @@ fn ensure_connected_peer_is_safe(
         });
     };
 
-    ensure_public_ip(remote_addr.ip(), tool_name, std::convert::identity)
+    ensure_public_ip(remote_addr.ip(), tool_name)
 }
 
 /// Convert HTML bytes to readable plain text using html2text.
@@ -751,6 +844,111 @@ mod tests {
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    async fn turn_with_listed_site() -> crate::tool_executor::GatewayToolContext {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let mut config = swage_config::ResolvedConfig::default();
+        config
+            .waits_for_yes
+            .0
+            .push("site:93.184.216.34".parse().unwrap());
+        let (state, session) =
+            crate::test_support::make_state_with_config(Vec::new(), config).await;
+        let access =
+            crate::turn::TurnAccess::for_tests(&state, session, PermissionPreset::Workspace);
+        let mut gateway = crate::tool_executor::GatewayToolContext::new(
+            &MockToolContext::new("agent", session.to_string()),
+            tokio::sync::mpsc::unbounded_channel().0,
+            state.storage.clone(),
+        )
+        .with_app_state(Some(state));
+        gateway.access = Some(std::sync::Arc::new(access));
+        gateway
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_public_site_needs_one_yes_to_fetch_in_the_turn() {
+        use std::sync::{Arc, Mutex};
+        use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+        use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+
+        #[derive(Default)]
+        struct Person(Mutex<Vec<QuestionSubject>>);
+
+        #[async_trait]
+        impl AskQuestion for Person {
+            async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+                self.0.lock().unwrap().push(question.subject);
+                Ok(AnswerScope::Once)
+            }
+        }
+
+        let person = Arc::new(Person::default());
+        let gateway = turn_with_listed_site()
+            .await
+            .with_questions(Some(person.clone()));
+        for url in [
+            "http://93.184.216.35/",
+            "http://93.184.216.34/",
+            "https://93.184.216.34/page",
+        ] {
+            let target = url.parse().unwrap();
+            let params = json!({ "url": url });
+            assert_eq!(
+                tool().allow(&target, &params, &gateway).await.unwrap(),
+                Destination::Public
+            );
+        }
+        assert_eq!(
+            *person.0.lock().unwrap(),
+            [QuestionSubject::Site {
+                host: "93.184.216.34".into()
+            }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_to_a_listed_public_site_stops_without_a_yes() {
+        // Keep even an unexpected second request on the local test server.
+        let endpoint = axum::Router::new()
+            .route(
+                "/start",
+                axum::routing::get(|| async {
+                    axum::response::Redirect::temporary("http://93.184.216.34/next")
+                }),
+            )
+            .route("/next", axum::routing::get(|| async { "next" }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy).unwrap())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let gateway = turn_with_listed_site().await;
+        let start = format!("{proxy}/start");
+        let result = tool()
+            .fetch_response(
+                &client,
+                (start.parse().unwrap(), Destination::Private),
+                &json!({"url": start}),
+                &gateway,
+            )
+            .await;
+        server.abort();
+        let Err(ToolError::ResourceRefused { refusal, .. }) = result else {
+            panic!("expected the redirect to wait for the person, got {result:?}");
+        };
+        assert_eq!(refusal.lacks[0].name, "site:93.184.216.34");
+        assert_eq!(
+            refusal.lacks[0].because,
+            Some(swage_protocol::client::resource::RefusedBecause::NobodyToAsk)
+        );
     }
 
     #[test]
@@ -822,15 +1020,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_redirect_to_private_address_names_the_tool_once() {
-        let from = "https://example.com/old/page".parse().unwrap();
+    async fn a_private_address_is_refused_outside_a_turn_naming_the_tool_once() {
         let target = "http://127.0.0.1/".parse().unwrap();
-        let error = ensure_redirect_target_is_safe(&from, &target, "url_fetch")
-            .await
-            .unwrap_err();
+        let error = tool().allow(&target, &json!({}), &ctx()).await.unwrap_err();
         let message = error.to_string();
-        assert!(message.contains(from.as_str()), "{message}");
-        assert!(message.contains(target.as_str()), "{message}");
         assert!(
             message.contains("Blocked private or metadata destination"),
             "{message}"
@@ -845,26 +1038,21 @@ mod tests {
             .await
             .expect("a public IPv6 literal is fetched");
 
-        let from: reqwest::Url = "https://example.com/old/page".parse().unwrap();
         for mapped in [
             "http://[::ffff:127.0.0.1]:8080/",
             "http://[::ffff:10.0.0.1]/",
             "http://[::ffff:169.254.169.254]/latest/meta-data/",
         ] {
             let target: reqwest::Url = mapped.parse().unwrap();
-            for error in [
-                ensure_url_target_is_safe(&target, "url_fetch").await,
-                ensure_redirect_target_is_safe(&from, &target, "url_fetch").await,
-            ]
-            .map(Result::unwrap_err)
-            {
-                assert!(
-                    error
-                        .to_string()
-                        .contains("Blocked private or metadata destination"),
-                    "{mapped}: {error}"
-                );
-            }
+            let error = ensure_url_target_is_safe(&target, "url_fetch")
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Blocked private or metadata destination"),
+                "{mapped}: {error}"
+            );
         }
 
         let mapped_loopback = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 80));

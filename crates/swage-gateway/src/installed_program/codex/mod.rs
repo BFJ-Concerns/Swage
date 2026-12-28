@@ -10,8 +10,10 @@
 mod calls;
 mod confinement;
 mod items;
+mod limits;
 mod requests;
 mod turns;
+mod whole_machine;
 mod work;
 
 use std::collections::HashSet;
@@ -41,6 +43,7 @@ use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
 use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
 use super::program::{Failure, Heard, Program, Task, Worker, count};
+use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
 use super::{CallsOf, ProgramTurn, account, record_audit};
 use crate::completion_record::turn_cost::TurnCosts;
 use crate::state::{AppState, codex_app_server};
@@ -269,7 +272,8 @@ pub(super) struct Codex<'a> {
     reach: Option<Arc<dyn GrantedReach>>,
     /// What Codex may do by itself, settled as the turn began: its sandbox
     /// cannot be changed while one of its turns runs.
-    confinement: Confinement,
+    confinement: Arc<Confinement>,
+    limits: limits::Limits,
     grants: watch::Receiver<u64>,
     /// The change of the grants the confinement was last found to allow for.
     judged: AtomicU64,
@@ -361,15 +365,6 @@ impl Thread {
         }
     }
 
-    /// Take what Codex said of a turn it has yet to say it began for the
-    /// turn's own, where nobody will be left to hear it say so.
-    fn take_held_for_ours(&mut self, turns: &CodexTurns, tell: &mut dyn FnMut(Heard)) {
-        for arrived in std::mem::take(&mut self.held) {
-            turns.take_for_asked(&self.id, &arrived.notification);
-            let _ = self.note(&arrived, turns, tell);
-        }
-    }
-
     /// Note what Codex said, where it is of one of these turns, and give how
     /// the one last asked for ended where it says that. An agent Codex
     /// started just now is stopped with the rest.
@@ -391,7 +386,8 @@ impl Thread {
             return None;
         }
         // Whichever of its agents did it.
-        match self.work.note(notification).and_then(items::heard) {
+        let told = self.work.note(notification);
+        match told.and_then(|told| items::heard(&told, &self.id)) {
             Some(ended @ Heard::Did { .. }) if *since_stop => self.ended_since.push(ended),
             Some(heard) => tell(heard),
             None => {}
@@ -439,7 +435,7 @@ impl Thread {
         rest.extend(
             cut_off
                 .iter()
-                .map(|piece| items::cut_off(piece, is_stopped(&piece.thread_id, turns))),
+                .map(|piece| items::cut_off(piece, &self.id, is_stopped(&piece.thread_id, turns))),
         );
         self.tell_of_a_cut_off(turns, &mut |heard| rest.push(heard));
         rest
@@ -503,7 +499,6 @@ fn take_for_the_record(
 ) {
     if let Some(thread) = thread {
         thread.catch_up(turns, tell);
-        thread.take_held_for_ours(turns, tell);
         for heard in thread.take_rest(turns) {
             tell(heard);
         }
@@ -553,8 +548,8 @@ async fn follow_late_start(
             loop {
                 turns.no_start_awaited().await;
                 turns.ask_again_of_what_had_not_begun();
-                let goes_on = stop_all(&turns, thread.as_mut(), &mut tell).await;
-                if !goes_on.may_have_started {
+                stop_all(&turns, thread.as_mut(), &mut tell).await;
+                if !turns.may_yet_start() {
                     return;
                 }
             }
@@ -592,7 +587,7 @@ async fn record_what_goes_on(
     } else {
         (
             "installed_program_not_stopped",
-            "Codex did not stop work it was asked to stop",
+            "Codex did not say that it had stopped work it was asked to stop",
         )
     };
     let recorded = record_audit(
@@ -617,7 +612,7 @@ async fn confinement(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
 ) -> Result<Confinement, AgentError> {
-    let reach = match reach {
+    let sandbox = match reach {
         Some(reach) => Some(reach.reach().await.map_err(|error| {
             AgentError::InvalidConfig(format!(
                 "what Codex may reach in this session could not be settled: {error}"
@@ -625,7 +620,16 @@ async fn confinement(
         })?),
         None => None,
     };
-    Confinement::of(turn, reach.as_ref())
+    let mut waiting = Vec::new();
+    if let Some(reach) = reach {
+        let access = reach.access();
+        for tool in [COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL] {
+            if access.granted_tool_waits(tool).await {
+                waiting.push(tool);
+            }
+        }
+    }
+    Confinement::of(turn, sandbox.as_ref(), |tool| waiting.contains(&tool))
 }
 
 /// Codex's own failures, in the turn's terms.
@@ -673,12 +677,13 @@ impl<'a> Codex<'a> {
         // Read before the grants are, so that no change is missed.
         let grants = state.sandbox_grants.changes();
         let judged = AtomicU64::new(*grants.borrow());
-        let confinement = confinement(&request.turn, request.reach.as_deref()).await?;
+        let confinement = Arc::new(confinement(&request.turn, request.reach.as_deref()).await?);
         Ok(Self {
             state,
             turn: &request.turn,
             calls: CallsOf::the(request),
             reach: request.reach.clone(),
+            limits: limits::Limits::new(Arc::clone(&confinement)),
             confinement,
             grants,
             judged,
@@ -867,7 +872,13 @@ impl<'a> Codex<'a> {
                     }
                     // The item was announced before the request about it.
                     let item = thread.work.asked_about(&request.params);
-                    answers.push(requests::ask(task, &thread.client, request, item.as_ref()));
+                    answers.push(requests::ask(
+                        task,
+                        &thread.client,
+                        &self.limits,
+                        request,
+                        item.as_ref(),
+                    ));
                 }
                 Some(ThreadEvent::StopAsked) => thread.stop_asked = true,
                 Some(ThreadEvent::Notification(notification)) => {
@@ -876,7 +887,17 @@ impl<'a> Codex<'a> {
                         since_stop: thread.stop_asked,
                     };
                     let tell = &mut |heard| task.hear(heard);
-                    if let Some(ended) = thread.note(&arrived, &self.turns, tell) {
+                    let ended = thread.note(&arrived, &self.turns, tell);
+                    let said = &arrived.notification;
+                    if self.turns.include(&said.params)
+                        && let Some(command) = self.limits.note(said)
+                        && !arrived.since_stop
+                    {
+                        let reach = self.reach.as_deref();
+                        limits::explain(&thread.client, self.turn, reach, &self.limits, &command)
+                            .await;
+                    }
+                    if let Some(ended) = ended {
                         return ended;
                     }
                 }
@@ -972,9 +993,6 @@ impl Worker for Codex<'_> {
             }
             let tell = &mut |heard| rest.push(heard);
             thread.catch_up(&self.turns, tell);
-            if shuts_down.is_cancelled() {
-                thread.take_held_for_ours(&self.turns, tell);
-            }
         }
         rest.extend(thread.take_rest(&self.turns));
         if thread.work.went_unheard() {
@@ -1017,7 +1035,7 @@ impl Worker for Codex<'_> {
             thread.take_rest(&self.turns).into_iter().for_each(tell);
         }
         record_what_goes_on(self.state, execution, &on_record, &goes_on).await;
-        if goes_on.may_have_started {
+        if self.turns.may_yet_start() {
             // A gateway that shuts down waits for what this then records.
             self.state.record_writes.spawn(follow_late_start(
                 self.state.clone(),

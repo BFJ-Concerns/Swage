@@ -382,27 +382,39 @@ fn refused(why: &str) -> rusqlite::Error {
     )
 }
 
-/// Each remembered yes to using the secret `id`, for a call or on a website.
-fn answers_about(
-    conn: &Connection,
-    id: Uuid,
-) -> Result<Vec<StoredRememberedAnswer>, rusqlite::Error> {
-    let mut answers = super::approval::every_remembered_answer(conn)?;
-    answers.retain(|stored| match &stored.answer.subject {
+/// Whether `subject` is using the secret `id`, for a call or on a website.
+fn is_about(subject: &QuestionSubject, id: Uuid) -> bool {
+    match subject {
         QuestionSubject::Secret { secret_id, .. } => *secret_id == id,
         QuestionSubject::Resource { resource } => {
             matches!(resource.item, ResourceItem::Login { id: Some(login), .. } if login == id)
         }
         _ => false,
-    });
+    }
+}
+
+/// Each remembered yes to using the secret `id`.
+fn answers_about(
+    conn: &Connection,
+    id: Uuid,
+) -> Result<Vec<StoredRememberedAnswer>, rusqlite::Error> {
+    let mut answers = super::approval::every_remembered_answer(conn)?;
+    answers.retain(|stored| is_about(&stored.answer.subject, id));
     Ok(answers)
 }
 
+/// End every yes given to using the secret `id`: the remembered ones, and one
+/// given for one time that no work has taken up yet.
 fn forget_answers_about(conn: &Connection, id: Uuid, source: &str) -> rusqlite::Result<()> {
     for stored in answers_about(conn, id)? {
         super::approval::forget_remembered_answer(conn, &stored, source, None)?;
     }
-    Ok(())
+    super::approval::spend_unused_answers(conn, |question| {
+        question
+            .allows()
+            .iter()
+            .any(|allowed| is_about(allowed, id))
+    })
 }
 
 /// Show each remembered yes to the secret `id` under the name it has now. Two
@@ -1523,6 +1535,90 @@ mod tests {
         );
     }
 
+    /// Marking a login ends the yeses given before it, one that its work has
+    /// not come back for among them. One about another login stands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_nothing_has_used_yet_ends_as_its_login_is_marked() {
+        use swage_protocol::client::question::{AnswerScope, QuestionOwner};
+        use swage_protocol::client::resource::Resource;
+
+        use crate::store::{ApprovalStore, SessionStore, TopicStore};
+
+        let _guard = with_managed_secret_key().await;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(crate::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let mut asked = Vec::new();
+        let call = ("shell".to_owned(), serde_json::json!({"command": "date"}));
+        for name in ["mail", "bank"] {
+            let id = storage
+                .create_secret(login(name, LoginDetails::default()))
+                .await
+                .unwrap()
+                .id;
+            let subject = QuestionSubject::Resource {
+                resource: Resource {
+                    machine: None,
+                    item: ResourceItem::Login {
+                        id: Some(id),
+                        name: name.into(),
+                    },
+                },
+            };
+            let question = storage
+                .create_approval(crate::model::NewApprovalRequest {
+                    owner: QuestionOwner::Session(session),
+                    agent_id: "post".into(),
+                    subject: subject.clone(),
+                    offered: vec![AnswerScope::Once],
+                    tool_name: Some(call.0.clone()),
+                    tool_arguments: Some(call.1.clone()),
+                    hook_name: None,
+                    prompt: format!("Let the agent use {name}?"),
+                    context: None,
+                    timeout_at: None,
+                    timeout_policy: Default::default(),
+                    place: None,
+                })
+                .await
+                .unwrap();
+            storage
+                .decide_session_question(
+                    session,
+                    question.id,
+                    crate::model::SessionQuestionDecision::Allow {
+                        scope: AnswerScope::Once,
+                        remember: Vec::new(),
+                        reason: None,
+                    },
+                )
+                .await
+                .unwrap();
+            asked.push((id, subject));
+        }
+        let marked = LoginDetails {
+            waits_for_yes: true,
+            ..LoginDetails::default()
+        };
+        storage
+            .set_secret_details(asked[0].0, "mail".into(), marked, PERSON)
+            .await
+            .unwrap();
+        let mut taken = Vec::new();
+        for (_, subject) in asked {
+            let answer = storage
+                .use_answer(vec![session], None, subject, Some(call.clone()), Vec::new())
+                .await
+                .unwrap();
+            taken.push(answer.is_some());
+        }
+        assert_eq!(taken, [false, true]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_login_ends_with_its_date_its_conversation_or_its_schedule() {
         use crate::store::{SessionStore, TopicStore};
@@ -1616,6 +1712,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1687,6 +1784,7 @@ mod tests {
                     script: None,
                     next_run_at: Some(Utc::now()),
                     last_run_at: None,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();

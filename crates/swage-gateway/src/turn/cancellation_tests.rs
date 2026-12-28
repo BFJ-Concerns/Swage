@@ -6,7 +6,7 @@ use swage_hook::{Hook, HookRegistration};
 use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, ThreadState};
-use swage_storage::store::{SessionStore, ThreadStore, TopicStore, TurnStore};
+use swage_storage::store::{ApprovalStore, SessionStore, ThreadStore, TopicStore, TurnStore};
 use tokio::sync::Notify;
 
 use super::*;
@@ -242,6 +242,106 @@ async fn shutdown_reports_interruption_live_and_in_the_reloaded_conversation() {
         .unwrap()
         .unwrap();
     assert_eq!(turn.failure_message.as_deref(), Some(live_reason));
+}
+
+/// The person can answer after a restart what a turn was waiting on as the
+/// gateway stopped, and the work goes on from their answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_that_waited_as_the_gateway_stopped_goes_on_from_the_answer() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let session_id = session.id;
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    let gateway = |rounds| {
+        AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(MultiRoundMockProvider::new(rounds)),
+            crate::test_support::sandboxed_turn_config(),
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(crate::test_support::echo_tool()) as Arc<dyn crate::tool::Tool>,
+            ]),
+            None,
+        )
+    };
+    let mut state = gateway(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "asks".into(),
+            name: "echo".into(),
+            arguments: serde_json::json!({ "text": "gated" }),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]]);
+    let mut hooks = HookRegistry::new();
+    hooks.register(HookRegistration::new(Arc::new(ApprovePreToolHook)));
+    state.hook_registry = Some(Arc::new(hooks));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let running = state.clone();
+    let turn = tokio::spawn(async move {
+        process_turn(
+            &running,
+            session_id,
+            None,
+            "Use the gated tool",
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    let asked = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ServerEvent::ApprovalRequired { approval_id, .. } =
+                rx.recv().await.expect("the person is asked")
+            {
+                break approval_id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    crate::shutdown::shutdown_active_turns(&state).await;
+    turn.await.unwrap().unwrap();
+    let question = storage.get_approval(asked).await.unwrap().unwrap();
+    assert_eq!(question.state, swage_storage::ApprovalState::Pending);
+
+    let restarted = gateway(vec![vec![
+        StreamChunk::Delta {
+            content: "Went on.".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(swage_core::FinishReason::Stop),
+        },
+    ]]);
+    crate::question::in_words::answer(&restarted, session_id, None, "yes")
+        .await
+        .unwrap()
+        .expect("the question takes the answer");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+            if turns.iter().any(|turn| {
+                turn.state == swage_storage::TurnState::Completed
+                    && turn.assistant_response.as_deref() == Some("Went on.")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the work goes on from the answer");
 }
 
 /// Shutdown does not end a turn ahead of its reply: when the store refuses

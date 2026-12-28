@@ -27,6 +27,7 @@ mod link;
 pub(crate) mod process;
 pub(crate) mod program;
 mod reach;
+mod request;
 mod requests;
 #[cfg(test)]
 mod tests;
@@ -57,6 +58,7 @@ use uuid::Uuid;
 
 use self::process::Launcher;
 use self::program::{CallUsage, Failure, Heard, Program, Task, Worker};
+use self::request::Conversation;
 use self::requests::TakenUp;
 use crate::completion_record::turn_cost::{self, Part};
 use crate::state::AppState;
@@ -254,22 +256,18 @@ struct Handed {
 
 impl Handed {
     /// Everything, for a program that knows nothing of the conversation.
-    fn whole(context: &[ChatMessage]) -> Self {
-        let asked: Vec<_> = context
-            .iter()
-            .enumerate()
-            .filter(|(at, message)| is_asked(context, *at, message))
-            .map(|(_, message)| message.text_content())
-            .collect();
+    fn whole(context: &Conversation) -> Self {
+        let asked: Vec<_> = context.asked().map(ChatMessage::text_content).collect();
         Self {
-            instructions: instructions(context, &said_before(context)),
+            instructions: instructions(context.messages(), &context.said_before()),
             prompt: asked.join("\n\n"),
         }
     }
 
     /// What is new to a program that holds the conversation up to its last
     /// reply, all but what was `said_before` it began.
-    fn since_last_reply(context: &[ChatMessage], said_before: &str) -> Self {
+    fn since_last_reply(context: &Conversation, said_before: &str) -> Self {
+        let context = context.messages();
         let since = context
             .iter()
             .rposition(|message| message.role() == Role::Assistant)
@@ -281,52 +279,12 @@ impl Handed {
     }
 }
 
-/// `context` with something for the turn to answer: the person's message,
-/// where whoever put the context together left it out.
-fn asking(mut context: Vec<ChatMessage>, user_message: &str) -> Vec<ChatMessage> {
-    let asks = context
-        .iter()
-        .enumerate()
-        .any(|(at, message)| is_asked(&context, at, message));
-    if !asks {
-        context.push(ChatMessage::new(Role::User, user_message.to_owned()));
-    }
-    context
-}
-
-/// Whether `message`, at `at`, is part of what the turn is to answer: the
-/// person's last message with whatever was delivered to the thread after it,
-/// or the last delivery where no person spoke. A tool's results are kept
-/// under the same role and are neither.
-fn is_asked(context: &[ChatMessage], at: usize, message: &ChatMessage) -> bool {
-    let to_answer =
-        |message: &ChatMessage| message.role() == Role::User && !message.carries_tool_result();
-    to_answer(message)
-        && context
-            .iter()
-            .rposition(ChatMessage::is_from_person)
-            .or_else(|| context.iter().rposition(to_answer))
-            .is_some_and(|from| at >= from)
-}
-
 fn texts_by(role: Role, messages: &[ChatMessage]) -> Vec<String> {
     messages
         .iter()
         .filter(|message| message.role() == role)
         .map(ChatMessage::text_content)
         .collect()
-}
-
-/// What was said and done before what the turn is to answer: each message under
-/// its speaker's name, the tools called and what they returned among them.
-fn said_before(context: &[ChatMessage]) -> String {
-    let before: Vec<_> = context
-        .iter()
-        .enumerate()
-        .filter(|(at, message)| message.role() != Role::System && !is_asked(context, *at, message))
-        .map(|(_, message)| message.clone())
-        .collect();
-    swage_core::transcript_for_model_context(&before)
 }
 
 /// The session's instructions with what was `said_before` the program's own
@@ -480,7 +438,15 @@ pub(crate) async fn run_turn(
             }
         }
         AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut => {
-            TurnEnding::Interrupted(error.to_string())
+            // The program has just been waited on to stop, and a Stop can
+            // have been accepted meanwhile.
+            match ownership
+                .conclude(request.turn_id(), TurnState::Interrupted)
+                .await
+            {
+                TurnState::Cancelled => TurnEnding::Cancelled,
+                _ => TurnEnding::Interrupted(error.to_string()),
+            }
         }
         _ => {
             let event = told.unwrap_or_else(|| AgentEvent::Error {
@@ -542,21 +508,36 @@ async fn run_model<'a>(
     // The program is handed the turn's context once and makes its own model
     // calls inside it: the steps before the model call see that context
     // once, as round 1.
-    let given = asking(turn.context().to_vec(), &request.user_message);
-    let as_given = said_before(&given);
-    let context = match request.model_call_steps.as_ref() {
-        Some(steps) => tokio::select! {
-            biased;
-            () = turn.stopped() => return Err(AgentError::Cancelled),
-            context = steps.before(1, given) => context,
-        },
-        None => given,
+    let given = Conversation::asking(turn.context().to_vec(), &request.user_message);
+    let (context, history_changed) = match request.model_call_steps.as_ref() {
+        Some(steps) => {
+            let returned = tokio::select! {
+                biased;
+                () = turn.stopped() => return Err(AgentError::Cancelled),
+                returned = steps.before(1, given.messages().to_vec()) => returned,
+            };
+            let context = given.as_returned(returned);
+            // A program that goes on with its own conversation holds what was
+            // said before as it was said, and goes by it until it is
+            // corrected. Where a step changed either, the turn starts over
+            // with one that is handed all of it, and so does the turn after.
+            let changed =
+                context.said_before() != given.said_before() || !context.corrects_as(&given);
+            (context, changed)
+        }
+        None => (given, false),
     };
     request.required_step_error()?;
-    // A program that goes on with its own conversation holds what was said
-    // before as it was said. Where a step changed that, the turn starts over
-    // with one that is handed all of it, and so does the turn after.
-    let history_changed = said_before(&context) != as_given;
+    // The steps' word on the request is the last one: what they took out is
+    // not put back.
+    if context
+        .asked()
+        .all(|message| message.text_content().trim().is_empty())
+    {
+        return Err(AgentError::InvalidConfig(
+            "a step before the model call left nothing for the model to answer".to_owned(),
+        ));
+    }
     // The program may have to be started to answer for either of what follows,
     // which a Stop does not wait for.
     let made = tokio::select! {
@@ -597,15 +578,8 @@ async fn run_model<'a>(
             let new = Handed::since_last_reply(&context, &kept.said_before);
             (with_requirements(new), Some(kept.id), kept.said_before)
         }
-        None => (whole(), None, said_before(&context)),
+        None => (whole(), None, context.said_before()),
     };
-    // The steps' word on the request is the last one: what they took out is
-    // not put back.
-    if handed.prompt.trim().is_empty() {
-        return Err(AgentError::InvalidConfig(
-            "a step before the model call left nothing for the model to answer".to_owned(),
-        ));
-    }
     let mut work = Work {
         state,
         request,
@@ -630,7 +604,7 @@ async fn run_model<'a>(
             // with a new one.
             Err(Ended::Program { began: false, .. }) if kept => {
                 conversation = None;
-                before = said_before(&context);
+                before = context.said_before();
                 handed = whole();
                 continue;
             }
@@ -1240,6 +1214,10 @@ impl Round {
                 calls.keep(state, heard).await;
             }
             heard => {
+                if let Heard::Did { item, .. } = &heard {
+                    requests::note_what_stopped(&request.turn, request.reach.as_deref(), item)
+                        .await;
+                }
                 if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
                     self.credit(request);
                     self.own_calls.insert(call.id.clone());

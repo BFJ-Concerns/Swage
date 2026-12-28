@@ -15,6 +15,7 @@ use crate::model::SessionQuestionResult;
 /// Both timeout policies close a session question as expired. Reject
 /// withholds the requested action. Interrupt ends the request there too:
 /// its owner has no turn to interrupt. The state trigger audits the change.
+/// What follows from it running out, a change put back, is due from then on.
 pub(super) fn while_pending<T>(
     conn: &Connection,
     session_id: Uuid,
@@ -43,7 +44,8 @@ pub(super) fn while_pending<T>(
     {
         tx.execute(
             "UPDATE approval_requests SET state = 'expired',
-             decision_reason = 'question timed out', decided_at = ?2 WHERE id = ?1",
+             decision_reason = 'question timed out', decided_at = ?2, follow_up_due = 1
+             WHERE id = ?1",
             params![id, now.to_rfc3339()],
         )?;
         SessionQuestionResult::ExpiredNow

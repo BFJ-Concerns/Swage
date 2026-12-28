@@ -51,6 +51,7 @@ use swage_core::secret_masking::{
 };
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::client::browser_page::{BrowserPageDialog, BrowserPageDialogKind};
+use swage_protocol::client::resource::{Resource, site_host};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
 use swage_tool::session_policy::TurnCallPolicy;
@@ -125,6 +126,7 @@ pub(crate) enum SiteAnswer {
     Go,
     Refused(String),
     Unanswered,
+    Waiting(String),
 }
 
 impl SiteRequest {
@@ -140,6 +142,12 @@ impl SiteRequest {
     /// of time with nobody answering it.
     pub fn unanswered(self) {
         let _ = self.reply.send(SiteAnswer::Unanswered);
+    }
+
+    /// Fail the held request because the question about its site waits for the
+    /// person, who has not answered it.
+    pub fn left_waiting(self, told: String) {
+        let _ = self.reply.send(SiteAnswer::Waiting(told));
     }
 
     /// A held request for `url`, and how it is answered.
@@ -176,6 +184,8 @@ enum SiteAuthority {
         generation: Arc<()>,
         policy: TurnCallPolicy,
         asker: Option<tokio::sync::mpsc::UnboundedSender<SiteRequest>>,
+        /// The sites that wait for the person's yes, which no setting opens.
+        waiting: Vec<Resource>,
     },
 }
 
@@ -189,6 +199,8 @@ pub(crate) enum SiteDecisions {
         asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
         fresh: bool,
         policy: TurnCallPolicy,
+        /// The sites that wait for the person's yes in the call's run.
+        waiting: Vec<Resource>,
     },
 }
 
@@ -373,6 +385,8 @@ enum SiteRefusal {
     Cancelled,
     /// The question about the site ran out of time unanswered.
     Unanswered,
+    /// The question about the site waits for the person, as the reason says.
+    Waiting(String),
     Rejected(String),
 }
 
@@ -390,9 +404,12 @@ impl StoppedNavigation {
             PagePlace::Unknown => "the page's address could not be read".to_owned(),
         };
         let host = self.host;
+        let waits = matches!(self.refusal, SiteRefusal::Waiting(_));
         let mut message = match (self.refusal, self.frame) {
-            (SiteRefusal::Rejected(reason), false) => format!("{reason}; {place}"),
-            (SiteRefusal::Rejected(reason), true) => {
+            (SiteRefusal::Rejected(reason) | SiteRefusal::Waiting(reason), false) => {
+                format!("{reason}; {place}")
+            }
+            (SiteRefusal::Rejected(reason) | SiteRefusal::Waiting(reason), true) => {
                 format!("a frame in the page could not open {host}: {reason}; {place}")
             }
             (SiteRefusal::Cancelled, false) => format!("the navigation to {host} was cancelled"),
@@ -413,9 +430,18 @@ impl StoppedNavigation {
             ),
         };
         mask_record_text(&mut message, secrets);
-        ToolError::ExecutionFailed {
-            name: tool.to_string(),
-            message: short_detail(&message),
+        let name = tool.to_string();
+        if waits {
+            // The action that led to the site may have done its own part.
+            ToolError::ExecutionUncertain {
+                source: Box::new(ToolError::WaitsForYes {
+                    name,
+                    told: message,
+                }),
+            }
+        } else {
+            let message = short_detail(&message);
+            ToolError::ExecutionFailed { name, message }
         }
     }
 
@@ -442,7 +468,7 @@ impl StoppedNavigation {
         if self.frame {
             let host = self.host;
             return match self.refusal {
-                SiteRefusal::Rejected(mut reason) => {
+                SiteRefusal::Rejected(mut reason) | SiteRefusal::Waiting(mut reason) => {
                     mask_record_text(&mut reason, secrets);
                     format!(
                         "A frame in the page tried to open {host} and was stopped: {reason}\n\n"
@@ -460,7 +486,7 @@ impl StoppedNavigation {
             };
         }
         match self.refusal {
-            SiteRefusal::Rejected(mut reason) => {
+            SiteRefusal::Rejected(mut reason) | SiteRefusal::Waiting(mut reason) => {
                 mask_record_text(&mut reason, secrets);
                 format!(
                     "The page tried to go on to {} and stayed here: {reason}\n\n",
@@ -721,8 +747,9 @@ pub struct BrowserHost {
     own_port: OwnPort,
     /// The pages the person is using themselves.
     with_person: Mutex<person::PersonPages>,
-    /// The hosts whose pages the person handed to each session's agent. No
-    /// preset decided them, so a change of preset leaves them.
+    /// The hosts whose pages the person handed to each session's agent, which
+    /// are among what they allowed that session
+    /// ([`crate::question::SessionAnswers::load`]).
     given_sites: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
@@ -955,8 +982,7 @@ impl BrowserHost {
     /// neither configured nor decided waits, unsent, for the answer. Hosts
     /// decided before are kept only for a hold that is not `fresh` and runs
     /// under the same call `policy` that decided them, so a changed preset
-    /// or attendance decides every site again. A host the person handed a page
-    /// back on ([`Self::give_site`]) is decided under every hold.
+    /// or attendance decides every site again.
     pub fn hold_sites(
         &self,
         session_id: &str,
@@ -965,7 +991,7 @@ impl BrowserHost {
         policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut hosts, mut set_aside) = match authorities.remove(session_id) {
+        let (hosts, set_aside) = match authorities.remove(session_id) {
             Some(SiteAuthority::Decided {
                 hosts,
                 policy: decided_under,
@@ -979,15 +1005,6 @@ impl BrowserHost {
             }
             _ => (HashSet::new(), HashSet::new()),
         };
-        if let Some(given) = self
-            .given_sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-        {
-            set_aside.retain(|host| !given.contains(host));
-            hosts.extend(given.iter().cloned());
-        }
         authorities.insert(
             session_id.to_string(),
             SiteAuthority::Decided {
@@ -995,6 +1012,7 @@ impl BrowserHost {
                 generation: Arc::new(()),
                 policy,
                 asker: Some(asker.clone()),
+                waiting: Vec::new(),
             },
         );
         SiteHold {
@@ -1023,16 +1041,57 @@ impl BrowserHost {
         }
     }
 
-    /// The person handed `session_id`'s agent a page on `host`, so it may open
-    /// that host, whatever its preset would decide, until the person forgets
-    /// their answer about it. The address checks still apply.
-    fn give_site(&self, session_id: &str, host: String) {
+    /// The person handed `session_id`'s agent a page on `host`, which allows
+    /// that session the host, whatever its preset would decide, until the
+    /// person forgets their answer about it.
+    pub(crate) fn give_site(&self, session_id: &str, host: String) {
         self.given_sites
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(session_id.to_owned())
             .or_default()
             .insert(host);
+    }
+
+    /// The hosts whose pages the person handed to `session_id`'s agent.
+    pub(crate) fn given_sites(&self, session_id: &str) -> Vec<String> {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|hosts| hosts.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Reconsider, in every session, each site among `listed`, which wait
+    /// for the person's yes from now on.
+    pub(crate) fn forget_sites_among(&self, listed: &[Resource]) {
+        let forgotten = |host: &str| {
+            let site = Resource::site(host);
+            listed.iter().any(|thing| thing.covers(&site))
+        };
+        for given in (self.given_sites.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            given.retain(|host| !forgotten(host));
+        }
+        for authority in (self.sites.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            if let SiteAuthority::Decided {
+                hosts,
+                generation,
+                waiting,
+                ..
+            } = authority
+            {
+                waiting.extend_from_slice(listed);
+                hosts.retain(|host| !forgotten(host));
+                *generation = Arc::new(());
+            }
+        }
     }
 
     /// Reconsider a forgotten host in the affected sessions on their next hop.
@@ -1080,7 +1139,17 @@ impl BrowserHost {
                 asker,
                 fresh,
                 policy,
-            } => Some(self.hold_sites(session_id, asker, fresh, policy)),
+                waiting,
+            } => {
+                let hold = self.hold_sites(session_id, asker, fresh, policy);
+                if let Some(SiteAuthority::Decided { waiting: kept, .. }) = (self.sites.lock())
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(session_id)
+                {
+                    *kept = waiting;
+                }
+                Some(hold)
+            }
         }
     }
 }
@@ -1181,7 +1250,7 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<BrowserObservation, ToolError> {
         let parsed = parse_browser_url(url)?;
-        self.ensure_navigation_is_allowed(&parsed)
+        self.ensure_navigation_is_allowed(&parsed, matches!(sites, SiteDecisions::Ask { .. }))
             .await
             .map_err(|error| {
                 let mut error = mask_browser_error(error, &self.registered_values());
@@ -2384,7 +2453,7 @@ impl BrowserTurn {
     pub(crate) fn host_configured(&self, host: &str) -> bool {
         self.allow_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            .any(|allowed| site_host(allowed) == site_host(host))
     }
 
     fn refresh_site_settings(&self, page: &PageSession) {
@@ -2421,18 +2490,24 @@ impl BrowserTurn {
         self.host.install_site_decisions(&self.session_id, sites)
     }
 
-    async fn ensure_navigation_is_allowed(&self, url: &Url) -> Result<(), ToolError> {
+    /// `decided` says that the page's sites are each decided for a run as
+    /// they are opened. One a run has is opened wherever it leads, but for
+    /// the gateway itself.
+    async fn ensure_navigation_is_allowed(
+        &self,
+        url: &Url,
+        decided: bool,
+    ) -> Result<(), ToolError> {
         if let Some(message) = self.host.own_port.refusal(url).await {
             return Err(ToolError::ExecutionFailed {
                 name: "browser_navigate".into(),
                 message,
             });
         }
-        if let Some(host) = url.host_str()
-            && self
-                .allow_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        if decided
+            || url
+                .host_str()
+                .is_some_and(|host| self.host_configured(host))
         {
             return Ok(());
         }
@@ -2818,7 +2893,8 @@ fn browser_error_message(mut inner: &mut ToolError) -> Option<&mut String> {
     loop {
         match inner {
             ToolError::ExecutionFailed { message, .. }
-            | ToolError::InvalidParameters { message, .. } => {
+            | ToolError::InvalidParameters { message, .. }
+            | ToolError::WaitsForYes { told: message, .. } => {
                 return Some(message);
             }
             ToolError::BeforeExecution { source }
@@ -3009,10 +3085,7 @@ async fn refused_during(gate: &Arc<std::sync::Mutex<SiteGate>>, call: u64) {
 }
 
 fn host_of(url: &str) -> Option<String> {
-    Url::parse(url)
-        .ok()?
-        .host_str()
-        .map(str::to_ascii_lowercase)
+    Url::parse(url).ok()?.host_str().map(site_host)
 }
 
 /// The address of the document holding the element `reference` names. A
@@ -3104,7 +3177,7 @@ impl Hop {
         let reason = self.own_port.refusal(&parsed).await?;
         Some(StoppedNavigation {
             url: url.to_string(),
-            host: parsed.host_str()?.to_ascii_lowercase(),
+            host: site_host(parsed.host_str()?),
             refusal: SiteRefusal::Rejected(reason),
             frame: false,
             opened_by_call: false,
@@ -3122,18 +3195,16 @@ impl Hop {
         if let Some(stopped) = self.refuse_own_address(url).await {
             return Some(stopped);
         }
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        {
+        let host = site_host(parsed.host_str()?);
+        let configured = {
             let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
-            if gate.with_person
-                || gate
-                    .configured
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(&host))
-            {
+            if gate.with_person {
                 return None;
             }
-        }
+            gate.configured
+                .iter()
+                .any(|allowed| site_host(allowed) == host)
+        };
         let stopped = |refusal| {
             Some(StoppedNavigation {
                 url: url.to_string(),
@@ -3144,15 +3215,22 @@ impl Hop {
                 call: None,
             })
         };
+        // The settings open no site that waits for the person's yes, so its
+        // run is asked about that one while a call works.
+        let site = Resource::site(&host);
         let authority = match self
             .authorities
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.session_id)
         {
+            None | Some(SiteAuthority::Open) if configured => return None,
             None | Some(SiteAuthority::Open) => HopAuthority::Check,
-            Some(SiteAuthority::Decided { hosts, .. }) if hosts.contains(&host) => {
-                HopAuthority::Check
+            Some(SiteAuthority::Decided { hosts, waiting, .. })
+                if hosts.contains(&host)
+                    || configured && !waiting.iter().any(|listed| listed.covers(&site)) =>
+            {
+                return None;
             }
             Some(SiteAuthority::Decided {
                 asker: Some(asker),
@@ -3203,18 +3281,23 @@ impl Hop {
                         {
                             hosts.insert(host.clone());
                         }
-                        true
+                        return None;
                     }
                     Some(SiteAnswer::Refused(reason)) => {
                         return stopped(SiteRefusal::Rejected(reason));
                     }
                     Some(SiteAnswer::Unanswered) => return stopped(SiteRefusal::Unanswered),
+                    Some(SiteAnswer::Waiting(told)) => return stopped(SiteRefusal::Waiting(told)),
                     None => return stopped(SiteRefusal::Cancelled),
                 }
             }
         };
         // Between calls the request stays blocked. Only suggest asking
-        // about the site if permission could let this address through.
+        // about the site if permission could let this address through, as it
+        // does wherever a site the settings open leads.
+        if configured {
+            return stopped(SiteRefusal::NoDecision);
+        }
         match check_destination(&parsed, "browser_navigate").await {
             Ok(()) if permitted => None,
             Ok(()) => stopped(SiteRefusal::NoDecision),
@@ -4305,8 +4388,8 @@ pub(crate) mod tests {
         use std::time::Duration;
 
         use super::super::{
-            BrowserConfig, BrowserHost, CallOnPage, Hop, SiteGate, SiteRefusal, SiteRequest,
-            StoppedNavigation, host_of, refused_during,
+            BrowserConfig, BrowserHost, CallOnPage, Hop, SiteDecisions, SiteGate, SiteRefusal,
+            SiteRequest, StoppedNavigation, host_of, refused_during,
         };
 
         /// A public address literal, so the address checks pass without a
@@ -4320,6 +4403,7 @@ pub(crate) mod tests {
             TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: false,
                     allow_unanswered_unattended: false,
@@ -4536,10 +4620,9 @@ pub(crate) mod tests {
             for (session_id, session, expected) in
                 [(first, first_name, false), (second, second_name, true)]
             {
-                let answered =
-                    crate::question::SessionAnswers::load(&state, Some(session_id), None)
-                        .await
-                        .cover(&subject);
+                let answered = crate::question::SessionAnswers::load(&state, session_id)
+                    .await
+                    .cover(&subject);
                 let outcome = answered
                     .then_some(())
                     .ok_or_else(|| "site needs an answer".into());
@@ -4548,6 +4631,50 @@ pub(crate) mod tests {
                     (expected, 1)
                 );
             }
+        }
+
+        /// A site the settings let the browser open is still the run's to
+        /// decide, which has it unless it waits for the person's yes. With no
+        /// call to ask through, such a site is refused.
+        #[tokio::test]
+        async fn a_listed_site_opens_only_on_a_yes_though_the_settings_open_it() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let page = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate {
+                    configured: vec!["bank.invalid".into(), "wiki.invalid".into()],
+                    ..Default::default()
+                })),
+                session_id: "page".into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel::<SiteRequest>();
+            let hold = browser.install_site_decisions(
+                "page",
+                SiteDecisions::Ask {
+                    asker,
+                    fresh: false,
+                    policy: policy(PermissionPreset::Workspace, TurnAttendance::Attended),
+                    waiting: vec!["site:bank.invalid".parse().unwrap()],
+                },
+            );
+            for address in ["https://bank.invalid/", "https://bank.invalid./login"] {
+                let mut decided = std::pin::pin!(page.decide(address));
+                let asked = tokio::select! {
+                    _ = &mut decided => panic!("nobody was asked about {address}"),
+                    asked = requests.recv() => asked.unwrap(),
+                };
+                assert_eq!(asked.host, "bank.invalid");
+                asked.answer(Err("the person said no".into()));
+                assert!(decided.await.is_some(), "{address}");
+            }
+            drop(hold);
+            assert!(page.decide("https://bank.invalid/").await.is_some());
+            assert!(page.decide("https://wiki.invalid/").await.is_none());
+            browser.forget_sites_among(&["site:wiki.invalid".parse().unwrap()]);
+            assert!(page.decide("https://wiki.invalid/").await.is_some());
         }
 
         #[tokio::test]
@@ -4665,75 +4792,6 @@ pub(crate) mod tests {
             assert!(
                 idle.decide(PAGE).await.is_some(),
                 "a site decided under another policy is not kept"
-            );
-        }
-
-        /// The person handed the agent a page on the site, which no preset
-        /// decided and none takes away. Other sites are decided as before.
-        #[tokio::test]
-        async fn a_site_handed_back_opens_unasked_whatever_the_preset() {
-            let root = tempfile::tempdir().unwrap();
-            let browser = host(root.path());
-            let host = host_of(PAGE).unwrap();
-            let refuses = || Err("refused".to_owned());
-            let read_only = policy(PermissionPreset::ReadOnly, TurnAttendance::Unattended);
-            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
-
-            assert_eq!(
-                hop(&browser, "page", read_only, refuses()).await,
-                (false, 1)
-            );
-            browser.give_site("page", host.clone());
-            for policy in [read_only, workspace, read_only] {
-                assert_eq!(hop(&browser, "page", policy, refuses()).await, (true, 0));
-                browser.forget_sites("page");
-            }
-            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let mut hold = browser.hold_sites("page", asker, true, workspace);
-            hold.keep(&host);
-            hold.left_kept(Some("elsewhere.example"));
-            let decider = |session: &str| Hop {
-                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
-                session_id: session.into(),
-                authorities: Arc::clone(&browser.sites),
-                registered_secrets: browser.registered_secrets.clone(),
-                own_port: browser.own_port.clone(),
-            };
-            assert!(decider("page").decide(PAGE).await.is_none());
-            assert!(requests.try_recv().is_err(), "nobody is asked");
-            drop(hold);
-
-            assert_eq!(
-                hop(&browser, "another", workspace, refuses()).await,
-                (false, 1),
-                "another session's agent was given nothing"
-            );
-            browser.give_site("elsewhere", "example.org".into());
-            assert_eq!(
-                hop(&browser, "elsewhere", workspace, refuses()).await,
-                (false, 1),
-                "one website was given, and no other"
-            );
-            browser.give_site("page", "192.168.1.1".into());
-            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
-            let _hold = browser.hold_sites("page", asker, false, workspace);
-            let refused = decider("page").decide("http://192.168.1.1/").await;
-            assert!(
-                matches!(
-                    refused,
-                    Some(StoppedNavigation {
-                        refusal: SiteRefusal::Rejected(_),
-                        ..
-                    })
-                ),
-                "an address on the gateway's own network needs allow_hosts"
-            );
-            drop(_hold);
-
-            browser.forget_site(&host, Some("page"));
-            assert_eq!(
-                hop(&browser, "page", workspace, refuses()).await,
-                (false, 1)
             );
         }
 
@@ -5008,6 +5066,26 @@ pub(crate) mod tests {
             );
             assert!(hidden.contains("stayed here"), "{hidden}");
         }
+    }
+
+    #[test]
+    fn a_site_that_waits_for_a_yes_is_told_as_waiting_and_where_the_page_is() {
+        use super::{PagePlace, SiteRefusal, StoppedNavigation};
+
+        let told = swage_tool::question::QuestionError::Waiting.to_string();
+        let error = StoppedNavigation {
+            url: "https://example.test/".into(),
+            host: "example.test".into(),
+            refusal: SiteRefusal::Waiting(told.clone()),
+            frame: false,
+            opened_by_call: false,
+            call: Some(1),
+        }
+        .into_error("browser_navigate", PagePlace::Stayed, &[]);
+        assert_eq!(
+            swage_agent::agent::format_tool_error_for_model(&error),
+            format!("{told}; the page stayed where it was.")
+        );
     }
 
     #[test]
