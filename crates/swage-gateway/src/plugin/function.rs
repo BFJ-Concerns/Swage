@@ -135,11 +135,18 @@ impl PluginService {
     }
 }
 
-/// Only an explicit built-in choice authorises a caller to use its own
-/// implementation. Losing a plugin never changes the session's choice.
+/// Losing a plugin never changes the session's choice. A web action whose
+/// chosen plugin cannot serve the scope is given back to the built-in until
+/// the plugin can, and anything else is unavailable.
 pub(crate) enum FunctionSelection {
     BuiltIn,
     Plugin(FunctionBinding),
+    /// The built-in serves a web action while the plugin chosen for it is
+    /// off, removed or no longer offers it. The choice stands, so the plugin
+    /// serves again once it can.
+    StandIn {
+        waiting_on: String,
+    },
     Unavailable,
 }
 
@@ -148,7 +155,7 @@ impl FunctionSelection {
     pub(super) fn into_plugin(self) -> Option<FunctionBinding> {
         match self {
             Self::Plugin(binding) => Some(binding),
-            Self::BuiltIn | Self::Unavailable => None,
+            Self::BuiltIn | Self::StandIn { .. } | Self::Unavailable => None,
         }
     }
 }
@@ -198,14 +205,25 @@ impl ScopedFunctions {
                 };
                 if let Some(session_id) = session_id {
                     let _drawing = plugins.function_selection.lock().await;
-                    let decision = select_stored_session_variant(
+                    let decision = match select_stored_session_variant(
                         storage, config, &location, &names, default, session_id, turn_id,
                     )
                     .await
-                    .map_err(|error| {
-                        tracing::warn!(%error, "plugin function selection refused");
-                        unavailable()
-                    })?;
+                    {
+                        Ok(decision) => decision,
+                        // The settings pin a plugin that is no candidate
+                        // here. Nothing is recorded as the session's choice,
+                        // so the pin takes hold once the plugin serves.
+                        Err(error) if web_action => {
+                            return Ok(FunctionSelection::StandIn {
+                                waiting_on: error.forced_variant,
+                            });
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "plugin function selection refused");
+                            return Err(unavailable());
+                        }
+                    };
                     if web_action && decision.reason == SelectionReason::RecordUnavailable {
                         return Ok(FunctionSelection::Unavailable);
                     }
@@ -229,7 +247,11 @@ impl ScopedFunctions {
             return Ok(FunctionSelection::BuiltIn);
         }
         let Some(&revision) = candidates.get(&owner) else {
-            return Ok(FunctionSelection::Unavailable);
+            return Ok(if web_action {
+                FunctionSelection::StandIn { waiting_on: owner }
+            } else {
+                FunctionSelection::Unavailable
+            });
         };
         Ok(FunctionSelection::Plugin(FunctionBinding {
             function: function.clone(),

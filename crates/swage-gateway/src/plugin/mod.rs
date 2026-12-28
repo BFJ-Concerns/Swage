@@ -783,6 +783,30 @@ impl PluginService {
         provenance: PluginProvenance,
         enable: PluginInstallEnablement,
     ) -> Result<PluginSummary, PluginServiceError> {
+        self.install_checked(
+            source,
+            reserved_tool_names,
+            session_id,
+            provenance,
+            enable,
+            &|_| Ok(()),
+        )
+        .await
+    }
+
+    /// Install the package at `source` where `agreed` passes its manifest.
+    /// What `agreed` sees is the manifest of the copy taken for this
+    /// install, which is the one that serves, whatever the directory held
+    /// before the copy or holds after it.
+    async fn install_checked(
+        &self,
+        source: &Path,
+        reserved_tool_names: &[String],
+        session_id: Option<Uuid>,
+        provenance: PluginProvenance,
+        enable: PluginInstallEnablement,
+        agreed: &(dyn Fn(&swage_plugin::PluginManifest) -> Result<(), PluginServiceError> + Sync),
+    ) -> Result<PluginSummary, PluginServiceError> {
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let enable = if package.manifest.provides.provider_wrappers.is_empty() {
@@ -831,6 +855,7 @@ impl PluginService {
         }
         .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let mut pending = PendingPackage(Some(installed_package.root.clone()));
+        agreed(&installed_package.manifest)?;
         let manifest_json = serde_json::to_value(&installed_package.manifest)
             .map_err(|error| PluginServiceError::Refused(error.to_string()))?;
         let execution = self

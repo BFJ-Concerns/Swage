@@ -164,12 +164,18 @@
     error = null;
     try {
       const enable = installEnablement();
-      const installed = await installPlugin(path, enable);
+      // The package is read again as it is installed. Naming what was
+      // shown lets the gateway hold back one that has changed since.
+      const shown = preview.web_actions.map((action) => action.name);
+      const installed = await installPlugin(path, enable, shown);
       await reload(installed, enable.scope === "topic" ? enable.topic_id : null);
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Could not install the plugin.";
+      // The package offers other controls than those shown: show what it
+      // offers now, so the next press agrees to that.
+      if (err instanceof ApiError && err.status === 409) retryPreview++;
       // A refused enablement can follow an install that stands.
       await reload();
     } finally {

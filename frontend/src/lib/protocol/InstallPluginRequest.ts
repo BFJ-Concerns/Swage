@@ -14,4 +14,11 @@ source_path: string,
  * Where the install enables the plugin, in the same act. Absent: the
  * whole install.
  */
-enable?: PluginInstallEnablement, };
+enable?: PluginInstallEnablement,
+/**
+ * The names of the browser controls the person was shown that this
+ * package offers to replace. Given, the install is refused where the
+ * package at the path now offers a different set, so that no control
+ * changes hands that they did not see. Absent: nothing is compared.
+ */
+shown_web_actions?: Array<string> | null, };

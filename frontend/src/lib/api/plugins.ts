@@ -23,10 +23,16 @@ export async function readPluginListing(): Promise<PluginListResponse> {
 /**
  * Install the package at `sourcePath` (a directory on the gateway's host
  * holding `plugin.toml`) and enable it where `enable` says; an installed
- * name takes a new revision.
+ * name takes a new revision. `shown` names the browser controls the person
+ * was shown that the package offers to replace: the gateway refuses the
+ * install where the package now offers others.
  */
-export async function installPlugin(sourcePath: string, enable: PluginInstallEnablement): Promise<PluginSummary> {
-  return generated.installPlugin({ source_path: sourcePath, enable });
+export async function installPlugin(
+  sourcePath: string,
+  enable: PluginInstallEnablement,
+  shown: string[],
+): Promise<PluginSummary> {
+  return generated.installPlugin({ source_path: sourcePath, enable, shown_web_actions: shown });
 }
 
 /** Enable or disable a plugin for the install (`topicId` null) or one topic. */

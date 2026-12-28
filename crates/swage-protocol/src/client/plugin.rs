@@ -18,12 +18,19 @@ pub struct ProvidedTool {
 }
 
 /// Replacements selected for this conversation, by web action name.
-/// An absent name uses the built-in. A string is the selected base64
+/// An absent name uses the built-in, also while the plugin chosen for the
+/// action is switched off or removed. A string is the selected base64
 /// WebAssembly module. A null entry means the action is unavailable.
 /// Action inputs and results stay in the browser.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct WebActionModules {
     pub modules: BTreeMap<String, Option<String>>,
+    /// The plugin whose module serves an action, by web action name, where
+    /// the person's own settings name that plugin. A module chosen by a
+    /// draw has no entry.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub plugins: BTreeMap<String, String>,
 }
 
 /// A control the client can draw on an assistant reply. Its name identifies
@@ -550,6 +557,13 @@ pub struct InstallPluginRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub enable: PluginInstallEnablement,
+    /// The names of the browser controls the person was shown that this
+    /// package offers to replace. Given, the install is refused where the
+    /// package at the path now offers a different set, so that no control
+    /// changes hands that they did not see. Absent: nothing is compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub shown_web_actions: Option<Vec<String>>,
 }
 
 /// Where an install enables the plugin it installs.

@@ -1093,24 +1093,34 @@ heading = "AGFzbQEAAAA="
     assert!(after.contains("Download transcript — topic setting: Swage’s built-in control"));
     assert!(after.contains("heading — topic setting: a draw"));
     assert!(!after.contains("AGFzbQEAAAA="));
+    // An install that enables nothing leaves the plugin off, and the
+    // question says what that means for the control the settings give it.
     assert!(
-        before.contains("Copy message — installation setting: plugin writer"),
+        before.contains(
+            "Copy message — installation setting: plugin writer, which is switched off for \
+             this installation. Swage’s built-in control serves until that plugin can"
+        ),
         "{before}"
     );
     assert!(
         before.contains("Download transcript — installation setting: Swage’s built-in control")
     );
-    assert!(before.contains("heading — installation setting: a draw"));
+    assert!(
+        before.contains("heading — installation setting: Swage’s built-in control"),
+        "{before}"
+    );
     assert!(!before.contains("AGFzbQEAAAA="));
     let listing = super::installation::list(&fixture.state).await.unwrap();
     let plugin = &listing.plugins[0];
     assert!(!plugin.enabled_for_install && plugin.enabled_topics.is_empty());
     assert_eq!(plugin.provides.web_actions.len(), 3);
-    assert_eq!(
-        plugin.provides.web_actions[0]
-            .installation_choice
-            .as_deref(),
-        Some("plugin writer")
+    let listed_choice = plugin.provides.web_actions[0]
+        .installation_choice
+        .as_deref()
+        .unwrap();
+    assert!(
+        listed_choice.starts_with("plugin writer, which is switched off for this installation"),
+        "{listed_choice}"
     );
     assert!(
         !serde_json::to_string(plugin)
@@ -1190,4 +1200,42 @@ forced_variant = "built_in"
             "{question}"
         );
     }
+
+    // The agent's own listing answers for the topic it is talking in, so it
+    // can say what a change would do to each control.
+    let listed = fixture
+        .call(fixture.in_topic, json!({"action":"list"}))
+        .await
+        .unwrap();
+    let controls = listed["plugins"][0]["browser_controls"].as_array().unwrap();
+    let control = |name: &str| {
+        controls
+            .iter()
+            .find(|control| control["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {listed}"))
+    };
+    assert_eq!(control("copy_message")["control"], "Copy message");
+    assert_eq!(
+        control("copy_message")["served_in_this_topic_by"],
+        "Swage’s built-in control"
+    );
+    let waiting = control("download_transcript")["served_in_this_topic_by"]
+        .as_str()
+        .unwrap();
+    assert!(
+        waiting.starts_with("plugin writer, which is switched off in this topic"),
+        "{waiting}"
+    );
+    assert!(!listed.to_string().contains("AGFzbQEAAAA="));
+
+    // A removal's question says who serves each control once it is gone.
+    let remove = json!({"action":"remove","plugin":"writer"});
+    let question = dispatcher.approval_prompt(NAME, None, &remove, &ctx).await;
+    assert!(
+        question.contains(
+            "Copy message — installation setting: plugin writer, which is not installed. \
+             Swage’s built-in control serves until that plugin can"
+        ),
+        "{question}"
+    );
 }

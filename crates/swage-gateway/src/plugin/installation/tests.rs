@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
-use swage_storage::store::{AuditStore, PluginStore, Storage, TopicStore};
+use swage_storage::store::{AuditStore, PluginStore, SessionStore, Storage, TopicStore};
 use swage_storage::{NewTopic, SqliteStorage};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -1021,16 +1021,171 @@ forced_variant = "greeter"
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(enabled["provides"]["web_actions"], scoped["web_actions"]);
+    // Switched off, the plugin no longer serves the control the topic names
+    // it for: the page says whose the control is meanwhile, and why.
+    let waiting = "plugin greeter, which is switched off in this topic. \
+                   Swage’s built-in control serves until that plugin can";
+    assert_eq!(
+        enabled["provides"]["web_actions"][0]["topic_choice"],
+        waiting
+    );
     let url = format!("/api/plugins?topic_id={}", fixture.topic);
     let (_, listed) = fixture.request("GET", &url, Value::Null).await;
     assert_eq!(
         listed["plugins"][0]["provides"]["web_actions"],
-        scoped["web_actions"]
+        enabled["provides"]["web_actions"]
     );
+    // The preview of a new revision answers for the topic as it would
+    // stand after the install, which switches the plugin on there again.
+    let (_, again) = fixture
+        .request(
+            "POST",
+            "/api/plugins/package/controls",
+            json!({"source_path": fixture.root.path().join("greeter"), "enable": {"scope":"topic","topic_id":fixture.topic}}),
+        )
+        .await;
+    assert_eq!(again["web_actions"][0]["topic_choice"], "plugin greeter");
     std::fs::write(dir.join("config.toml"), "invalid = [").unwrap();
     let (_, listed) = fixture.request("GET", &url, Value::Null).await;
     let action = &listed["plugins"][0]["provides"]["web_actions"][0];
     assert_eq!(action["installation_choice"], "Swage’s built-in control");
     assert!(action["topic_choice"].is_null());
+}
+
+const OFFERS_COPY: &str = r#"variant_of = ["web_actions.copy_message"]
+"#;
+const OFFERS_BOTH: &str = r#"variant_of = ["web_actions.copy_message", "web_actions.download_transcript"]
+"#;
+
+fn offer_controls(dir: &std::path::Path, variant_of: &str, actions: &[&str]) {
+    let mut manifest = format!("{variant_of}{MANIFEST}\n[provides.web_actions]\n");
+    for action in actions {
+        manifest.push_str(&format!("{action} = \"AGFzbQEAAAA=\"\n"));
+    }
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_changed_since_its_controls_were_shown_is_not_installed_unseen() {
+    let fixture = fixture().await;
+    let dir = fixture.package();
+    offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
+    let (_, preview) = fixture
+        .request(
+            "POST",
+            "/api/plugins/package/controls",
+            json!({"source_path": dir}),
+        )
+        .await;
+    let shown: Vec<_> = preview["web_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["name"].clone())
+        .collect();
+    assert_eq!(shown, ["copy_message"]);
+
+    // The package gains a control between the look and the install.
+    offer_controls(&dir, OFFERS_BOTH, &["copy_message", "download_transcript"]);
+    let install = json!({"source_path": dir, "shown_web_actions": shown});
+    let (status, refused) = fixture.request("POST", "/api/plugins", install).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.contains("Download transcript"), "{refused}");
+    assert!(!message.contains("Copy message"), "{refused}");
+    let listed = fixture.state.plugins.list().await.unwrap();
+    assert!(listed.plugins.is_empty(), "nothing is installed unseen");
+    assert!(fixture.plugin_events().await.is_empty());
+
+    // Having seen both, the person installs what is there.
+    let seen = json!({
+        "source_path": dir,
+        "shown_web_actions": ["copy_message", "download_transcript"],
+    });
+    let (status, installed) = fixture.request("POST", "/api/plugins", seen).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+
+    // One that loses a control it was shown with is held back the same way.
+    offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
+    let stale = json!({
+        "source_path": dir,
+        "shown_web_actions": ["copy_message", "download_transcript"],
+    });
+    let (status, refused) = fixture.request("POST", "/api/plugins", stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let listed = fixture.state.plugins.list().await.unwrap();
+    assert_eq!(listed.plugins[0].revision, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_of_a_turn_names_what_served_a_step_whose_plugin_is_off() {
+    let fixture = fixture().await;
+    let (status, _) = fixture.install(None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = fixture
+        .storage
+        .create_session(swage_storage::fixtures::new_session(fixture.topic))
+        .await
+        .unwrap();
+    let turn = Uuid::new_v4();
+
+    // The turn graph names the plugin for the step, as it did before the
+    // plugin was switched off.
+    let draw = crate::plugin::slot::slot_variant(
+        &fixture.state,
+        &swage_config::model::ExperimentationConfig::default(),
+        "greeting",
+        "greeter",
+        session.id,
+        Some(turn),
+        Some(fixture.topic),
+    )
+    .await;
+    let context =
+        crate::plugin::slot::slot_context(Some(session.id), "assistant", fixture.root.path());
+    let served = crate::plugin::slot::slot_for_draw(
+        &fixture.state,
+        &draw,
+        &context,
+        Some(fixture.topic),
+        Some("Swage’s own"),
+    )
+    .await;
+    assert!(served.is_err(), "a plugin that is off serves nothing");
+
+    let record: Vec<_> = fixture
+        .storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.entity_id == "slot.greeting")
+        .collect();
+    assert!(
+        record
+            .iter()
+            .all(|event| !event.summary.contains("served by variant 'greeter'")),
+        "nothing says the plugin served: {record:?}"
+    );
+    let told: Vec<_> = record
+        .iter()
+        .filter(|event| event.event_kind == "variant_not_served")
+        .collect();
+    assert_eq!(told.len(), 1, "{record:?}");
+    assert_eq!(told[0].metadata["variant"], "greeter");
+    assert_eq!(told[0].metadata["served_by"], "Swage’s own");
+    assert_eq!(told[0].metadata["turn_id"], turn.to_string());
+    assert!(
+        told[0].summary.contains("Swage’s own"),
+        "{}",
+        told[0].summary
+    );
 }

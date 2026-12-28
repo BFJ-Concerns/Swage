@@ -496,8 +496,55 @@ describe("PluginsPanel", () => {
     const post = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
     expect(post?.[0]).toBe("/api/plugins");
     expect(readChoices).toHaveBeenCalledOnce();
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" } });
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" }, shown_web_actions: [] });
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
+  });
+
+  it("shows what a changed package now offers before it is installed", async () => {
+    const copy = { name: "copy_message", label: "Copy message", installation_choice: "plugin fresh" };
+    const download = { name: "download_transcript", label: "Download transcript", installation_choice: "plugin fresh" };
+    // The directory gains a control after the person has looked at it.
+    let offers = [copy];
+    vi.mocked(client.previewPluginControls).mockImplementation(async () => ({ name: "fresh", web_actions: offers }));
+    const installed = plugin("fresh", { provides: { tools: [], web_actions: [copy, download] } });
+    let listed: PluginSummary[] = [];
+    const sent: string[][] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method !== "POST") return jsonResponse({ plugins: listed });
+      const shown: string[] = JSON.parse(String(init.body)).shown_web_actions;
+      sent.push(shown);
+      if (shown.join() !== offers.map((action) => action.name).join()) {
+        return new Response(JSON.stringify({ code: "conflict", message: "The package changed after its controls were shown." }), {
+          status: 409, headers: { "Content-Type": "application/json" },
+        });
+      }
+      listed = [installed];
+      return jsonResponse(installed);
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins installed."));
+    const input = packageDirectory();
+    input.value = "/plugins/fresh";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    expect(installForm().textContent).toContain("Copy message");
+    expect(installForm().textContent).not.toContain("Download transcript");
+
+    offers = [copy, download];
+    const submit = () => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    flushSync(() => submit().click());
+
+    // Nothing was installed, and the form now lists the control it had not shown.
+    await vi.waitFor(() => expect(installForm().textContent).toContain("Download transcript"));
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("The package changed");
+    expect(document.querySelector('[aria-label="fresh details"]')).toBeNull();
+    expect(packageDirectory().value).toBe("/plugins/fresh");
+
+    // A second press agrees to what is listed now.
+    await waitForPreview();
+    flushSync(() => submit().click());
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
+    expect(sent).toEqual([["copy_message"], ["copy_message", "download_transcript"]]);
   });
 
   it("installs into the selected topic, or without enabling, when the person chooses", async () => {
@@ -530,8 +577,8 @@ describe("PluginsPanel", () => {
       return JSON.parse(String(post?.[1]?.body));
     };
 
-    expect(await installWith("topic")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "topic", topic_id: "topic-1" } });
-    expect(await installWith("unchanged")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "unchanged" } });
+    expect(await installWith("topic")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "topic", topic_id: "topic-1" }, shown_web_actions: [] });
+    expect(await installWith("unchanged")).toEqual({ source_path: "/plugins/fresh", enable: { scope: "unchanged" }, shown_web_actions: [] });
   });
 
   it("shows where a plugin places itself in the turn and what became of each placement", async () => {

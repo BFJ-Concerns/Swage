@@ -2964,7 +2964,15 @@ async fn summariser_for(
                 topic_id,
             )
             .await;
-            match crate::plugin::slot::slot_for_draw(state, &draw, context, topic_id) {
+            match crate::plugin::slot::slot_for_draw(
+                state,
+                &draw,
+                context,
+                topic_id,
+                Some("Swage’s own"),
+            )
+            .await
+            {
                 Ok(slot) => (succession::Summariser::Plugin(slot), draw.refusal),
                 Err(reason) => (
                     succession::Summariser::Builtin,

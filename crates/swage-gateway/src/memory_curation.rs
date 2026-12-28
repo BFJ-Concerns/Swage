@@ -1029,7 +1029,15 @@ async fn curator_body(
         MEMORY_CURATOR_AGENT_ID,
         &state.config_root,
     );
-    match crate::plugin::slot::slot_for_draw(state, &draw, &context, Some(topic_id)) {
+    match crate::plugin::slot::slot_for_draw(
+        state,
+        &draw,
+        &context,
+        Some(topic_id),
+        Some("Swage’s own"),
+    )
+    .await
+    {
         Ok(mut slot) => {
             slot.use_provider(state, provider);
             slot.serve_turn(&crate::plugin::slot::ServingTurn {

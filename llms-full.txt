@@ -3039,8 +3039,11 @@ named `plugin <name>`.
 Where a draw at `slot.<function>` can go more than one way (`SlotDraw::stands_at`),
 `served`, that element and every fallback or failure reason in the report give
 the location (`the plugin serving slot.context_program`), whichever plugin was
-drawn. The `variant_selected` event names the plugin, as does a step event's
-`implementation`, beside the `location` the step was drawn at. A hook with a
+drawn. The `variant_selected` event names the plugin chosen, as does a step
+event's `implementation`, beside the `location` the step was drawn at. A
+chosen plugin that cannot serve the turn leaves a `variant_not_served` event
+for that turn at the same location (`slot::slot_for_draw`), with its reason
+and, in `served_by`, what did the work in its place. A hook with a
 `function` is recorded as the revision attaches it, and shown by its location.
 
 A `succession-degradation` compaction record's diagnosis details — the walls
@@ -6670,7 +6673,22 @@ and the next start tries again.
 `POST /api/plugins/package/controls` with `{source_path, enable?}` previews
 the reply controls and web actions a package offers without installing it, and
 `GET /api/plugins?topic_id=…` adds each one's `topic_choice` beside its
-`installation_choice`.
+`installation_choice`. Both are sentences from `web_action::Standings::account`,
+which also says where the plugin a setting names cannot serve (switched off,
+not installed, not loading, no longer offering the control) and that the
+built-in serves until it can; a preview and the tool's questions give them as
+they would stand after the change (`web_action::Prospect`). An install that
+carries `shown_web_actions` is refused with a conflict where the copy taken
+for the install offers other web actions than those named
+(`installation::install_as_shown`).
+
+A web action whose chosen plugin cannot serve the session's scope is selected
+as `FunctionSelection::StandIn`: the built-in serves, the session's
+`variant_selected` record stands, and `web_action::record_service` adds a
+`variant_not_served` event when that starts and a `variant_served_again` event
+when the plugin is back. A pin that names no candidate records no choice, so
+the pin takes hold once the plugin serves. `WebActionModules.plugins` names
+the serving plugin only where the session's settings pin it.
 
 `GET /api/plugins` includes plugins with only inactive revisions. For those
 plugins, `service.state` is `inactive`, the top-level revision metadata
@@ -6744,9 +6762,10 @@ raises no `RequiresLocationApproval`: a place granted after the install's
 question would let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, browser controls offered and their settings in the
-requested scope, secrets and target scope beneath an install or enable
-question. A removal's note names the plugin and what is cleared, a grant's the
+tools, hooks, placements, browser controls offered and what serves each in the
+requested scope once the change is made, secrets and target scope beneath an
+install, enable or disable question. A removal's note names the plugin, what
+is cleared and what serves each browser control afterwards, a grant's the
 plugin and the secret; a revocation has none.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway

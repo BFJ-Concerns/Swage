@@ -4090,12 +4090,21 @@ scope has no saved answer. Deleting a topic records a
 When you choose a package directory, Settings → Plugins shows which browser
 controls the package offers to replace. It reads the package with
 `POST /api/plugins/package/controls` and a body of `{"source_path": "…"}`.
+The package is read again when it is installed, so the page sends the names
+it showed as `shown_web_actions` with `POST /api/plugins`. If the package
+now offers a different set, the install is refused with a conflict that
+names the difference, nothing is installed, and the page lists what the
+package offers now for you to install again.
 The response gives the plugin's `name` and its `web_actions`. Installed
 plugins show the same information in `provides.web_actions`. Each entry
 gives the action's name, its label and the installation's choice. To see
 the topic's choice too, pass `topic_id` to `GET /api/plugins` or include
 the topic in the preview's `enable` field as you would for installation.
-If Swage cannot read the topic settings, `topic_choice` is null.
+If Swage cannot read the topic settings, `topic_choice` is null. A choice
+that names a plugin which is switched off there, not installed or no longer
+offers the control says so, and that Swage's built-in control serves until
+the plugin can. Before an install, the choices are given as they would stand
+once the package is installed and enabled as you asked.
 Enabling a plugin makes it eligible. An agent can have its own settings,
 and a conversation keeps a choice it has already made.
 
@@ -4170,7 +4179,7 @@ for an install or enablement names what the call would bring in, read from the
 package or the installed plugin at that moment: the plugin's name, version and
 description, whether it is new or replaces a serving revision, how it runs,
 its grants, tools and hooks, the steps and hooks it places in the turn, the
-browser controls it can replace and the setting for each in that scope, the
+browser controls it can replace and what serves each in that scope afterwards, the
 secrets it asks for, and the scope it would be enabled for. A disable question
 names the scope, and says so where topics that enable the plugin themselves
 keep it. A question about a grant names the plugin and the secret. A person
@@ -4797,17 +4806,23 @@ The same settings apply independently to `web_actions.download_transcript`. An
 action without a configured location keeps its built-in behaviour. With a
 location but no pin, the session can draw the built-in or an enabled
 candidate. A conversation keeps the choice it has made, whatever you later do
-to the location or the pin. If the plugin it chose is no longer enabled, a pin
-names one that is not, or the record of the choice cannot be read, the action
-is unavailable there; the built-in does not take its place, nor does it when a
-module fails. Reopen the conversation to load its choices again.
+to the location or the pin. If the plugin it chose is switched off for its
+topic or removed, or a pin names a plugin that is not installed or not switched
+on, Swage's own control serves until that plugin can, and the conversation
+takes the plugin up again when it next opens after that. Settings → Plugins
+says so beside the control, and the conversation's record has a
+`variant_not_served` event naming the plugin, with a `variant_served_again`
+event once it is back. Only where the record of the choice cannot be read is
+the action unavailable. Reopen the conversation to load its choices again.
 
 The module has no imports. It exports `memory`, `alloc(length: i32) -> i32`
 and `run(address: i32, length: i32) -> i64`. The page writes UTF-8 input at
 the address returned by `alloc`. The high 32 bits of the result of `run` give
 the output address and the low 32 bits give its length in bytes. Each press
 has 30 seconds. One that runs out of time, traps or returns something unusable
-fails, and the built-in action is not run in its place.
+fails. Nothing runs in its place by itself: the control says that the failure
+was the plugin's, names the plugin where your settings chose it, and offers
+Swage's own for that press.
 
 - `copy_message` receives only the source text of the message or partial
   reply and returns UTF-8 clipboard text.

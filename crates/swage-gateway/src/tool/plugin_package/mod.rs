@@ -34,7 +34,10 @@ use swage_tool::{
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
-use crate::plugin::{PluginServiceError, installation, web_action::ControlSettings};
+use crate::plugin::{
+    PluginServiceError, installation,
+    web_action::{ControlSettings, Prospect},
+};
 use crate::state::AppState;
 use crate::tool::workspace::{location_approval_error, resolve_context_path};
 use crate::tool_executor::GatewayToolContext;
@@ -157,10 +160,24 @@ impl super::Tool for PluginPackageTool {
                 let target = resolve(state, context, scope, false).await.ok()?;
                 Some(enablement_note(state, &plugin, &target, context.session_id(), false).await)
             }
-            Request::Remove { plugin } => Some(format!(
-                "Remove plugin {plugin}: its tools, steps and hooks stop serving everywhere, and \
-                 its enablement, secret grants and settings are cleared."
-            )),
+            Request::Remove { plugin } => {
+                let mut lines = vec![format!(
+                    "Remove plugin {plugin}: its tools, steps and hooks stop serving everywhere, and \
+                     its enablement, secret grants and settings are cleared."
+                )];
+                if let Ok(Some(mut installed)) = installed_plugin(state, &plugin).await {
+                    describe_controls(
+                        state,
+                        &PluginInstallEnablement::Install,
+                        context.session_id(),
+                        &mut lines,
+                        &mut installed.provides.web_actions,
+                        Prospect::Remove { plugin: &plugin },
+                    )
+                    .await;
+                }
+                Some(lines.join("\n"))
+            }
             Request::GrantSecret {
                 plugin,
                 secret_name,
@@ -181,7 +198,21 @@ impl super::Tool for PluginPackageTool {
         let session_id = context.session_id().parse::<Uuid>().ok();
         match request {
             Request::List => {
-                let listed = installation::list(state).await.map_err(service_error)?;
+                // A browser control is settled for a topic, so the listing
+                // answers for the topic this conversation is in.
+                let topic_id = match session_id {
+                    Some(id) => state
+                        .storage
+                        .get_session(id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|session| session.topic_id),
+                    None => None,
+                };
+                let listed = installation::list_for_topic(state, topic_id)
+                    .await
+                    .map_err(service_error)?;
                 Ok(json!({
                     "plugins": listed.plugins.iter().map(plugin_view).collect::<Vec<_>>()
                 }))
@@ -385,6 +416,12 @@ fn plugin_view(plugin: &PluginSummary) -> Value {
         "tools": plugin.provides.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
         "steps": plugin.provides.slots,
         "hooks": plugin.provides.hooks,
+        "browser_controls": plugin.provides.web_actions.iter().map(|action| json!({
+            "name": action.name,
+            "control": action.label,
+            "served_for_install_by": action.installation_choice,
+            "served_in_this_topic_by": action.topic_choice,
+        })).collect::<Vec<_>>(),
         "secrets": plugin.secrets.iter().map(|secret| json!({
             "name": secret.name,
             "description": secret.description,
@@ -511,18 +548,25 @@ async fn through_remembered_read(
         .map(|resolved| resolved.path)
 }
 
+/// The browser controls a change touches, each with who serves it once
+/// the change (`after`) is made: the account the Plugins page gives.
 async fn describe_controls(
     state: &AppState,
     target: &PluginInstallEnablement,
     session_id: &str,
     lines: &mut Vec<String>,
     actions: &mut [swage_protocol::client::plugin::ProvidedWebAction],
+    after: Prospect<'_>,
 ) {
     if actions.is_empty() {
         return;
     }
     let topic_id = topic_of(target);
-    let settings = ControlSettings::read(state, topic_id, None).await;
+    let leaving = matches!(
+        after,
+        Prospect::Remove { .. } | Prospect::Switch { enabled: false, .. }
+    );
+    let settings = ControlSettings::read_with(state, topic_id, None, Some(after)).await;
     settings.describe(actions);
     let mut agent_settings = None;
     if let Some(id) = topic_id
@@ -530,10 +574,18 @@ async fn describe_controls(
         && let Ok(Some(session)) = state.storage.get_session(session_id).await
         && session.topic_id == id
     {
-        let effective = ControlSettings::read(state, topic_id, Some(&session.agent_id)).await;
+        let effective =
+            ControlSettings::read_with(state, topic_id, Some(&session.agent_id), Some(after)).await;
         agent_settings = Some((session.agent_id, effective));
     }
-    lines.push("Browser controls this plugin can replace when enabled and selected:".into());
+    lines.push(
+        if leaving {
+            "Browser controls this plugin can replace, and who serves each afterwards:"
+        } else {
+            "Browser controls this plugin can replace when enabled and selected:"
+        }
+        .into(),
+    );
     for action in actions {
         let (scope, setting) = if topic_id.is_some() {
             ("topic", &action.topic_choice)
@@ -650,6 +702,10 @@ async fn install_note(
         session_id,
         &mut lines,
         &mut crate::plugin::web_action::offers(manifest),
+        Prospect::Install {
+            manifest,
+            enable: target,
+        },
     )
     .await;
     if !manifest.secrets.is_empty() {
@@ -775,6 +831,11 @@ async fn enablement_note(
         session_id,
         &mut lines,
         &mut plugin.provides.web_actions,
+        Prospect::Switch {
+            plugin: name,
+            topic_id: topic_of(target),
+            enabled,
+        },
     )
     .await;
     if !plugin.secrets.is_empty() {

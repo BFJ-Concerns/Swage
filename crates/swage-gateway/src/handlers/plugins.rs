@@ -87,7 +87,13 @@ pub async fn preview_plugin_controls(
         }
         _ => None,
     };
-    crate::plugin::web_action::ControlSettings::read(&state, topic_id, None)
+    // What is shown is how each control stands once this package is
+    // installed and enabled as asked, which is what the person agrees to.
+    let prospect = crate::plugin::web_action::Prospect::Install {
+        manifest: &package.manifest,
+        enable: &request.enable,
+    };
+    crate::plugin::web_action::ControlSettings::read_with(&state, topic_id, None, Some(prospect))
         .await
         .describe(&mut web_actions);
     Ok(Json(PluginControlPreview {
@@ -103,11 +109,11 @@ pub async fn install_plugin(
     State(state): State<AppState>,
     Json(request): Json<InstallPluginRequest>,
 ) -> Result<Json<PluginSummary>, ApiError> {
-    installation::install(
+    installation::install_as_shown(
         &state,
         std::path::Path::new(request.source_path.trim()),
         request.enable,
-        None,
+        request.shown_web_actions.as_deref(),
     )
     .await
     .map(Json)

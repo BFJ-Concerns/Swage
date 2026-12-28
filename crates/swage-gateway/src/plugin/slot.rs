@@ -1769,6 +1769,10 @@ pub struct SlotDraw {
     /// there. It stands for the plugin's name in everything the person is
     /// shown, whichever plugin was drawn; the audit trail holds the draw.
     pub stands_at: Option<String>,
+    /// The location drawn at, and the conversation and turn drawn for.
+    drawn_at: String,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
 }
 
 /// The plugin that fills `function` this turn: the revision's named filler, or
@@ -1823,7 +1827,10 @@ pub async fn slot_variant(
             return SlotDraw {
                 name: decision.variant,
                 refusal: None,
-                stands_at: on_trial.then_some(location),
+                stands_at: on_trial.then(|| location.clone()),
+                drawn_at: location,
+                session_id,
+                turn_id,
             };
         }
         Ok(decision) => {
@@ -1842,7 +1849,10 @@ pub async fn slot_variant(
     SlotDraw {
         name: named.to_owned(),
         refusal: Some(refusal),
-        stands_at: on_trial.then_some(location),
+        stands_at: on_trial.then(|| location.clone()),
+        drawn_at: location,
+        session_id,
+        turn_id,
     }
 }
 
@@ -1921,25 +1931,45 @@ fn isolate_slot(
 
 /// [`slot_for_plugin`] for the plugin a draw settled on, which goes unnamed
 /// in what the person is shown where a trial can put another in its place.
-pub(crate) fn slot_for_draw(
+/// Where that plugin cannot serve, the turn's record says so beside the
+/// choice, with what does the work in its place (`otherwise`; none where
+/// the step then fails), so the record never credits a plugin that was off.
+pub(crate) async fn slot_for_draw(
     state: &AppState,
     draw: &SlotDraw,
     context: &InvocationContext,
     topic_id: Option<Uuid>,
+    otherwise: Option<&str>,
 ) -> Result<PluginSlot, String> {
-    match (
-        slot_for_plugin(state, &draw.name, context, topic_id),
-        &draw.stands_at,
-    ) {
-        (Ok(mut slot), stands_at) => {
-            slot.stands_at.clone_from(stands_at);
-            Ok(slot)
+    let reason = match slot_for_plugin(state, &draw.name, context, topic_id) {
+        Ok(mut slot) => {
+            slot.stands_at.clone_from(&draw.stands_at);
+            return Ok(slot);
         }
-        (Err(_), Some(location)) => Err(format!(
-            "the plugin chosen at {location} is not serving or not enabled for this scope"
-        )),
-        (Err(reason), None) => Err(reason),
+        Err(reason) => reason,
+    };
+    if let Err(error) = crate::experimentation::record_not_served(
+        state.storage.as_ref(),
+        &draw.drawn_at,
+        &draw.name,
+        otherwise,
+        &reason,
+        crate::experimentation::SelectionContext {
+            session_id: Some(draw.session_id),
+            turn_id: draw.turn_id,
+            call_id: None,
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, location = %draw.drawn_at, "a plugin that did not serve could not be recorded");
     }
+    Err(match &draw.stands_at {
+        Some(location) => {
+            format!("the plugin chosen at {location} is not serving or not enabled for this scope")
+        }
+        None => reason,
+    })
 }
 
 /// The context a slot or hook sees for one turn.

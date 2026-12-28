@@ -104,6 +104,71 @@ pub async fn install(
     Ok(with_placements(state, summary, topic_id).await)
 }
 
+/// [`install`] for a person who was shown which browser controls the
+/// package offers to replace (`shown`, by name). The package is read again
+/// when it is installed, so one that has changed since may offer others:
+/// the install is then refused, naming the difference, and nothing changes
+/// until they have seen it.
+pub async fn install_as_shown(
+    state: &AppState,
+    source: &Path,
+    enable: PluginInstallEnablement,
+    shown: Option<&[String]>,
+) -> Result<PluginSummary, PluginServiceError> {
+    let Some(shown) = shown else {
+        return install(state, source, enable, None).await;
+    };
+    let shown: std::collections::BTreeSet<&str> = shown.iter().map(String::as_str).collect();
+    let reserved = super::built_in_tool_names(state);
+    let installing = state.plugins.install_lock.lock().await;
+    let topic_id = if let PluginInstallEnablement::Topic { topic_id } = enable {
+        require_topic(state, topic_id).await?;
+        Some(topic_id)
+    } else {
+        None
+    };
+    let summary = state
+        .plugins
+        .install_checked(
+            source,
+            &reserved,
+            None,
+            PluginProvenance::Installed,
+            enable,
+            &|manifest| {
+                let offers = super::web_action::offers(manifest);
+                let label = |name: &str| {
+                    offers
+                        .iter()
+                        .find(|offer| offer.name == name)
+                        .map_or_else(|| name.replace('_', " "), |offer| offer.label.clone())
+                };
+                let offered: std::collections::BTreeSet<&str> =
+                    offers.iter().map(|offer| offer.name.as_str()).collect();
+                let added: Vec<_> = offered.difference(&shown).map(|name| label(name)).collect();
+                let gone: Vec<_> = shown.difference(&offered).map(|name| label(name)).collect();
+                if added.is_empty() && gone.is_empty() {
+                    return Ok(());
+                }
+                let mut changes = Vec::new();
+                if !added.is_empty() {
+                    changes.push(format!("it now also offers to replace {}", added.join(", ")));
+                }
+                if !gone.is_empty() {
+                    changes.push(format!("it no longer offers to replace {}", gone.join(", ")));
+                }
+                Err(PluginServiceError::Stale(format!(
+                    "The package changed after its controls were shown: {}. Nothing was installed. Check the controls listed and install again.",
+                    changes.join(", and ")
+                )))
+            },
+        )
+        .await?;
+    drop(installing);
+    choices_changed(state);
+    Ok(with_placements(state, summary, topic_id).await)
+}
+
 /// Enable or disable the installed plugin `name` for the install
 /// (`topic_id` none) or one topic, recorded against `session_id`.
 pub async fn set_enablement(
