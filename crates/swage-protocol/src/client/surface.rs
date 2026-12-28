@@ -47,6 +47,8 @@ pub struct UpdateLibraryEntryRequest {
     pub description: Option<String>,
     /// Replace all tags, clearing them with an empty list. Omit this when
     /// editing individual tags. Tags are trimmed, lower-cased and deduplicated.
+    /// Agents in a topic with one of these tags are shown the entry ahead
+    /// of those that carry none of the topic's.
     pub tags: Option<Vec<String>>,
     /// Add these tags to the current list, keeping concurrent additions.
     pub add_tags: Option<Vec<String>>,

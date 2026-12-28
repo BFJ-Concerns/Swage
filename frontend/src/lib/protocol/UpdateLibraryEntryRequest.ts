@@ -19,6 +19,8 @@ description?: string | null,
 /**
  * Replace all tags, clearing them with an empty list. Omit this when
  * editing individual tags. Tags are trimmed, lower-cased and deduplicated.
+ * Agents in a topic with one of these tags are shown the entry ahead
+ * of those that carry none of the topic's.
  */
 tags?: Array<string> | null,
 /**

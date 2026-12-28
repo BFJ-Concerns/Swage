@@ -17505,7 +17505,7 @@
             ]
           },
           "tags": {
-            "description": "Replace all tags, clearing them with an empty list. Omit this when\nediting individual tags. Tags are trimmed, lower-cased and deduplicated.",
+            "description": "Replace all tags, clearing them with an empty list. Omit this when\nediting individual tags. Tags are trimmed, lower-cased and deduplicated.\nAgents in a topic with one of these tags are shown the entry ahead\nof those that carry none of the topic's.",
             "items": {
               "type": "string"
             },

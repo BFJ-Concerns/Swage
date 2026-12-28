@@ -22,6 +22,7 @@
 // reload starts with none.
 
 import { fromStore, get, writable } from "svelte/store";
+import type { EntryEdit } from "./library-edit";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
 /** What every draft says of the last attempt to save it. */
@@ -104,41 +105,6 @@ export interface NewSurfaceForm {
   entryId: string;
   creating: boolean;
   error: string | null;
-}
-
-/** The change being made to a library entry's name, description and tags. */
-export interface EntryEdit extends Saved {
-  // The entry as the form opened on it, or as the form's last save left it.
-  // A save sends only what differs from this, so what somebody else changed
-  // meanwhile in a field the person left alone is kept.
-  from: {
-    name: string;
-    description: string;
-    tags: readonly string[];
-    /** When the entry last changed to this: what tells it from a later reading of the entry. */
-    updated_at: string;
-  };
-  name: string;
-  description: string;
-  // The change to the entry's tags, as the tags taken off and the tags
-  // added, each whole. It is kept as a change and never as the list it
-  // would leave: the entry's tags are read where the change is shown or
-  // saved, so a tag somebody else has added meanwhile is still there.
-  removed: readonly string[];
-  added: readonly string[];
-  // A lost reply leaves the write unconfirmed. Any field sent may have
-  // changed on the server, even when the draft has gone back to its start.
-  unconfirmed?: {
-    name: boolean;
-    description: boolean;
-    tags: readonly string[];
-    /** The tag sent straight from the input, until it is confirmed or removed. */
-    input: string;
-    /** Tags explicitly edited since Save. */
-    changed: readonly string[];
-  };
-  /** A further tag as it is being typed, not yet added to the rest. */
-  newTag: string;
 }
 
 /** A library entry being added to a session as a surface, and what came of it. */

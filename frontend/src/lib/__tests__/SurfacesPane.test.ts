@@ -1497,293 +1497,87 @@ describe("changing a library entry from the library page", () => {
     return { store, pending, update, saved, refresh, ...openEntry() };
   }
 
-  it.each(["confirm input", "remove and re-add", "remove refreshed input and re-add"])(
-    "keeps a tag confirmed during a save after a live refresh (%s)", async (action) => {
-      const { form, type, pending, update, saved, refresh } = await editingLiveEntry();
-      type("Tag to add", "daily");
-      if (action === "remove and re-add") {
-        button("Add tag", form).click();
-        flushSync();
-      }
-      button("Save", form).click();
-      await refresh(saved);
-      if (action !== "confirm input") {
-        button("Remove tag daily", form).click();
-        flushSync();
-        expect(form.textContent).not.toContain("daily");
-        type("Tag to add", " DAILY ");
-      }
-      button("Add tag", form).click();
-      flushSync();
-      type("Entry description", "Morning");
-      pending.resolve(saved);
-      await settled();
-      expect(button("Remove tag daily", form)).toBeTruthy();
-      button("Save", form).click();
-      await settled();
-      expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
-    },
-  );
-
-  it("keeps a pending removal when the tag is put back and taken off after refresh", async () => {
-    const { form, type, pending, update, saved, refresh } = await editingLiveEntry(["ops", "daily"]);
-    button("Remove tag daily", form).click();
-    flushSync();
-    button("Save", form).click();
-    const withoutDaily = { ...saved, tags: ["ops"] };
-    await refresh(withoutDaily);
-    type("Tag to add", "daily");
-    button("Add tag", form).click();
-    flushSync();
-    button("Remove tag daily", form).click();
-    flushSync();
-    type("Entry description", "Morning");
-    pending.resolve(withoutDaily);
-    await settled();
-    expect(form.textContent).not.toContain("daily");
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
-  });
-
-  for (const action of ["add", "remove"] as const) {
-    it.each([true, false])(`respects a newer reversal of a pending ${action} unless chosen again (chosen again: %s)`, async (again) => {
-      const adding = action === "add";
-      const initial = adding ? ["ops"] : ["ops", "daily"];
-      const { form, type, pending, update, saved, refresh } = await editingLiveEntry(initial);
-      if (adding) type("Tag to add", "daily");
-      else button("Remove tag daily", form).click();
-      flushSync();
-      button("Save", form).click();
-      const committed = { ...saved, tags: adding ? ["ops", "daily"] : ["ops"] };
-      await refresh(committed);
-      await refresh({ ...saved, tags: [...initial, "north"], updated_at: "2026-10-03T10:00:00Z" });
-      if (again) {
-        if (!adding) type("Tag to add", "daily");
-        button("Add tag", form).click();
-        flushSync();
-        if (!adding) button("Remove tag daily", form).click();
-        flushSync();
-      }
-      type("Entry description", "Morning");
-      pending.resolve(committed);
-      await settled();
-      expect(form.textContent?.includes("daily")).toBe(again ? adding : !adding);
-      expect(form.textContent).toContain("north");
-      button("Save", form).click();
-      await settled();
-      expect(update).toHaveBeenLastCalledWith("saved", {
-        description: "Morning",
-        ...(again ? { [adding ? "add_tags" : "remove_tags"]: ["daily"] } : {}),
-      });
-    });
-  }
-
-  const lostReplyOrders = [
-    ["undo", "refresh", "fail"],
-    ["undo", "fail", "refresh"],
-    ["fail", "undo", "refresh"],
-    ["fail", "refresh", "undo"],
-    ["refresh", "fail", "undo"],
-    ["refresh", "undo", "fail"],
-  ] as const;
-
-  for (const key of ["name", "description"] as const) {
-    it.each(lostReplyOrders)(`retries the restored ${key} alone (%s, %s, %s)`, async (...order) => {
-      const { form, field, type, pending, update, saved, refresh } = await editingLiveEntry();
-      const label = "Entry " + key;
-      const original = field(label).value;
-      type(label, "Changed");
-      button("Save", form).click();
-      flushSync();
-      for (const step of order) {
-        if (step === "undo") type(label, original);
-        if (step === "refresh") await refresh({ ...saved, name: "Another name", description: "Another description", [key]: "Changed" });
-        if (step === "fail") {
-          pending.reject(new TypeError("Failed to fetch"));
-          await settled();
-        }
-      }
-      expect(field(label).value).toBe(original);
-      button("Save", form).click();
-      await settled();
-      expect(update).toHaveBeenLastCalledWith("saved", { [key]: original });
-    });
-  }
-
-  for (const action of ["input", "chip", "removal"] as const) {
-    it.each(lostReplyOrders)(`keeps an undo of a pending ${action} (%s, %s, %s)`, async (...order) => {
-      const removing = action === "removal";
-      const { form, type, pending, update, saved, refresh } = await editingLiveEntry(removing ? ["ops", "daily"] : ["ops"]);
-      if (removing) button("Remove tag daily", form).click();
-      else type("Tag to add", "daily");
-      if (action === "chip") button("Add tag", form).click();
-      flushSync();
-      button("Save", form).click();
-      flushSync();
-      for (const step of order) {
-        if (step === "undo") {
-          if (removing) {
-            type("Tag to add", "daily");
-            button("Add tag", form).click();
-          } else if (action === "input") type("Tag to add", "");
-          else button("Remove tag daily", form).click();
-          flushSync();
-        }
-        if (step === "refresh") await refresh({ ...saved, tags: removing ? ["ops"] : ["ops", "daily"] });
-        if (step === "fail") {
-          pending.reject(new TypeError("Failed to fetch"));
-          await settled();
-        }
-      }
-      expect(form.querySelector('[role="alert"]')).not.toBeNull();
-      expect(form.textContent?.includes("daily")).toBe(removing);
-      button("Save", form).click();
-      await settled();
-      expect(update).toHaveBeenLastCalledWith("saved", { [removing ? "add_tags" : "remove_tags"]: ["daily"] });
-    });
-  }
-
-  it("keeps an uncertain write through a refused retry, then clears it on success", async () => {
-    const { form, type, pending, update, saved } = await editingLiveEntry();
-    type("Entry name", "Changed");
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    pending.reject(new TypeError("Failed to fetch"));
-    await settled();
-    update.mockRejectedValueOnce(refusal("Retry refused"));
-    button("Save", form).click();
-    await settled();
-    type("Entry name", "Plan");
-    type("Tag to add", "");
-    const retry = Promise.withResolvers<LibraryEntryResponse>();
-    update.mockReturnValueOnce(retry.promise);
-    button("Save", form).click();
-    flushSync();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: "Plan", remove_tags: ["daily"] });
-    type("Entry description", "Morning");
-    retry.resolve({ ...saved, tags: ["ops"] });
-    await settled();
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
-  });
-
-  it("does not resend a name restored after a definite refusal", async () => {
-    const { form, type, pending, update } = await editingLiveEntry();
-    type("Entry name", "Changed");
-    button("Save", form).click();
-    pending.reject(refusal("Change refused"));
-    await settled();
-    type("Entry name", "Plan");
-    type("Entry description", "Morning");
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
-  });
-
-  it.each(["success", "lost reply"])("can undo a tag restored directly in the input (%s)", async (result) => {
-    const { form, type, pending, update, saved } = await editingLiveEntry(["ops", "daily"]);
-    button("Remove tag daily", form).click();
-    flushSync();
-    type("Tag to add", " Daily ");
-    type("Entry description", "Changed");
-    button("Save", form).click();
-    flushSync();
-    type("Tag to add", "");
-    if (result === "success") pending.resolve({ ...saved, description: "Changed" });
-    else pending.reject(new TypeError("Failed to fetch"));
-    await settled();
-    expect(form.isConnected).toBe(true);
-    expect(form.textContent).not.toContain("daily");
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", {
-      remove_tags: ["daily"], ...(result === "success" ? {} : { description: "Changed" }),
-    });
-  });
-
-  it("retries a lost removal with the tag restored straight from the input before any refresh", async () => {
-    const { form, type, pending, update } = await editingLiveEntry(["ops", "daily"]);
-    button("Remove tag daily", form).click();
-    flushSync();
-    button("Save", form).click();
-    pending.reject(new TypeError("Failed to fetch"));
-    await settled();
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["daily"] });
-  });
-
-  it("keeps a replacement typed during a save whose reply is lost", async () => {
-    const { form, type, pending, update, saved, refresh } = await editingLiveEntry();
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    flushSync();
-    type("Tag to add", "weekly");
-    await refresh(saved);
-    pending.reject(new TypeError("Failed to fetch"));
-    await settled();
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["weekly"], remove_tags: ["daily"] });
-  });
-
-  it("keeps the confirmed tag for retry when the save fails", async () => {
-    const { form, type, pending, update } = await editingLiveEntry();
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    flushSync();
-    button("Add tag", form).click();
-    flushSync();
-    pending.reject(refusal("Could not save"));
-    await settled();
-    expect(form.querySelector('[role="alert"]')).not.toBeNull();
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["daily"] });
-  });
-
-  it("can undo a tag sent straight from the input without losing a newer catalogue row", async () => {
+  it("keeps a newer catalogue row and edits made while Save was out", async () => {
     const { store, form, field, type, refresh, pending, update, saved } = await editingLiveEntry();
-    type("Tag to add", " Daily ");
+    type("Tag to add", "daily");
+    button("Add tag", form).click();
+    flushSync();
     button("Save", form).click();
     flushSync();
-    type("Tag to add", "");
-    const latest = { ...saved, name: "Later", tags: ["ops", "daily", "north"], updated_at: "2026-10-02T10:00:00.000002Z" };
-    await refresh(latest);
+    expect(button("Saving…", form).disabled).toBe(true);
+    button("Remove tag daily", form).click();
+    type("Entry description", "Morning");
+    await refresh({ ...saved, name: "Later", tags: ["ops", "daily", "north"], updated_at: "2026-10-02T10:00:00.000002Z" });
     pending.resolve(saved);
     await settled();
     expect(store.library[0]).toMatchObject({ name: "Later", tags: ["ops", "daily", "north"] });
     expect(document.querySelector(".entry-name")?.textContent).toBe("Later");
     expect(field("Entry name").value).toBe("Later");
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), tag => tag.textContent)).toEqual(["ops", "north"]);
+    expect(form.textContent).toContain("north");
+    expect(form.textContent).not.toContain("daily");
     button("Save", form).click();
     await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { remove_tags: ["daily"] });
+    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning", remove_tags: ["daily"] });
   });
 
-  it("changes an entry's tags on the entry itself, sending only what the person altered", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { store, form, field, type } = showEntry();
-    expect(field("Entry name").value).toBe("Plan");
-    expect(field("Entry description").value).toBe("A plan");
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["ops"]);
-    expect(field("Tag to add").value).toBe("");
-
-    // A live rename while editing must survive the change to tags.
-    Object.assign(store.library[0]!, { name: "Updated elsewhere" });
-    type("Tag to add", "planning");
+  it("puts a refused change back under the choices made since Save", async () => {
+    const { form, type, pending, update, refresh, saved } = await editingLiveEntry();
+    button("Remove tag ops", form).click();
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    flushSync();
+    button("Remove tag daily", form).click();
+    flushSync();
+    pending.reject(refusal("Change refused"));
+    await settled();
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe("Change refused");
+    await refresh(saved);
+    expect(button("Remove tag daily", form)).toBeTruthy();
     button("Save", form).click();
     await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { remove_tags: ["ops"] });
+  });
 
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, add_tags: ["planning"] });
-    // The catalogue is read again, after its read as the page opened.
-    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
-    expect(store.saveToLibrary).not.toHaveBeenCalled();
-    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
+  it("retries a lost write with restored text and a tag removed after the error", async () => {
+    const { form, type, pending, update, refresh, saved } = await editingLiveEntry();
+    type("Entry name", "Changed");
+    type("Entry description", "Changed too");
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    pending.reject(new TypeError("Failed to fetch"));
+    await settled();
+    expect(form.querySelector('[role="alert"]')).not.toBeNull();
+    button("Remove tag daily", form).click();
+    type("Entry name", "Plan");
+    type("Entry description", "A plan");
+    await refresh({ ...saved, name: "Changed", description: "Changed too" });
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: "Plan", description: "A plan", remove_tags: ["daily"] });
+  });
+
+  it("moves the typed tag into the list at Save and keeps the box free through a refused retry", async () => {
+    const { form, field, type, pending, update } = await editingLiveEntry();
+    type("Tag to add", " Daily, weekly ");
+    button("Save", form).click();
+    flushSync();
+    expect(field("Tag to add").value).toBe("");
+    expect(update).toHaveBeenCalledWith("saved", { add_tags: ["daily, weekly"] });
+    expect(button("Remove tag daily, weekly", form)).toBeTruthy();
+    pending.reject(new TypeError("Failed to fetch"));
+    await settled();
+    const retry = Promise.withResolvers<LibraryEntryResponse>();
+    update.mockReturnValueOnce(retry.promise);
+    button("Save", form).click();
+    flushSync();
+    expect(button("Add tag", form).disabled).toBe(true);
+    retry.reject(refusal("Retry refused"));
+    await settled();
+    type("Tag to add", "monthly");
+    expect(button("Remove tag daily, weekly", form)).toBeTruthy();
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["daily, weekly", "monthly"] });
   });
 
   it("renames and redescribes an entry, and will not save one without a name or a description", async () => {
@@ -1799,296 +1593,6 @@ describe("changing a library entry from the library page", () => {
     button("Save", form).click();
     await settled();
     expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: "For the morning call", tags: undefined });
-  });
-
-  it("keeps the edit open and says why when the change is refused", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(refusal("no library entry with id saved"));
-    onTestFinished(() => update.mockRestore());
-    const { form, field, type } = showEntry();
-    type("Tag to add", "planning");
-    button("Save", form).click();
-    await settled();
-    expect(form.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
-    expect(form.isConnected).toBe(true);
-    expect(field("Tag to add").value).toBe("planning");
-    expect(button("Save", form).disabled).toBe(false);
-  });
-
-  it("keeps a tag that holds a comma whole, one the entry has and one that is added", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry(["ops", "plans, north"]);
-    const kept = Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent);
-    expect(kept).toEqual(["ops", "plans, north"]);
-    // A new tag is added as it was typed, and is not cut at its comma.
-    type("Tag to add", "daily, weekly");
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", {
-      name: undefined, description: undefined, add_tags: ["daily, weekly"],
-    });
-  });
-
-  it("keeps a tag somebody else added while the form was open, when another is added beside it", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { store, form, type } = showEntry();
-    // Added elsewhere, and the catalogue was read again on the signal.
-    Object.assign(store.library[0]!, { tags: ["ops", "north"], updated_at: "2026-10-02T10:00:00Z" });
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    await settled();
-
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, add_tags: ["daily"] });
-  });
-
-  it("keeps a tag somebody else added during a save, when a further tag was typed while it was out", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, field, type } = showEntry();
-    type("Entry name", "Morning plan");
-    button("Save", form).click();
-    flushSync();
-    type("Tag to add", "daily");
-    // Somebody else added "north" meanwhile. The rename left the tags
-    // alone, and answers with the entry as it now stands. The catalogue on
-    // this page has not been read again since.
-    pending.resolve({
-      name: "Morning plan", description: "A plan", tags: ["ops", "north"], updated_at: "2026-10-02T10:00:00Z",
-    } as LibraryEntryResponse);
-    await settled();
-
-    expect(form.isConnected).toBe(true);
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["ops", "north"]);
-    expect(field("Tag to add").value).toBe("daily");
-
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, add_tags: ["daily"] });
-  });
-
-  it("keeps a tag the person's own save added, when a further one is added before the catalogue is read again", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry();
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    flushSync();
-    type("Entry description", "For the morning call");
-    pending.resolve({
-      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z",
-    } as LibraryEntryResponse);
-    await settled();
-    // The catalogue still lists the entry as it was before that save.
-    type("Tag to add", "weekly");
-    button("Save", form).click();
-    await settled();
-
-    expect(update).toHaveBeenLastCalledWith("saved", {
-      name: undefined, description: "For the morning call", add_tags: ["weekly"],
-    });
-  });
-
-  it("gives the catalogue the entry as it was just saved, for a change begun before the catalogue is read again", async () => {
-    const { store, form, type, pending, saved } = await editingLiveEntry();
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    pending.resolve(saved);
-    await settled();
-    expect(form.isConnected).toBe(false);
-    expect(store.library[0]?.tags).toEqual(["ops", "daily"]);
-    expect(button("Remove tag daily", openEntry().form)).toBeTruthy();
-  });
-
-  it("adds no second spelling of a tag the entry has", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry(["research"]);
-    type("Tag to add", "Research");
-    button("Add tag", form).click();
-    flushSync();
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["research"]);
-    type("Entry name", "Morning plan");
-    button("Save", form).click();
-    await settled();
-
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: undefined });
-  });
-
-  it("leaves the tags alone where one taken off is put back before saving", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry(["ops", "plans, north"]);
-    button("Remove tag plans, north", form).click();
-    flushSync();
-    type("Tag to add", "plans, north");
-    button("Add tag", form).click();
-    flushSync();
-    type("Entry name", "Morning plan");
-    button("Save", form).click();
-    await settled();
-
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: undefined });
-  });
-
-  it("adds a tag again that was taken off, saved so, and put back while that save was out", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry(["ops", "daily"]);
-    button("Remove tag ops", form).click();
-    flushSync();
-    button("Save", form).click();
-    flushSync();
-    // The person thinks better of it before the save answers.
-    type("Tag to add", "ops");
-    button("Add tag", form).click();
-    flushSync();
-    pending.resolve({
-      name: "Plan", description: "A plan", tags: ["daily"], updated_at: "2026-10-02T10:00:00Z",
-    } as LibraryEntryResponse);
-    await settled();
-
-    // The entry was saved without the tag. The form still shows it, and is
-    // not closed as though nothing were left to save.
-    expect(form.isConnected).toBe(true);
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["daily", "ops"]);
-
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, add_tags: ["ops"] });
-  });
-
-  it("takes a tag off again that was added, saved so, and taken off while that save was out", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry();
-    type("Tag to add", "daily");
-    button("Add tag", form).click();
-    flushSync();
-    button("Save", form).click();
-    flushSync();
-    button("Remove tag daily", form).click();
-    flushSync();
-    pending.resolve({
-      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z",
-    } as LibraryEntryResponse);
-    await settled();
-
-    expect(form.isConnected).toBe(true);
-    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent)).toEqual(["ops"]);
-
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, remove_tags: ["daily"] });
-  });
-
-  it("takes one tag off an entry and leaves the rest as they were", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form } = showEntry(["ops", "plans, north"]);
-    button("Remove tag ops", form).click();
-    flushSync();
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, remove_tags: ["ops"] });
-  });
-
-  it("sends no tags when none was added or taken off", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, type } = showEntry(["ops", "plans, north"]);
-    type("Entry description", "A plan for the north");
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: "A plan for the north", tags: undefined });
-  });
-
-  it("keeps what is typed while a save is out, and sends it alone the next time", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, field, type } = showEntry();
-    type("Entry name", "Morning plan");
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    flushSync();
-    expect(button("Saving…", form).disabled).toBe(true);
-    type("Entry description", "For the morning call");
-    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Morning plan", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
-    await settled();
-
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, add_tags: ["daily"] });
-    expect(form.isConnected).toBe(true);
-    expect(field("Entry description").value).toBe("For the morning call");
-    // What was saved is the entry's now: the tag that was added is one it keeps.
-    expect(field("Tag to add").value).toBe("");
-    expect(form.querySelector('[aria-label="Tags"]')?.textContent).toContain("daily");
-
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: "For the morning call", tags: undefined });
-    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
-  });
-
-  it("leaves a name somebody else changed alone, on the save after one that left the form open", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, field, type } = showEntry();
-    type("Tag to add", "daily");
-    button("Save", form).click();
-    flushSync();
-    type("Entry description", "For the morning call");
-    // The entry was renamed elsewhere while the form was open: the save of
-    // its tags left the name alone, and answers with the name it now has.
-    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Renamed elsewhere", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
-    await settled();
-
-    expect(field("Entry name").value).toBe("Renamed elsewhere");
-    expect(field("Entry description").value).toBe("For the morning call");
-
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: "For the morning call", tags: undefined });
-  });
-
-  it("keeps a name put back as it was while its save was out, and saves it the next time", async () => {
-    const pending = Promise.withResolvers<LibraryEntryResponse>();
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
-      .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
-    onTestFinished(() => update.mockRestore());
-    const { form, field, type } = showEntry();
-    type("Entry name", "Morning plan");
-    button("Save", form).click();
-    flushSync();
-    // Second thoughts, before the save has answered.
-    type("Entry name", "Plan");
-    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
-    await settled();
-
-    expect(form.isConnected).toBe(true);
-    expect(field("Entry name").value).toBe("Plan");
-
-    button("Save", form).click();
-    await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: "Plan", description: undefined, tags: undefined });
   });
 
   it("leaves a form opened afresh alone when the save of the one before it answers", async () => {

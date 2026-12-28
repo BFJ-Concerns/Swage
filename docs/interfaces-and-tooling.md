@@ -2371,7 +2371,9 @@ outside a session has no **Add to session**.
 
 Choose **Edit** on the entry to change its name, description and tags. Each
 tag it has is shown with a control that takes it off, and a field adds one
-more at a time. The entry keeps its content and the day it was saved, and
+more at a time. **Save** adds a tag still in the box to the list and clears
+the box for the next tag. To undo that addition while saving, remove the
+tag from the list. The entry keeps its content and the day it was saved, and
 surfaces already made from it are not changed. An agent makes the same change
 through the `surface` tool when asked to.
 
