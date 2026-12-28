@@ -32,10 +32,13 @@ fn map_hook_block(reason: String) -> GatewayError {
 /// The hook's own reason, where a turn's recorded failure is that a hook
 /// refused its message.
 pub(crate) fn inbound_refusal_reason(failure: &str) -> Option<&str> {
-    [HOOK_BLOCKED, PLUGIN_VETOED]
-        .into_iter()
-        .find_map(|refused| failure.split_once(refused))
-        .map(|(_, reason)| reason)
+    let reason = failure.strip_prefix("config error: ").unwrap_or(failure);
+    if let Some(veto) = reason.strip_prefix(PLUGIN_VETOED) {
+        // A plugin records its hook location first. Only that first label
+        // belongs to Swage. A colon in the reason itself belongs to the plugin.
+        return Some(veto.split_once(": ").map_or(veto, |(_, reason)| reason));
+    }
+    reason.strip_prefix(HOOK_BLOCKED)
 }
 
 pub(crate) async fn dispatch_before_inbound(

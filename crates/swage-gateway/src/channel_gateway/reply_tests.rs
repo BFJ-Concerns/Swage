@@ -358,8 +358,10 @@ async fn each_ending_is_told_in_words_for_the_person() {
         ),
         (
             TurnState::Failed,
-            Some("config error: a plugin hook vetoed the inbound message: no phone numbers"),
-            "It was not let through: no phone numbers",
+            Some(
+                "config error: a plugin hook vetoed the inbound message: hooks.message_inbound.filter: Privacy: no phone numbers",
+            ),
+            "It was not let through: Privacy: no phone numbers",
         ),
         (
             TurnState::Failed,
