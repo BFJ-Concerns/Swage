@@ -461,7 +461,9 @@ fn reopened_sockets_among(mounts: &[(&Path, PolicyMount)], named: &[PathBuf]) ->
                     .into_iter()
                     .filter(|socket| hidden_by(mounts, socket) == Some(overlay)),
             );
-        } else {
+        } else if overlay != path {
+            // A named socket may show through its containing folder, but
+            // a mask on the socket itself means it still waits for a yes.
             reopened.push(path.clone());
         }
     }
@@ -626,6 +628,29 @@ mod tests {
     // -----------------------------------------------------------------------
     // Local sockets and the gateway's port
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_named_socket_with_its_own_mask_stays_closed() {
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let closed = root.join("closed.sock");
+        let open = root.join("open.sock");
+        let _listeners =
+            [&closed, &open].map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .masked_path(&root)
+            .masked_path(&closed)
+            .reachable_socket(&root)
+            .reachable_socket(&closed)
+            .build()
+            .unwrap();
+        let shown = reopened_sockets(&config);
+        assert_eq!(
+            shown.iter().map(|socket| &socket.path).collect::<Vec<_>>(),
+            [&open]
+        );
+    }
 
     /// The mount layer's own refusal, which a kernel without Landlock's
     /// falls back on: the socket's name shows, and connecting fails.
