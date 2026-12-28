@@ -83,9 +83,7 @@ pub(crate) async fn resend_whole<T>(
     };
     refused(&refusal, true);
     match TRYING.scope(true, resend).await {
-        Err(error)
-            if correction == Correction::Guessed && crate::http::rejects_the_request(&error) =>
-        {
+        Err(error) if correction == Correction::Guessed && rejects_layout(&error) => {
             refused(&error, false);
             Err(refusal)
         }
@@ -131,8 +129,10 @@ pub(crate) async fn resend_stream(
     let mut stream = crate::departure::departing_through(&departure, || {
         TRYING.sync_scope(true, || provider.stream(request))
     });
+    let mut output_started = false;
     while let Some(chunk) = stream.next().await {
-        if correction == Correction::Guessed && ends_on_a_rejection(&chunk) {
+        output_started |= contains_user_visible_content(&chunk);
+        if !output_started && correction == Correction::Guessed && ends_on_a_rejection(&chunk) {
             if refused(&chunk, None) {
                 let _ = tx.send(refusal);
             }
@@ -276,8 +276,73 @@ fn can_correct(error: &ProviderError) -> bool {
     )
 }
 
+/// A template can reject the joined messages through a server error or
+/// inside a successful reply. Only interpret these diagnostics while trying
+/// a guessed layout. A busy server still merits a retry of the joined request.
+fn rejects_layout(error: &ProviderError) -> bool {
+    crate::http::rejects_the_request(error)
+        || match error {
+            ProviderError::InvalidResponse(message) => layout_diagnostic(message),
+            _ => crate::http::server_error_body(error).is_some_and(layout_diagnostic),
+        }
+}
+
+fn layout_diagnostic(message: &str) -> bool {
+    // A streamed server failure may already have its display prefix. Read
+    // only the diagnostic from a JSON error, never the echoed request.
+    let parsed = message
+        .find('{')
+        .and_then(|start| serde_json::from_str::<serde_json::Value>(&message[start..]).ok());
+    let error = parsed
+        .as_ref()
+        .map(|reply| reply.get("error").unwrap_or(reply));
+    layout_candidate(error, message, false)
+}
+
+pub(crate) fn layout_candidate(
+    error: Option<&serde_json::Value>,
+    body: &str,
+    validation: bool,
+) -> bool {
+    let message = error.map_or(body, |error| {
+        error["message"]
+            .as_str()
+            .or_else(|| error["detail"].as_str())
+            .or_else(|| error.as_str())
+            .unwrap_or_default()
+    });
+    if error.is_some_and(|e| {
+        e["code"] == "context_length_exceeded"
+            || e["type"] == "exceed_context_size_error"
+            || matches!(e["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
+    }) {
+        return false;
+    }
+    let text = message.to_ascii_lowercase();
+    if text.contains("context_length_exceeded")
+        || text.contains("context length")
+        || text.contains("context window")
+        || text.contains("context size")
+        || text.contains("too long")
+        || text.contains("too many tokens")
+        || text.contains("request too large")
+    {
+        return false;
+    }
+    validation
+        || text.contains("template")
+        || text.contains("system message")
+        || text
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| matches!(word, "role" | "roles"))
+}
+
 fn ends_on_a_rejection(chunk: &StreamChunk) -> bool {
-    matches!(chunk, StreamChunk::ProviderFailure(error) if crate::http::rejects_the_request(error))
+    match chunk {
+        StreamChunk::ProviderFailure(error) => rejects_layout(error),
+        StreamChunk::Error { message } => layout_diagnostic(message),
+        _ => false,
+    }
 }
 
 /// How one call's request has been changed by the refusals it met. Each kind
@@ -324,14 +389,13 @@ impl<E> Changes<E> {
         }
     }
 
-    /// The failure that decides whether to retry, and that the caller is
-    /// told of. A guess the endpoint `rejected` too is given up.
-    fn settle(&mut self, failure: E, rejected: bool) -> E {
-        if rejected && let Some(first) = self.first_refusal.take() {
-            self.trying = false;
-            first
+    /// Two refusals end the call even when the first came back as a
+    /// normally retriable server error.
+    fn refused_guess(&mut self, rejected: impl FnOnce() -> bool) -> Option<E> {
+        if self.first_refusal.is_some() && rejected() {
+            self.first_refusal.take()
         } else {
-            failure
+            None
         }
     }
 
@@ -369,8 +433,9 @@ impl RetryProvider {
                     Some(ordinary) => failure = ordinary,
                 }
             }
-            let rejected = crate::http::rejects_the_request(&failure);
-            let failure = changes.settle(failure, rejected);
+            if let Some(first) = changes.refused_guess(|| rejects_layout(&failure)) {
+                return Err(first);
+            }
             if !failure.is_retriable() || attempt >= self.config.max_retries {
                 return Err(failure);
             }
@@ -773,15 +838,15 @@ impl LlmProvider for RetryProvider {
 
                 // Every attempt keeps its actual error in the record. Only
                 // this one decides normal retries and what is shown.
-                let rejected = ends_on_a_rejection(&terminal);
-                let terminal = changes.settle(terminal, rejected);
-                let permanent = match &terminal {
-                    StreamChunk::ProviderFailure(error) => !error.is_retriable(),
-                    StreamChunk::ProviderClientUnavailable { .. }
-                    | StreamChunk::ProviderRedirected { .. }
-                    | StreamChunk::ProviderCallStopped { .. } => true,
-                    _ => false,
-                };
+                let first = changes.refused_guess(|| ends_on_a_rejection(&terminal));
+                let permanent = first.is_some()
+                    || match &terminal {
+                        StreamChunk::ProviderFailure(error) => !error.is_retriable(),
+                        StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderRedirected { .. }
+                        | StreamChunk::ProviderCallStopped { .. } => true,
+                        _ => false,
+                    };
                 if attempt >= config.max_retries || !sends || permanent {
                     if let Some(retry_attempt) = active_retry.take()
                         && tx
@@ -795,9 +860,7 @@ impl LlmProvider for RetryProvider {
                     {
                         return;
                     }
-                    if tx.send(terminal).is_err() {
-                        return;
-                    }
+                    let _ = tx.send(first.unwrap_or(terminal));
                     return;
                 }
 

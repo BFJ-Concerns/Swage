@@ -871,45 +871,11 @@ impl ChatCompletionsRequest {
         let error = parsed
             .as_ref()
             .map(|value| value.get("error").unwrap_or(value));
-        Self::layout_candidate(error, body, validation)
+        crate::retry::layout_candidate(error, body, validation)
     }
 
     fn embedded_refusal(&self, error: &serde_json::Value) -> bool {
-        self.has_late_system() && Self::layout_candidate(Some(error), "", false)
-    }
-
-    fn layout_candidate(error: Option<&serde_json::Value>, body: &str, validation: bool) -> bool {
-        let message = error.map_or(body, |error| {
-            error["message"]
-                .as_str()
-                .or_else(|| error["detail"].as_str())
-                .or_else(|| error.as_str())
-                .unwrap_or_default()
-        });
-        if error.is_some_and(|e| {
-            e["code"] == "context_length_exceeded"
-                || e["type"] == "exceed_context_size_error"
-                || matches!(e["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
-        }) {
-            return false;
-        }
-        let text = message.to_ascii_lowercase();
-        if text.contains("context_length_exceeded")
-            || text.contains("context length")
-            || text.contains("context window")
-            || text.contains("context size")
-            || text.contains("too long")
-            || text.contains("too many tokens")
-            || text.contains("request too large")
-        {
-            return false;
-        }
-        validation
-            || text.contains("template")
-            || text.contains("system message")
-            || text
-                .split(|c: char| !c.is_ascii_alphabetic())
-                .any(|word| matches!(word, "role" | "roles"))
+        self.has_late_system() && crate::retry::layout_candidate(Some(error), "", false)
     }
 }
 
@@ -4016,8 +3982,13 @@ mod tests {
         retry: bool,
         status: &'static str,
         reason: &'static str,
-        expected: &'static [usize],
+        second_status: Option<&'static str>,
     ) {
+        let expected: &[usize] = if second_status.is_some() {
+            &[2, 1]
+        } else {
+            &[2]
+        };
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let server = crate::test_support::serve_requests(expected.len(), move |body| {
             let count = body["messages"]
@@ -4030,14 +4001,15 @@ mod tests {
                 count,
                 expected[calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst)]
             );
-            if count == 1 {
-                (
-                    "422 Unprocessable Entity",
-                    "text/plain",
-                    "second refusal".into(),
-                )
+            let (status, reason) = match (count, second_status) {
+                (1, Some(status @ "422 Unprocessable Entity")) => (status, "second refusal"),
+                (1, Some(status)) => (status, TEMPLATE_ERROR),
+                _ => (status, reason),
+            };
+            if status == "200 OK" && stream {
+                (status, "text/event-stream", format!("data: {reason}\n\n"))
             } else {
-                (status, "text/plain", reason.into())
+                (status, "application/json", reason.into())
             }
         });
         let provider =
@@ -4055,6 +4027,12 @@ mod tests {
         let original = provider.provider_request_snapshot(&request, stream);
         let error = if stream {
             let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|chunk| matches!(chunk, StreamChunk::ProviderRetryStarted { .. })),
+                "{chunks:?}"
+            );
             match chunks.last() {
                 Some(StreamChunk::Error { message }) => message.clone(),
                 Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
@@ -4078,39 +4056,70 @@ mod tests {
     async fn a_failed_layout_trial_keeps_the_first_error_and_the_original_layout() {
         for stream in [true, false] {
             for retry in [true, false] {
-                failed_layout_trial(
-                    stream,
-                    retry,
-                    "400 Bad Request",
-                    "Invalid temperature",
-                    &[2, 1],
-                )
-                .await;
+                for second_status in [
+                    "422 Unprocessable Entity",
+                    "500 Internal Server Error",
+                    "200 OK",
+                ] {
+                    failed_layout_trial(
+                        stream,
+                        retry,
+                        "400 Bad Request",
+                        "Invalid temperature",
+                        Some(second_status),
+                    )
+                    .await;
+                    failed_layout_trial(
+                        stream,
+                        retry,
+                        "500 Internal Server Error",
+                        "template error",
+                        Some(second_status),
+                    )
+                    .await;
+                }
                 failed_layout_trial(
                     stream,
                     retry,
                     "400 Bad Request",
                     "context_length_exceeded",
-                    &[2],
+                    None,
                 )
                 .await;
             }
-            failed_layout_trial(
-                stream,
-                true,
-                "500 Internal Server Error",
-                "template error",
-                &[2, 1, 2],
-            )
-            .await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_layout_trial_that_started_answering_keeps_its_own_stream_error() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            if body["messages"][1]["role"] == "system" {
+                return ("400 Bad Request", "text/plain", "first refusal".into());
+            }
+            (
+                "200 OK",
+                "text/event-stream",
+                format!("{}data: {TEMPLATE_ERROR}\n\n", content_frame("Started")),
+            )
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let chunks: Vec<_> = provider.stream(two_system_messages()).collect().await;
+        assert_eq!(reply_of(&chunks), "Started");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("System message"))
+        );
     }
 
     /// A server that is busy when it is sent the joined messages has said
     /// nothing of the layout, so they are sent joined again.
     #[tokio::test]
     async fn a_passing_failure_of_the_trial_retries_the_joined_messages() {
-        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+        for status in [
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "503 Service Unavailable",
+        ] {
             for method in ["whole", "tools", "stream"] {
                 let joined = std::sync::atomic::AtomicUsize::new(0);
                 let server = crate::test_support::serve_requests(3, move |body| {
