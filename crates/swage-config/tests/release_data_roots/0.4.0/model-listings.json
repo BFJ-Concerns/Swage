@@ -1,0 +1,19 @@
+{
+  "providers": {
+    "local": {
+      "endpoint": {
+        "protocol": "openai",
+        "base_url": "http://127.0.0.1:38411/v1"
+      },
+      "models": {
+        "local-chat": {
+          "listed": {
+            "name": "Local chat",
+            "context_window": 32768
+          }
+        },
+        "local-small": {}
+      }
+    }
+  }
+}
