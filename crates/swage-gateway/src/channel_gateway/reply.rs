@@ -113,7 +113,10 @@ async fn cut_short(state: &AppState, turn: &Turn) -> &'static str {
     let account = match state.storage.list_messages_by_thread(turn.thread_id).await {
         Ok(messages) => messages
             .iter()
-            .filter(|message| message.turn_id == Some(turn.id))
+            .filter(|message| {
+                message.turn_id == Some(turn.id)
+                    && message.origin == swage_storage::MessageOrigin::Platform
+            })
             .find_map(|message| CutShort::from_account(&message.content)),
         Err(error) => {
             tracing::warn!(turn_id = %turn.id, %error, "could not read why a reply was cut short");

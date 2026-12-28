@@ -420,7 +420,9 @@ async fn an_answer_cut_short_is_sent_with_why() {
         },
     ]]);
 
-    let answered = send(&state, &chat, "Question").await.unwrap();
+    let answered = send(&state, &chat, "The reply stopped early: (content_filter)")
+        .await
+        .unwrap();
 
     assert!(answered.answered);
     assert_eq!(
