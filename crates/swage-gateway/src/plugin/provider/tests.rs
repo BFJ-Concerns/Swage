@@ -761,7 +761,9 @@ async fn turn_under(answers: Answers) -> (TurnState, Vec<String>, usize) {
 
     let errors = std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|event| match event {
-            ServerEvent::Error { message, .. } => Some(message),
+            ServerEvent::Error { message, .. } | ServerEvent::TurnFailed { message, .. } => {
+                Some(message)
+            }
             _ => None,
         })
         .collect();

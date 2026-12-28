@@ -2832,6 +2832,31 @@ impl Agent {
         // The attempt settles before the error arrives. Keep the route it
         // actually used, which can differ from the first one requested.
         let mut serving_route = None;
+        let failed_request =
+            |route: Option<(Option<String>, String)>, failure: &AgentError, cause: &str| {
+                let (provider_id, model) = route.unwrap_or_else(|| {
+                    (
+                        None,
+                        request
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| self.provider.model_id().to_owned()),
+                    )
+                });
+                let provider_id = provider_id
+                    .or_else(|| self.provider.configured_provider_id().map(str::to_owned));
+                // A key refusal may have stopped this call locally. In that
+                // case the refusal itself identifies the earlier request.
+                AgentEvent::ProviderFailure(
+                    failure
+                        .key_failure(&model, provider_id.as_deref())
+                        .unwrap_or_else(|| swage_protocol::client::conversation::ProviderFailure {
+                            cause: cause.to_owned(),
+                            provider_id,
+                            model,
+                        }),
+                )
+            };
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
         let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
@@ -3077,18 +3102,16 @@ impl Agent {
                             | StreamChunk::ProviderCallStopped { .. }
                         )) => {
                             use swage_core::ProviderError;
-                            let (error, message, show_cause) = match chunk {
+                            let (error, message) = match chunk {
                                 StreamChunk::ProviderFailure(error) => {
-                                    let show = !matches!(error, ProviderError::HttpError { .. });
                                     let message = error.to_string();
-                                    (error, message, show)
+                                    (error, message)
                                 }
-                                StreamChunk::ProviderCallStopped { message, .. } =>
-                                    (ProviderError::StreamError(message.clone()), message, true),
-                                StreamChunk::Error { message }
+                                StreamChunk::ProviderCallStopped { message, .. }
+                                | StreamChunk::Error { message }
                                 | StreamChunk::ProviderClientUnavailable { message }
                                 | StreamChunk::ProviderRedirected { message } =>
-                                    (ProviderError::StreamError(message.clone()), message, false),
+                                    (ProviderError::StreamError(message.clone()), message),
                                 _ => unreachable!(),
                             };
                             flush_reasoning(&mut pending_reasoning);
@@ -3117,22 +3140,7 @@ impl Agent {
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
                             let failure = AgentError::ProviderFailed(error);
-                            let failed = if show_cause {
-                                let (provider_id, model) = serving_route.unwrap_or_else(|| (
-                                    None,
-                                    request.model.clone().unwrap_or_else(|| self.provider.model_id().to_owned()),
-                                ));
-                                let provider_id = provider_id.or_else(|| self.provider.configured_provider_id().map(str::to_owned));
-                                AgentEvent::ProviderFailure(failure.key_failure(&model, provider_id.as_deref()).unwrap_or(
-                                    swage_protocol::client::conversation::ProviderFailure {
-                                        cause: message.clone(),
-                                        provider_id,
-                                        model,
-                                    }
-                                ))
-                            } else {
-                                AgentEvent::Error { message: message.clone(), provider_failure: true }
-                            };
+                            let failed = failed_request(serving_route, &failure, &message);
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -3180,10 +3188,7 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
                             );
-                            let failed = AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
-                            };
+                            let failed = failed_request(serving_route, &failure, &message);
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,

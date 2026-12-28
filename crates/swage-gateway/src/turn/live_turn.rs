@@ -58,6 +58,7 @@ impl LiveTurn {
             AgentEvent::ProviderRoundSettled { .. }
                 | AgentEvent::ProviderRetryStarted { .. }
                 | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::ProviderFailure(_)
                 | AgentEvent::Error { .. }
         ) {
             self.flush_words();

@@ -388,20 +388,19 @@
 
   function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"]): string {
     if (interrupted) return detail;
-    if (failure) {
-      const route = failure.provider_id ? ` to provider ${failure.provider_id}` : "";
-      const selection = failure.model ? ` using model ${failure.model}` : "";
-      return `Request${route}${selection} failed: ${failure.cause}`;
-    }
-    if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
-    const { model: recordedModel, provider } = failureDiagnostic(detail);
-    let reportedCause: string | undefined;
-    const jsonStart = detail.indexOf("{");
+    if (!failure && detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
+    const { model: recordedModel, provider } = failure
+      ? { model: failure.model, provider: failure.provider_id }
+      : failureDiagnostic(detail);
+    const cause = failure?.cause ?? detail;
+    let reportedCause = failure?.cause;
+    const jsonStart = cause.indexOf("{");
     if (jsonStart >= 0) {
       try {
-        const body = JSON.parse(detail.slice(jsonStart));
+        const body = JSON.parse(cause.slice(jsonStart));
         if (typeof body?.error?.message === "string" && !body.error.message.includes("{")) reportedCause = body.error.message;
-      } catch { /* Unstructured diagnostics remain in Technical details. */ }
+        else if (body?.error) reportedCause = undefined;
+      } catch { /* A cause can contain braces in ordinary text. */ }
     }
     const route = provider ? ` to provider ${provider}` : "";
     const effectiveModel = recordedModel ?? model;

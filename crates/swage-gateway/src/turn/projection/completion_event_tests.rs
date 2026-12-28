@@ -155,13 +155,18 @@ async fn provider_retry_events_name_the_requested_turn_model() {
             "retry status must name the request model"
         );
     }
-    let live_failure = events
+    let (live_failure, failure) = events
         .iter()
         .find_map(|event| match event {
-            ServerEvent::Error { message, .. } => Some(message.as_str()),
+            ServerEvent::TurnFailed {
+                message,
+                provider_failure: Some(failure),
+                ..
+            } => Some((message.as_str(), failure)),
             _ => None,
         })
         .unwrap();
+    assert_eq!(failure.model, requested_model);
     assert!(live_failure.contains(&requested_model));
     let conversation =
         crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone())
@@ -169,6 +174,10 @@ async fn provider_retry_events_name_the_requested_turn_model() {
             .await
             .unwrap();
     assert_eq!(conversation.messages.len(), 1);
+    assert_eq!(
+        conversation.messages[0].provider_failure.as_ref(),
+        Some(failure)
+    );
     assert_eq!(
         conversation.messages[0].failure_message.as_deref(),
         Some(live_failure)
@@ -745,7 +754,7 @@ async fn a_turn_read_as_failed_already_carries_its_reason() {
     .unwrap();
     let shown = std::iter::from_fn(|| rx.try_recv().ok())
         .find_map(|event| match event {
-            ServerEvent::Error { code, message } if code == "agent_error" => Some(message),
+            ServerEvent::TurnFailed { code, message, .. } if code == "agent_error" => Some(message),
             _ => None,
         })
         .expect("the person is told why the turn failed");
