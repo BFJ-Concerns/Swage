@@ -1648,6 +1648,8 @@ with, or null: Codex keeps the last effort it was given, and answers
   gateway is gone.
 - A question that runs out of time ends the turn as interrupted, unless a Stop
   was accepted while Codex was stopping: the turn is then cancelled.
+- An item on the thread of an agent Codex started is recorded under
+  `<thread id>/<item id>`, since Codex can give items of two threads one id.
 - Codex's error output goes to the gateway's debug log with stored secrets
   masked. Of a line on its output that is no JSON, only the length is logged.
 

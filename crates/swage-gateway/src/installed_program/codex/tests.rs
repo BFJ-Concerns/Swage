@@ -4661,6 +4661,80 @@ async fn work_codex_had_not_confirmed_as_it_went_is_on_the_record() {
     assert_eq!(kept[0]["may_have_started_a_turn"], true);
 }
 
+/// Codex numbers the work of each thread by itself, so an agent's command can
+/// have the id of one of the turn's own. Each is shown and recorded.
+#[tokio::test]
+async fn commands_of_two_threads_under_one_id_are_each_recorded() {
+    let on = |thread: &str, turn: &str, method: &str, command: &str, status: &str| {
+        json!({"jsonrpc":"2.0","method":method,"params":{
+            "threadId":thread,"turnId":turn,
+            "item":{"id":"item-1","type":"commandExecution","command":command,"status":status}
+        }})
+    };
+    let mut events = vec![
+        json!({"jsonrpc":"2.0","method":"turn/started","params":{
+            "threadId":"fake-thread","turn":{"id":"fake-turn","rootTurnId":"fake-turn"}
+        }}),
+        on(
+            "fake-thread",
+            "fake-turn",
+            "item/started",
+            "make",
+            "inProgress",
+        ),
+        json!({"jsonrpc":"2.0","method":"turn/started","params":{
+            "threadId":"agent-thread","turn":{"id":"agent-turn","rootTurnId":"fake-turn"}
+        }}),
+        on(
+            "agent-thread",
+            "agent-turn",
+            "item/started",
+            "ls",
+            "inProgress",
+        ),
+        on(
+            "agent-thread",
+            "agent-turn",
+            "item/completed",
+            "ls",
+            "completed",
+        ),
+        on(
+            "fake-thread",
+            "fake-turn",
+            "item/completed",
+            "make",
+            "failed",
+        ),
+    ];
+    events.extend(successful_turn_notifications());
+    let ran = Scripted::new(json!({"keepOpen":true,"steps":[opening(), turn_sending(events)]}))
+        .run()
+        .await;
+    let done = ran.result.as_ref().expect("the turn completes");
+    assert_eq!(done.tool_calls_count, 2);
+    let calls = ran.storage.list_tool_calls_by_turn(ran.turn_id).await;
+    let mut calls: Vec<_> = calls
+        .unwrap()
+        .into_iter()
+        .map(|call| {
+            let arguments: Value = serde_json::from_str(&call.arguments).unwrap();
+            (
+                arguments["command"].as_str().unwrap().to_owned(),
+                call.execution.unwrap().outcome,
+            )
+        })
+        .collect();
+    calls.sort_by(|one, other| one.0.cmp(&other.0));
+    assert_eq!(
+        calls,
+        [
+            ("ls".to_owned(), ToolOutcome::Succeeded),
+            ("make".to_owned(), ToolOutcome::Failed),
+        ]
+    );
+}
+
 /// A gateway that shuts down may be gone before Codex answers that it stopped
 /// the turn it was at work on. The record says by then that it may go on, and
 /// has what Codex told meanwhile.

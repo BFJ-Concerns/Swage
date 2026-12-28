@@ -382,7 +382,8 @@ impl Thread {
             return None;
         }
         // Whichever of its agents did it.
-        match self.work.note(notification).and_then(items::heard) {
+        let told = self.work.note(notification);
+        match told.and_then(|told| items::heard(&told, &self.id)) {
             Some(ended @ Heard::Did { .. }) if *since_stop => self.ended_since.push(ended),
             Some(heard) => tell(heard),
             None => {}
@@ -430,7 +431,7 @@ impl Thread {
         rest.extend(
             cut_off
                 .iter()
-                .map(|piece| items::cut_off(piece, is_stopped(&piece.thread_id, turns))),
+                .map(|piece| items::cut_off(piece, &self.id, is_stopped(&piece.thread_id, turns))),
         );
         self.tell_of_a_cut_off(turns, &mut |heard| rest.push(heard));
         rest
