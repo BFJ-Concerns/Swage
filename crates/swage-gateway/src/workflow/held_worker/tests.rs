@@ -1244,3 +1244,5 @@ async fn a_worker_whose_call_failed_is_done() {
         Some(serde_json::json!({ "atOnce": false, "failed": true, "done": true }))
     );
 }
+
+mod upgrade;

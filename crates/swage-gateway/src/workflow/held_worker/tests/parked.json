@@ -1,0 +1,226 @@
+{
+  "label": [
+    {
+      "id": "80c15d74-77a6-497f-ac35-0953820fc204",
+      "kind": "worker",
+      "status": "completed",
+      "args_hash": "688ad7c974d062f49aaebd59868fed7e60f10fca4c64db4a152ddff7372a72b80b230fb850091f0bccdd7a180c0ad5b9",
+      "request": {
+        "action": "open",
+        "open": {
+          "model": "pinned"
+        },
+        "model_choice": "run_default",
+        "opened_on": {
+          "provider_id": "primary-route",
+          "model_id": "pinned-wire"
+        }
+      },
+      "result": {
+        "worker_id": "80c15d74-77a6-497f-ac35-0953820fc204",
+        "creation": {
+          "model": "pinned"
+        }
+      }
+    },
+    {
+      "id": "513bc5f3-f49f-4492-b94d-b17dc53fa510",
+      "kind": "agent_call",
+      "status": "completed",
+      "args_hash": "71e77a37c8efbfef316a41221ccedf03bff057078acb169e9e87eafb0bd36903ca61a549a3fc4df2e1fa6b95a0e07813",
+      "request": {
+        "prompt": "first",
+        "model": "pinned",
+        "schema": null,
+        "max_attempts": 3,
+        "label": "default",
+        "worker": "80c15d74-77a6-497f-ac35-0953820fc204",
+        "catalogue_model": "pinned",
+        "model_choice": "run_default",
+        "budget_admission": {
+          "provider_route": "primary-route",
+          "closing": false
+        }
+      },
+      "result": {
+        "output": "already paid",
+        "usage": {
+          "availability": "known",
+          "input_tokens": 1,
+          "output_tokens": 1
+        },
+        "working_directory": null,
+        "served_model": "pinned",
+        "provider_route": "primary-route",
+        "session_id": "843316ec-4f46-4aa5-a2db-89aa46f51be1",
+        "thread_id": "e6d9ad39-146a-4978-9a7d-3cd2ea7ce04c",
+        "turn_id": "6217d09d-05f2-4b32-83a8-75569750748c",
+        "worktree": null,
+        "attempt_spend": [
+          {
+            "admission": {
+              "provider_route": "primary-route",
+              "closing": false
+            },
+            "usage": {
+              "tokens": 2,
+              "incomplete": false,
+              "reported_usage": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "098f7ef9-826e-4baa-8719-4596289f8518",
+      "kind": "await_event",
+      "status": "started",
+      "args_hash": "b95f0cd031bf46cd85818104d054a1078ddd2a541c2d05b69ade3022cce60002ae238c47017266e096b93df725aea21d",
+      "request": {
+        "action": "await",
+        "kinds": [
+          "operator.continue"
+        ]
+      }
+    }
+  ],
+  "skills": [
+    {
+      "id": "f8be1d7b-04c4-433b-8b19-8af43a030672",
+      "kind": "agent_call",
+      "status": "completed",
+      "args_hash": "5f3013a88d92a17f7ee7058c7ed4356545358722169f3adf888b5d3651424233bc316ec92c4e453ba2cfa7e387c1c158",
+      "request": {
+        "prompt": "first",
+        "skills": [],
+        "model": null,
+        "schema": null,
+        "max_attempts": 3,
+        "label": null,
+        "catalogue_model": "pinned",
+        "model_choice": "run_default",
+        "budget_admission": {
+          "provider_route": "primary-route",
+          "closing": false
+        }
+      },
+      "result": {
+        "output": "already paid",
+        "usage": {
+          "availability": "known",
+          "input_tokens": 1,
+          "output_tokens": 1
+        },
+        "working_directory": null,
+        "served_model": "pinned",
+        "provider_route": "primary-route",
+        "session_id": "ed662f52-b5c0-4a95-a431-ae3cfcfbbaf6",
+        "thread_id": "a87bb9ff-eecb-4492-92e3-5092dbdbd493",
+        "turn_id": "7ae69bfe-430a-4a3d-80bb-672b935d3139",
+        "worktree": null,
+        "attempt_spend": [
+          {
+            "admission": {
+              "provider_route": "primary-route",
+              "closing": false
+            },
+            "usage": {
+              "tokens": 2,
+              "incomplete": false,
+              "reported_usage": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "9c488d0b-cbab-4022-b327-3c31ed6bf0a0",
+      "kind": "agent_call",
+      "status": "failed",
+      "args_hash": "abc9c1abd738f04819a6adba7759b084da2d247a68676815d3aebd6bfb990723ba25c2a0c9815011d7e1e219567546b2",
+      "request": {
+        "prompt": "again",
+        "skills": [
+          "missing"
+        ],
+        "model": null,
+        "schema": null,
+        "max_attempts": 3,
+        "label": null,
+        "session": {
+          "session_id": "ed662f52-b5c0-4a95-a431-ae3cfcfbbaf6",
+          "thread_id": "a87bb9ff-eecb-4492-92e3-5092dbdbd493"
+        },
+        "catalogue_model": "pinned",
+        "budget_admission": {
+          "provider_route": "primary-route",
+          "closing": false
+        }
+      },
+      "error_message": "AgentCallError: skills cannot be changed on a continued session; select them when creating the worker"
+    },
+    {
+      "id": "0fee9e93-922d-40b0-a8ef-cd0ed6b7eb2f",
+      "kind": "await_event",
+      "status": "started",
+      "args_hash": "b95f0cd031bf46cd85818104d054a1078ddd2a541c2d05b69ade3022cce60002ae238c47017266e096b93df725aea21d",
+      "request": {
+        "action": "await",
+        "kinds": [
+          "operator.continue"
+        ]
+      }
+    }
+  ],
+  "opening": [
+    {
+      "id": "ba159f1f-a64d-4b50-8270-8f47d032eca8",
+      "kind": "await_event",
+      "status": "started",
+      "args_hash": "b95f0cd031bf46cd85818104d054a1078ddd2a541c2d05b69ade3022cce60002ae238c47017266e096b93df725aea21d",
+      "request": {
+        "action": "await",
+        "kinds": [
+          "operator.continue"
+        ]
+      }
+    }
+  ],
+  "turn": [
+    {
+      "id": "3e9adf73-4417-4285-88a8-19c62c539d22",
+      "kind": "worker",
+      "status": "completed",
+      "args_hash": "688ad7c974d062f49aaebd59868fed7e60f10fca4c64db4a152ddff7372a72b80b230fb850091f0bccdd7a180c0ad5b9",
+      "request": {
+        "action": "open",
+        "open": {
+          "model": "pinned"
+        },
+        "model_choice": "run_default",
+        "opened_on": {
+          "provider_id": "primary-route",
+          "model_id": "pinned-wire"
+        }
+      },
+      "result": {
+        "worker_id": "3e9adf73-4417-4285-88a8-19c62c539d22",
+        "creation": {
+          "model": "pinned"
+        }
+      }
+    },
+    {
+      "id": "3d872d00-7a2f-44e7-a86f-45643283fbd2",
+      "kind": "await_event",
+      "status": "started",
+      "args_hash": "b95f0cd031bf46cd85818104d054a1078ddd2a541c2d05b69ade3022cce60002ae238c47017266e096b93df725aea21d",
+      "request": {
+        "action": "await",
+        "kinds": [
+          "operator.continue"
+        ]
+      }
+    }
+  ]
+}

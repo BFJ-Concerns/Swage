@@ -309,6 +309,7 @@ impl HostCalls for WorkflowHostCalls {
                     .abandon_timer(number_argument(&arguments, 0) as u64);
                 ok(Value::Null)
             }
+            "legacyWorkerOptions" => ok(self.host.replaying_legacy_worker_options()),
             "budgetSpent" => ok(serde_json::json!(self.host.budget_spent())),
             // `null` reads as `undefined` in the shim: an unbounded budget has
             // no remaining figure.

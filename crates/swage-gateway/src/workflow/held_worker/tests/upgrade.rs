@@ -1,0 +1,227 @@
+//! Parked workflows taken through two wakes, so the second wake must
+//! replay the work on both sides of the upgrade.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use serde_json::{Value, json};
+use swage_protocol::client::workflow::PostWorkflowRunEventRequest;
+use swage_storage::{SqliteStorage, WorkflowStore};
+use uuid::Uuid;
+
+use crate::error::{Json, Path};
+use crate::state::AppState;
+use crate::workflow::run_event::post_run_event;
+use crate::workflow::start::source_hash;
+use crate::workflow::test_support::{
+    ScriptedRecordingProvider, fallback_test_config, scripted_text_output,
+    wait_for_active_workflow_run_release, wait_for_run_state,
+};
+
+// The 0.4.0 worker code produced these requests, hashes and replies. Only
+// the fields used by replay are retained. In particular, neither a refused
+// opening nor a rejected change of briefing took a sequence position.
+fn parked_run(
+    schema: &str,
+    source: &str,
+    journal: &[Value],
+) -> (tempfile::TempDir, Arc<SqliteStorage>, Uuid) {
+    let directory = tempfile::tempdir().expect("data root");
+    let path = directory.path().join("swage.db");
+    let conn = rusqlite::Connection::open(&path).expect("release store");
+    conn.execute_batch(schema).expect("release schema");
+    let now = "2026-12-24T00:00:00Z";
+    let topic = Uuid::new_v4().to_string();
+    let run = Uuid::new_v4();
+    conn.execute(
+        "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+         VALUES (?1, 'General', 'general', 1, ?2, ?2)",
+        rusqlite::params![topic, now],
+    )
+    .expect("topic");
+    let models = json!({
+        "roles": {},
+        "catalogue_scope": {"topic_id": topic, "agent_id": null},
+        "inherited": null,
+        "graph_step": null
+    });
+    conn.execute(
+        "INSERT INTO workflow_runs
+            (id, topic_id, source, source_hash, args_json, budget_json, state, engine_version,
+             created_at, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json,
+             models_json, wake_at)
+         VALUES (?1, ?2, ?3, ?4, 'null', '{}', 'parked', 'v8-15.0.245.2-rusty',
+                 ?5, '[]', '[]', ?6, '2126-12-04T05:49:42Z')",
+        rusqlite::params![
+            run.to_string(),
+            topic,
+            source,
+            source_hash(source),
+            now,
+            models.to_string()
+        ],
+    )
+    .expect("run");
+    for (seq, entry) in journal.iter().enumerate() {
+        let status = entry["status"].as_str().expect("status");
+        conn.execute(
+            "INSERT INTO workflow_journal
+                (run_id, seq, kind, id, args_hash, request_json, result_json, error_message,
+                 status, started_at, completed_at, completed_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                run.to_string(),
+                seq,
+                entry["kind"].as_str(),
+                entry["id"].as_str(),
+                entry["args_hash"].as_str(),
+                entry["request"].to_string(),
+                entry.get("result").map(Value::to_string),
+                entry["error_message"].as_str(),
+                status,
+                now,
+                (status != "started").then_some(now),
+                (status != "started").then_some(seq + 1),
+            ],
+        )
+        .expect("journal entry");
+    }
+    drop(conn);
+    (
+        directory,
+        Arc::new(SqliteStorage::open(&path).expect("upgrade store")),
+        run,
+    )
+}
+
+async fn wake(state: &AppState, id: Uuid, kind: &str) {
+    let _ = Box::pin(post_run_event(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(id),
+        Json(PostWorkflowRunEventRequest {
+            kind: kind.into(),
+            payload: Value::Null,
+        }),
+    ))
+    .await
+    .expect("wake run");
+}
+
+async fn check_replay(name: &str, source: &str, expected: Value) {
+    let journals: Value =
+        serde_json::from_str(include_str!("parked.json")).expect("release journals");
+    for schema in [
+        include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.4.0.sql"),
+        include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.3.0.sql"),
+    ] {
+        let (_directory, storage, id) =
+            parked_run(schema, source, journals[name].as_array().expect("journal"));
+        let provider = Arc::new(ScriptedRecordingProvider {
+            outputs: std::sync::Mutex::new(vec![scripted_text_output("new work")].into()),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            provider.clone(),
+            fallback_test_config(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        wake(&state, id, "operator.continue").await;
+        wait_for_run_state(&storage, id, "parked").await;
+        wait_for_active_workflow_run_release(&state, id).await;
+        let journal = storage
+            .list_workflow_journal(id)
+            .await
+            .expect("extended journal");
+        let fresh = journal
+            .iter()
+            .find(|entry| entry.request["prompt"] == "fresh")
+            .expect("new turn");
+        assert!(fresh.request["label"].is_null());
+        wake(&state, id, "operator.finish").await;
+        let run = wait_for_run_state(&storage, id, "completed").await;
+        assert_eq!(run.final_output.as_ref(), Some(&expected));
+        assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleared_label_stays_clear_on_fresh_work() {
+    let source = r#"
+        export const defaults = {label: "default"};
+        const w = await session({label: null});
+        const first = await send(w, "first");
+        await awaitEvent({kinds: ["operator.continue"]});
+        const next = await session({label: null});
+        const outcome = [first, await send(next, "fresh")];
+        await awaitEvent({kinds: ["operator.finish"]});
+        return outcome;
+    "#;
+    check_replay("label", source, json!(["already paid", "new work"])).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuation_replays_the_skill_selection_the_release_sent() {
+    let source = r#"
+        export const defaults = {skills: ["missing"]};
+        const first = agentStart("first", {skills: []});
+        const result = await first.result;
+        let reason;
+        try { await agent("again", {session: first.session}); }
+        catch (error) { reason = error.message; }
+        await awaitEvent({kinds: ["operator.continue"]});
+        const outcome = [result, reason, await agent("fresh", {skills: []})];
+        await awaitEvent({kinds: ["operator.finish"]});
+        return outcome;
+    "#;
+    check_replay(
+        "skills",
+        source,
+        json!([
+            "already paid",
+            "skills cannot be changed on a continued session; select them when creating the worker",
+            "new work"
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_opening_refusal_keeps_its_place_before_the_wait() {
+    let source = r#"
+        let reason;
+        try { await session({elements: ["owner"]}); }
+        catch (error) { reason = error.message; }
+        await awaitEvent({kinds: ["operator.continue"]});
+        const outcome = [reason, await agent("fresh")];
+        await awaitEvent({kinds: ["operator.finish"]});
+        return outcome;
+    "#;
+    check_replay(
+        "opening",
+        source,
+        json!(["unknown session() option 'elements'", "new work"]),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_turn_refusal_leaves_the_worker_available_after_the_wait() {
+    let source = r#"
+        export const defaults = {variables: {owner: "Ada"}};
+        const w = await session();
+        let reason;
+        try { await send(w, "first"); }
+        catch (error) { reason = error.message; }
+        await awaitEvent({kinds: ["operator.continue"]});
+        const outcome = [reason, await send(w, "fresh")];
+        await awaitEvent({kinds: ["operator.finish"]});
+        return outcome;
+    "#;
+    let reason = "HeldWorkerError: worker 3e9adf73-4417-4285-88a8-19c62c539d22 \
+                  cannot change fallback model or context composition after creation";
+    check_replay("turn", source, json!([reason, "new work"])).await;
+}

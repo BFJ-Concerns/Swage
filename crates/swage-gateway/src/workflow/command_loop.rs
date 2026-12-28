@@ -229,7 +229,10 @@ async fn run_host_commands_inner(
     // A resumed run replays the script from its start, so the count starts
     // at zero and each delivered effect, replayed or new, takes the next.
     let effect_seq = Arc::new(AtomicU64::new(0));
-    let seq = Arc::new(AtomicU64::new(0));
+    // The script must know which defaults to apply before it can issue a
+    // command. Share the journal cursor, including positions taken by
+    // placement, waits and other commands the script does not count.
+    let seq = Arc::clone(&admission.lock().expect("host command admission").seq);
     let semaphore = Arc::new(Semaphore::new(
         budget.max_concurrent_agent_calls.unwrap_or(4).max(1) as usize,
     ));
@@ -296,7 +299,7 @@ async fn run_host_commands_inner(
     // unsettled spawned work, handed-back commands, admission, the recorded
     // wake — has one owner (workflow/parking.rs). The arms that can park
     // ask it; nothing else reads those truths.
-    let mut parking = RunParking::new(admission, park);
+    let mut parking = RunParking::new(Arc::clone(&admission), park);
     // Every spawned task that writes the journal — agent calls, child
     // workflows, gate evaluations, the watchers of an event or a hold — is
     // joined before the loop ends. The terminal handover is assembled only
@@ -351,7 +354,12 @@ async fn run_host_commands_inner(
                         continue;
                     };
                     request.worker = Some(worker_id);
-                    if let Err(error) = check_held_worker_turn(worker, worker_id, &request) {
+                    let legacy = admission
+                        .lock()
+                        .expect("host command admission")
+                        .replaying_legacy_worker_options();
+                    if let Err(error) = check_held_worker_turn(worker, worker_id, &request, legacy)
+                    {
                         let _ = reply.send(Err(WorkflowHostError::Message(error)));
                         continue;
                     }

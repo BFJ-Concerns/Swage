@@ -3514,6 +3514,9 @@ pub struct WorkflowNotice {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
+    /// Last journal position at which the script header applied to every turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_worker_options_through: Option<u64>,
     pub id: Uuid,
     pub topic_id: Uuid,
     /// Set on a child run started by a parent's `workflow()` call: the parent

@@ -6,6 +6,7 @@
 //! sent, deferred while a park is being attempted, or refused once the run
 //! has parked.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
@@ -117,7 +118,10 @@ pub(super) struct ChannelWorkflowHost {
     pub(super) live_budget: Arc<StdMutex<super::budget::LiveBudgetReading>>,
 }
 
+#[derive(Default)]
 pub(super) struct HostCommandAdmission {
+    pub(super) seq: Arc<AtomicU64>,
+    pub(super) legacy_worker_options_through: Option<u64>,
     pub(super) state: HostCommandAdmissionState,
     pub(super) deferred: Vec<HostCommand>,
 }
@@ -130,12 +134,10 @@ pub(super) enum HostCommandAdmissionState {
     Parked,
 }
 
-impl Default for HostCommandAdmission {
-    fn default() -> Self {
-        Self {
-            state: HostCommandAdmissionState::Open,
-            deferred: Vec::new(),
-        }
+impl HostCommandAdmission {
+    pub(super) fn replaying_legacy_worker_options(&self) -> bool {
+        self.legacy_worker_options_through
+            .is_some_and(|last| self.seq.load(Ordering::SeqCst) <= last)
     }
 }
 
@@ -202,6 +204,13 @@ impl WorkflowHost for ChannelWorkflowHost {
             kind: kind.into(),
             message,
         });
+    }
+
+    fn replaying_legacy_worker_options(&self) -> bool {
+        self.admission
+            .lock()
+            .expect("host command admission")
+            .replaying_legacy_worker_options()
     }
 
     fn budget_spent(&self) -> u64 {

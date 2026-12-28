@@ -682,6 +682,11 @@ const HOST_SHIM: &str = r#"
                         const __log = (message) => { __callSync("log", message); };
                         const __phase = (title) => { __callSync("phase", title); };
                         const __abandonTimer = (timerId) => { __callSync("abandonTimer", timerId); };
+                        // The cursor advances past the release's last command
+                        // once per replay. From then on all calls are current.
+                        let legacyOptions = true;
+                        const replayingLegacyOptions = () =>
+                            legacyOptions &&= __callSync("legacyWorkerOptions");
                         const __budgetSpent = () => __callSync("budgetSpent");
                         const __budgetRemaining = () => {
                             const remaining = __callSync("budgetRemaining");
@@ -881,6 +886,7 @@ const HOST_SHIM: &str = r#"
                         // Returns the request the host is sent and the role
                         // the call is counted under, if it named one.
                         const buildAgentRequest = (options, turnHeader) => {
+                            if (replayingLegacyOptions()) turnHeader = __defaults;
                             const session = options.session ?? null;
                             const opened = session === null ? undefined : openedWorkers.get(session.session_id);
                             const header = turnHeader ?? (session === null ? __defaults : continuedHeader(opened));
@@ -1104,6 +1110,13 @@ const HOST_SHIM: &str = r#"
                             // controls such as maxAttempts. Opening a worker
                             // consumes only creation defaults; send() applies
                             // turn controls when there is a turn to govern.
+                            if (replayingLegacyOptions()) {
+                                for (const key of Object.keys(options)) {
+                                    if (options[key] !== undefined && briefingOptions.includes(key)) {
+                                        throw heldWorkerError(`unknown session() option '${key}'`);
+                                    }
+                                }
+                            }
                             const allDefaults = mergeDefaults({});
                             const merged = {};
                             for (const key of workerCreationOptions) {
@@ -1209,6 +1222,9 @@ const HOST_SHIM: &str = r#"
                                 throw heldWorkerError("this worker is already taking a turn; a worker's turns are sequential");
                             }
                             const { fallback_model: fallbackModel, ...creation } = state.creation;
+                            if (replayingLegacyOptions()) {
+                                for (const key of briefingOptions) delete creation[key];
+                            }
                             // The worker was settled when it opened, so a turn
                             // is sent what it was opened with and takes only a
                             // turn's own options from the header.
