@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use std::sync::{Arc, OnceLock};
-use swage_core::secret_masking::{mask_passage, value_across};
+use swage_core::secret_masking::{mask_passage, value_across, whole_characters};
 use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
 use swage_protocol::client::schedule as wire;
 
@@ -2961,14 +2961,18 @@ async fn observe_file(root: &std::path::Path, relative: &str) -> DigestObservati
             );
         }
     };
-    let opening = String::from_utf8_lossy(&bytes);
+    let goes_on = bytes.len() == GATE_OBSERVATION_READ_BYTES;
+    let opening = String::from_utf8_lossy(match goes_on {
+        true => whole_characters(&bytes),
+        false => &bytes,
+    });
     DigestObservation::File {
         path: relative.to_string(),
         status: FileObservationStatus::Found,
         size_bytes: Some(metadata.len()),
         modified_at,
         excerpt: Some(opening.into_owned()),
-        goes_on: bytes.len() == GATE_OBSERVATION_READ_BYTES,
+        goes_on,
         detail: None,
     }
 }
@@ -3519,17 +3523,23 @@ fn build_gate_prompt(schedule: &Schedule, gate: &GateConfig, digest: &GateStateD
 fn parse_gate_reply(gate_model: &str, content: &str) -> (GateDecision, bool) {
     let json_slice = content
         .find('{')
-        .and_then(|start| content.rfind('}').map(|end| &content[start..=end]));
-    if let Some(reply) = json_slice.and_then(|slice| serde_json::from_str::<GateReply>(slice).ok())
-    {
-        let verdict = match reply.decision.trim().to_lowercase().as_str() {
-            "skip" => GateVerdict::Skip,
-            _ => GateVerdict::Run,
-        };
+        .zip(content.rfind('}'))
+        .and_then(|(start, end)| content.get(start..=end));
+    let read = json_slice
+        .and_then(|slice| serde_json::from_str::<GateReply>(slice).ok())
+        .and_then(|reply| {
+            let verdict = match reply.decision.trim().to_lowercase().as_str() {
+                "skip" => GateVerdict::Skip,
+                "run" => GateVerdict::Run,
+                _ => return None,
+            };
+            Some((verdict, reply.reasoning))
+        });
+    if let Some((verdict, reasoning)) = read {
         let decision = GateDecision {
             model: gate_model.to_string(),
             verdict,
-            reasoning: reply.reasoning,
+            reasoning,
         };
         (decision, true)
     } else {
@@ -3920,13 +3930,19 @@ mod tests {
 
     #[test]
     fn unparseable_gate_reply_fails_open_to_run() {
-        let (decision, decided) = parse_gate_reply("small", "I cannot decide.");
-        assert!(!decided);
-        assert_eq!(decision.verdict, GateVerdict::Run);
-        assert_eq!(
-            decision.reasoning,
-            "The check's reply could not be read, so the run went ahead: I cannot decide."
-        );
+        for reply in [
+            "I cannot decide.",
+            r#"{"decision": "unknown", "reasoning": "no idea"}"#,
+            "} neither {",
+        ] {
+            let (decision, decided) = parse_gate_reply("small", reply);
+            assert!(!decided, "{reply}");
+            assert_eq!(decision.verdict, GateVerdict::Run);
+            assert_eq!(
+                decision.reasoning,
+                format!("The check's reply could not be read, so the run went ahead: {reply}")
+            );
+        }
     }
 
     #[test]
