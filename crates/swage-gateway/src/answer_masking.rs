@@ -74,6 +74,9 @@ pub(crate) fn mask_conversation_search(
         mask_record_text(&mut hit.excerpt, secrets);
         mask_record_text(&mut hit.agent_id, secrets);
         mask_optional_text(&mut hit.tool, secrets);
+        mask_optional_text(&mut hit.opening_message, secrets);
+        mask_optional_text(&mut hit.message_preview, secrets);
+        mask_optional_text(&mut hit.call_id, secrets);
     }
 }
 
@@ -140,6 +143,8 @@ pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 }
             }
             MessagePart::ToolCall { call } => {
+                mask_record_text(&mut call.call_id, secrets);
+                mask_optional_text(&mut call.parent_call_id, secrets);
                 mask_record_text(&mut call.tool, secrets);
                 mask_optional_text(&mut call.summary, secrets);
                 mask_payload(&mut call.arguments, secrets);
@@ -322,8 +327,8 @@ mod tests {
         let call = ToolCallView {
             admitted_as: None,
             execution: None,
-            call_id: "call-1".into(),
-            parent_call_id: None,
+            call_id: "call-top-secret-value".into(),
+            parent_call_id: Some("parent-top-secret-value".into()),
             tool: "file_list".into(),
             summary: None,
             arguments: serde_json::json!({}),

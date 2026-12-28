@@ -2824,12 +2824,31 @@
         "archived": {
           "type": "boolean"
         },
+        "call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "excerpt": {
           "type": "string"
         },
         "message_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "message_preview": {
+          "description": "The session list's alternative label when there are no typed opening words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opening_message": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "session_id": {
           "format": "uuid",
@@ -15541,8 +15560,20 @@
     },
     "ThreadQuery": {
       "properties": {
+        "around_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "around_message_id": {
           "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
           "type": [
             "string",
             "null"

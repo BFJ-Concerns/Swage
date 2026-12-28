@@ -433,7 +433,11 @@ async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
         .unwrap();
     let root = store.list_by_session(session.id).await.unwrap()[0].id;
     let first = store
-        .append_message(append_message(root, Role::User, "Start here"))
+        .append_message(append_message(
+            root,
+            Role::User,
+            "Start here private-phrase",
+        ))
         .await
         .unwrap();
     let branch = store
@@ -476,6 +480,16 @@ async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
     assert_eq!(hit["session_id"], json!(session.id));
     assert_eq!(hit["topic_id"], json!(topic.id));
     assert_eq!(hit["archived"], true);
+    assert!(
+        hit["opening_message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Start here")
+    );
+    assert!(!page.to_string().contains("private-phrase"));
+    let original = tool.execute(search("Start here"), &context).await.unwrap();
+    assert_eq!(original["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(original["matches"][0]["message_id"], json!(first.id));
     assert_eq!(hit["speaker"], "user");
     assert!(hit["timestamp"].is_string());
     let excerpt = hit["excerpt"].as_str().unwrap();
@@ -510,6 +524,116 @@ async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn search_names_conversations_without_typed_openings_by_their_visible_preview() {
+    use swage_core::Role;
+    use swage_storage::{
+        MessageOrigin, NewSession, SessionOrigin,
+        fixtures::{append_message, new_session},
+    };
+    use uuid::Uuid;
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let cases = [
+        (
+            SessionOrigin::ScheduleRun {
+                schedule_id: Uuid::new_v4(),
+            },
+            MessageOrigin::Schedule,
+            "Morning check",
+        ),
+        (
+            SessionOrigin::WorkflowWorker {
+                run_id: Uuid::new_v4(),
+            },
+            MessageOrigin::Workflow,
+            "Stock report",
+        ),
+        (
+            SessionOrigin::Delegation {
+                parent_session_id: caller,
+            },
+            MessageOrigin::Delegation,
+            "Parts found",
+        ),
+        (
+            SessionOrigin::Direct,
+            MessageOrigin::User,
+            "Picture described",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (origin, author, label) in cases {
+        let session = store
+            .create_conversation_session(
+                NewSession {
+                    origin,
+                    ..new_session(general.id)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+        let mut opening = append_message(thread, Role::User, "Check the workshop");
+        opening.origin = author;
+        if author == MessageOrigin::User {
+            opening.content.clear();
+            opening
+                .attachments
+                .push(json!({"kind":"image_url","url":"https://example.org/workshop.png"}));
+        }
+        store.append_message(opening).await.unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                "Found the brass hinge",
+            ))
+            .await
+            .unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                format!("{label} {} workshop-secret", "x".repeat(70 - label.len())),
+            ))
+            .await
+            .unwrap();
+        let mut notice = append_message(thread, Role::User, "Background notice");
+        notice.origin = MessageOrigin::Platform;
+        store.append_message(notice).await.unwrap();
+        expected.push((session.id, label));
+    }
+    store
+        .registered_secret_values()
+        .replace(vec!["workshop-secret".into()]);
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("brass hinge"), &context).await.unwrap();
+    let hits = page["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), expected.len());
+    for (id, label) in expected {
+        let hit = hits
+            .iter()
+            .find(|hit| hit["session_id"] == json!(id))
+            .unwrap();
+        assert!(hit.get("opening_message").is_none());
+        let preview = hit["message_preview"].as_str().unwrap();
+        assert!(preview.starts_with(label), "{hit}");
+        assert!(!preview.contains("worksh"), "{preview}");
+    }
+    assert_eq!(
+        tool.execute(search("workshop-sec"), &context)
+            .await
+            .unwrap()["matches"],
+        json!([])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     use swage_core::Role;
     use swage_storage::{
@@ -537,24 +661,56 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         })
         .await
         .unwrap();
+    let line = format!(
+        "start of file {} booking {} Delivery\nMonday parcel-secret",
+        "a".repeat(4000),
+        "b".repeat(150)
+    );
+    let lookup = NewToolCall {
+        turn_id: turn.id,
+        agent_id: session.agent_id,
+        call_id: "lookup-1".into(),
+        tool: "lookup".into(),
+        arguments: json!({"query":"argument only"}).to_string(),
+        result: Some(json!({"lines":[line]}).to_string()),
+        model_result: Some("replay only".into()),
+        execution: None,
+        status: Some("success".into()),
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: 0,
+        position: 0,
+        parent_call_id: None,
+        display_summary: None,
+    };
+    store.create_tool_call(lookup.clone()).await.unwrap();
     store
         .create_tool_call(NewToolCall {
-            turn_id: turn.id,
-            agent_id: session.agent_id,
-            call_id: "lookup-1".into(),
-            tool: "lookup".into(),
-            arguments: json!({"query":"argument only"}).to_string(),
-            result: Some(json!({"lines":["Delivery\nMonday parcel-secret"]}).to_string()),
-            model_result: Some("replay only".into()),
-            execution: None,
-            status: Some("success".into()),
-            duration_ms: None,
-            truncated: false,
-            total_bytes: None,
-            provider_round: 0,
-            position: 0,
-            parent_call_id: None,
-            display_summary: None,
+            call_id: "lookup-2".into(),
+            position: 1,
+            result: Some(json!("unrelated delivery").to_string()),
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            provider_round: 1,
+            result: Some(json!("later round").to_string()),
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            call_id: "history".into(),
+            tool: "conversation".into(),
+            arguments: json!({"operation":"search_conversations","query":{"text":"monday"}})
+                .to_string(),
+            result: Some(json!({"matches":[{"excerpt":"Monday echo"}]}).to_string()),
+            position: 2,
+            ..lookup.clone()
         })
         .await
         .unwrap();
@@ -587,7 +743,149 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         assert!(hit.get("topic_id").is_none());
     }
     assert!(!page.to_string().contains("parcel-secret"));
-    for hidden in ["argument only", "replay only", "parcel-sec"] {
+    assert_eq!(hits[1]["call_id"], "lookup-1");
+    let open = |call: &str, text: &str| {
+        json!({
+            "operation":"get_thread", "path":{"id":thread},
+            "query":{"around_message_id":reply.id,"around_call_id":call,"text":text}
+        })
+    };
+    let detail = tool
+        .execute(open("lookup-1", "monday"), &context)
+        .await
+        .unwrap();
+    let parts = detail["messages"][0]["parts"].as_array().unwrap();
+    let calls: Vec<_> = parts.iter().filter_map(|part| part.get("call")).collect();
+    assert_eq!(calls.len(), 1);
+    let passage = calls[0]["result"].as_str().unwrap();
+    assert!(passage.contains("booking") && passage.contains("Delivery\nMonday"));
+    assert!(!passage.contains("start of file"));
+    assert!(!detail.to_string().contains("parcel-secret"));
+    assert_eq!(calls[0]["truncated"], true);
+    let mut incomplete = open("lookup-1", "monday");
+    incomplete["query"]["text"] = json!(null);
+    for invalid in [
+        incomplete,
+        open("lookup-2", "monday"),
+        open("lookup-1", "parcel-sec"),
+        open("history", "Monday"),
+        open("lookup-1", " "),
+    ] {
+        assert!(tool.execute(invalid, &context).await.is_err());
+    }
+    let whole = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":thread}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert!(whole.to_string().contains("start of file"));
+    assert!(whole.to_string().contains("unrelated delivery"));
+    assert!(whole.to_string().contains("later round"));
+    assert!(whole.to_string().contains("Monday echo"));
+    // Record what the reader actually received in a newer conversation.
+    // The whole reads include an earlier search answer inside the reply.
+    store
+        .update_response(turn.id, "Expected Monday")
+        .await
+        .unwrap();
+    let reader = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap()
+        .id;
+    let reader_thread = store.list_by_session(reader).await.unwrap()[0].id;
+    let reader_context = super::super::tests::context(&state, reader);
+    let reading = store
+        .create_turn(NewTurn {
+            thread_id: reader_thread,
+            agent_id: lookup.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let branch_request = json!({"operation":"create_conversation_branch","path":{"id":session.id},
+        "body":{"thread_id":thread,"from_message_id":reply.id}});
+    let branch = tool
+        .execute(branch_request.clone(), &reader_context)
+        .await
+        .unwrap();
+    let requests = [
+        search("monday"),
+        open("lookup-1", "monday"),
+        json!({"operation":"get_thread","path":{"id":thread},"query":{"around_message_id":reply.id}}),
+        json!({"operation":"get_thread","path":{"id":thread}}),
+        json!({"operation":"get_conversation","path":{"id":session.id}}),
+        json!({"operation":"list_conversations"}),
+        json!({"operation":"list_recent_sessions"}),
+        json!({"operation":"get_turn","path":{"id":turn.id}}),
+        json!({"operation":"list_topic_sessions","path":{"topic_id":general.id}}),
+        branch_request,
+        json!({"operation":"abandon_thread","path":{"id":branch["child_thread_id"]}}),
+        json!({"operation":"list_conversation_branches","path":{"id":session.id}}),
+    ];
+    let reread_position = requests.len() as i32;
+    for (position, request) in requests.into_iter().enumerate() {
+        let name = if request["operation"] == "get_turn" {
+            "conversation_turn"
+        } else {
+            "conversation"
+        };
+        let answer = resource_tool(name)
+            .execute(request.clone(), &reader_context)
+            .await
+            .unwrap();
+        assert!(answer.to_string().contains("Monday"), "{request}: {answer}");
+        store
+            .create_tool_call(NewToolCall {
+                turn_id: reading.id,
+                call_id: format!("read-{position}"),
+                tool: name.into(),
+                arguments: request.to_string(),
+                result: Some(answer.to_string()),
+                position: position as i32,
+                ..lookup.clone()
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: reading.id,
+            call_id: "reread".into(),
+            tool: "tool_result_read".into(),
+            arguments: json!({"reference":format!("tool_call:{}:read-0:result",reading.id)})
+                .to_string(),
+            result: Some(json!({"output":page.to_string(),"tool":"conversation"}).to_string()),
+            position: reread_position,
+            ..lookup
+        })
+        .await
+        .unwrap();
+    let mut account = append_message(reader_thread, Role::Assistant, "I looked it up.");
+    account.turn_id = Some(reading.id);
+    store.append_message(account).await.unwrap();
+    store
+        .update_turn_state(reading.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let again = tool
+        .execute(search("monday"), &reader_context)
+        .await
+        .unwrap();
+    assert_eq!(again, page);
+    let read_back = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":reader_thread}}),
+            &reader_context,
+        )
+        .await
+        .unwrap();
+    assert!(read_back.to_string().contains("Monday echo"));
+    for hidden in ["argument only", "replay only", "parcel-sec", "Monday echo"] {
         assert_eq!(
             tool.execute(search(hidden), &context).await.unwrap()["matches"],
             json!([])
@@ -611,10 +909,28 @@ async fn search_resumes_after_newer_messages_arrive() {
         .unwrap();
     let thread = store.list_by_session(session.id).await.unwrap()[0].id;
     for i in 0..15 {
-        store
+        let message = store
             .append_message(append_message(thread, Role::User, format!("parcel {i}")))
             .await
             .unwrap();
+        if i == 14 {
+            let branch = store
+                .create_branch_beside(thread, message.id, true, None, None)
+                .await
+                .unwrap();
+            let repeated = store
+                .append_message(append_message(
+                    branch.child_thread_id,
+                    Role::User,
+                    "parcel 14",
+                ))
+                .await
+                .unwrap();
+            store
+                .create_branch_beside(branch.child_thread_id, repeated.id, false, None, None)
+                .await
+                .unwrap();
+        }
     }
     let search = json!({"operation":"search_conversations","query":{"text":"parcel"}});
     let first = tool.execute(search.clone(), &context).await.unwrap();
@@ -634,13 +950,21 @@ async fn search_resumes_after_newer_messages_arrive() {
         .collect();
     assert_eq!(
         excerpts,
-        (0..15)
-            .rev()
+        std::iter::once(14)
+            .chain((0..15).rev())
             .map(|i| format!("parcel {i}"))
             .collect::<Vec<_>>()
     );
-    next["query"]["cursor"] = json!("bad cursor");
-    assert!(tool.execute(next, &context).await.is_err());
+    for invalid in [
+        json!("bad cursor"),
+        serde_json::from_str(first["next_cursor"].as_str().unwrap()).unwrap(),
+        json!({"page":2}),
+    ] {
+        next["query"]["cursor"] = invalid;
+        assert!(tool.execute(next.clone(), &context).await.is_err());
+    }
+    next["query"]["cursor"] = json!(null);
+    assert!(tool.execute(next, &context).await.is_ok());
     assert!(
         tool.execute(
             json!({"operation":"search_conversations","query":{"text":"  "}}),
