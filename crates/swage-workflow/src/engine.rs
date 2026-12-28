@@ -5140,6 +5140,28 @@ mod tests {
         miners: [&str; 2],
         lost: &'static [(&'static str, &'static str)],
     ) -> Value {
+        commitment_audit_where(miners, lost, |_, _| mined("", true)).await
+    }
+
+    /// What a miner answers with: whole or not, with a want or, where `note`
+    /// says it found nothing, without.
+    fn mined(note: &str, whole: bool) -> Value {
+        let wants = if note == "nothing found" {
+            json!([])
+        } else {
+            json!([{"want": "notes are kept", "quote": "keep my notes"}])
+        };
+        json!({"read_complete": whole, "read_note": note, "wants": wants})
+    }
+
+    /// The same audit where `reading` answers for each miner's call, told
+    /// the call's label and how many that miner has made, this one included.
+    async fn commitment_audit_where(
+        miners: [&str; 2],
+        lost: &'static [(&'static str, &'static str)],
+        reading: impl Fn(&str, usize) -> Value + Send + Sync + 'static,
+    ) -> Value {
+        let calls = std::sync::Mutex::new(BTreeMap::<String, usize>::new());
         let (transcripts, commitments) = if lost.is_empty() {
             (
                 json!(["transcript.jsonl"]),
@@ -5174,10 +5196,10 @@ mod tests {
             move |request: &AgentCallRequest| {
                 let label = request.label.as_deref().unwrap_or_default();
                 let output = if label.starts_with("mine:") {
-                    json!({
-                        "read_complete": true, "read_note": "",
-                        "wants": [{"want": "notes are kept", "quote": "keep my notes"}],
-                    })
+                    let mut calls = calls.lock().expect("calls");
+                    let made = calls.entry(label.to_owned()).or_default();
+                    *made += 1;
+                    reading(label, *made)
                 } else if label.starts_with("diff:") {
                     json!({"unmatched": [], "out_of_scope_concerns": ""})
                 } else {
@@ -5224,6 +5246,41 @@ mod tests {
         let output = commitment_audit(["sol-key", "opus-key"]).await;
         assert_eq!(output["mining_cross_family"], true, "{output}");
         assert_eq!(output["cross_family"], true);
+    }
+
+    /// A miner that found nothing reads again. Whether its transcript is
+    /// covered and whether a gap is reported are settled together, by the
+    /// last reading.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_commitment_audit_reports_a_gap_only_where_no_reading_covered_the_transcript() {
+        let nothing = "nothing found";
+        for (first, second, covered) in [
+            (mined(nothing, false), mined("", true), true),
+            (mined(nothing, true), mined("", true), true),
+            (mined(nothing, false), mined("the last page", false), false),
+            (mined(nothing, true), mined("the last page", false), false),
+            (mined(nothing, false), mined(nothing, true), false),
+        ] {
+            let case = format!("{first} then {second}");
+            let output =
+                commitment_audit_where(["sol-key", "opus-key"], &[], move |label, made| {
+                    match (label, made) {
+                        ("mine:first", 1) => first.clone(),
+                        ("mine:first", _) => second.clone(),
+                        _ => mined("", true),
+                    }
+                })
+                .await;
+            assert_eq!(output["mining_cross_family"], covered, "{case}: {output}");
+            let gaps = output["mining_gaps"].as_array().expect("gaps");
+            assert_eq!(gaps.len(), usize::from(!covered), "{case}: {output}");
+            for gap in gaps {
+                assert_eq!(gap["reader"], "first", "{case}");
+                assert_eq!(gap["path"], "transcript.jsonl", "{case}");
+            }
+            assert_eq!(output["miners"]["first"]["families"], json!(["gpt"]));
+            assert_eq!(output["miners"]["second"]["families"], json!(["claude"]));
+        }
     }
 
     /// Each miner reads a transcript the other lost, and each reader judges a

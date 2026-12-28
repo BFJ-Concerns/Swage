@@ -307,8 +307,9 @@ verdicts, so a skipped or failed check is visible.
 - **A missing leg is a missing check, never a pass.** The output's
   `mining_gaps` and `diff_gaps` name every (file, reader) leg that returned
   nothing, every transcript a miner could not fully read, and every leg that
-  twice returned zero wants (the workflow retries a zero-want leg once before
-  recording it — an empty pool from a commission conversation is presumed a
+  twice returned zero wants (the workflow retries a zero-want leg once and
+  goes by the retry, so a retry that read the whole transcript and found wants
+  leaves no gap — an empty pool from a commission conversation is presumed a
   mining failure, so confirm with the user that the conversation genuinely
   voiced nothing before reading the diff as complete); while either is
   non-empty the exclusion diff is not the two-family union it claims to be —

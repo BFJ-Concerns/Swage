@@ -162,9 +162,13 @@ that checks one reader's work with another says in its result which model
 and family answered each side's calls, and how many of those calls answered:
 name models of two families to have the check cross families. Its
 `cross_family` is `true` only where both sides' work came back for each piece
-they were both given, from models of known families that differ. A piece only
-one reader answered for, or one where another family's model stood in, does
-not make it true.
+they were both given, from models of known families that differ. What counts is
+the model that answered. Where another model stood in for a reader, the piece
+still has its second family if the stand-in's family is known and differs from
+the other reader's. A piece only one reader answered for does not make it true.
+The commitment audit reads a transcript again where a miner found nothing in
+it, and goes by that second reading for both `cross_family` and the gaps it
+reports.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
