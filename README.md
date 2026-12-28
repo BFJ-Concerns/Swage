@@ -264,11 +264,14 @@ topic in Settings, and for each session from its **Permissions** menu.
 before reaching beyond the folders you gave it. **Gets what it needs** takes
 anything else it names, for that run, and asks only about a short list. **No
 limits, but asks about the short list** can do what you can and asks about the
-same list. **No limits** runs as you and asks only before it changes how
-freely agents run. The default `require_approval` list is empty. Add tools to
-that list to be asked before each of their calls. Work nobody attends leaves
-its question with you, but for requests beyond its location grants where a
-request judge is configured, which decides those.
+same list. **No limits** runs as you and asks nothing. If the agent changes
+how freely agents run or what waits for your yes, Swage tells you afterwards.
+You can select **Ask me before it changes anything** with any of the four.
+
+The `require_approval` list starts empty. Tools you add to it wait for your
+yes unless you choose **No limits** or skip questions. Work nobody attends
+leaves its questions with you. If you set up a request judge, it decides
+requests for locations outside the agent's grants in unattended work.
 [Agents and permissions](docs/agents-and-permissions.md#permission-presets)
 covers the presets, what the sandbox confines, and how approvals work.
 

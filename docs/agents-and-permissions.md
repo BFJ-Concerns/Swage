@@ -840,14 +840,15 @@ then stays without your saying so.
 
 A fresh configuration allows all tools (`allow: ["*"]`). It denies none and
 requires approval for none: inside the workspace, the sandbox and the preset
-decide what runs. A `require_approval` list adds a review to a granted tool:
-no call of it runs before you have said yes. An attended session pauses there,
-and work nobody attends, such as a schedule's run, [leaves the question with
-you](#a-question-that-waits) and goes on without the call. A Python
+decide what runs. A tool on the `require_approval` list waits for your yes,
+even if the agent gets it by naming it during the run. **No limits** and
+[skipping questions](#skipping-questions) bypass this list.
+
+An attended session pauses for your answer. Work nobody attends, such as a
+schedule's run, [leaves the question with you](#a-question-that-waits) and goes on without the call. A Python
 program's own calls through the `swage` module meet the same review: a call
 that needs one asks its own question, apart from the answer given for the
-`python_execute` call. A turn that skips questions passes this review
-unasked. A [schedule's
+`python_execute` call. A [schedule's
 script](interfaces-and-tooling.md#scripts-in-schedules) that would meet a review
 runs only where you have [allowed the schedule](#what-a-schedule-is-allowed)
 its `shell` tool. This default is defined in `ToolPermissionConfig::default()`;
