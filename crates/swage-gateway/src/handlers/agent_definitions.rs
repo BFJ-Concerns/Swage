@@ -136,7 +136,10 @@ async fn effective_agent_definitions_for_scope(
                     tools_without_effect,
                     config
                         .as_ref()
-                        .map(|cfg| crate::turn::unmatched_denials(cfg, &tools))
+                        .map(|cfg| {
+                            crate::turn::ToolRuleSources::new(cfg, &running)
+                                .unmatched_denials(&tools)
+                        })
                         .unwrap_or_default(),
                     Some(conversation_model_catalogue(config)),
                 )
@@ -175,7 +178,9 @@ async fn effective_agent_definitions_for_scope(
             tools_without_effect: Vec::new(),
             unmatched_denials: config
                 .as_ref()
-                .map(|cfg| crate::turn::unmatched_denials(cfg, &tools))
+                .map(|cfg| {
+                    crate::turn::ToolRuleSources::new(cfg, &running).unmatched_denials(&tools)
+                })
                 .unwrap_or_default(),
             skills: Vec::new(),
             output_schema: None,
