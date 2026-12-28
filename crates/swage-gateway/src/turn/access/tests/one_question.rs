@@ -566,3 +566,116 @@ async fn narrowing_the_starting_tools_keeps_each_review() {
         }
     }
 }
+
+/// A command can ask for a tool the agent plans to use afterwards. The
+/// permission is for that tool, even though the command raised the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_asking_for_another_tool_names_the_tool_it_would_get() {
+    for (tool, answer, scope) in [
+        ("file_write", Approved, AnswerScope::Once),
+        ("mail", Approved, AnswerScope::Session),
+        ("file_write", Rejected, AnswerScope::Once),
+    ] {
+        let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+            config.runtime.tools.permissions.allow = vec!["shell".into()];
+            config.runtime.tools.permissions.require_approval.clear();
+        })
+        .await
+        else {
+            return;
+        };
+        let working = turn.at_work(vec![(answer, scope)]).await;
+        let result = working
+            .call(
+                "shell",
+                json!({
+                    "command": "echo ready", NEEDS: [format!("tool:{tool}")]
+                }),
+            )
+            .await;
+        let allowed = answer == Approved;
+        assert_eq!(result.is_error, !allowed, "{}", result.content);
+        let questions = working.asked();
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        let question = &questions[0];
+        assert_says(question, &[tool]);
+        assert!(!question.contains("run this command"), "{question}");
+        assert!(question.contains("turn"), "{question}");
+        if allowed {
+            let file = working.turn.own.join("later");
+            for _ in 0..2 {
+                let arguments = if tool == "file_write" {
+                    json!({"path":file,"content":"written"})
+                } else {
+                    json!({})
+                };
+                let result = working.call(tool, arguments).await;
+                assert!(!result.is_error, "{}", result.content);
+            }
+            assert_eq!(working.asked().len(), 1);
+            assert_eq!(file.exists(), tool == "file_write");
+        }
+        let kept = working
+            .turn
+            .state
+            .storage
+            .every_remembered_answer()
+            .await
+            .unwrap();
+        if scope.is_once() {
+            assert!(kept.is_empty());
+        } else {
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                kept[0].answer.subject,
+                QuestionSubject::for_resource(&tool_named(tool))
+            );
+        }
+        working.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_about_another_tool_only_names_the_command_when_it_too_waits() {
+    for command_waits in [false, true] {
+        let Some(turn) = turn_with(PermissionPreset::Workspace, None, None, |config| {
+            config.runtime.tools.permissions.allow = vec!["shell".into()];
+            config.runtime.tools.permissions.require_approval.clear();
+            if command_waits {
+                asks_about_commands(config);
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let working = turn.at_work(Vec::new()).await;
+        let result = working
+            .call(
+                "shell",
+                json!({
+                    "command": "echo ready", NEEDS: ["tool:file_write"]
+                }),
+            )
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        let [question] = working
+            .turn
+            .state
+            .storage
+            .list_all_pending()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(question.tool_name.as_deref(), Some("shell"));
+        assert_says(&question.prompt, &["file_write"]);
+        assert_eq!(
+            question.prompt.contains("echo ready"),
+            command_waits,
+            "{}",
+            question.prompt
+        );
+        working.end().await;
+    }
+}

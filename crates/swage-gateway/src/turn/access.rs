@@ -568,7 +568,7 @@ impl TurnAccess {
                 Standing::CanTake => {}
                 Standing::MustAsk => waiting.push(AlsoOpens {
                     times_marked: logins.times_marked(&resource),
-                    words: words_of_opening(&resource),
+                    words: words_of_opening(&resource, &access),
                     note: match &resource.item {
                         ResourceItem::Folder { path, .. } => {
                             crate::tool::workspace::what_it_holds(call.ctx, Path::new(path))
@@ -725,7 +725,7 @@ impl TurnAccess {
                         (Decision::Allowed(AnswerScope::Once), marks)
                     } else {
                         let subject = QuestionSubject::for_resource(&resource);
-                        let prompt = prompt(&subject, call.ctx);
+                        let prompt = prompt(&subject, call.ctx, &access);
                         self.ask(subject, prompt, call).await
                     }
                 }
@@ -1782,9 +1782,10 @@ fn folders_first(resource: &Resource) -> usize {
 }
 
 /// What a yes to a call lets the agent do besides, and for how long.
-fn words_of_opening(resource: &Resource) -> String {
+fn words_of_opening(resource: &Resource, access: &RunAccess) -> String {
     let lasts = match &resource.item {
         ResourceItem::Login { .. } | ResourceItem::Unconfined => "for this command",
+        ResourceItem::Tool { .. } if access.lists(resource) => "for this call only",
         _ => "until it has finished this turn",
     };
     let act = crate::question::wording::resource_words(resource);
@@ -1792,8 +1793,13 @@ fn words_of_opening(resource: &Resource) -> String {
 }
 
 /// What the person reads with the question.
-fn prompt(subject: &QuestionSubject, ctx: &dyn ToolContext) -> String {
+fn prompt(subject: &QuestionSubject, ctx: &dyn ToolContext, access: &RunAccess) -> String {
     match subject {
+        QuestionSubject::ToolCall { tool, action: None } if !access.lists(&tool_named(tool)) => {
+            format!(
+                "Allow access to “{tool}”?\n\nAllowing this once lets the agent use “{tool}” until it finishes this turn."
+            )
+        }
         QuestionSubject::Location { path, access } => {
             crate::tool::workspace::location_question(ctx, Path::new(path), *access)
         }

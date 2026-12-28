@@ -54,6 +54,13 @@ pub(crate) async fn in_words(
         QuestionSubject::Resource { resource } if !resource.is_the_limits() => {
             resource_words(resource)
         }
+        // A call can name another tool for use afterwards. Keep the
+        // raising call in the details, but ask about what the yes grants.
+        QuestionSubject::ToolCall { tool, action: None }
+            if call.is_some_and(|(name, _)| name != tool) =>
+        {
+            allowed_words(subject)
+        }
         QuestionSubject::ToolCall { .. } | QuestionSubject::Resource { .. } => match call {
             Some((tool, arguments)) => call_words(state, session_id, tool, arguments).await,
             None => return asked,
@@ -297,7 +304,7 @@ fn allowed_words(subject: &QuestionSubject) -> String {
 pub(crate) fn resource_words(resource: &Resource) -> String {
     let act = match &resource.item {
         ResourceItem::Folder { path, access } => folder_words(path, *access),
-        ResourceItem::Tool { name } => format!("use {}", spaced(name)),
+        ResourceItem::Tool { name } => format!("use the “{name}” tool"),
         ResourceItem::Login { name, .. } => format!("use the login {}", quoted(name)),
         ResourceItem::Setting { name } => format!("change {}", spaced(name)),
         ResourceItem::Site { host } => format!("contact {host}"),
