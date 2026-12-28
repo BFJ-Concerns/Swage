@@ -203,19 +203,43 @@ fn find_secrets(name: &str, value: &str, secrets: &mut Vec<String>) {
     {
         // A key is given as the name alone where there is no password.
         let signed_in_as = address.password().unwrap_or(address.username());
-        secrets.push(signed_in_as.to_owned());
-        secrets.push(
-            percent_encoding::percent_decode_str(signed_in_as)
-                .decode_utf8_lossy()
-                .into_owned(),
-        );
+        secrets.extend(as_written_and_meant(signed_in_as));
         for (name, value) in address.query_pairs() {
             find_secrets(&name, &value, secrets);
         }
         for part in address.path_segments().into_iter().flatten() {
             secrets.extend(keys_among(part));
         }
-    } else if names_a_secret(name) {
+    } else {
+        if let Some(password) = password_in(value) {
+            secrets.extend(as_written_and_meant(password));
+        }
+        find_secrets_in_text(name, value, secrets);
+    }
+}
+
+/// `part` of an address as it is written there, and as it is meant.
+fn as_written_and_meant(part: &str) -> [String; 2] {
+    let meant = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
+    [part.to_owned(), meant.into_owned()]
+}
+
+/// The password in `address`, where it is one that is not written in full: it
+/// can lack its scheme, or have a character in its password that ends the
+/// host.
+fn password_in(address: &str) -> Option<&str> {
+    let address = address
+        .split_once("://")
+        .map_or(address, |(_, address)| address);
+    let (signed_in_as, host) = address.rsplit_once('@')?;
+    let (_, password) = signed_in_as.split_once(':')?;
+    (!host.is_empty() && !address.contains(char::is_whitespace)).then_some(password)
+}
+
+/// [`find_secrets`], in a `value` that is not made of named parts and is no
+/// whole address.
+fn find_secrets_in_text(name: &str, value: &str, secrets: &mut Vec<String>) {
+    if names_a_secret(name) && !is_a_place(value) {
         secrets.push(value.to_owned());
         if name.to_ascii_uppercase().ends_with("COOKIE") {
             let cookies = value.split(';').filter_map(|cookie| cookie.split_once('='));
@@ -251,15 +275,42 @@ fn keys_among(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_owned)
 }
 
-/// Whether `word` holds a long run of letters and digits together, as keys do
-/// and the names of models, regions and hosts do not.
-fn looks_like_a_key(word: &str) -> bool {
-    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
-        run.len() >= LONG_RUN
-            && run.contains(|c: char| c.is_ascii_digit())
-            && run.contains(|c: char| c.is_ascii_alphabetic())
-    })
+/// Whether `value`, which goes by the name of a secret, says instead where one
+/// is kept. A key can begin as a path does, but has no such ending as the name
+/// of a file.
+fn is_a_place(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    let begins_as_one = ["/", "~/", "./", "../"]
+        .iter()
+        .any(|begins| value.starts_with(begins));
+    begins_as_one
+        && !value.contains(char::is_whitespace)
+        && (path.extension().is_some() || path.exists())
 }
+
+/// Whether `word` holds a long run of letters and digits together, as keys do
+/// and the names of models, regions and hosts do not, or is made of short
+/// groups of them, as a UUID is.
+fn looks_like_a_key(word: &str) -> bool {
+    let has_a_digit = |run: &str| run.contains(|c: char| c.is_ascii_digit());
+    let has_a_letter = |run: &str| run.contains(|c: char| c.is_ascii_alphabetic());
+    let long_run = word
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| run.len() >= LONG_RUN && has_a_digit(run) && has_a_letter(run));
+    let groups: Vec<_> = word.split(['-', '_']).collect();
+    let of_groups = groups.len() >= 3
+        && groups.iter().all(|group| {
+            group.len() >= SHORTEST_GROUP && group.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        && groups.iter().map(|group| group.len()).sum::<usize>() >= LONG_RUN
+        && has_a_letter(word)
+        // A name that ends in a date has digits in one group alone.
+        && groups.iter().filter(|group| has_a_digit(group)).count() * 2 >= groups.len();
+    long_run || of_groups
+}
+
+/// The fewest characters of each group in a key that is made of them.
+const SHORTEST_GROUP: usize = 4;
 
 /// The fewest characters of a run that no ordinary word or name has.
 const LONG_RUN: usize = 16;
@@ -279,15 +330,25 @@ fn is_told_from_words(secret: &str) -> bool {
     length >= SHORTEST_KEY || (mixed && length >= SHORTEST_MIXED_KEY)
 }
 
-/// Whether what goes by `name` is a secret, by the words of the name.
+/// Whether what goes by `name` is a secret, by the words of the name. One that
+/// ends in what else it is, such as how long a key lasts or the file it is in,
+/// is not.
 fn names_a_secret(name: &str) -> bool {
     let name = name.trim().to_ascii_uppercase();
-    !name.ends_with("_MS")
+    let is_of_a_secret = name
+        .rsplit(['_', '-'])
+        .next()
+        .is_some_and(|last| matches!(last, "MS" | "FILE" | "PATH" | "DIR"));
+    !is_of_a_secret
+        && name != KEY_FILE_VARIABLE
         && name.split(['_', '-']).any(|part| {
             matches!(part, "PASS" | "AUTH" | "AUTHORIZATION")
                 || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
         })
 }
+
+/// Names the file the program's client key is in, for all it says.
+const KEY_FILE_VARIABLE: &str = "CLAUDE_CODE_CLIENT_KEY";
 
 /// How a word that names a secret ends, `apiKey` and `authtoken` included.
 const SECRET_ENDINGS: &[&str] = &[
@@ -366,7 +427,7 @@ pub(super) fn settings_read(setup: Option<&OwnSetup>) -> Vec<OsString> {
 }
 
 fn unwritten(error: &std::io::Error) -> Failure {
-    Failure::NotStarted(format!(
+    Failure::NotReady(format!(
         "what it needs to start could not be written: {error}"
     ))
 }
@@ -424,13 +485,18 @@ pub(super) struct ClaudeCode {
 #[async_trait]
 impl Worker for ClaudeCode {
     async fn run(&self, task: &Task<'_>) -> Result<(), Failure> {
-        account::ensure_allowed(Program::ClaudeCode, task, self.on_own_setup).await?;
+        let on_plan = account::ensure_allowed(Program::ClaudeCode, task, self.on_own_setup).await?;
         let link = ToolLink::for_task(task).await?;
-        run(task, &link, self.on_own_setup).await
+        run(task, &link, self.on_own_setup, on_plan).await
     }
 }
 
-async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(), Failure> {
+async fn run(
+    task: &Task<'_>,
+    link: &ToolLink,
+    on_own_setup: bool,
+    on_plan: bool,
+) -> Result<(), Failure> {
     let unwritten = |error: std::io::Error| unwritten(&error);
     let setup = OwnSetup::if_allowed(task.launcher, on_own_setup).await?;
     let files = task.launcher.folder().map_err(unwritten)?;
@@ -476,15 +542,20 @@ async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(),
             .await
             .map_err(|_| Failure::closed(&running))?;
         running.close_input();
-        listen(task, &mut running, on_own_setup).await
+        listen(task, &mut running, on_plan).await
     }
     .await;
     running.finish().await;
     done
 }
 
-async fn listen(task: &Task<'_>, running: &mut Running, on_own_setup: bool) -> Result<(), Failure> {
-    let mut said = Said::default();
+async fn listen(task: &Task<'_>, running: &mut Running, on_plan: bool) -> Result<(), Failure> {
+    let mut said = Said {
+        task,
+        message: String::new(),
+        block: 0,
+        usage: Map::new(),
+    };
     while let Some(message) = running
         .next()
         .await
@@ -509,12 +580,12 @@ async fn listen(task: &Task<'_>, running: &mut Running, on_own_setup: bool) -> R
                     ));
                 }
             }
-            "stream_event" => said.piece(task, &message["event"]),
+            "stream_event" => said.piece(&message["event"]),
             "assistant" if message["error"].is_string() => {
-                // On the person's own setup it is their gateway or key that
-                // was refused, which signing in would not mend: the result
-                // that follows says what was answered.
-                if message["error"] == "authentication_failed" && !on_own_setup {
+                // Off the person's plan it is their gateway or key that was
+                // refused, which signing in would not mend: the result that
+                // follows says what was answered.
+                if message["error"] == "authentication_failed" && on_plan {
                     return Err(Failure::SignedOut);
                 }
             }
@@ -525,32 +596,36 @@ async fn listen(task: &Task<'_>, running: &mut Running, on_own_setup: bool) -> R
     Err(Failure::closed(running))
 }
 
-/// The message being streamed.
-#[derive(Default)]
-struct Said {
+/// The message being streamed. Let go of before its end, it tells the turn
+/// what its call had taken by then.
+struct Said<'a> {
+    task: &'a Task<'a>,
     message: String,
     block: u64,
-    /// The call's tokens as counted so far, by Anthropic's names for them.
+    /// The call's tokens as counted so far, by Anthropic's names for them;
+    /// empty once the turn has been told of them.
     usage: Map<String, Value>,
 }
 
-impl Said {
-    fn piece(&mut self, task: &Task<'_>, event: &Value) {
+impl Drop for Said<'_> {
+    fn drop(&mut self) {
+        self.tell_usage(false);
+    }
+}
+
+impl Said<'_> {
+    fn piece(&mut self, event: &Value) {
+        let task = self.task;
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
+                // The program makes a call that broke off again.
+                self.tell_usage(false);
                 self.message = text(&event["message"], "id");
-                self.usage.clear();
                 self.count(&event["message"]["usage"]);
                 task.hear(Heard::Model {
                     model: text(&event["message"], "model"),
                     provider: None,
                 });
-                // Where the turn is stopped before the message ends, this is
-                // all there is to say of what the call took.
-                if !self.usage.is_empty() {
-                    let usage = call_usage(&self.usage.clone().into());
-                    task.hear(Heard::Counting(usage));
-                }
             }
             "content_block_start" => self.block = event["index"].as_u64().unwrap_or_default(),
             "content_block_delta" => {
@@ -567,12 +642,22 @@ impl Said {
             // Sent once, as the message ends.
             "message_delta" => {
                 self.count(&event["usage"]);
-                let usage = std::mem::take(&mut self.usage);
-                task.hear(Heard::ModelCall(
-                    (!usage.is_empty()).then(|| call_usage(&usage.into())),
-                ));
+                self.tell_usage(true);
             }
             _ => {}
+        }
+    }
+
+    /// Tell the turn what the call took, or had taken by the time it was cut
+    /// short. One that finished was made even where the program counted none
+    /// of it.
+    fn tell_usage(&mut self, finished: bool) {
+        let usage = std::mem::take(&mut self.usage);
+        if finished || !usage.is_empty() {
+            self.task.hear(Heard::ModelCall {
+                usage: (!usage.is_empty()).then(|| call_usage(&usage.into())),
+                finished,
+            });
         }
     }
 
@@ -766,6 +851,28 @@ mod tests {
                 "X-Caller: 9f8Kq27XwZ41mN0pLr",
                 "9f8Kq27XwZ41mN0pLr",
             ),
+            // Made of short groups.
+            (
+                "GATEWAY_LOGIN",
+                "3f2b8c1d-9a4e-4c7b-8d2f-1e6a9b0c5d7e",
+                "3f2b8c1d-9a4e-4c7b-8d2f-1e6a9b0c5d7e",
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "X-Caller: QX7F-29KD-81MZ-W4TB",
+                "QX7F-29KD-81MZ-W4TB",
+            ),
+            // An address is often given without its scheme, and a password
+            // in one with what should have been written otherwise.
+            ("HTTPS_PROXY", "me:p%40ss7@proxy.example:8080", "p%40ss7"),
+            ("HTTPS_PROXY", "me:p%40ss7@proxy.example:8080", "p@ss7"),
+            ("HTTPS_PROXY", "http://me:pa/ss7@proxy.example", "pa/ss7"),
+            // Not a path, though it begins as one.
+            (
+                "ANTHROPIC_AUTH_TOKEN",
+                "/9f8Kq27XwZ41mN0pLr+a/b=",
+                "/9f8Kq27XwZ41mN0pLr+a/b=",
+            ),
         ] {
             let found = in_variable(name, value);
             assert!(
@@ -790,6 +897,16 @@ mod tests {
             ("SONNET", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
             ("AWS_REGION", "ap-southeast-2"),
             ("NODE_EXTRA_CA_CERTS", "/etc/ssl/0123456789abcdef0123.pem"),
+            // Where a key is, which an error that names it is of use for.
+            ("CLAUDE_CODE_CLIENT_KEY", "/home/me/keys/client.pem"),
+            (
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "/var/run/secrets/eks.amazonaws.com/token",
+            ),
+            ("GATEWAY_KEY_PATH", "keys/gateway"),
+            ("HTTPS_PROXY", "proxy.example:8080"),
+            ("GATEWAY_CONTACT", "someone@gateway.example"),
+            ("BUILD", "claude-sonnet-build-20250929"),
             (
                 "ANTHROPIC_CUSTOM_HEADERS",
                 "X-Team: builders\nCookie: theme=dark",

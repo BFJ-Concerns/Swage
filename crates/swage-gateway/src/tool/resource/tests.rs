@@ -574,6 +574,76 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     .expect("changes reaching only what the agent holds");
 }
 
+/// A provider's program, and the folder it keeps its sign-in in, are the
+/// person's to clear as they are to set.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_clear_the_program_or_folder_of_a_provider() {
+    let (state, session_id, home) = configured_state().await;
+    let folder = home.path().join("codex-home");
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {
+            "program": {"protocol": "claude-subscription", "command": "/opt/claude"},
+            "codex": {"protocol": "codex", "command": "/opt/codex", "state_dir": folder},
+            "plain": {"protocol": "antigravity"},
+        }})
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .expect("the person's choices");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": {"providers": change}}}),
+            &context,
+        )
+    };
+    // The page has a field for the one command and for none of the rest.
+    for (cleared, says, set_in) in [
+        (
+            json!({"program": {"command": null}}),
+            "`command`",
+            "Providers page",
+        ),
+        (
+            json!({"program": {"command": "/opt/other"}}),
+            "`command`",
+            "Providers page",
+        ),
+        (
+            json!({"codex": {"command": null}}),
+            "`command`",
+            "config.toml",
+        ),
+        (
+            json!({"codex": {"state_dir": null}}),
+            "`state_dir`",
+            "config.toml",
+        ),
+    ] {
+        let error = change(cleared).await.expect_err("refused").to_string();
+        assert!(error.contains(says) && error.contains(set_in), "{error}");
+    }
+    let held = state.active_config();
+    let entries = &held.providers.entries;
+    assert_eq!(entries["program"].command.as_deref(), Some("/opt/claude"));
+    assert_eq!(entries["codex"].command.as_deref(), Some("/opt/codex"));
+    assert_eq!(
+        entries["codex"].state_dir.as_deref(),
+        Some(folder.as_path())
+    );
+
+    // There is nothing of the person's in one that names none.
+    change(json!({"plain": {"command": null}}))
+        .await
+        .expect("a change that takes nothing away");
+}
+
 /// How the person's browsers draw Swage is held by the gateway, so an
 /// agent changes it as the Appearance and Accessibility pages do: the
 /// settings the browsers read show the new choice, the change is recorded

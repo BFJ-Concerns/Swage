@@ -830,8 +830,13 @@ describe("SettingsPage", () => {
       expect(agreedTo).toContain(handedOver);
     }
 
+    expect(section.textContent).toContain("reads nothing else of it");
+
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
     flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
+    // Swage reads the person's settings of the program from now on, keys and all.
+    expect(section.textContent).not.toContain("reads nothing else");
+    expect(section.textContent).toContain("can hold an address or a key");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude).toMatchObject({ program_setup: true, command: "claude" });
     await vi.waitFor(() => expect(section.textContent).toContain("Turns are billed to what Claude Code is set up with: ANTHROPIC_AUTH_TOKEN."));
@@ -1097,6 +1102,77 @@ describe("SettingsPage", () => {
     expect(select.options[0].textContent).toBe("Model default");
   });
 
+  it("saves and resets the instruction layout for a Chat Completions model", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.models[key].capabilities = { reasoning_replay: "off" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const layout = modelSetting(key, "Instruction layout");
+    expect(layout.value).toBe("auto");
+    const trouble = layout.closest("details")!;
+    expect(trouble.open).toBe(false);
+    trouble.querySelector("summary")!.click();
+    for (const value of ["single_system", "in_user_message", "auto"]) {
+      vi.mocked(settingsApi.saveSettings).mockClear();
+      choose(layout, value);
+      await waitForSaveCall();
+      const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+      expect(sent.capabilities?.instruction_layout ?? "auto").toBe(value);
+      expect(sent.capabilities?.reasoning_replay).toBe("off");
+      expect(trouble.open).toBe(true);
+    }
+  });
+
+  it("clears Chat Completions layouts when the provider is explicitly switched to Responses", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.models[key].capabilities = { instruction_layout: "single_system", reads_images: false };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const layout = modelSetting(key, "Instruction layout");
+    expect(layout.value).toBe("single_system");
+    expect(layout.closest("details")!.open).toBe(true);
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(sent.capabilities).toEqual({ reads_images: false });
+    expect(modelSetting(key, "Instruction layout")).toBeNull();
+  });
+
+  it.each(["address", "API"])("keeps saved model findings out of a draft %s", async (field) => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    const row = settings.models[key];
+    row.answers = row.found = answersOf({
+      api: { answer: "responses", source: "check", why: "Only Responses answered." },
+      supports_tools: { answer: false, source: "check", why: "Tools refused." },
+    });
+    row.checked = { through: ["Upstream A"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    expect(modelSetting(key, "Instruction layout")).toBeNull();
+    await flushUi();
+    expect(document.body.textContent).toContain("Checked through Upstream A");
+    expect(document.body.textContent).toContain("Tools No (Found by a check)");
+    if (field === "address") type(document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!, "https://new.example");
+    else choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "chat_completions");
+    await flushUi();
+    expect(document.body.textContent).toContain("Results from the saved connection are hidden");
+    expect(document.body.textContent).not.toContain("Only Responses answered.");
+    expect(document.body.textContent).not.toContain("Upstream A");
+    expect(document.body.textContent).not.toContain("Found by a check");
+    expect(modelSetting(key, "Instruction layout")).toBeTruthy();
+    expect(vi.mocked(settingsApi.describeProviderCapabilities).mock.calls.at(-1)![0].models[key].api)
+      .toBe(field === "address" ? null : "chat_completions");
+  });
+
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };
@@ -1205,7 +1281,7 @@ describe("SettingsPage", () => {
 
     vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 1, failed: "the provider did not accept the API key" });
     again().click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("The model could not be checked: the provider did not accept the API key. 1 request sent. What was known before still stands."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("The model could not be checked: the provider did not accept the API key. 1 request sent."));
   });
 
   it("keeps a check with the saved address while a new address is being edited", async () => {
@@ -4676,6 +4752,54 @@ describe("SettingsPage", () => {
     expect(name("reading")?.value).toBe("reading");
     expect(document.body.textContent).toContain("All changes saved");
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["keep", "try again"])("leaves a bundle on the page when its removal is refused, then %s", async (choice) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Name its tools in the topic's rule first."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle reading"]')!.click();
+    flushSync();
+    const row = () => document.querySelector('[role="group"][aria-label="Bundle reading"]');
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("Name its tools in the topic's rule first.");
+    expect(row()?.textContent).toContain("file_read");
+    if (choice === "keep") {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Keep the bundle reading"]')!.click();
+      await flushUi();
+      expect(document.querySelector('input[aria-label="Name of the bundle reading"]')).not.toBeNull();
+      expect(document.body.textContent).toContain("All changes saved");
+      expect(save).toHaveBeenCalledTimes(1);
+      return;
+    }
+    save.mockClear();
+    buttonNamed("Try again").click();
+    await waitForSaveCall();
+    await flushUi();
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ writing: ["file_edit"] });
+    expect(row()).toBeNull();
+  });
+
+  it("says which rules took a bundle's new name", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const renamed = structuredClone(initial);
+    renamed.tools.bundles = { looking: ["file_read"] };
+    renamed.rules_renamed = ["topics/orchard/config.toml", "agent Joiner"];
+    renamed.rules_taking_hold = ["topics/meadow/config.toml"];
+    vi.mocked(settingsApi.saveSettings).mockResolvedValueOnce(renamed);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("topics/orchard/config.toml, agent Joiner");
+    expect(document.body.textContent).toMatch(/now withholds its tools: topics\/meadow\/config.toml/);
   });
 
   it("releases a bundle name only after the rename saves", async () => {

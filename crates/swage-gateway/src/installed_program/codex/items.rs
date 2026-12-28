@@ -45,17 +45,12 @@ fn noted(piece: &Piece) -> Heard {
 }
 
 /// `piece` of Codex's work, which had not ended when the turn did and was
-/// told to stop with it. `ended` is what Codex has said of its end since, and
-/// `stopped` whether Codex says that nothing of its thread goes on. Only then
-/// is it shown as stopped: Codex tells of a command that failed by itself and
-/// of one it ended in the same words. What its model had only called for was
-/// never begun.
-pub(super) fn cut_off(piece: &Piece, ended: Option<Heard>, stopped: bool) -> Heard {
+/// told to stop with it, and which Codex has told no end of. `stopped` is
+/// whether Codex says that nothing of its thread goes on. Only then is it
+/// shown as stopped. What its model had only called for was never begun.
+pub(super) fn cut_off(piece: &Piece, stopped: bool) -> Heard {
     if piece.is_bare_call() {
         return noted(piece);
-    }
-    if let Some(ended) = ended {
-        return ended_as_stopped(ended, stopped);
     }
     let mut told = over(piece);
     if let Heard::Did { end, .. } = &mut told {
@@ -71,10 +66,11 @@ pub(super) fn cut_off(piece: &Piece, ended: Option<Heard>, stopped: bool) -> Hea
     told
 }
 
-/// `ended` as Codex told of it while its turn was being stopped. What failed
-/// is taken for stopped where Codex says that it stopped its thread. Anything
-/// else was done or declined before it could be, or failed where nothing says
-/// that it was stopped.
+/// `ended` as Codex told of it while its turn was being stopped. Codex tells
+/// of a command that failed by itself and of one it ended in the same words,
+/// so what failed is taken for stopped where Codex says that it stopped its
+/// thread. Anything else was done or declined before it could be, or failed
+/// where nothing says that it was stopped.
 pub(super) fn ended_as_stopped(mut ended: Heard, stopped: bool) -> Heard {
     if stopped
         && let Heard::Did { end, .. } = &mut ended

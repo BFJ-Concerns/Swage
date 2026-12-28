@@ -2817,6 +2817,62 @@
         ],
         "type": "object"
       },
+      "ConversationMatch": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "excerpt": {
+            "type": "string"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "speaker": {
+            "$ref": "#/components/schemas/MessageOrigin"
+          },
+          "thread_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session_id",
+          "archived",
+          "thread_id",
+          "message_id",
+          "timestamp",
+          "speaker",
+          "agent_id",
+          "excerpt"
+        ],
+        "type": "object"
+      },
       "ConversationModelCatalogue": {
         "description": "The model choices and default available to a conversation in this scope.",
         "properties": {
@@ -2930,6 +2986,43 @@
           "permission_preset",
           "created_at",
           "last_activity"
+        ],
+        "type": "object"
+      },
+      "ConversationSearchQuery": {
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "ConversationSearchResponse": {
+        "properties": {
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/ConversationMatch"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "matches"
         ],
         "type": "object"
       },
@@ -5422,6 +5515,26 @@
         ],
         "type": "object"
       },
+      "InstructionLayout": {
+        "description": "How Chat Completions carries the instructions for a model on this provider.",
+        "oneOf": [
+          {
+            "const": "auto",
+            "description": "Send separate system messages unless the server refuses them.",
+            "type": "string"
+          },
+          {
+            "const": "single_system",
+            "description": "Combine the instructions in one system message.",
+            "type": "string"
+          },
+          {
+            "const": "in_user_message",
+            "description": "Put the instructions before the conversation in a user message.",
+            "type": "string"
+          }
+        ]
+      },
       "InvokeOfferedReplyControlRequest": {
         "additionalProperties": false,
         "properties": {
@@ -6964,6 +7077,10 @@
               }
             ],
             "description": "Where a request puts the model's effort level and its on/off\nswitch; absent, what the provider's model listing declares applies,\nelse the adapter's own field. Only Chat Completions adapters (the\n`openai` and `openrouter` protocols) carry these."
+          },
+          "instruction_layout": {
+            "$ref": "#/components/schemas/InstructionLayout",
+            "description": "The layout chosen for Chat Completions. Omitted for automatic handling."
           },
           "output_limit": {
             "description": "The most output tokens one response may carry, when the catalogue\ndeclares it; absent, the provider adapter's account for the models it\nserves applies, and a model neither declares takes the adapter's\nfloor. A caller's own `max_tokens` is sent as it is either way.",
@@ -13128,6 +13245,34 @@
             "type": "object"
           },
           {
+            "description": "What a running call says it has done so far, in words for the person,\nin place of what it said before. A call that says nothing has none.",
+            "properties": {
+              "call_id": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "parent_call_id": {
+                "description": "call_id of the enclosing tool if this is a sub-tool invocation.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "tool_progress",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "call_id",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A tool call has finished. Contains the result and execution metadata.",
             "properties": {
               "admitted_as": {
@@ -14885,6 +15030,20 @@
           "revision": {
             "$ref": "#/components/schemas/SettingsRevision"
           },
+          "rules_renamed": {
+            "description": "In the answer to a save that renamed a tool bundle: the topics' and\nagents' files, and the definitions, whose tool rules were changed to\nthe new name, each named for the person. The installation's own rules\nare in this document and are not listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules_taking_hold": {
+            "description": "In the answer to a save: where a deny rule already held the name a\ntool bundle now has, and so withholds its tools from here on, each\nplace named for the person.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "sandbox": {
             "$ref": "#/components/schemas/SandboxConfig"
           },
@@ -15991,6 +16150,18 @@
         ],
         "type": "string"
       },
+      "ThreadQuery": {
+        "properties": {
+          "around_message_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "TokenCount": {
         "description": "An independently reported token count within one provider call.",
         "enum": [
@@ -16487,7 +16658,7 @@
           },
           {
             "const": "installation_bundle",
-            "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+            "description": "The name is a tool bundle of the installation's. An allow list\nreads only the bundles its own definition sets out.",
             "type": "string"
           }
         ]
@@ -16765,8 +16936,159 @@
         ],
         "type": "object"
       },
+      "TurnChange": {
+        "description": "One change made to what a turn sent, received or ran.",
+        "properties": {
+          "after": true,
+          "before": {
+            "description": "The parts that differ, as they were and as they were made, with\nregistered secret values masked."
+          },
+          "by": {
+            "$ref": "#/components/schemas/TurnChangeMaker"
+          },
+          "call_id": {
+            "description": "The tool call changed, and the tool the model named in it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed": {
+            "$ref": "#/components/schemas/TurnChangePart"
+          },
+          "round": {
+            "description": "The round whose provider call was changed, where that is recorded.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The turn graph step that made the change, where a step did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by",
+          "changed",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "TurnChangeMaker": {
+        "description": "What made a change.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "plugin",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A saved workflow.",
+            "properties": {
+              "kind": {
+                "const": "workflow",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Whatever serves a location where variants can stand in for one\nanother. The audit trail says which did.",
+            "properties": {
+              "kind": {
+                "const": "location",
+                "type": "string"
+              },
+              "location": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "location"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TurnChangePart": {
+        "description": "The part of a turn a change was made to.",
+        "oneOf": [
+          {
+            "enum": [
+              "summary",
+              "tool_call",
+              "tool_result"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "message",
+            "description": "A message the turn was started with.",
+            "type": "string"
+          },
+          {
+            "const": "context",
+            "description": "The context the turn was assembled from.",
+            "type": "string"
+          },
+          {
+            "const": "summary_request",
+            "description": "What was asked of the model summarising earlier messages.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "What was sent to the model.",
+            "type": "string"
+          },
+          {
+            "const": "reply",
+            "description": "What the model answered.",
+            "type": "string"
+          }
+        ]
+      },
       "TurnContextResponse": {
         "properties": {
+          "changes": {
+            "description": "What plugins and saved workflows changed in the turn, in the order\nthey changed it.",
+            "items": {
+              "$ref": "#/components/schemas/TurnChange"
+            },
+            "type": "array"
+          },
           "cost_microcents": {
             "description": "What the turn cost in microcents, its hooks included; absent until\nthat has settled, and where any call of it has no known price.",
             "format": "int64",
@@ -17105,6 +17427,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "steps": {
+            "description": "The steps added before and after the kernel's own, each naming the\nplugin that placed it where one did.",
+            "items": {
+              "$ref": "#/components/schemas/TurnStep"
+            },
+            "type": "array"
           },
           "succession": {
             "$ref": "#/components/schemas/SuccessionAccount"
@@ -21950,6 +22279,45 @@
         "summary": "Create a conversation without a topic: a general assistant in the general scope."
       }
     },
+    "/api/conversations/search": {
+      "get": {
+        "operationId": "search_conversations",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "text",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationSearchResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Each match shows a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the next page, pass `next_cursor` as `query.cursor`."
+      }
+    },
     "/api/conversations/{id}": {
       "delete": {
         "operationId": "delete_conversation",
@@ -25159,6 +25527,15 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "around_message_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -25176,7 +25553,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read one thread with its messages and, for a branch, its lineage."
+        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. To read just a search match and nearby messages, also pass its `message_id` as `query.around_message_id`."
       }
     },
     "/api/threads/{id}/abandon": {

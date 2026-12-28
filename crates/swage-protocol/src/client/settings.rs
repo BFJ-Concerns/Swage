@@ -869,6 +869,25 @@ pub struct ProviderSettings {
     pub plaintext_credentials: Option<PlaintextCredentialPolicy>,
 }
 
+/// How Chat Completions carries the instructions for a model on this provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionLayout {
+    /// Send separate system messages unless the server refuses them.
+    #[default]
+    Auto,
+    /// Combine the instructions in one system message.
+    SingleSystem,
+    /// Put the instructions before the conversation in a user message.
+    InUserMessage,
+}
+
+impl InstructionLayout {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct SaveProviderSettings {
@@ -918,6 +937,10 @@ pub struct SaveProviderSettings {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCapabilitiesConfig {
+    /// The layout chosen for Chat Completions. Omitted for automatic handling.
+    #[serde(default, skip_serializing_if = "InstructionLayout::is_auto")]
+    #[ts(optional, as = "Option<_>")]
+    pub instruction_layout: InstructionLayout,
     /// Whether the model's earlier reasoning is sent back to it, and how far;
     /// absent, the provider's default applies (see [`ReasoningReplay`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1353,6 +1376,19 @@ pub struct SettingsResponse {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub agent_set_addresses: Vec<String>,
+    /// In the answer to a save that renamed a tool bundle: the topics' and
+    /// agents' files, and the definitions, whose tool rules were changed to
+    /// the new name, each named for the person. The installation's own rules
+    /// are in this document and are not listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub rules_renamed: Vec<String>,
+    /// In the answer to a save: where a deny rule already held the name a
+    /// tool bundle now has, and so withholds its tools from here on, each
+    /// place named for the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub rules_taking_hold: Vec<String>,
 }
 
 /// Providers, models, generation presets and defaults the Settings page

@@ -663,6 +663,8 @@ pub struct AuditEventFilter {
     /// conversation itself or something of its own, or done elsewhere by an
     /// agent calling from it.
     pub involving_session: Option<Uuid>,
+    /// Events whose metadata names this turn as theirs (`turn_id`).
+    pub turn_id: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
     /// Literal, case-sensitive prefix, for every location in a namespace.
@@ -677,6 +679,7 @@ impl Default for AuditEventFilter {
         Self {
             session_id: None,
             involving_session: None,
+            turn_id: None,
             entity_kind: None,
             entity_id: None,
             entity_id_prefix: None,
@@ -1431,6 +1434,8 @@ pub struct PromptCacheObservation {
     pub call_id: Uuid,
     pub observed_at: DateTime<Utc>,
     pub provider_id: String,
+    /// Empty where an installed program told of the call and not of its
+    /// model.
     pub model: String,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
@@ -1440,6 +1445,9 @@ pub struct PromptCacheObservation {
     pub cache_read_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
     pub cache_write_long_tokens: Option<u32>,
+    /// What the model wrote, which with the counts above prices a call that
+    /// has no other record. `None` where the provider did not say.
+    pub output_tokens: Option<u32>,
     pub verdict: swage_protocol::hosting::PromptCacheVerdict,
     /// The part where the call's opening first differed, for `changed`.
     pub changed_at: Option<String>,
@@ -3205,6 +3213,8 @@ pub struct UpdateSchedule {
     pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
+    /// An event written with the update, and only where it is made.
+    pub beside: Option<NewAuditEvent>,
 }
 
 /// Input for recording a schedule run.

@@ -607,6 +607,59 @@ it("reads a divergence recorded as a pair, and shows any other shape as recorded
   expect(items[1].querySelector("pre")?.textContent).toContain('"unexpected": 7');
 });
 
+it("names the plugin behind the context, each added step and each change, with the change beside it", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({
+    report: {
+      ...report,
+      turn_graph: {
+        revision: 3,
+        context_program: { filler: { kind: "plugin", name: "house-note" }, served: "plugin house-note" },
+        succession: { filler: { kind: "builtin" }, summariser: "builtin" },
+        hooks: {
+          attached: [
+            { point: "tool_call", plugin: "guard", mode: "veto" },
+            { point: "message_inbound", plugin: "tidier", mode: "rewrite", function: "tidy" },
+          ],
+          skipped: [],
+        },
+        steps: [{
+          id: "guard_calls", slot: "tool_dispatch", position: "before",
+          filler: { kind: "plugin", name: "guard" }, placed_by: { plugin: "guard", revision: 2 },
+        }],
+        branches: [],
+      },
+    },
+    running: false, isolation: null,
+    changes: [
+      { by: { kind: "plugin", name: "tidier" }, changed: "message", before: " hello ", after: "hello" },
+      {
+        by: { kind: "plugin", name: "guard" }, changed: "tool_call", step: "guard_calls", call_id: "c1", tool: "shell",
+        before: { arguments: { command: "ls" } }, after: { arguments: { command: "ls -a" } },
+      },
+      { by: { kind: "location", location: "wrapper.soften" }, changed: "reply", round: 2, before: "No.", after: "Perhaps." },
+    ],
+  });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "changed", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Changed by plugins"]')).not.toBeNull());
+
+  expect(document.querySelector(".summary")?.textContent).toContain("Composed by plugin house-note");
+  expect(document.querySelector(".turn-graph")?.textContent).toMatch(
+    /step guard_calls, before tool_dispatch: plugin guard, placed by plugin guard/);
+  // Another plugin may stand where the tidier is attached, so neither is named.
+  expect(document.querySelector(".turn-graph")?.textContent).toContain(
+    "hooks: guard at tool_call (veto), the plugin serving hooks.message_inbound.tidy at message_inbound (rewrite)");
+  const [message, call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
+  expect(message.textContent).toContain("Plugin tidier changed an incoming message");
+  expect([...message.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual([" hello ", "hello"]);
+  expect(call.textContent).toContain("Plugin guard changed the call to shell · step guard_calls");
+  expect([...call.querySelectorAll("pre")].map((shown) => JSON.parse(shown.textContent!))).toEqual([
+    { arguments: { command: "ls" } }, { arguments: { command: "ls -a" } },
+  ]);
+  expect(reply.textContent).toContain("The plugin serving wrapper.soften changed the model’s reply in round 2");
+  expect([...reply.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual(["No.", "Perhaps."]);
+});
+
 it("shows what each tool's definition adds to a request, the dearest first", async () => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     tool_definitions: [{ name: "file_read", token_count: 300 }, { name: "browser", token_count: 1200 }],
@@ -642,6 +695,10 @@ it.each([
   [{ costMicrocents: 1_230_000, knownCostMicrocents: 1_230_000 }, "$0.0123"],
   [{ costMicrocents: 0, knownCostMicrocents: 0 }, "$0.0000"],
   [{ costMicrocents: null, knownCostMicrocents: 1_230_000 }, "at least $0.0123; the cost of some model calls is unknown"],
+  // A minimum is never shown as more than it is.
+  [{ costMicrocents: null, knownCostMicrocents: 1_239_999 }, "at least $0.0123; the cost of some model calls is unknown"],
+  [{ costMicrocents: null, knownCostMicrocents: 99_999_999 }, "at least $0.9999; the cost of some model calls is unknown"],
+  [{ costMicrocents: null, knownCostMicrocents: 129_999_999 }, "at least $1.29; the cost of some model calls is unknown"],
   [{ costMicrocents: null, knownCostMicrocents: 0 }, "unknown"],
   [{ costMicrocents: null }, "unknown"],
 ] as const)("shows a turn cost of %o", async (cost, expected) => {

@@ -148,11 +148,9 @@ pub(super) trait Worker: Send + Sync {
     }
 
     /// Stop whatever of the turn's work still goes on, now that the turn has
-    /// ended and its ending is on the record. Gives what the program did
-    /// since [`Self::rest`] was asked.
-    async fn leave(&self) -> Vec<Heard> {
-        Vec::new()
-    }
+    /// ended and its ending is on the record. Says what the program did since
+    /// [`Self::rest`] was asked, as soon as it is known.
+    async fn leave(&self, _told: mpsc::UnboundedSender<Heard>) {}
 }
 
 /// One prompt for a program to work on.
@@ -208,12 +206,25 @@ pub(super) enum Heard {
         text: String,
     },
     Reasoning(String),
-    /// What the model call in hand has taken so far, in place of any earlier
-    /// count of it.
-    Counting(CallUsage),
-    /// One call of the model, or none where the program made at least one
-    /// and did not say what it took.
-    ModelCall(Option<CallUsage>),
+    /// One call of the model.
+    ModelCall {
+        /// What it took, or none where the program made at least one call and
+        /// did not say.
+        usage: Option<CallUsage>,
+        /// Whether the call came to its end, so that `usage` is all it took
+        /// and not only what was counted before it was cut short.
+        finished: bool,
+    },
+    /// One finished call of the model by an agent the program started for the
+    /// turn. What the program says the reply took leaves it out.
+    AgentCall {
+        /// The model that served it, where the program has named it.
+        model: Option<String>,
+        usage: Option<CallUsage>,
+    },
+    /// An agent the program started was cut off, and so can have made a call
+    /// that the program never tells of.
+    AgentCutOff,
     /// The program has begun something itself.
     Began(OwnCall),
     /// Something the program did itself, and `item` as the program tells it,
@@ -283,6 +294,9 @@ impl CallUsage {
 pub(super) enum Failure {
     /// The program could not be started.
     NotStarted(String),
+    /// Something the program needs could not be made ready for it, whether or
+    /// not it is there to start.
+    NotReady(String),
     /// Nobody is signed in to the program.
     SignedOut,
     /// The program would work on something other than the person's plan,

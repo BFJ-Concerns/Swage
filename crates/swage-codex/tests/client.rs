@@ -11,6 +11,7 @@ async fn next_method(events: &mut ThreadEvents) -> Option<String> {
     Some(match events.recv().await? {
         ThreadEvent::Notification(notification) => notification.method,
         ThreadEvent::Request(request) => format!("request:{}", request.method),
+        ThreadEvent::StopAsked => "stop asked".to_owned(),
     })
 }
 
@@ -296,6 +297,123 @@ async fn a_changed_folder_starts_another_server_and_leaves_the_running_one_to_it
         });
     }
     assert_eq!(seen, ["spawned", "spawned", "stopped", "stopped"]);
+}
+
+/// Only the server that began a sign-in can finish it, so one the person is in
+/// the middle of keeps the former server until it is over.
+#[cfg(feature = "fake-app-server")]
+#[tokio::test]
+async fn a_changed_folder_leaves_the_former_server_to_a_sign_in_begun_with_it() {
+    let (before, after) = (
+        tempfile::tempdir().expect("temporary state"),
+        tempfile::tempdir().expect("temporary state"),
+    );
+    let scenario = before.path().join("scenario.json");
+    let answers = |method: &str, result: serde_json::Value| {
+        serde_json::json!({
+            "receive":{"method":method},
+            "send":[{"jsonrpc":"2.0","id":"$request_id","result":result}]
+        })
+    };
+    let mut finishes = answers("account/read", serde_json::json!({"account":null}));
+    finishes["send"].as_array_mut().unwrap().insert(
+        0,
+        serde_json::json!({"jsonrpc":"2.0","method":"account/login/completed",
+            "params":{"loginId":"a-sign-in","success":true,"error":null}}),
+    );
+    let steps = serde_json::json!({"keepOpen":true,"steps":[
+        answers("initialize", serde_json::json!({})),
+        {"receive":{"method":"initialized"}},
+        answers("account/login/start", serde_json::json!({"loginId":"a-sign-in"})),
+        finishes,
+    ]});
+    std::fs::write(&scenario, steps.to_string()).unwrap();
+    let program = before.path().join("codex");
+    swage_sandbox::fixtures::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit\n\
+             SWAGE_CODEX_FAKE_SCENARIO='{}' exec '{}' \"$@\"\n",
+            scenario.display(),
+            env!("CARGO_BIN_EXE_fake-app-server"),
+        ),
+    );
+    let config = |state: &tempfile::TempDir| AppServerConfig {
+        command: program.display().to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_secs(5),
+    };
+    let supervisor = AppServerSupervisor::new(config(&before), RegisteredSecretValues::default());
+    let mut runtime = supervisor.subscribe_runtime();
+    let first = supervisor.client().await.expect("start the first");
+    let begun = first
+        .request("account/login/start", serde_json::json!({}))
+        .await
+        .expect("a sign-in begins");
+    first.note_sign_in(begun["loginId"].as_str().unwrap());
+    supervisor.reconfigure(config(&after)).await;
+
+    // The former server is looked at every so often.
+    let time_passes = async || {
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    time_passes().await;
+    first
+        .request("account/read", serde_json::json!({}))
+        .await
+        .expect("the server the person is signing in with still runs");
+    time_passes().await;
+    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let swage_codex::RuntimeEvent::Stopped { reason } = runtime.recv().await.unwrap() {
+                break reason;
+            }
+        }
+    })
+    .await
+    .expect("it is stopped once the sign-in is over");
+    assert!(reason.contains("changed"), "{reason}");
+    supervisor.shutdown().await;
+}
+
+/// One that fails at the turn it was left to finish did not stop because of
+/// the change, and what is recorded of it says so.
+#[cfg(feature = "fake-app-server")]
+#[tokio::test]
+async fn a_former_server_that_crashes_is_not_said_to_have_been_changed() {
+    let (before, after) = (
+        tempfile::tempdir().expect("temporary state"),
+        tempfile::tempdir().expect("temporary state"),
+    );
+    let config = |state: &tempfile::TempDir| AppServerConfig {
+        command: env!("CARGO_BIN_EXE_fake-app-server").to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_secs(5),
+    };
+    let supervisor = AppServerSupervisor::new(config(&before), RegisteredSecretValues::default());
+    let mut runtime = supervisor.subscribe_runtime();
+    let first = supervisor.client().await.expect("start the first");
+    let _turn = first.subscribe_thread("fake-thread");
+    supervisor.reconfigure(config(&after)).await;
+
+    // It cannot read this, and ends.
+    let crashed = first.request("thread/start", serde_json::json!({})).await;
+    assert!(matches!(crashed, Err(ClientError::Closed)), "{crashed:?}");
+    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let swage_codex::RuntimeEvent::Stopped { reason } = runtime.recv().await.unwrap() {
+                break reason;
+            }
+        }
+    })
+    .await
+    .expect("its end is told");
+    assert!(reason.contains("unexpectedly"), "{reason}");
+    supervisor.shutdown().await;
 }
 
 #[cfg(feature = "fake-app-server")]

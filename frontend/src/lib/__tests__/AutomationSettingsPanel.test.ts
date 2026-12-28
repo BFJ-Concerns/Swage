@@ -249,7 +249,7 @@ for (const list of ["allow", "deny"] as const) {
   });
 }
 
-it.each(["allow", "deny", "require_approval"] as const)("refuses a rename onto an existing %s rule", (list) => {
+it.each([["allow", "put review in"], ["require_approval", "in place of checks: shell"]] as const)("says how to rename onto an existing %s rule", (list, words) => {
   const settings = emptySettings();
   settings.tools[list] = ["checks"];
   settings.tools.bundles = { review: ["shell"] };
@@ -260,5 +260,20 @@ it.each(["allow", "deny", "require_approval"] as const)("refuses a rename onto a
   field.dispatchEvent(new Event("change", { bubbles: true }));
   flushSync();
   expect(field.value).toBe("review");
-  expect(document.querySelector('[role="alert"]')).toHaveTextContent("checks");
+  expect(document.querySelector('[role="alert"]')).toHaveTextContent(words);
+});
+
+it("lets a deny rule already given the new name take hold", () => {
+  const settings = emptySettings();
+  settings.tools.deny = ["checks"];
+  settings.tools.bundles = { review: ["shell"] };
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings, choices: { catalogues: [] } } });
+  flushSync();
+  const field = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle review"]')!;
+  field.value = "checks";
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  expect(document.querySelector('[role="alert"]')).toBeNull();
+  expect(document.querySelector('[aria-label="Name of the bundle checks"]')).not.toBeNull();
+  expect(document.querySelector('[aria-label="Tool deny rules"] li')).toHaveTextContent("Stands for shell");
 });

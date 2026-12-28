@@ -190,6 +190,8 @@ fn settings_from_config(
             number: config.revision,
         },
         agent_set_addresses,
+        rules_renamed: Vec::new(),
+        rules_taking_hold: Vec::new(),
         providers,
         listed_model_counts,
         model_effort_choices,
@@ -1345,6 +1347,11 @@ pub enum ChangeMadeBy {
 const HELD_CREDENTIAL_FIELDS: [&str; 4] =
     ["api_key_env", "api_key_secret_ref", "command", "state_dir"];
 
+/// Those of them that say which program runs a provider's turns and where that
+/// keeps its sign-in. Without one the provider's agents would run on another
+/// program, or signed in as another, so clearing it is choosing too.
+const PROGRAM_FIELDS: [&str; 2] = ["command", "state_dir"];
+
 /// A provider's fields that say where and how its requests, and its key,
 /// are sent: its endpoint, and whether a key may travel unencrypted.
 const KEY_TRANSPORT_FIELDS: [&str; 4] =
@@ -1389,7 +1396,9 @@ fn refuse_what_an_agent_may_not_reach(
 /// variable, a stored secret or a program as a provider's key, or changing
 /// where or how a provider that holds a key sends it: its endpoint, or
 /// whether the key may travel unencrypted. A key the agent gives
-/// itself, as `api_key`, reaches nothing it did not already have.
+/// itself, as `api_key`, reaches nothing it did not already have. What the
+/// person chose for the program ([`PROGRAM_FIELDS`]) is not the agent's to
+/// clear either.
 fn refuse_credentials_an_agent_does_not_hold(
     document: &Value,
     change: &serde_json::Map<String, Value>,
@@ -1402,13 +1411,36 @@ fn refuse_credentials_an_agent_does_not_hold(
         let Some(entry) = entry.as_object() else {
             continue;
         };
+        let held = &document["providers"][id.as_str()];
         let given = |field: &str| entry.get(field).is_some_and(|value| !value.is_null());
+        // The page has a field for the command of the one program a person may
+        // start through another of their own.
+        let on_the_page = |field: &str| {
+            let protocol = entry.get("protocol").unwrap_or(&held["protocol"]);
+            field == "command" && *protocol == "claude-subscription"
+        };
+        if let Some(field) = PROGRAM_FIELDS
+            .into_iter()
+            .find(|field| !held[*field].is_null() && entry.get(*field).is_some_and(Value::is_null))
+        {
+            let place = if on_the_page(field) {
+                "on the Providers page"
+            } else {
+                "in the gateway's `config.toml`"
+            };
+            return Err(ApiError::validation(format!(
+                "An agent cannot clear `{field}` on provider '{id}': the person chose with it what \
+                 the provider's turns run on. Ask the person to clear it {place}."
+            )));
+        }
         if let Some(field) = HELD_CREDENTIAL_FIELDS
             .into_iter()
             .find(|field| given(field))
         {
             let the_person = if field == "api_key_secret_ref" {
                 "ask the person to choose the stored secret on the Providers page"
+            } else if on_the_page(field) {
+                "ask the person to set it on the Providers page"
             } else {
                 "ask the person to set it in the gateway's `config.toml`"
             };
@@ -1418,7 +1450,6 @@ fn refuse_credentials_an_agent_does_not_hold(
                  `api_key`, or {the_person}."
             )));
         }
-        let held = &document["providers"][id.as_str()];
         let chosen = |provider: &Value| provider["program_setup"].as_bool().unwrap_or_default();
         if entry.contains_key("program_setup") && chosen(&json!(entry)) != chosen(held) {
             return Err(ApiError::validation(format!(
@@ -1838,6 +1869,36 @@ pub(super) async fn change_catalogue_on_publish(
     let config_update = std::sync::Arc::clone(&state.config_updates)
         .lock_owned()
         .await;
+    Box::pin(change_catalogue_locked(
+        config_update,
+        state,
+        keys,
+        caller,
+        entity,
+        adopting,
+        edit,
+        published,
+    ))
+    .await
+}
+
+/// Continue a catalogue change under the lock that protected its reads.
+/// A model check has to compare the key it sent with the current one
+/// without another save slipping between the comparison and publication.
+async fn change_catalogue_locked(
+    config_update: tokio::sync::OwnedMutexGuard<()>,
+    state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    adopting: &[String],
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+        &SettingsResponse,
+    ) -> Result<SettingsEdit, ApiError>,
+    published: impl FnOnce() + Send + 'static,
+) -> Result<SettingsResponse, ApiError> {
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
     let mut listings = state.active_config().models.listings;
@@ -2106,8 +2167,24 @@ pub(super) async fn change_catalogue_on_publish(
             file = partial.clone();
         }
     }
+    // A rule in the file can wait for a restart, so the file's lists follow
+    // a renamed bundle as well as those in force.
+    let renames = tool_rules::Renames::between(
+        state,
+        &previous_config.runtime.tools.permissions.bundles,
+        &next_runtime.tools.permissions.bundles,
+    )
+    .await?;
+    renames.follow(&mut next_runtime.tools.permissions.allow);
+    renames.follow(&mut next_runtime.tools.permissions.deny);
     file.runtime
         .write_changes(&previous_config.runtime, &next_runtime);
+    if let Some(tools) = &mut file.runtime.tools {
+        let rules = &mut tools.permissions;
+        for list in [&mut rules.allow, &mut rules.deny].into_iter().flatten() {
+            renames.follow(list);
+        }
+    }
     let write_settings = toml_value(&file)? != original;
     // Validate the running catalogue independently: a pending file edit
     // must neither hide a bad change nor become active before restart.
@@ -2279,6 +2356,7 @@ pub(super) async fn change_catalogue_on_publish(
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
+    let requesting = crate::work_behind::requesting_change(&state, &caller).await;
     use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
@@ -2313,7 +2391,7 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 config_write_pause::wait(&path).await;
             }
-            let catalogue = tool_rules::check_tool_rules(
+            let (catalogue, rule_changes) = tool_rules::check_tool_rules(
                 state,
                 &previous_config.runtime.tools.permissions,
                 &runtime_config.runtime.tools.permissions,
@@ -2357,8 +2435,10 @@ pub(super) async fn change_catalogue_on_publish(
             if record_changed {
                 write_config_atomically(&record_path, &record_while_writing.to_json()).await?;
             }
-            if write_settings {
-                write_config_atomically(&path, &body).await?;
+            rule_changes.name_both(state).await?;
+            if write_settings && let Err(error) = write_config_atomically(&path, &body).await {
+                rule_changes.undo(state).await;
+                return Err(error);
             }
             drop(catalogue);
             // Trimming the record to what the written file holds is
@@ -2427,6 +2507,14 @@ pub(super) async fn change_catalogue_on_publish(
             // changed since, here or anywhere else; the rest are reused, by this
             // change and by the operation that holds them.
             keys.forget_changed().await;
+            if keys.retain_current_findings(&mut runtime_config).await {
+                response = settings_from_config(
+                    runtime_config.clone(),
+                    state.gateway_run,
+                    response.restart_required,
+                    state.can_restart(),
+                )?;
+            }
             let provider =
                 crate::startup::create_state_provider(state, &runtime_config, keys).await;
             let tool_dispatcher =
@@ -2465,7 +2553,13 @@ pub(super) async fn change_catalogue_on_publish(
                     before.chat.get(provider_id).is_some_and(|was| was != key)
                 });
             state.replace_runtime(runtime_config, provider, tool_dispatcher);
-            model_check::queue_newly_chosen(state, &previous_config, &state.active_config());
+            model_check::queue_newly_chosen(
+                state,
+                &previous_config,
+                &state.active_config(),
+                &requesting,
+            )
+            .await;
             published();
             state.note_chat_keys_built(built.chat);
             if let Some(voice_provider) = voice_provider {
@@ -2475,6 +2569,9 @@ pub(super) async fn change_catalogue_on_publish(
             if key_changed {
                 state.note_provider_keys_changed();
             }
+            let rules_renamed = rule_changes
+                .settle(state, credential_caller.caller())
+                .await;
 
             let audit = SettingsAudit {
                 before: &prior_settings,
@@ -2539,6 +2636,8 @@ pub(super) async fn change_catalogue_on_publish(
                     error.message()
                 )));
             }
+            response.rules_renamed = rules_renamed?;
+            response.rules_taking_hold = rule_changes.withheld;
             read_key_updates(state, &mut response).await;
             Ok(response)
         }
@@ -3065,6 +3164,8 @@ fn settings_response_from_saved_config(
         restart_required: true,
         can_restart: state.can_restart(),
         agent_set_addresses: Vec::new(),
+        rules_renamed: Vec::new(),
+        rules_taking_hold: Vec::new(),
     }
 }
 
@@ -7048,6 +7149,7 @@ max_tokens = 256
                 generation_preset: Some("quick".to_string()),
                 default_effort: Some(swage_protocol::client::settings::Effort::Low),
                 capabilities: swage_config::ModelCapabilitiesConfig {
+                    instruction_layout: Default::default(),
                     reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                     effort: Some(swage_core::EffortCapability::Levels {
                         levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
@@ -7119,6 +7221,7 @@ max_tokens = 256
                     generation_preset: Some("quick".to_string()),
                     default_effort: Some(swage_protocol::client::settings::Effort::High),
                     capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
+                        instruction_layout: swage_config::InstructionLayout::SingleSystem,
                         reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                         effort: Some(swage_core::EffortCapability::Levels {
                             levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
@@ -7187,6 +7290,12 @@ max_tokens = 256
                 .capabilities
                 .reasoning_replay,
             Some(swage_core::ReasoningReplay::ToolRounds)
+        );
+        assert_eq!(
+            state.active_config().models.entries["local:fast"]
+                .capabilities
+                .instruction_layout,
+            swage_config::InstructionLayout::SingleSystem
         );
         assert_eq!(state.active_config().runtime.context.timeout, 7);
         assert_eq!(
@@ -8148,6 +8257,7 @@ max_tokens = 256
             generation_preset: Some(preset.to_string()),
             default_effort: None,
             capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
+                instruction_layout: Default::default(),
                 reasoning_replay: None,
                 effort: None,
                 output_limit: None,

@@ -10,6 +10,7 @@ pub mod anthropic;
 pub mod attribution;
 pub mod call_wrapper;
 pub mod credential_transport;
+pub mod departure;
 pub mod endpoint_reach;
 pub mod google;
 pub mod http;
@@ -48,7 +49,9 @@ pub mod retry;
 // Model resolution
 pub mod registry;
 
+mod corrections;
 mod inline_thinking;
+mod system_prompt_in_user_message;
 mod tool_schema;
 mod transcript;
 mod usage;
@@ -61,6 +64,7 @@ pub use call_wrapper::{
     EndCause, HeldConnection, LeavingRequest, OutgoingCall, PeerTrust, Published, Reached,
     ReplyReader, RewriteTarget,
 };
+pub use corrections::Corrections;
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ProviderConfig,
