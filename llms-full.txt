@@ -8325,8 +8325,9 @@ The gateway looks for runs to resume every 5 seconds. Each pass first ends the
 `parked` runs not yet due that are owed an ending. It then takes every
 `interrupted` run, and after them every `parked` run whose `wake_at` has come:
 each is ended if it is owed an ending, or set to `running` and continued by
-replaying its journal. A run whose engine cannot be prepared returns to
-`interrupted` for the next pass and gets no account.
+replaying its journal. A run that cannot be read back once it is `running`, or
+whose engine cannot be prepared, returns to `interrupted` for the next pass and
+gets no account.
 
 Only a run that cannot be resumed at all (its source or script version is
 gone) gets an `interrupted_without_resume` account; a pass that fails on a
@@ -8400,7 +8401,8 @@ entry records a `decision.answer` with its nonce, an offered verdict and, if
 there is a note, text. An optional field given as null is one left out.
 `workflow_run_status` gives the newest unanswered question as
 `latest_decision_seq`, and shows `answered` on the event, which stays readable
-until the script retires it.
+until the script retires it. For a run that has ended it gives no question, and no
+wait of any kind.
 
 `dispositions` is for the build and documentation workflows of the Assembly
 skill, which ask what to do about each finding of a review. `finding` is the
@@ -8562,8 +8564,9 @@ so a dropped connection cannot leave a cancellation half-written.
 - **A run owed an ending.** `resumption::owed_ending` names the runs owed
   an ending instead of a resume: one carrying `ending_reached` is owed that
   ending; one carrying `cancellation_requested` is owed a cancellation; and
-  a composed child whose parent has ended, or carries
-  `cancellation_requested`, `drain_stop_requested` or `ending_reached`, is
+  a composed child whose parent has ended, carries
+  `cancellation_requested`, `drain_stop_requested` or `ending_reached`, or is
+  `interrupted` with its source or script version gone, is
   owed a cancellation in its parent's name. The wake pass, a resume and a
   parent replaying its child end such a run with it
   (`resumption::end_owed_ending`, through

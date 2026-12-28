@@ -685,8 +685,9 @@ runs that are not due but are owed an ending: one the engine reached, or a
 cancellation (see Cancellation). It then takes the interrupted runs, and after
 them the parked runs whose `wake_at` has arrived, and ends each one that is
 owed an ending or relaunches it by replaying its journal. Where the engine
-cannot be prepared for a relaunch, the run returns to interrupted for the next
-pass, and that write is tried again until it succeeds. The first pass runs
+cannot be prepared for a relaunch, or the run cannot be read back once it is
+marked running, it returns to interrupted for the next pass, and that write is
+tried again until it succeeds. Resuming a run by hand goes the same way. The first pass runs
 immediately at gateway startup — the boot resume — picking up both stale
 interrupted runs and any parked runs that became due while the gateway was
 down.
@@ -890,8 +891,9 @@ before the ending is written writes that same ending the next time the run
 is taken up, and the script never runs again. Only if neither could be
 written is the run treated as after a crash: a cancelled run is still ended
 as cancelled, and any other is replayed from its journal. A composed child
-whose parent has been stopped, has ended, or has reached an ending not yet
-written is ended rather than woken or resumed.
+whose parent has been stopped, has ended, has reached an ending not yet
+written, or can never resume because its script is no longer there is ended
+rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
 *Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page.
