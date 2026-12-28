@@ -7240,7 +7240,9 @@ copy that reading's `unreadable_revision` into `replace_unreadable` alongside
 `replaces: []` and the complete `wrappers` array.
 
 The save is refused (HTTP 409) if the list has changed, the file has become
-unreadable or the bytes marked for replacement have changed. After a refusal
+unreadable, the bytes marked for replacement have changed, another program
+holds the file's lock, or the file was edited while the save was writing it,
+when the refusal says what the file then lists. After a refusal
 or repair, read again. For a readable list, use the fresh `saved` for
 `replaces` and rebuild `wrappers` from it with only the requested change. Ask
 the person which edit to keep if they conflict. A decision to replace an

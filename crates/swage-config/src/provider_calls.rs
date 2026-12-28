@@ -38,6 +38,40 @@
 //! plugin serves in a turn, and this file alone governs what stands around
 //! providers.
 //!
+//! # A save while the file is edited by hand
+//!
+//! Writing in place means a save cannot swap its text in whole, so it looks
+//! before and after it writes, and writes over nothing it has seen change
+//! ([`SaveOutcome`] names each end):
+//!
+//! - It compares the file with what its caller read, and writes nothing
+//!   where they differ.
+//! - It takes the file's advisory lock (`flock`), waiting a moment for it,
+//!   and writes nothing while another program holds it. Somebody who runs
+//!   their editor under that lock (`flock` and the file's path before the
+//!   editor's command) keeps every save out of the file they locked for as
+//!   long as they hold it. The lock is on that file and not on the path, so
+//!   it does not cover a new file their editor puts there.
+//! - Holding the lock it looks once more, and writes nothing where the file
+//!   has changed or the path has come to name another file.
+//! - Before it cuts the file to the new text's length it reads back what it
+//!   wrote, and leaves alone a file that holds something else.
+//! - Once written, it checks that the path still names the file it wrote and
+//!   that the file holds its text. Where another file has taken the path, as
+//!   when an editor saves by putting a new file there, that file is not
+//!   touched and the one written is given back what it held.
+//!
+//! One order is left that no look catches. Few editors take the lock, and
+//! one that does not can begin to write the file in place in the instant
+//! between the last look and the write, two system calls apart. An edit
+//! that is whole in the file by then is written over, and the save reports
+//! itself saved, which is true of the path and says nothing of the edit.
+//! One still being written ends in the file with the tail of the save's
+//! text after it, and the save says something else wrote the file. A file
+//! that must be written in place offers no way to close that instant. An
+//! edit made under the lock, or by an editor that puts a new file at the
+//! path, is never lost to it.
+//!
 //! # What the file may be
 //!
 //! A regular file at that path, with no other name, and nothing else. A
@@ -85,6 +119,30 @@ pub struct ProviderCallPlacement {
     #[serde(default)]
     pub wrappers: Vec<PlacedWrapper>,
 }
+
+/// How a save ended ([`ProviderCallPlacement::save_if_unchanged`]). Only
+/// [`SaveOutcome::Saved`] says the placement is in the file at the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The path names the file that was written, and it holds the placement.
+    Saved,
+    /// Nothing was written. The file did not hold what the caller expected,
+    /// or it changed, or another file took the path, before the write.
+    Changed,
+    /// Nothing was written. Another program held the file's lock for longer
+    /// than the save waits.
+    Locked,
+    /// Another file took the path while the save wrote. That file was not
+    /// touched, and the one written holds again what it held before.
+    Replaced,
+    /// Something else wrote the file while the save did, or straight after.
+    /// The file was left holding what was found in it.
+    Overwritten,
+}
+
+/// How long a save waits for a lock another program holds on the file.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl ProviderCallPlacement {
     pub fn path(root: &Path) -> PathBuf {
@@ -169,29 +227,47 @@ impl ProviderCallPlacement {
     /// being the same file: see the module's account of who places a
     /// wrapper. Anything at the path but a regular file with one name is
     /// refused as [`Self::load`] refuses it. Where the write fails part-way,
-    /// what the file held is written back.
+    /// what the file held is written back. A save that another writer of the
+    /// file got in the way of is a problem that says so.
     pub fn save(&self, root: &Path) -> Result<(), ConfigProblem> {
-        self.write(root, None).map(|_| ())
+        let because = match self.write(root, None)? {
+            SaveOutcome::Saved => return Ok(()),
+            SaveOutcome::Locked => "another program holds the file's lock",
+            SaveOutcome::Changed | SaveOutcome::Replaced | SaveOutcome::Overwritten => {
+                "something else changed the file meanwhile"
+            }
+        };
+        Err(placement_problem(
+            &Self::path(root),
+            format!("what stands around provider calls was not saved: {because}"),
+        ))
     }
 
-    /// Return false without writing if the open file has changed since the
-    /// gateway checked it, including an edit made outside the gateway lock.
-    pub fn save_if_unchanged(&self, root: &Path, expected: &[u8]) -> Result<bool, ConfigProblem> {
+    /// [`Self::save`], for a caller that read the file as `expected` and
+    /// must not write over anything else. An edit made to the file since, by
+    /// whatever made it, ends the save without a write. The module's account
+    /// of a save while the file is edited by hand says what is caught and
+    /// the one order that is not.
+    pub fn save_if_unchanged(
+        &self,
+        root: &Path,
+        expected: &[u8],
+    ) -> Result<SaveOutcome, ConfigProblem> {
         self.write(root, Some(expected))
     }
 
-    fn write(&self, root: &Path, expected: Option<&[u8]>) -> Result<bool, ConfigProblem> {
-        use std::io::{Seek as _, Write as _};
+    fn write(&self, root: &Path, expected: Option<&[u8]>) -> Result<SaveOutcome, ConfigProblem> {
+        use save_steps::{SaveStep, reached};
 
         let path = Self::path(root);
         self.check_each_placed_once()
             .map_err(|message| placement_problem(&path, message))?;
-        let text = self.to_file_text();
+        let text = self.to_file_text().into_bytes();
         let mut file = match open_regular_file(&path, Access::Write) {
             Err(Unread::Absent)
                 if expected.is_some_and(|bytes| bytes != EMPTY_PLACEMENT.as_bytes()) =>
             {
-                return Ok(false);
+                return Ok(SaveOutcome::Changed);
             }
             Err(Unread::Absent) => {
                 Self::settle(root)?;
@@ -200,40 +276,73 @@ impl ProviderCallPlacement {
             opened => opened,
         }
         .map_err(|error| read_problem(&path, error))?;
-        let unwritten = |error: std::io::Error| {
-            placement_problem(
-                &path,
-                format!("what stands around provider calls could not be written: {error}"),
-            )
-        };
         let held = Self::read_checked(&path, &mut file)?;
         if expected.is_some_and(|expected| expected != held) {
-            return Ok(false);
+            return Ok(SaveOutcome::Changed);
         }
-        let mut write_over = |contents: &[u8], length: usize| -> std::io::Result<()> {
-            file.rewind()?;
-            file.write_all(contents)?;
-            file.sync_all()?;
-            file.set_len(length as u64)?;
-            file.sync_all()
-        };
+        reached(&path, SaveStep::Compared);
+
+        // Waiting for the lock is where another writer has time to act, so
+        // the file is looked at again once it is held.
+        if !lock(&path, &file)? {
+            return Ok(SaveOutcome::Locked);
+        }
+        let unread = |error| read_problem(&path, Unread::Failed(error));
+        if !names(&path, &file) || contents(&mut file).map_err(unread)? != held {
+            return Ok(SaveOutcome::Changed);
+        }
+
         // Blank lines cover what is left of a longer old text, which a stop
         // before the file is cut to its new length would otherwise leave
         // after the new.
-        let mut contents = text.clone().into_bytes();
-        contents.resize(contents.len().max(held.len()), b'\n');
-        write_over(&contents, text.len()).map_err(|error| {
-            match write_over(&held, held.len()) {
-                Ok(()) => unwritten(error),
-                Err(lost) => placement_problem(
-                    &path,
-                    format!(
-                        "what stands around provider calls could not be written ({error}), nor what the file held put back ({lost}); check the file before Swage is restarted"
-                    ),
-                ),
+        let mut covering = text.clone();
+        covering.resize(text.len().max(held.len()), b'\n');
+        let mut written = || -> Result<SaveOutcome, Unsaved> {
+            write_over(&mut file, &covering).map_err(Unsaved::Unwritten)?;
+            reached(&path, SaveStep::Covered);
+            // Cutting a file another writer has just filled would cut its
+            // text, or pad it out with empty bytes.
+            if contents(&mut file).map_err(Unsaved::Unchecked)? != covering {
+                return Ok(SaveOutcome::Overwritten);
             }
-        })?;
-        Ok(true)
+            cut(&mut file, text.len()).map_err(Unsaved::Unwritten)?;
+            reached(&path, SaveStep::Written);
+            let ours = contents(&mut file).map_err(Unsaved::Unchecked)? == text;
+            if names(&path, &file) {
+                return Ok(if ours {
+                    SaveOutcome::Saved
+                } else {
+                    SaveOutcome::Overwritten
+                });
+            }
+            // The file written is no longer the one at the path. It may
+            // live on under another name, as an editor's copy of what it
+            // replaced, so it is given back what it held.
+            if ours {
+                write_over(&mut file, &held).map_err(Unsaved::Unwritten)?;
+                cut(&mut file, held.len()).map_err(Unsaved::Unwritten)?;
+            }
+            Ok(SaveOutcome::Replaced)
+        };
+        let outcome = written();
+        outcome.map_err(|unsaved| {
+            let message = match unsaved {
+                Unsaved::Unchecked(error) => format!(
+                    "what stands around provider calls was written and could not be read back ({error}); check the file before Swage is restarted"
+                ),
+                Unsaved::Unwritten(error) => {
+                    match write_over(&mut file, &held).and_then(|()| cut(&mut file, held.len())) {
+                        Ok(()) => format!(
+                            "what stands around provider calls could not be written: {error}"
+                        ),
+                        Err(lost) => format!(
+                            "what stands around provider calls could not be written ({error}), nor what the file held put back ({lost}); check the file before Swage is restarted"
+                        ),
+                    }
+                }
+            };
+            placement_problem(&path, message)
+        })
     }
 
     fn to_file_text(&self) -> String {
@@ -320,6 +429,150 @@ impl ProviderCallPlacement {
         }
         Self::load(root)
     }
+}
+
+/// The points of a save at which a test can act, to make an order of events
+/// between the save and another writer of the file without depending on
+/// timing. Outside a test build nothing can be set to run at them.
+pub mod save_steps {
+    use std::path::Path;
+
+    /// A point a save passes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum SaveStep {
+        /// The file held what the caller expected. The save has yet to take
+        /// the lock and look again, and nothing is written.
+        Compared,
+        /// The new text is in the file, which is not yet cut to its length.
+        Covered,
+        /// The file is written, and the save has not yet looked at the path.
+        Written,
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    type Act = Box<dyn FnOnce() + Send>;
+    #[cfg(any(test, feature = "test-fixtures"))]
+    static ACTS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, SaveStep), Act>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// A test that panics inside its act poisons nothing another relies on.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    fn acts() -> std::sync::MutexGuard<
+        'static,
+        std::collections::HashMap<(std::path::PathBuf, SaveStep), Act>,
+    > {
+        ACTS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run `act` once, as the next save under `root` reaches `step`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn at(root: &Path, step: SaveStep, act: impl FnOnce() + Send + 'static) {
+        acts().insert(
+            (super::ProviderCallPlacement::path(root), step),
+            Box::new(act),
+        );
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(super) fn reached(path: &Path, step: SaveStep) {
+        let act = acts().remove(&(path.to_path_buf(), step));
+        if let Some(act) = act {
+            act();
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    pub(super) fn reached(_path: &Path, _step: SaveStep) {}
+}
+
+/// Why a save that began to write did not finish.
+enum Unsaved {
+    /// A write failed, so what the file held is put back.
+    Unwritten(std::io::Error),
+    /// The file could not be read back, so nothing says whose text it holds
+    /// and it is left alone.
+    Unchecked(std::io::Error),
+}
+
+/// Everything the open file holds.
+fn contents(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _};
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Write `contents` from the start of the open file, over what it holds.
+fn write_over(file: &mut std::fs::File, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    file.rewind()?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+fn cut(file: &mut std::fs::File, length: usize) -> std::io::Result<()> {
+    file.set_len(length as u64)?;
+    file.sync_all()
+}
+
+/// Take the open file's advisory lock, which lasts until the file is
+/// closed. False where another program holds it for longer than
+/// [`LOCK_WAIT`]. A filesystem that keeps no locks has none to take, and
+/// the save goes on without.
+fn lock(path: &Path, file: &std::fs::File) -> Result<bool, ConfigProblem> {
+    let give_up = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= give_up {
+                    return Ok(false);
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(std::fs::TryLockError::Error(error)) if keeps_no_locks(&error) => return Ok(true),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(placement_problem(
+                    path,
+                    format!(
+                        "what stands around provider calls could not be locked for writing: {error}"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn keeps_no_locks(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let unsupported_here = matches!(
+        error.raw_os_error(),
+        Some(libc::ENOLCK | libc::ENOSYS | libc::EOPNOTSUPP)
+    );
+    #[cfg(not(unix))]
+    let unsupported_here = false;
+    unsupported_here || error.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// Whether `path` names the open file still, and not another put there
+/// since it was opened.
+#[cfg(unix)]
+fn names(path: &Path, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::symlink_metadata(path), file.metadata()) {
+        (Ok(at_path), Ok(open)) => at_path.dev() == open.dev() && at_path.ino() == open.ino(),
+        _ => false,
+    }
+}
+
+/// Where a file's identity cannot be read, only its contents say whether
+/// the path holds what was written.
+#[cfg(not(unix))]
+fn names(_path: &Path, _file: &std::fs::File) -> bool {
+    true
 }
 
 #[cfg(target_os = "linux")]
@@ -500,6 +753,51 @@ mod tests {
         ProviderCallPlacement::load(root.path())
     }
 
+    use save_steps::SaveStep;
+
+    const BY_HAND: &str =
+        "# typed by hand\n[[wrappers]]\nplugin = \"by-hand\"\nwrapper = \"w\"\nrevision = 7\n";
+
+    fn placing(plugins: &[&str]) -> ProviderCallPlacement {
+        ProviderCallPlacement {
+            wrappers: plugins
+                .iter()
+                .map(|plugin| PlacedWrapper {
+                    plugin: (*plugin).to_owned(),
+                    wrapper: "w".to_owned(),
+                    revision: 1,
+                })
+                .collect(),
+        }
+    }
+
+    /// As an editor that writes the file itself does.
+    fn edit_in_place(path: &Path) -> impl FnOnce() + Send + 'static {
+        let path = path.to_path_buf();
+        move || std::fs::write(&path, BY_HAND).unwrap()
+    }
+
+    /// As most editors do: the text goes to a new file, which takes the path.
+    fn replace_by_rename(path: &Path) -> impl FnOnce() + Send + 'static {
+        let path = path.to_path_buf();
+        move || {
+            let new = path.with_extension("toml.editor");
+            std::fs::write(&new, BY_HAND).unwrap();
+            std::fs::rename(&new, &path).unwrap();
+        }
+    }
+
+    /// A data root whose file places `plugins`, the bytes a caller reads of
+    /// it, and the file held open as it is before anything replaces it.
+    fn root_placing(plugins: &[&str]) -> (tempfile::TempDir, PathBuf, Vec<u8>, std::fs::File) {
+        let root = tempfile::tempdir().unwrap();
+        placing(plugins).save(root.path()).unwrap();
+        let path = ProviderCallPlacement::path(root.path());
+        let expected = ProviderCallPlacement::read_bytes(root.path()).unwrap();
+        let first = std::fs::File::open(&path).unwrap();
+        (root, path, expected, first)
+    }
+
     #[test]
     fn a_hand_edit_after_validation_survives_the_write() {
         let root = tempfile::tempdir().unwrap();
@@ -507,12 +805,117 @@ mod tests {
         std::fs::write(&path, "wrappers = []").unwrap();
         let expected = ProviderCallPlacement::read_bytes(root.path()).unwrap();
         std::fs::write(&path, "wrappers = [").unwrap();
-        assert!(
-            !ProviderCallPlacement::default()
+        assert_eq!(
+            ProviderCallPlacement::default()
                 .save_if_unchanged(root.path(), &expected)
-                .unwrap()
+                .unwrap(),
+            SaveOutcome::Changed
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "wrappers = [");
+    }
+
+    /// A file put at the path after the caller read it, as an editor's save
+    /// puts one, is not written over either.
+    #[test]
+    fn a_file_put_at_the_path_after_validation_survives_the_write() {
+        let (root, path, expected, mut first) = root_placing(&["a"]);
+        replace_by_rename(&path)();
+        assert_eq!(
+            placing(&["from-settings"])
+                .save_if_unchanged(root.path(), &expected)
+                .unwrap(),
+            SaveOutcome::Changed
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BY_HAND);
+        assert_eq!(contents(&mut first).unwrap(), expected);
+    }
+
+    /// An edit made once the save has compared the file, by either kind of
+    /// editor, is found before anything is written: the edit is what the
+    /// path holds, and the save does not call itself saved.
+    #[test]
+    fn an_edit_between_the_comparison_and_the_write_is_not_written_over() {
+        for by_rename in [false, true] {
+            let (root, path, expected, mut first) = root_placing(&["a"]);
+            if by_rename {
+                save_steps::at(root.path(), SaveStep::Compared, replace_by_rename(&path));
+            } else {
+                save_steps::at(root.path(), SaveStep::Compared, edit_in_place(&path));
+            }
+            let outcome = placing(&["from-settings"])
+                .save_if_unchanged(root.path(), &expected)
+                .unwrap();
+            assert_eq!(outcome, SaveOutcome::Changed, "by rename: {by_rename}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), BY_HAND);
+            if by_rename {
+                // Nor did the save write into the file the editor replaced.
+                assert_eq!(contents(&mut first).unwrap(), expected);
+            }
+        }
+    }
+
+    /// An editor that writes the file while the save's text is in it and
+    /// not yet cut keeps its text whole, whether longer or shorter than what
+    /// the save was writing.
+    #[test]
+    fn an_edit_in_place_while_the_save_writes_is_left_whole() {
+        let lists: [(&[&str], &[&str]); 2] = [(&["a", "b", "c"], &[]), (&[], &["a", "b", "c"])];
+        for (before, saving) in lists {
+            let (root, path, expected, _first) = root_placing(before);
+            save_steps::at(root.path(), SaveStep::Covered, edit_in_place(&path));
+            let outcome = placing(saving)
+                .save_if_unchanged(root.path(), &expected)
+                .unwrap();
+            assert_eq!(outcome, SaveOutcome::Overwritten);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), BY_HAND);
+        }
+    }
+
+    /// An edit that lands once the save has written is what the path holds,
+    /// and the save says its own list is not there. Where an editor put a
+    /// new file at the path, the one it replaced holds what it held before
+    /// the save, as the editor's own copy of it would.
+    #[test]
+    fn an_edit_after_the_write_is_not_reported_as_the_saved_list() {
+        for by_rename in [false, true] {
+            let (root, path, expected, mut first) = root_placing(&["a"]);
+            if by_rename {
+                save_steps::at(root.path(), SaveStep::Written, replace_by_rename(&path));
+            } else {
+                save_steps::at(root.path(), SaveStep::Written, edit_in_place(&path));
+            }
+            let outcome = placing(&["from-settings"])
+                .save_if_unchanged(root.path(), &expected)
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), BY_HAND);
+            if by_rename {
+                assert_eq!(outcome, SaveOutcome::Replaced);
+                assert_eq!(contents(&mut first).unwrap(), expected);
+            } else {
+                assert_eq!(outcome, SaveOutcome::Overwritten);
+            }
+        }
+    }
+
+    /// A program that holds the file's lock while it edits keeps a save out
+    /// for as long as it holds it, and the save goes through afterwards.
+    #[test]
+    fn a_save_writes_nothing_while_another_program_holds_the_lock() {
+        let (root, path, expected, first) = root_placing(&["a"]);
+        first.lock().unwrap();
+        let saving = placing(&["from-settings"]);
+        assert_eq!(
+            saving.save_if_unchanged(root.path(), &expected).unwrap(),
+            SaveOutcome::Locked
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        first.unlock().unwrap();
+        assert_eq!(
+            saving.save_if_unchanged(root.path(), &expected).unwrap(),
+            SaveOutcome::Saved
+        );
+        assert_eq!(ProviderCallPlacement::load(root.path()).unwrap(), saving);
     }
 
     #[test]
