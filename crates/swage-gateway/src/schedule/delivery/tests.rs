@@ -265,9 +265,15 @@ async fn a_message_kept_back_until_telegram_names_the_bot_is_known_not_to_have_g
     assert!(telegram.received().is_empty());
 
     *telegram.identity.lock().unwrap() = StatusCode::OK;
-    send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON)
-        .await
-        .unwrap();
+    send_run_again(
+        &fixture.state,
+        id,
+        run.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
     assert_eq!(telegram.received(), parts);
 }
 
