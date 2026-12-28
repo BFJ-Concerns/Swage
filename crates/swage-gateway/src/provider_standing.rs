@@ -15,7 +15,7 @@
 //! of it. Each trouble is held apart from the others, so one that passes, such
 //! as an outage, does not take another with it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use swage_config::{ProviderEndpointConfig, model_listing::ListingEndpoint};
@@ -39,6 +39,8 @@ struct Held {
     /// How many times the key has been replaced. A request sent with an
     /// earlier one says nothing of the key now stored.
     key: u64,
+    /// The key as it was last found, for a provider nothing is built for.
+    found: Option<BuiltKey>,
     /// The key could not be read on this machine.
     unread: bool,
     /// No connection could be made, or Swage may not make one.
@@ -93,6 +95,14 @@ impl Held {
             self.listing_forbidden = false;
             self.listing_refuses_a_good_key = false;
         }
+    }
+
+    /// Start afresh. A request already sent says nothing of what follows.
+    fn forget(&mut self) {
+        *self = Self {
+            key: self.key + 1,
+            ..Self::default()
+        };
     }
 
     fn forget_messages(&mut self) {
@@ -191,15 +201,30 @@ impl ProviderStandings {
         self.change(&named(provider_id, endpoint), |held| held.problem())
     }
 
+    /// Whether anything was met at the provider's address with a key of its.
+    pub(crate) fn has_met(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) -> bool {
+        self.change(&named(provider_id, endpoint), |held| {
+            held.found.is_some() || held.listing_key.is_some() || held.problem().is_some()
+        })
+    }
+
+    /// Forget what was met at an address no provider has now. The key may be
+    /// replaced before a provider is given that address again.
+    pub(crate) fn keep_only(&self, providers: &HashMap<String, ProviderEndpointConfig>) {
+        let kept: HashSet<String> = providers
+            .iter()
+            .map(|(provider_id, endpoint)| named(provider_id, endpoint))
+            .collect();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, left) in held.iter_mut().filter(|(at, _)| !kept.contains(*at)) {
+            left.forget();
+        }
+    }
+
     /// The provider's stored key was replaced, revoked or restored under the
     /// same name: nothing met with the one before says anything of it.
     pub(crate) fn key_changed(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) {
-        self.change(&named(provider_id, endpoint), |held| {
-            *held = Held {
-                key: held.key + 1,
-                ..Held::default()
-            };
-        });
+        self.change(&named(provider_id, endpoint), Held::forget);
     }
 
     /// The provider's key was read again and is `now`; `replaced` where the
@@ -215,12 +240,16 @@ impl ProviderStandings {
         let changed = self.change(&named(provider_id, endpoint), |held| {
             let before = held.problem();
             held.unread = *now == BuiltKey::Unread;
-            if replaced {
+            // A key that cannot be read for now may come back as it was.
+            let another = !held.unread && held.found.as_ref().is_some_and(|found| found != now);
+            if !held.unread {
+                held.found = Some(now.clone());
+            }
+            if replaced || another {
                 held.key += 1;
                 held.forget_messages();
                 held.listing_refuses_a_good_key = false;
             }
-            // A key that cannot be read for now may come back as it was.
             if !held.unread && held.listing_key.is_some() {
                 held.listed_with(now);
             }
@@ -460,6 +489,30 @@ mod tests {
                 "default_model": "local:model",
                 "models": {
                     "local:model": {"provider_id": "local", "model_id": "model", "aliases": []}
+                },
+                "generation_presets": {},
+            }))
+            .unwrap();
+            crate::settings::save_settings(&self.state, document)
+                .await
+                .unwrap();
+        }
+
+        /// Save `provider` with no model of its own, beside `server` as
+        /// another provider that serves the default.
+        async fn save_without_models(&self, provider: serde_json::Value, server: &Server) {
+            let document = serde_json::from_value(json!({
+                "default_provider": "other",
+                "providers": {
+                    "local": provider,
+                    "other": {
+                        "protocol": "openai", "api": "chat_completions",
+                        "base_url": server.base_url,
+                    },
+                },
+                "default_model": "other:model",
+                "models": {
+                    "other:model": {"provider_id": "other", "model_id": "model", "aliases": []}
                 },
                 "generation_presets": {},
             }))
@@ -831,6 +884,75 @@ mod tests {
             gateway.save(provider).await;
             assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
             server.task.abort();
+        }
+    }
+
+    /// A provider whose first listing failed has no models to be built for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_file_put_right_is_seen_for_a_provider_without_models() {
+        for (held, problem) in [
+            (Some("revoked"), ProviderProblem::KeyRefused),
+            (None, ProviderProblem::KeyUnavailable),
+        ] {
+            let server = Server::start().await;
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("key");
+            std::fs::write(&file, held.unwrap_or("first")).unwrap();
+            let (gateway, provider) = Gateway::with_key_file(&server, &file).await;
+            gateway.save_without_models(provider.clone(), &server).await;
+            if held.is_none() {
+                std::fs::remove_file(&file).unwrap();
+            }
+            server.listing.store(401, Ordering::SeqCst);
+            crate::settings::discover_models(&gateway.state, "local".into(), None, None)
+                .await
+                .unwrap_err();
+            gateway.save_without_models(provider.clone(), &server).await;
+            assert_eq!(
+                gateway.problem().await,
+                Some(problem),
+                "nothing was put right"
+            );
+            std::fs::write(&file, "fresh").unwrap();
+            gateway.save_without_models(provider, &server).await;
+            assert_eq!(gateway.problem().await, None, "{held:?}");
+            server.task.abort();
+        }
+    }
+
+    /// A refused message outlasts the models it was sent for, and the
+    /// address it was sent to, only as long as the key it was sent with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_put_right_while_nothing_sent_it_is_not_called_refused() {
+        for moved in [false, true] {
+            let server = Server::start().await;
+            let elsewhere = Server::start().await;
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("key");
+            std::fs::write(&file, "revoked").unwrap();
+            let (gateway, provider) = Gateway::with_key_file(&server, &file).await;
+            server.completion.store(401, Ordering::SeqCst);
+            gateway.ask().await.unwrap_err();
+            assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+
+            if moved {
+                let mut other = provider.clone();
+                other["base_url"] = json!(elsewhere.base_url);
+                gateway.save(other).await;
+                assert_eq!(gateway.problem().await, None);
+            } else {
+                gateway.save_without_models(provider.clone(), &server).await;
+                assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+            }
+            std::fs::write(&file, "fresh").unwrap();
+            if moved {
+                gateway.save(provider).await;
+            } else {
+                gateway.save_without_models(provider, &server).await;
+            }
+            assert_eq!(gateway.problem().await, None, "moved: {moved}");
+            server.task.abort();
+            elsewhere.task.abort();
         }
     }
 
