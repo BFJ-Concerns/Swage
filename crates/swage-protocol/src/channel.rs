@@ -32,7 +32,7 @@ pub struct ChannelInboundResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub uncertain_to: Vec<DeliveryTarget>,
-    /// Definite failures alongside an unconfirmed delivery.
+    /// Definite failures alongside a confirmed or unconfirmed delivery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub failed_to: Vec<DeliveryTarget>,

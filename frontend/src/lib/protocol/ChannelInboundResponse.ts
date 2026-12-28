@@ -12,7 +12,7 @@ delivered_to: Array<DeliveryTarget>,
  */
 uncertain_to?: Array<DeliveryTarget>,
 /**
- * Definite failures alongside an unconfirmed delivery.
+ * Definite failures alongside a confirmed or unconfirmed delivery.
  */
 failed_to?: Array<DeliveryTarget>,
 /**

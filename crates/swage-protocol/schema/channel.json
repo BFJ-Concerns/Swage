@@ -14,7 +14,7 @@
           "type": "array"
         },
         "failed_to": {
-          "description": "Definite failures alongside an unconfirmed delivery.",
+          "description": "Definite failures alongside a confirmed or unconfirmed delivery.",
           "items": {
             "$ref": "#/$defs/DeliveryTarget"
           },

@@ -647,7 +647,9 @@ async fn answer_message(
         .await;
         // A failure response invites a retry of the whole request. Where
         // any destination may have the reply, report each outcome instead.
-        if deliveries.uncertain.is_empty()
+        let partial = deliveries.any_sent && !deliveries.failed.is_empty();
+        if !partial
+            && deliveries.uncertain.is_empty()
             && let Some(error) = deliveries.error
         {
             return Err(error);
@@ -773,6 +775,9 @@ pub async fn deliver_to_targets(
 
 #[derive(Default)]
 struct Deliveries {
+    // The public list also includes development routes that take no
+    // messages. Those alone cannot turn a refusal into a partial success.
+    any_sent: bool,
     delivered: Vec<DeliveryTarget>,
     uncertain: Vec<DeliveryTarget>,
     failed: Vec<DeliveryTarget>,
@@ -795,7 +800,10 @@ async fn send_to_targets(
                 Ok(outcome) => {
                     deliveries.delivered.push(target.clone());
                     match outcome {
-                        DeliveryOutcome::Sent => ("sent", None),
+                        DeliveryOutcome::Sent => {
+                            deliveries.any_sent = true;
+                            ("sent", None)
+                        }
                         DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
                     }
                 }

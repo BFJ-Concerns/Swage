@@ -404,15 +404,25 @@ async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
+    check_inbound_delivery(StatusCode::GATEWAY_TIMEOUT, "uncertain").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_responses_keep_confirmed_deliveries_alongside_refusals() {
+    check_inbound_delivery(StatusCode::OK, "sent").await;
+    check_inbound_delivery(StatusCode::FORBIDDEN, "failed").await;
+}
+
+async fn check_inbound_delivery(answer: StatusCode, expected: &str) {
     use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
     let (tx, mut received) = mpsc::unbounded_channel();
-    let timeout = post(move |Json(body): Json<Value>| async move {
+    let destination = post(move |Json(body): Json<Value>| async move {
         tx.send(body).unwrap();
-        StatusCode::GATEWAY_TIMEOUT
+        answer
     });
     let service = Router::new()
-        .route("/bottest/sendMessage", timeout.clone())
-        .route("/hook", timeout)
+        .route("/bottest/sendMessage", destination.clone())
+        .route("/hook", destination)
         .route("/refuse", post(|| async { StatusCode::FORBIDDEN }));
     let (service, _server) = start_live_server(service).await;
     let telegram = channel_target("telegram", "bot", "777");
@@ -426,14 +436,14 @@ async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
         ),
     ] {
         for target in [&telegram, &webhook] {
-            for mixed in [false, true] {
+            for (mixed, reverse) in [(false, false), (true, false), (true, true)] {
                 let client = TelegramClient::new(TelegramClientConfig {
                     base_url: format!("http://{service}"),
                     token: "test".into(),
                     request_timeout: std::time::Duration::from_secs(5),
                 })
                 .unwrap();
-                let (addr, _) = start_channel_server(
+                let (addr, storage) = start_channel_server(
                     MockProvider::new(vec![vec![
                         StreamChunk::Delta {
                             content: "once".into(),
@@ -452,26 +462,69 @@ async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
                 };
                 request["routing"] = if !mixed {
                     json!({"deliver_to_origin":false,"explicit_targets":[target]})
-                } else if path == "dev-dm" {
-                    json!({"home_target":refused,"explicit_targets":[target],"store_local_output":true})
+                } else if reverse {
+                    json!({"home_target":refused,"explicit_targets":[target]})
                 } else {
-                    json!({"home_target":target,"explicit_targets":[refused],"store_local_output":true})
+                    json!({"home_target":target,"explicit_targets":[refused]})
                 };
+                if mixed && expected == "uncertain" {
+                    request["routing"]["store_local_output"] = json!(true);
+                }
                 let (status, body) =
                     post_json(addr, &format!("/api/channels/{path}/inbound"), request).await;
                 let sent = received.try_recv().unwrap();
                 assert!(sent["text"] == "once" || sent["content"] == "once");
                 assert!(received.try_recv().is_err());
+                if answer == StatusCode::FORBIDDEN {
+                    // A development origin takes no messages. It alone
+                    // cannot turn outright refusals into a partial send.
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                    assert_eq!(body["code"], "delivery_failed");
+                    continue;
+                }
                 assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-                assert_eq!(body["uncertain_to"], json!([target]));
-                assert_eq!(
-                    body["delivered_to"],
+                let mut delivered = Vec::new();
+                if mixed {
+                    delivered.push(origin.clone());
+                }
+                if answer == StatusCode::OK {
+                    delivered.push(target.clone());
+                    assert!(body.get("uncertain_to").is_none());
+                } else {
                     if mixed {
-                        json!([origin, {"kind":"local_storage"}])
-                    } else {
-                        json!([])
+                        delivered.push(json!({"kind":"local_storage"}));
                     }
-                );
+                    assert_eq!(body["uncertain_to"], json!([target]));
+                    use swage_storage::{MessageStore, TurnStore};
+                    let records = storage.list_delivery_records().await.unwrap();
+                    let record = records.iter().find(|r| r.target == *target).unwrap();
+                    let turn = storage
+                        .get_turn(record.turn_id.unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let messages = storage
+                        .list_messages_by_thread(turn.thread_id)
+                        .await
+                        .unwrap();
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|m| m.origin == swage_storage::MessageOrigin::Platform
+                                && m.content.contains("may have arrived"))
+                    );
+                    if target == &telegram {
+                        let (_, channels) = get_json(addr, "/api/channels").await;
+                        assert!(
+                            channels["channels"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|c| c["uncertain_replies"]["conversation"] == "777")
+                        );
+                    }
+                }
+                assert_eq!(body["delivered_to"], json!(delivered));
                 if mixed {
                     assert_eq!(body["failed_to"], json!([refused]));
                 }
@@ -484,11 +537,14 @@ async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
                 )
                 .await;
                 let entries = log["deliveries"].as_array().unwrap();
-                assert_eq!(entries.len(), if mixed { 4 } else { 1 });
+                assert_eq!(
+                    entries.len(),
+                    delivered.len() + usize::from(mixed) + usize::from(answer != StatusCode::OK)
+                );
                 assert!(
                     entries
                         .iter()
-                        .any(|entry| entry["target"] == *target && entry["status"] == "uncertain")
+                        .any(|entry| entry["target"] == *target && entry["status"] == expected)
                 );
             }
         }
