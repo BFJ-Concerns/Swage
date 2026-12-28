@@ -309,6 +309,20 @@ impl RunAccess {
             && self.without_the_list().standing(asked) < Standing::MustAsk
     }
 
+    /// Whether `asked` waits for the person's yes only because the run asks
+    /// before it changes anything: were it not to, it would have the thing.
+    pub fn waits_only_as_a_change(&self, asked: &Resource) -> bool {
+        self.standing(asked) == Standing::MustAsk
+            && self.not_holding_changes().standing(asked) == Standing::Has
+    }
+
+    fn not_holding_changes(&self) -> Self {
+        let mut account = self.clone();
+        account.asks_before_changes = false;
+        account.handed_on = (self.handed_on.as_ref()).map(|by| Box::new(by.not_holding_changes()));
+        account
+    }
+
     /// This account with nothing on the person's list, here or in the limits
     /// handed to the run.
     fn without_the_list(&self) -> Self {
@@ -1075,6 +1089,19 @@ mod tests {
         ] {
             assert_eq!(run.standing(&named(name)), standing, "{name}");
         }
+    }
+
+    /// A yes to a change opens what the run would have without having to ask
+    /// before changes, and nothing else.
+    #[test]
+    fn a_yes_to_a_change_opens_only_what_waited_as_one() {
+        let run = RunAccess {
+            asks_before_changes: true,
+            held: all(&["folder:/srv/work"]),
+            ..RunAccess::default()
+        };
+        assert!(run.waits_only_as_a_change(&named("folder:/srv/work")));
+        assert!(!run.waits_only_as_a_change(&named("folder:/srv/taken-away")));
     }
 
     #[test]

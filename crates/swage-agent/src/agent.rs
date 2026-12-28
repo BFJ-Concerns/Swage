@@ -1892,6 +1892,19 @@ impl TurnApprovalScope {
         }
     }
 
+    /// Drop the answers the person has taken back since they were kept here.
+    async fn follow_what_was_taken_back(&mut self, dispatcher: Option<&ToolDispatcher>) {
+        if self.allowed.is_empty() {
+            return;
+        }
+        if let Some(dispatcher) = dispatcher
+            && let Some(in_force) = dispatcher.answers_in_force().await
+        {
+            self.allowed
+                .retain(|kept| in_force.iter().any(|allowed| allowed.covers(kept)));
+        }
+    }
+
     /// Whether what `asked` asks about is already allowed: the gateway
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
@@ -6460,6 +6473,63 @@ mod judge_seam_tests {
             topic_id: Some(topic.id),
         };
         (agent, execution, storage)
+    }
+
+    /// A yes kept for the turn lets a call through only while it stands: one
+    /// the person has taken back since is no yes to the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_taken_back_during_the_turn_lets_no_further_call_through() {
+        struct Remembers(Vec<QuestionSubject>);
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolExecutionStrategy for Remembers {
+            async fn answers_in_force(&self) -> Option<Vec<QuestionSubject>> {
+                Some(self.0.clone())
+            }
+            async fn execute(
+                &self,
+                tool: &dyn Tool,
+                _tool_name: &str,
+                params: &Value,
+                ctx: &dyn ToolContext,
+            ) -> Result<Value, ToolError> {
+                tool.execute(params.clone(), ctx).await
+            }
+        }
+
+        let plan = QuestionSubject::Location {
+            path: "/elsewhere/plan".into(),
+            access: LocationAccess::Read,
+        };
+        for (stands, passes) in [(vec![plan.clone()], true), (Vec::new(), false)] {
+            let (mut agent, execution, _storage) = unattended_fixture(None).await;
+            let dispatcher = agent.tool_dispatcher.take().unwrap();
+            agent.tool_dispatcher =
+                Some(dispatcher.with_execution_strategy(Arc::new(Remembers(stands))));
+            let mut scope = TurnApprovalScope::default();
+            scope.mark_unattended();
+            scope.remember(plan.clone());
+            let call = ToolCall {
+                call_id: "call-1".into(),
+                name: "outside_read".into(),
+                arguments: json!({ "path": "/elsewhere/plan" }),
+            };
+            let settled = agent
+                .run_tool_call(
+                    &call,
+                    0,
+                    0,
+                    &execution,
+                    &[],
+                    &tokio::sync::mpsc::unbounded_channel().0,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut scope,
+                    &mut Vec::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(!settled.is_error, passes, "{}", settled.content);
+        }
     }
 
     async fn dispatch_outside_read(

@@ -103,6 +103,19 @@ pub(super) struct SinceItBegan {
     resources: Mutex<Vec<Taken>>,
     /// What the record already says the turn has only by how it runs.
     noted: tokio::sync::Mutex<HashSet<Resource>>,
+    /// The tools the person reviews whose calls went without a question as
+    /// the turn began, by an answer they can take back.
+    unreviewed: Vec<String>,
+}
+
+impl SinceItBegan {
+    /// A turn that begins with `unreviewed` let through by an answer.
+    pub(super) fn with_unreviewed(unreviewed: Vec<String>) -> Self {
+        Self {
+            unreviewed,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for SinceItBegan {
@@ -111,6 +124,7 @@ impl Default for SinceItBegan {
             began: Instant::now(),
             resources: Mutex::default(),
             noted: tokio::sync::Mutex::default(),
+            unreviewed: Vec::new(),
         }
     }
 }
@@ -121,6 +135,9 @@ pub(crate) struct Taken {
     resource: Resource,
     /// Only what the turn took without a question is its own to save.
     unasked: bool,
+    /// Whether a remembered answer gives it, for as long as that stands. It
+    /// is kept here only for what the model is offered.
+    by_an_answer: bool,
     /// For a login, how often it had been marked to wait for a yes by then. A
     /// mark made since ends the turn's hold on it.
     times_marked: Option<u32>,
@@ -132,6 +149,7 @@ impl Taken {
         Self {
             resource,
             unasked: matches!(decision, Decision::Taken),
+            by_an_answer: false,
             times_marked,
             at: Instant::now(),
         }
@@ -274,6 +292,11 @@ impl TurnAccess {
         let mut access = self.account(&policy, &answers);
         self.add_logins(&mut access, &logins, &self.taken());
         (access, logins)
+    }
+
+    /// What the person has allowed the turn beforehand and has not taken back.
+    pub(crate) async fn answers_in_force(&self) -> Vec<QuestionSubject> {
+        self.given().await.1.subjects()
     }
 
     /// The limits to keep with work the turn hands on now.
@@ -532,6 +555,7 @@ impl TurnAccess {
     fn taken_resources(&self, taken: &[Taken]) -> Vec<Resource> {
         taken
             .iter()
+            .filter(|taken| !taken.by_an_answer)
             .filter(|taken| !self.listed_after(&taken.resource, taken.at))
             .map(|taken| &taken.resource)
             .filter(|resource| match &resource.item {
@@ -783,16 +807,14 @@ impl TurnAccess {
     ///
     /// Where the person's yes was remembered, the turn has it by that answer
     /// and for as long as it stands, so forgetting it closes it to this turn
-    /// too. A tool is kept all the same: the model is offered it from here.
+    /// too. The model goes on being offered a tool all the same.
     pub(crate) async fn keep(&self, resource: Resource, decision: &Decision) {
         self.take(Taken::new(resource, decision, None)).await;
     }
 
-    async fn take(&self, had: Taken) {
-        let resource = &had.resource;
-        let by_an_answer = !matches!(resource.item, ResourceItem::Tool { .. })
-            && self.now().await.standing(resource) == Standing::Has;
-        if !by_an_answer {
+    async fn take(&self, mut had: Taken) {
+        had.by_an_answer = self.now().await.standing(&had.resource) == Standing::Has;
+        if !had.by_an_answer || matches!(had.resource.item, ResourceItem::Tool { .. }) {
             // Two calls made at once may each have named it.
             let mut taken = self.taken();
             taken.retain(|taken| {
@@ -888,15 +910,15 @@ impl TurnAccess {
 
     /// Whether `name`, a tool the turn's own grants reach, waits for a yes
     /// this turn has not had: the person has listed it since the turn began,
-    /// or the run that handed on the work would have had to ask for it. What a
+    /// or taken back the yes that let its calls go without a question, or the
+    /// run that handed on the work would have had to ask for it. What a
     /// conversation was given is for the person's own work in it, so a tool
     /// that run did not have is had as that run would have had it.
     pub(crate) async fn granted_tool_waits(&self, name: &str) -> bool {
         self.waited_for_it_where_handed_on(name)
-            || (self
-                .tools_listed_since()
-                .iter()
-                .any(|listed| listed == name)
+            || ((self.tools_listed_since().iter())
+                .chain(&self.taken.unreviewed)
+                .any(|waits| waits == name)
                 && self.now().await.standing(&tool_named(name)) != Standing::Has)
     }
 
@@ -911,7 +933,7 @@ impl TurnAccess {
         self.state.tool_names().contains(name)
             && handed_on.access.standing(&tool) > Standing::CanTake
             && !handed_on.access.reviews(&tool)
-            && !self.taken().iter().any(|taken| taken.resource == tool)
+            && !(self.taken().iter()).any(|taken| taken.resource == tool && !taken.by_an_answer)
     }
 
     /// The tools the turn took since it began.

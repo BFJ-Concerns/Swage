@@ -40,7 +40,7 @@ pub struct AgentConfig {
     /// Gateway-governed allowed path roots for tool execution.
     pub allowed_paths: Vec<PathBuf>,
     /// Those of `allowed_paths` held only for as long as the person leaves
-    /// them attached. A call's context carries none of them: what runs the
+    /// them attached, or their yes to them stands. A call's context carries none of them: what runs the
     /// call asks which still stand, so one taken away during the turn is
     /// closed to the next call.
     #[serde(default)]

@@ -152,6 +152,11 @@ struct Scripted {
     reach_takes_once_asked: std::time::Duration,
     shut_inside: Vec<std::path::PathBuf>,
     effort: Option<ResolvedEffort>,
+    /// Whether the person has let the session write in its folders for good,
+    /// so that only its asking before changes shuts them.
+    has_its_folders: bool,
+    /// Whether they take that back once a question is open.
+    loses_them_at_a_question: bool,
     /// The kind of audit event that cannot be written.
     fail_audit_writes_of: Option<&'static str>,
     cancellation: CancellationToken,
@@ -292,6 +297,8 @@ impl Scripted {
             reach_takes_once_asked: std::time::Duration::ZERO,
             shut_inside: Vec::new(),
             effort: None,
+            has_its_folders: false,
+            loses_them_at_a_question: false,
             fail_audit_writes_of: None,
             cancellation: CancellationToken::new(),
             model_call_steps: None,
@@ -361,6 +368,19 @@ impl Scripted {
                 .unwrap();
         }
         let turn = new_turn(TurnState::Pending).await.unwrap();
+        if self.has_its_folders {
+            for folder in &self.config.allowed_paths {
+                let yes = swage_protocol::client::question::RememberedAnswer {
+                    subject: swage_protocol::client::question::QuestionSubject::Location {
+                        path: folder.display().to_string(),
+                        access: swage_protocol::client::question::LocationAccess::Write,
+                    },
+                    remembered_for: swage_protocol::client::question::RememberedFor::Everywhere,
+                    leaves_out: Vec::new(),
+                };
+                state.storage.remember_answer(yes, None).await.unwrap();
+            }
+        }
         if let Some(kind) = self.fail_audit_writes_of {
             storage.fail_audit_writes_of(kind);
         }
@@ -502,6 +522,7 @@ impl Scripted {
             });
         }
         let grants_change = self.grants_change_at_a_question;
+        let loses_its_folders = self.loses_them_at_a_question;
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(event) = events.recv().await {
@@ -513,6 +534,15 @@ impl Scripted {
                 announce_cost(&person_state, &seen, &event).await;
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                     asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if loses_its_folders {
+                        let storage = &person_state.storage;
+                        for kept in storage.every_remembered_answer().await.unwrap() {
+                            storage
+                                .forget_answer(kept.id, "operator_http", None)
+                                .await
+                                .unwrap();
+                        }
+                    }
                     if grants_change {
                         person_state.sandbox_grants.changed();
                     }
@@ -2709,7 +2739,10 @@ fn patch_answered(changes: &Value, decision: &str) -> Value {
 /// nothing in the workspace, and its patch there is the person's to allow.
 #[tokio::test]
 async fn a_patch_waits_for_a_yes_where_the_session_asks_before_changes() {
-    let edit = json!([{"path":"/work/a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+    let folder = tempfile::tempdir().unwrap();
+    let work = folder.path().canonicalize().unwrap();
+    let work = work.to_str().unwrap();
+    let edit = json!([{"path":format!("{work}/a"),"kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
     for (answer, decision) in [
         (ApprovalDecisionValue::Approved, "accept"),
         (ApprovalDecisionValue::Rejected, "decline"),
@@ -2723,11 +2756,12 @@ async fn a_patch_waits_for_a_yes_where_the_session_asks_before_changes() {
             ),
             config: AgentConfig {
                 ask_before_changes: true,
-                ..workspace_config()
+                ..AgentConfig::new("gateway").with_workspace(work, vec![work.into()])
             },
+            has_its_folders: true,
             reach: swage_sandbox::SandboxConfig::builder()
-                .working_directory("/work")
-                .read_only_path("/work")
+                .working_directory(work)
+                .read_only_path(work)
                 .build()
                 .unwrap(),
             answers: vec![(answer, AnswerScope::Once)],

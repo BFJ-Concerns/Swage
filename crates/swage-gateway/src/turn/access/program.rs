@@ -265,7 +265,8 @@ impl<'a> ProgramAction<'a> {
 
     /// Whether `path` is in one of the session's own folders and shut only
     /// because the session asks before changes, so that the person's yes to
-    /// the action is what opens it.
+    /// the action is what opens it. A folder they took away since the turn
+    /// began is shut because they did.
     fn opens_on_a_yes(&self, account: &RunAccess, path: &Path, resource: &Resource) -> bool {
         let writes = matches!(
             resource.item,
@@ -275,8 +276,7 @@ impl<'a> ProgramAction<'a> {
             }
         );
         writes
-            && account.holds_changes()
-            && account.standing(resource) == Standing::MustAsk
+            && account.waits_only_as_a_change(resource)
             && (self.turn.config().allowed_paths.iter()).any(|root| path.starts_with(root))
     }
 

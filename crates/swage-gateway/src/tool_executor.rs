@@ -787,6 +787,13 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         access.waiting_among(&needs, call).await.unwrap_or_default()
     }
 
+    async fn answers_in_force(&self) -> Option<Vec<QuestionSubject>> {
+        match &self.access {
+            Some(access) => Some(access.answers_in_force().await),
+            None => None,
+        }
+    }
+
     async fn use_answer(
         &self,
         subject: &QuestionSubject,

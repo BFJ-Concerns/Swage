@@ -1740,6 +1740,21 @@ pub(crate) async fn build_gateway_dispatcher(
         &registry,
         &state.tool_names(),
     );
+    let reviewed_unanswered = build_permission_config(
+        config,
+        &install_config,
+        &crate::question::SessionAnswers::default(),
+        &registry,
+        &state.tool_names(),
+    );
+    let still_reviewed =
+        |name: &str| (permissions.require_approval.iter()).any(|entry| entry.tool_name == name);
+    let unreviewed = reviewed_unanswered
+        .require_approval
+        .into_iter()
+        .map(|entry| entry.tool_name)
+        .filter(|name| !still_reviewed(name))
+        .collect();
     // What the turn may use, for everything here that opens something to it.
     let access = Arc::new(TurnAccess {
         delegated_session: Default::default(),
@@ -1752,7 +1767,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         place: place.cloned(),
         handed_on,
-        taken: Default::default(),
+        taken: super::access::SinceItBegan::with_unreviewed(unreviewed),
         logins: Default::default(),
     });
     // Where the person has put sandboxed commands behind the recording
