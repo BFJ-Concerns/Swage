@@ -487,11 +487,23 @@
     return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
+  // The record puts a turn's calls on its request for as long as the turn
+  // has no reply to hold them. A read made while the turn ran has them there,
+  // the call in hand unsettled. The running reply draws them as they happen
+  // and the reply's record holds them after, so the request keeps only its
+  // own words unless its turn ended with no reply.
+  function turnGoesOnElsewhere(message: (typeof messages)[number]): boolean {
+    if (message.role !== "user" || !message.turn_id) return false;
+    return (message.turn_state != null && RUNNING_TURN_STATES.has(message.turn_state))
+      || messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
+  }
+
   // A recorded message as it is drawn: its passages and calls in the order
   // they happened. It holds at least one passage, and ends on one where how
   // its turn ended is said after everything else.
   function recordedDrawing(message: (typeof messages)[number]): DrawnPart[] {
-    const drawn = drawingOf(message.parts ?? [{ type: "text", text: message.content }]);
+    const parts = message.parts ?? [{ type: "text", text: message.content }];
+    const drawn = drawingOf(turnGoesOnElsewhere(message) ? parts.filter((part) => part.type === "text") : parts);
     const closes = turnEnding(message) !== undefined || !drawn.some((part) => part.type === "text");
     return closes ? endingOnPassage(drawn) : drawn;
   }

@@ -1190,6 +1190,60 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
   });
 
+  describe("a helper's page opened while it works", () => {
+    // What the record gives of a turn still running: every call so far is
+    // on the brief, the one in hand not yet settled.
+    const read = makeToolCall({ call_id: "read", tool: "read_file" });
+    const inHand = makeToolCall({ call_id: "shell", tool: "shell", status: undefined, result: undefined, duration_ms: undefined });
+    const brief = () => makeRequest({
+      origin: "delegation", content: "Find the failing test.", turn_id: "helper-turn", turn_state: "processing",
+      parts: [{ type: "text", text: "Find the failing test." }, { type: "tool_call", call: read }, { type: "tool_call", call: inHand }],
+    });
+    const runs = () => [...document.querySelectorAll(".tool-run")];
+
+    it("draws the calls once, as running, and calls none of them a problem", () => {
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: { store: makeConversationStore([brief()]), streamingStore: makeStreamingStore([read, inHand], true) },
+      });
+
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].getAttribute("data-state")).toBe("running");
+      expect(document.body.textContent).not.toMatch(/problem/i);
+      expect(document.body.textContent).toContain("Find the failing test.");
+    });
+
+    it("leaves nothing of them on the brief once the reply has come", () => {
+      const settled = { ...inHand, status: "success" as const, result: "ok", duration_ms: 20 };
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: {
+          // The page read the brief while the turn ran, and has had its reply since.
+          store: makeConversationStore([brief(), makeAssistantMessage("It is test_parse.", [read, settled], null, "completed", "helper-turn")]),
+          streamingStore: makeStreamingStore(),
+        },
+      });
+
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].closest("article")!.getAttribute("aria-label")).toBe("Assistant message");
+      expect(runs()[0].getAttribute("data-state")).toBe("done");
+      expect(document.body.textContent).not.toMatch(/problem/i);
+    });
+
+    it("still shows on the brief the calls of a turn that ended with no reply", () => {
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: {
+          store: makeConversationStore([{ ...brief(), turn_state: "interrupted" }]),
+          streamingStore: makeStreamingStore(),
+        },
+      });
+
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].textContent).toContain("shell");
+    });
+  });
+
   it("says that a turn Swage began itself was stopped before a reply, and leaves an account of another's alone", () => {
     const began: MessageView = {
       role: "user", origin: "platform", content: "The login you asked for is now stored.",
