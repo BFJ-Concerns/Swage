@@ -2105,6 +2105,12 @@ async fn a_topics_first_completion_uses_its_own_discovered_api() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_follows_an_account_to_a_check_already_asking_under_an_alias() {
+    for explicit in [false, true] {
+        refusal_during_check(explicit).await;
+    }
+}
+
+async fn refusal_during_check(explicit: bool) {
     let wait = Arc::new(tokio::sync::Notify::new());
     let endpoint = running(Endpoint {
         only: None,
@@ -2129,33 +2135,45 @@ async fn a_refusal_follows_an_account_to_a_check_already_asking_under_an_alias()
         .await;
     let state = &gateway.state;
     state.model_checks.start();
-    before_use(state, &state.active_config(), "alias:second", None)
-        .await
-        .unwrap();
-    crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
-        .await
-        .expect("the first question reached the server");
-    let failure = state
-        .active_provider()
-        .complete(swage_core::CompletionRequest {
-            model: Some("chat".into()),
-            messages: vec![],
-            max_tokens: None,
-            effort: None,
-            temperature: None,
-            metadata: None,
-            tool_definitions: vec![],
-            stop_sequences: None,
-        })
-        .await
-        .unwrap_err();
-    assert!(failure.is_key_failure(), "{failure}");
-    wait.notify_one();
+    let checking = async {
+        if explicit {
+            let result = check_model(state, "alias", "second", Vec::new())
+                .await
+                .unwrap();
+            assert!(result.failed.is_some(), "{result:?}");
+        } else {
+            before_use(state, &state.active_config(), "alias:second", None)
+                .await
+                .unwrap();
+        }
+    };
+    let refuse = async {
+        crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+            .await
+            .expect("the first question reached the server");
+        let failure = state
+            .active_provider()
+            .complete(swage_core::CompletionRequest {
+                model: Some("chat".into()),
+                messages: vec![],
+                max_tokens: None,
+                effort: None,
+                temperature: None,
+                metadata: None,
+                tool_definitions: vec![],
+                stop_sequences: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(failure.is_key_failure(), "{failure}");
+        wait.notify_one();
+    };
+    tokio::join!(checking, refuse);
     state.model_checks.drained().await;
     assert_eq!(
         endpoint.asked(),
         2,
-        "no later question may follow the refusal"
+        "no later question may follow the refusal, explicit={explicit}"
     );
 }
 

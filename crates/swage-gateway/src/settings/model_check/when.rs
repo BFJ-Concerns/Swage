@@ -85,7 +85,28 @@ struct HeldModel {
     /// The task owns the check and its callers' work. The catalogue
     /// can join or cancel it only while the task is alive.
     queued: Weak<Queued>,
+    checks: Vec<Weak<CheckWork>>,
     api: Option<ApiAttempt>,
+}
+
+/// Each check can be stopped by a refusal elsewhere on the account.
+/// Only the check sees that refusal. The work of its callers remains
+/// independent unless their own shared request meets a refusal.
+struct CheckWork {
+    own: LiveWork,
+    shared: SharedCall,
+}
+
+impl HeldModel {
+    fn watch(&mut self, target: &Target, caller: &LiveWork) -> Arc<CheckWork> {
+        let own = LiveWork::default().for_account(target.connection.account.clone());
+        let shared = SharedCall::new(&own);
+        shared.include(caller);
+        let check = Arc::new(CheckWork { own, shared });
+        self.checks.retain(|entry| entry.strong_count() > 0);
+        self.checks.push(Arc::downgrade(&check));
+        check
+    }
 }
 
 /// A check waiting for a quiet gateway or already asking questions.
@@ -93,10 +114,7 @@ struct HeldModel {
 /// a request serves can still grow while that request is being prepared.
 struct Queued {
     stop: CancellationToken,
-    work: SharedCall,
-    // An unrelated call may have met a refusal while this check was
-    // preparing its next question. Stop only this check in that case.
-    own: LiveWork,
+    work: Arc<CheckWork>,
     sessions: Mutex<Vec<Uuid>>,
 }
 
@@ -167,8 +185,10 @@ impl PendingChecks {
                     .unwrap_or_else(PoisonError::into_inner)
                     .values()
                 {
+                    for check in model.checks.iter().filter_map(Weak::upgrade) {
+                        check.own.refused(error);
+                    }
                     if let Some(queued) = model.queued.upgrade() {
-                        queued.own.refused(error);
                         queued.stop.cancel();
                     }
                 }
@@ -523,10 +543,15 @@ pub(crate) async fn before_use(
             let (state, config, target) = (state.clone(), current.clone(), target.clone());
             let tracker = state.model_checks.under_way.clone();
             let sessions = sessions.clone();
-            tracker.spawn(
-                work.clone()
-                    .within(async move { api_for_use(&state, &config, &target, sessions).await }),
-            )
+            let check = state
+                .model_checks
+                .held(&target, |held| held.watch(&target, &work));
+            tracker.spawn(async move {
+                check
+                    .shared
+                    .within(api_for_use(&state, &config, &target, sessions))
+                    .await
+            })
         };
         if let Some(api) = asked.await.ok().transpose()?.flatten() {
             let served = target.clone().with_api(api, current);
@@ -666,17 +691,13 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork)
     }
     let Some(queued) = checks.held(&target, |held| {
         if let Some(waiting) = held.queued.upgrade() {
-            waiting.work.include(work);
+            waiting.work.shared.include(work);
             waiting.ask_for(sessions);
             return None;
         }
-        let own = LiveWork::default().for_account(target.connection.account.clone());
-        let shared = SharedCall::new(&own);
-        shared.include(work);
         let queued = Arc::new(Queued {
-            own,
             stop: CancellationToken::new(),
-            work: shared,
+            work: held.watch(&target, work),
             sessions: Mutex::default(),
         });
         queued.ask_for(sessions);
@@ -700,6 +721,7 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork)
             Some(
                 queued
                     .work
+                    .shared
                     .within(check(&state, &target, false, sessions))
                     .await,
             )
@@ -835,16 +857,19 @@ pub async fn check_model(
     let state = state.clone();
     let tracker = state.model_checks.under_way.clone();
     let work = LiveWork::current().unwrap_or_default();
+    let requested = state
+        .model_checks
+        .held(&target, |held| held.watch(&target, &work));
     tracker
-        .spawn(work.within(async move {
+        .spawn(async move {
             let stopping = state.model_checks.stopping.clone();
             tokio::select! {
                 () = stopping.cancelled() => {
                     Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
                 }
-                checked = check(&state, &target, true, sessions) => checked,
+                checked = requested.shared.within(check(&state, &target, true, sessions)) => checked,
             }
-        }))
+        })
         .await
         .map_err(|error| ApiError::internal(format!("the check ended early: {error}")))?
 }
