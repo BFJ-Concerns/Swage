@@ -1064,8 +1064,11 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(inheritance("slow+route")).toContain("Uses default"));
     expect(mode("slow+route").value).toBe("balanced");
     expect(mode("quick-route").value).toBe("concise");
-    expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
-      expect.objectContaining({ method: "PUT", body: '{"revision":1,"baseline":{"revision":1,"values":{"mode":"thorough"},"overridden":true},"values":null}' }));
+    const reset = fetch.mock.calls.find(([url, init]) =>
+      url === "/api/plugins/tuned/settings/editing?key=slow%2Broute" && init?.method === "PUT");
+    expect(JSON.parse(String(reset?.[1]?.body))).toEqual({
+      revision: 1, baseline: { revision: 1, values: { mode: "thorough" }, overridden: true }, values: null,
+    });
 
     // The default changed elsewhere; returning to it shows what the gateway resolves.
     defaultMode = "changed-elsewhere";
@@ -1073,6 +1076,51 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Uses default"));
     expect(mode("quick-route").value).toBe("changed-elsewhere");
   });
+
+  it("keeps an override changed under a draft until the person sees it and resets again", async () => {
+    const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
+      name: "editing", label: "Editing", varies_by: "model",
+      fields: { mode: { label: "Mode", default: "normal" } },
+    }] } });
+    let override: string | null = "thorough";
+    let refreshed = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://gateway.test");
+      if (url.pathname === "/api/plugins") return jsonResponse({ plugins: [tuned] });
+      if (!url.searchParams.has("key")) return jsonResponse({ revision: 1, values: { mode: "normal" } });
+      if (init?.method === "PUT") {
+        const { baseline, values } = JSON.parse(String(init.body));
+        if (baseline.values.mode !== override) {
+          return Response.json({ code: "conflict", message: "The override changed." }, { status: 409 });
+        }
+        if (values === null) override = null;
+      } else if (override === "elsewhere") refreshed = true;
+      return jsonResponse({ revision: 1, values: { mode: override ?? "normal" }, overridden: override !== null });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: {
+      topicId: null, models: { local: { provider_id: "local", model_id: "m", aliases: [] } },
+    } });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="local"]')!;
+    const mode = () => form()?.querySelector<HTMLInputElement>("input")!;
+    const reset = () => form().querySelector<HTMLButtonElement>('button[type="button"]')!.click();
+    await vi.waitFor(() => expect(mode()?.value).toBe("thorough"));
+    mode().value = "draft";
+    mode().dispatchEvent(new Event("input", { bubbles: true }));
+    override = "elsewhere";
+    document.querySelector<HTMLButtonElement>('form[aria-label="Default"] button[type="submit"]')!.click();
+    await vi.waitFor(() => expect(refreshed).toBe(true));
+    expect(mode().value).toBe("draft");
+    reset();
+    await vi.waitFor(() => expect(form().textContent).toContain("The override changed."));
+    expect(override).toBe("elsewhere");
+    expect(mode().value).toBe("draft");
+    form().querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
+    await vi.waitFor(() => expect(mode()?.value).toBe("elsewhere"));
+    reset();
+    await vi.waitFor(() => expect(mode().value).toBe("normal"));
+    expect(override).toBeNull();
+  });
+
   it("shows a refreshed default under a model's edits and saves it with them", async () => {
     const tuned = plugin("tuned", { provides: { tools: [], settings_sections: [{
       name: "editing", label: "Editing", varies_by: "model",

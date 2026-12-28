@@ -35,6 +35,9 @@
   let storedValues = $state<Record<string, PluginSettingValue>>({});
   let overridden = $state<boolean | undefined>();
   // Only the fields the person edited, shown over the values last read.
+  // A refresh may update fields the draft hides. Only fields on display
+  // can contribute a newer reading to a reset.
+  let editSource: { revision: number; overridden?: boolean } | undefined;
   const originals = new Map<string, PluginSettingValue>();
   let draft = $state<Record<string, PluginSettingValue>>({});
   const values = $derived({ ...storedValues, ...draft });
@@ -100,6 +103,8 @@
   });
 
   function setValue(field: string, value: PluginSettingValue) {
+    if (revision === null) return;
+    if (!originals.size) editSource = { revision, overridden };
     if (!originals.has(field)) originals.set(field, storedValues[field]);
     draft[field] = value;
     // While a save is pending, returning to the old value can be a new
@@ -136,7 +141,12 @@
     saved = false;
     const submitted = edits;
     const sent = { ...values };
-    const baseline = { revision, values: storedValues, overridden };
+    const source = originals.size && editSource ? editSource : { revision, overridden };
+    const baseline = {
+      revision: source.revision,
+      values: { ...storedValues, ...Object.fromEntries(originals) },
+      overridden: source.overridden,
+    };
     const target = [plugin, section.name, catalogueKey];
     // A read still in flight predates this save and must not replace its
     // answer; one started while it runs may be answered on either side of it.
@@ -147,7 +157,7 @@
     let reread = overtaken;
     try {
       const stored = await savePluginSettingsSection(
-        plugin, section.name, { revision, baseline, values: inherit ? null : { ...draft } }, catalogueKey,
+        plugin, section.name, { revision: baseline.revision, baseline, values: inherit ? null : { ...draft } }, catalogueKey,
       );
       if (target[0] !== plugin || target[1] !== section.name || target[2] !== catalogueKey) return;
       reread = loadGeneration !== generation;
@@ -156,6 +166,7 @@
       storedValues = { ...stored.values };
       overridden = stored.overridden ?? undefined;
       onsave?.();
+      editSource = { revision, overridden };
       originals.clear();
       for (const [field, value] of Object.entries(draft)) {
         if (sent[field] === value || storedValues[field] === value) delete draft[field];
@@ -260,7 +271,12 @@
     <p class="notice error" role="alert"><span>{loadError}</span></p>
   {/if}
   {#if error}
-    <p class="notice error" role="alert"><span>{error}</span></p>
+    <p class="notice error" role="alert">
+      <span>{error}</span>
+      <button type="button" class="btn small" onclick={() => load(plugin, section.name, catalogueKey, true)}>
+        {Object.keys(draft).length ? "Discard edits and reload" : "Reload"}
+      </button>
+    </p>
   {/if}
 </form>
 
