@@ -688,23 +688,55 @@ async fn a_retry_from_an_open_page_cannot_move_on_to_an_uncertain_address() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_that_read_while_sending_is_told_when_it_can_retry() {
     use swage_protocol::client::websocket::ServerEvent;
+
     let fixture = fixture(0, |_| {}).await;
     let state = &fixture.state;
-    let refuses = Destination::new([Status(503)]).await;
-    let id = schedule(state, "echo report", to(&[&refuses])).await;
-    let run = fixture.run(id).await;
+    for only_second in [false, true] {
+        let refuses = Destination::new([Status(503), Status(429)]).await;
+        let slow = Destination::new([Status(503), Hold]).await;
+        let id = schedule(state, "echo report", to(&[&refuses, &slow])).await;
+        let run = fixture.run(id).await;
+        let second = serde_json::json!({"position": 1, "at": run.deliveries[1].at});
+        let page = if only_second {
+            serde_json::json!({"destination": 1, "expected": [second]})
+        } else {
+            serde_json::json!({"expected": [{"position": 0, "at": run.deliveries[0].at}, second]})
+        };
 
-    // Hold the interval between recording a refusal and releasing the run
-    // open, so the other page always finishes its read inside that interval.
-    let sending = SendingRun::begin(state, run.id).unwrap();
-    assert!(!latest_run(state, id).await.deliveries[0].next_to_send);
-    let mut events = state.broadcast.subscribe();
-    drop(sending);
-    assert!(matches!(
-        events.try_recv(),
-        Ok(ServerEvent::SchedulesChanged)
-    ));
-    assert!(latest_run(state, id).await.deliveries[0].next_to_send);
+        let other_page = async {
+            slow.is_holding().await;
+            // The first address still needs the message, but a second
+            // retry must wait for the answer from the other address.
+            let during = latest_run(state, id).await;
+            assert_eq!(
+                statuses(&during),
+                [Failed, wire::RunDeliveryStatus::Sending]
+            );
+            assert!(!during.deliveries.iter().any(|one| one.next_to_send));
+            let mut events = state.broadcast.subscribe();
+            slow.release.notify_one();
+
+            // Like the page, read again only when the gateway tells us to.
+            loop {
+                if matches!(events.recv().await.unwrap(), ServerEvent::SchedulesChanged) {
+                    let refreshed = latest_run(state, id).await;
+                    if refreshed.deliveries[0].next_to_send {
+                        assert_eq!(statuses(&refreshed), [Failed, Sent]);
+                        assert!(!refreshed.deliveries[1].next_to_send);
+                        break;
+                    }
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(retry_from_page(state, &run, &page), other_page)
+        })
+        .await
+        .expect("the other page learns when it can retry the refusal");
+        assert_eq!(result.is_ok(), only_second);
+        assert_eq!(refuses.received().len(), if only_second { 1 } else { 2 });
+        assert_eq!(slow.received().len(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
