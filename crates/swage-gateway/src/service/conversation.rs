@@ -1330,16 +1330,16 @@ impl ConversationService {
             .thread_snapshot(thread.session_id, thread.id)
             .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
-        let branch = match self.storage.get_branch(thread.id).await? {
-            Some(branch) => Some(self.branch_response(branch).await?),
-            None => None,
-        };
-
         let mut views = Vec::with_capacity(messages.len());
         for message in messages {
             tokio::task::consume_budget().await;
             views.push(accounts.view(message)?);
         }
+        let branch = match self.storage.get_branch(thread.id).await? {
+            Some(branch) => Some(self.branch_response(branch).await?),
+            None => None,
+        };
+
         Ok(ConversationThreadDetail {
             queued: waiting
                 .iter()
@@ -2797,7 +2797,7 @@ mod branch_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn branch_previews_mask_before_flattening_or_cutting_the_message() {
         let (service, storage, session) = service_with_conversation().await;
         let root = service
