@@ -165,18 +165,19 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         (_, true) => Part::SummaryRequest,
         (_, false) => Part::Summary,
     };
-    let (before, after) = if changed == Part::SummaryRequest {
-        // The step answers with the messages alone: its request records the
-        // model under the name it was given, and its result under the
-        // provider's own.
-        let (before, after) = what_changed(
-            &metadata["input"]["messages"],
-            &metadata["result"]["messages"],
-        )?;
-        (json!({ "messages": before }), json!({ "messages": after }))
-    } else {
-        what_changed(&metadata["input"], &metadata["result"])?
-    };
+    let (before, after) =
+        if changed == Part::SummaryRequest || (changed == Part::Context && !before_site) {
+            // Only the messages pass on. An after-assembly step may omit
+            // the report, and a summary request names the model differently
+            // from its result.
+            let (before, after) = what_changed(
+                &metadata["input"]["messages"],
+                &metadata["result"]["messages"],
+            )?;
+            (json!({ "messages": before }), json!({ "messages": after }))
+        } else {
+            what_changed(&metadata["input"], &metadata["result"])?
+        };
     // Where a trial can put one plugin in another's place, the record gives
     // the location, which stands for whichever was drawn. A record that does
     // not say whether one could is read as though it could.
