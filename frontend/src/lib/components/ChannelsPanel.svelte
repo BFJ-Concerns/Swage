@@ -40,7 +40,10 @@
   // Keep link codes and the person's choice of integration in place. A full
   // reload and a status check must never overwrite each other's answers.
   async function refreshStatus(): Promise<void> {
-    if (loading || checkingStatus || error) return;
+    if (loading || checkingStatus) return;
+    // A failed full read hid the links and codes too. Restore them together
+    // before returning to status-only checks.
+    if (error !== null) return load();
     checkingStatus = true;
     try {
       channels = await listChannelStatuses();
@@ -84,7 +87,7 @@
 <section class="channels" aria-label="Channel inventory">
   {#if loading}
     <p class="settings-empty" role="status">Loading channels…</p>
-  {:else if error}
+  {:else if error !== null}
     <div class="notice error" role="alert"><span>{error}</span><button type="button" class="btn small" onclick={load}>Reload</button></div>
   {:else}
     <section class="settings-group" aria-label="Channel statuses">

@@ -181,6 +181,56 @@ describe("Channels settings", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(9);
   });
 
+  it.each(["opening", "refreshing", "reloading"])("resumes after %s fails without another click", async (stage) => {
+    vi.useFakeTimers();
+    const status = { status: "degraded", problem: "Token refused" };
+    const requests = mockLists(undefined, undefined, status);
+    if (stage === "refreshing") {
+      openChannels();
+      await vi.waitFor(() => expect(document.body).toHaveTextContent("Token refused"));
+    }
+    requests.mockRejectedValueOnce(new Error("Channel service unavailable"));
+    if (stage === "refreshing") clickButton("Refresh");
+    else openChannels();
+    await vi.waitFor(() => expect(document.body).toHaveTextContent("Channel service unavailable"));
+    if (stage === "reloading") {
+      requests.mockRejectedValueOnce(new Error("Still unavailable"));
+      clickButton("Reload");
+      await vi.waitFor(() => expect(document.body).toHaveTextContent("Still unavailable"));
+    }
+    requests.mockRejectedValueOnce(new Error("Offline"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(document.querySelector("code")).toBeNull();
+    Object.assign(status, { status: "polling", problem: null });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(document.body).toHaveTextContent("polling");
+    expect(document.body).not.toHaveTextContent("Token refused");
+    expect(document.body).toHaveTextContent(`/link ${code}`);
+    Object.assign(status, { status: "degraded", problem: "Contact lost" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(document.body).toHaveTextContent("Contact lost");
+  });
+
+  it.each(["links", "codes"])("retries an unavailable list of %s along with status", async (list) => {
+    vi.useFakeTimers();
+    let offline = true;
+    function read<T>(value: T) {
+      if (offline) throw new Error("List unavailable");
+      return value;
+    }
+    mockLists(
+      list === "codes" ? () => read([{ integration: "telegram", link_code: code, expires_at: expiry }]) : undefined,
+      list === "links" ? () => read([link]) : undefined,
+    );
+    openChannels();
+    await vi.waitFor(() => expect(document.body).toHaveTextContent("List unavailable"));
+    offline = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(document.body).toHaveTextContent("connected");
+    expect(document.body).toHaveTextContent(link.conversation);
+    expect(document.body).toHaveTextContent(`/link ${code}`);
+  });
+
   it("reports a listing failure and retries without showing stale codes", async () => {
     const fetchSpy = mockLists();
     openChannels();
