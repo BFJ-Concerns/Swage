@@ -3834,6 +3834,8 @@ pub struct OpenWorkflowQuestion {
     /// The script's own name for where in its work the question arose.
     pub stage: Option<String>,
     pub content: serde_json::Value,
+    /// The answers the question takes.
+    pub verdicts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
