@@ -188,6 +188,13 @@ describe("ModelCalls", () => {
     expect(cells(rows()[0])[6]).toBe("Not sent");
   });
 
+  it.each(["interrupted", "failed"])("says a call that was %s cost at least what was reported", async (outcome) => {
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({ calls: [call({ outcome, cost_microcents: 1_239_999 })] }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(cells(rows()[0])[6]).toBe("at least $0.0123");
+  });
+
   it("reads a page of older calls once, however often it is asked for meanwhile", async () => {
     const cursor = { ended_at: "2026-12-24T10:00:00Z", id: "call-1" };
     let answer: (older: ReturnType<typeof page>) => void = () => {};

@@ -101,7 +101,7 @@ pub(super) async fn discover_models(
         }
         let response = call.send(request).await?;
         if !response.status().is_success() {
-            return Err(call.failed_status(response).await);
+            return Err(call.failed_status(response, api_key.is_some()).await);
         }
         let page: Page = response
             .json()

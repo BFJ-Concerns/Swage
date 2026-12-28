@@ -147,9 +147,7 @@ pub(crate) async fn apply_dispatch_task_bounds(
             ))
         })?;
         if let Some(value) = definition.tool_permissions {
-            let permissions = serde_json::from_value::<
-                swage_config::model::ToolPermissionConfig,
-            >(value)
+            let permissions = definition_permissions(&value, config.tool_bundles())
             .map_err(|error| {
                 GatewayError::ConfigError(format!(
                     "dispatch task bound {task_definition_id:?} for {subject} has invalid permissions: {error}"
@@ -639,6 +637,28 @@ pub(crate) fn load_session_config_from_root(
         .map_err(|error| GatewayError::ConfigError(error.to_string()))
 }
 
+/// The tool rules a stored definition sets, where the configuration it runs
+/// under defines `bundles`. A name it denies stands for the bundle it defines
+/// itself, else for the configuration's, so a person who withholds a bundle
+/// need not know where it is set out. What it allows names its own bundles
+/// alone: a grant is never wider for a change made elsewhere.
+pub(crate) fn definition_permissions(
+    value: &serde_json::Value,
+    bundles: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<swage_config::ToolPermissionConfig, serde_json::Error> {
+    let mut rules: swage_config::ToolPermissionConfig = serde_json::from_value(value.clone())?;
+    for name in &rules.deny {
+        if !rules.bundles.contains_key(name)
+            && let Some(members) = bundles.get(name)
+        {
+            // An allow rule of the same name gains nothing by this, since
+            // the denial covers every one of these tools.
+            rules.bundles.insert(name.clone(), members.clone());
+        }
+    }
+    Ok(rules)
+}
+
 /// Overlay an effective agent definition onto the session's resolved config.
 ///
 /// The definition is the agent's character; the file hierarchy is ambient
@@ -678,7 +698,7 @@ pub(crate) fn apply_agent_definition(
     }
 
     let overlay = definition.tool_permissions.as_ref().and_then(|value| {
-        match serde_json::from_value::<swage_config::model::ToolPermissionConfig>(value.clone()) {
+        match definition_permissions(value, config.tool_bundles()) {
             Ok(overlay) => Some(overlay),
             Err(error) => {
                 // A malformed overlay must not silently leave the agent's
@@ -851,14 +871,12 @@ pub(crate) fn apply_task_definition(
         config.models.default = model.to_owned();
     }
     if let Some(value) = &definition.tool_permissions {
-        let permissions =
-            serde_json::from_value::<swage_config::model::ToolPermissionConfig>(value.clone())
-                .map_err(|e| {
-                    GatewayError::ValidationError(format!(
-                        "task definition '{}' has invalid permissions: {e}",
-                        definition.id
-                    ))
-                })?;
+        let permissions = definition_permissions(value, config.tool_bundles()).map_err(|e| {
+            GatewayError::ValidationError(format!(
+                "task definition '{}' has invalid permissions: {e}",
+                definition.id
+            ))
+        })?;
         config = apply_tool_permission_bound(config, &permissions, tools);
     }
     if let Some(schema) = &definition.output_schema {
@@ -1103,6 +1121,9 @@ fn apply_tool_permission_bound(
     bound: &swage_config::model::ToolPermissionConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> swage_config::ResolvedConfig {
+    if config.narrowed_tool_bundles.is_none() {
+        config.narrowed_tool_bundles = Some(config.runtime.tools.permissions.bundles.clone());
+    }
     let worker = &mut config.runtime.tools.permissions;
     let denied = joined_denials(worker, bound);
     // A wildcard on one side grants none of these, so the other side's

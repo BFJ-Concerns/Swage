@@ -2273,7 +2273,12 @@ impl ScheduleStore for MockStorage {
             schedule.last_run_at = last_run_at;
         }
         schedule.updated_at = chrono::Utc::now();
-        Ok(schedule.clone())
+        let updated = schedule.clone();
+        drop(db);
+        if let Some(event) = update.beside {
+            swage_storage::AuditStore::create_audit_event(self, event).await?;
+        }
+        Ok(updated)
     }
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
@@ -5315,10 +5320,16 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         completion: swage_storage::NewAuditEvent,
         call: swage_storage::NewModelCall,
+        prompt_cache: Option<swage_storage::PromptCacheObservation>,
         beside: Vec<swage_storage::NewAuditEvent>,
     ) -> Result<(), StorageError> {
         let events = std::iter::once(completion).chain(beside).collect();
         let recorded = self.create_audit_events(events).await?;
+        self.db
+            .lock()
+            .await
+            .prompt_cache_observations
+            .extend(prompt_cache);
         let completion = &recorded[0];
         self.db
             .lock()

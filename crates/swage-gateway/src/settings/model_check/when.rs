@@ -19,7 +19,7 @@
 //! adapter settles the rest.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,9 @@ use swage_provider::attribution::{MadeFor, ModelCallPurpose, made_for};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use super::asking::{ApiAnswered, Examination, Miss, Questions, Subject, Wording, which_api};
+use super::asking::{
+    ApiAnswered, Examination, Miss, Questions, Requests, Subject, Wording, which_api,
+};
 use super::{CheckFindings, Kept, store_findings};
 use crate::error::ApiError;
 use crate::model_connection::HeldByConnection;
@@ -80,8 +82,31 @@ struct HeldModel {
     /// Held while the model is checked.
     checking: Arc<tokio::sync::Mutex<()>>,
     /// A check waiting for a quiet gateway. A failed key cancels it.
-    queued: Option<CancellationToken>,
+    queued: Option<Queued>,
     api: Option<ApiAttempt>,
+}
+
+/// A check waiting for a quiet gateway, and the sessions whose work asks for
+/// it, which each asker adds to until it begins.
+#[derive(Clone, Default)]
+struct Queued {
+    stop: CancellationToken,
+    sessions: Arc<Mutex<Vec<Uuid>>>,
+}
+
+impl Queued {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, Vec<Uuid>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ask_for(&self, sessions: Vec<Uuid>) {
+        let mut asking = self.sessions();
+        for session in sessions {
+            if !asking.contains(&session) {
+                asking.push(session);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -131,7 +156,7 @@ impl PendingChecks {
                     .values()
                 {
                     if let Some(queued) = &model.queued {
-                        queued.cancel();
+                        queued.stop.cancel();
                     }
                 }
             }
@@ -179,7 +204,7 @@ impl ModelChecks {
         self.held(target, |held| {
             held.queued
                 .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
+                .is_some_and(|queued| queued.stop.is_cancelled())
         })
     }
 
@@ -522,7 +547,7 @@ async fn api_for_use(
     {
         return attempt.answer;
     }
-    let sent = AtomicU32::new(0);
+    let sent = Requests::default();
     let answered = tokio::select! {
         () = checks.stopping.cancelled() => return Ok(None),
         answered = made_for(
@@ -622,10 +647,12 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
         return;
     }
     let Some(queued) = checks.held(&target, |held| {
-        if held.queued.is_some() {
+        if let Some(waiting) = &held.queued {
+            waiting.ask_for(sessions);
             return None;
         }
-        let queued = CancellationToken::new();
+        let queued = Queued::default();
+        queued.ask_for(sessions);
         held.queued = Some(queued.clone());
         Some(queued)
     }) else {
@@ -641,7 +668,8 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
                 when_quiet(&state).await;
                 guard
             };
-            let _singly = queued.run_until_cancelled(wait).await?;
+            let _singly = queued.stop.run_until_cancelled(wait).await?;
+            let sessions = queued.sessions().clone();
             Some(check(&state, &target, false, sessions).await)
         };
         let outcome = tokio::select! {
@@ -673,12 +701,14 @@ async fn when_quiet(state: &AppState) {
     }
 }
 
-/// Have checked each model a save switched on, added, or made the default
-/// or the model for light work, where it is a few of them.
+/// Have checked, for the work of `sessions` where an agent saved, each model
+/// the save switched on, added, or made the default or the model for light
+/// work, where it is a few of them.
 pub(crate) async fn queue_newly_chosen(
     state: &AppState,
     before: &ResolvedConfig,
     after: &ResolvedConfig,
+    sessions: &[Uuid],
 ) {
     let was_offered = |key: &str| {
         before
@@ -713,7 +743,7 @@ pub(crate) async fn queue_newly_chosen(
     }
     for key in chosen {
         match Target::of(after, key, ProviderKeys::for_call(state)).await {
-            Ok(Some(target)) => queue(state, target, Vec::new()),
+            Ok(Some(target)) => queue(state, target, sessions.to_vec()),
             Ok(None) => {}
             Err(error) => tracing::warn!(%key,%error,"could not read the key for a model check"),
         }
@@ -765,6 +795,7 @@ pub async fn check_model(
                 failed: Some(words),
                 through: None,
                 requests: 0,
+                failures: Vec::new(),
             });
         }
     };
@@ -800,6 +831,7 @@ async fn check(
             failed: None,
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     }
     let config = state.active_config();
@@ -808,9 +840,10 @@ async fn check(
             failed: Some("the provider changed before its model was checked".to_owned()),
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     };
-    let sent = AtomicU32::new(0);
+    let sent = Requests::default();
     let target = if all {
         target
     } else {
@@ -825,6 +858,10 @@ async fn check(
         },
     )
     .await;
+    let mut made = sent.made();
+    for words in &mut made.failures {
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), words).await;
+    }
     let Examined {
         target,
         upstream,
@@ -844,7 +881,8 @@ async fn check(
     Ok(ModelCheckResponse {
         failed,
         through: upstream,
-        requests: sent.load(Ordering::Relaxed),
+        requests: made.sent,
+        failures: made.failures,
     })
 }
 
@@ -879,7 +917,7 @@ async fn examine(
     examined: &mut Examined,
     all: bool,
     wording: Wording,
-    sent: &AtomicU32,
+    sent: &Requests,
 ) -> Result<(), Miss> {
     let checks = &state.model_checks;
     let target = &examined.target;

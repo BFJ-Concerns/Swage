@@ -81,6 +81,12 @@ impl ApiError {
         Self::new(ErrorCode::Forbidden, message)
     }
 
+    /// This failure, answering the domain error `cause`.
+    pub fn caused_by(mut self, cause: impl Into<GatewayError>) -> Self {
+        self.cause = Some(cause.into());
+        self
+    }
+
     pub fn code(&self) -> ErrorCode {
         self.code
     }

@@ -123,8 +123,13 @@ pub(super) enum Heard {
         text: String,
     },
     Reasoning(String),
-    /// One finished call of the model.
-    ModelCall(CallUsage),
+    /// One call of the model.
+    ModelCall {
+        usage: CallUsage,
+        /// Whether the call came to its end, so that `usage` is all it took
+        /// and not only what was counted before it was cut short.
+        finished: bool,
+    },
     /// Something the program did itself, for the record.
     Did(Value),
 }

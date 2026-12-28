@@ -183,6 +183,7 @@ impl From<ResolvedConfig> for PartialConfig {
             declared_skills: _,
             tools_without_effect: _,
             scoped_tool_lists: _,
+            narrowed_tool_bundles: _,
             scheduling,
             runtime,
             generation,
@@ -621,6 +622,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         declared_skills: Vec::new(),
         tools_without_effect: Vec::new(),
         scoped_tool_lists: Default::default(),
+        narrowed_tool_bundles: None,
         scheduling: {
             let ds = SchedulingConfig::default();
             let s = partial.scheduling.unwrap_or_default();

@@ -17,7 +17,7 @@
     not_allowed: `not allowed on this installation. Add it to ${settingsLabels["tools.allow"]} under Settings → Tools.`,
     denied: `denied by ${settingsLabels["tools.deny"]} under Settings → Tools.`,
     withheld_by_file: "blocked by the tool rules in this topic or agent's configuration file.",
-    installation_bundle: `one of the ${settingsLabels["tools.bundles"]} under Settings → Tools, which an agent cannot reference by bundle name — list its tools individually.`,
+    installation_bundle: `one of the ${settingsLabels["tools.bundles"]} under Settings → Tools, which an agent cannot be allowed by bundle name — list its tools individually.`,
   };
 
   // A name is listed once for each rule that has to change.

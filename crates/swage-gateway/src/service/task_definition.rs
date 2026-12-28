@@ -63,6 +63,8 @@ pub async fn upsert_task_definition(
 ) -> Result<TaskDefinitionChange, GatewayError> {
     validate_task_definition(&definition)?;
     let id = definition.id.clone();
+    // A save that renames a bundle takes the rules here with it.
+    let _config_update = state.config_updates.lock().await;
     let prior = snapshot(state.storage.as_ref(), &id).await?;
     state
         .storage
@@ -95,6 +97,27 @@ pub async fn upsert_task_definition(
     Ok(TaskDefinitionChange { id, summary })
 }
 
+/// Store other tool rules for a definition and leave the rest of it. The
+/// caller holds the configuration lock and records the change.
+pub(crate) async fn replace_task_tool_permissions(
+    state: &AppState,
+    definition: &TaskDefinition,
+    permissions: serde_json::Value,
+) -> Result<TaskDefinition, GatewayError> {
+    let definition = definition.clone();
+    Ok(state
+        .storage
+        .upsert_task_definition(NewTaskDefinition {
+            id: definition.id,
+            instructions: definition.instructions,
+            model_id: definition.model_id,
+            tool_permissions: Some(permissions),
+            output_schema: definition.output_schema,
+            output_max_retries: definition.output_max_retries,
+        })
+        .await?)
+}
+
 pub async fn delete_task_definition(
     state: &AppState,
     id: &str,
@@ -106,6 +129,7 @@ pub async fn delete_task_definition(
             "deleting a task definition needs its id".into(),
         ));
     }
+    let _config_update = state.config_updates.lock().await;
     let prior = snapshot(state.storage.as_ref(), id).await?;
     if !state
         .storage

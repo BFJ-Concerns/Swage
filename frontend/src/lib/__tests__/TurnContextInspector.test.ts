@@ -695,6 +695,10 @@ it.each([
   [{ costMicrocents: 1_230_000, knownCostMicrocents: 1_230_000 }, "$0.0123"],
   [{ costMicrocents: 0, knownCostMicrocents: 0 }, "$0.0000"],
   [{ costMicrocents: null, knownCostMicrocents: 1_230_000 }, "at least $0.0123; the cost of some model calls is unknown"],
+  // A minimum is never shown as more than it is.
+  [{ costMicrocents: null, knownCostMicrocents: 1_239_999 }, "at least $0.0123; the cost of some model calls is unknown"],
+  [{ costMicrocents: null, knownCostMicrocents: 99_999_999 }, "at least $0.9999; the cost of some model calls is unknown"],
+  [{ costMicrocents: null, knownCostMicrocents: 129_999_999 }, "at least $1.29; the cost of some model calls is unknown"],
   [{ costMicrocents: null, knownCostMicrocents: 0 }, "unknown"],
   [{ costMicrocents: null }, "unknown"],
 ] as const)("shows a turn cost of %o", async (cost, expected) => {

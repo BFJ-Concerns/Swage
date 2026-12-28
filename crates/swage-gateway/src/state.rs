@@ -429,6 +429,8 @@ pub struct GatewayState {
     /// The checks of what each model does on its provider, waiting and
     /// under way.
     pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
+    /// What last stopped the gateway using each provider.
+    pub(crate) provider_standings: Arc<crate::provider_standing::ProviderStandings>,
     /// What refusals have taught of the requests each model connection takes.
     pub(crate) model_corrections: Arc<crate::model_connection::HeldCorrections>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
@@ -750,6 +752,8 @@ impl AppState {
         config_root: PathBuf,
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
+        let provider_standings = Arc::new(crate::provider_standing::ProviderStandings::default());
+        provider_standings.announce_on(broadcast.clone());
         let tool_dispatcher = Arc::new(tool_dispatcher);
         let codex_endpoint = config
             .providers
@@ -805,6 +809,7 @@ impl AppState {
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
             model_checks: Arc::default(),
+            provider_standings,
             model_corrections: Arc::default(),
             storage: storage.clone(),
             topic_store,

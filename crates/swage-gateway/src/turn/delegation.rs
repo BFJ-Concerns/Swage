@@ -458,7 +458,7 @@ impl GatewayDelegatedContextAssembler {
         let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         let session_id = session.id;
         if !end_hooks.is_empty() {
-            crate::completion_record::turn_cost::wait_for_hooks(turn_id);
+            crate::completion_record::turn_cost::expect_more_after_reply(turn_id);
         }
         let ends = Arc::clone(&self.state.child_turn_ends);
         // The hooks finish whether or not the parent still waits for them,
@@ -1012,7 +1012,9 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 *input_tokens,
                 *output_tokens,
                 *cached_input,
-            ) {
+            )
+            .await
+            {
                 self.state
                     .storage
                     .update_cost(*turn_id, swage_storage::TurnCost::whole(cost))

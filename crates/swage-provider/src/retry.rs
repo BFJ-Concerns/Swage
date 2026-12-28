@@ -103,7 +103,7 @@ pub(crate) async fn resend_stream(
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     refusal: StreamChunk,
 ) {
-    let refused = |chunk: &StreamChunk, resending| {
+    let refused = |chunk: &StreamChunk, resending: Option<swage_core::RequestDeparture>| {
         let message = match chunk {
             StreamChunk::Error { message } | StreamChunk::ProviderAnomaly { message } => {
                 message.clone()
@@ -114,9 +114,10 @@ pub(crate) async fn resend_stream(
         tx.send(StreamChunk::ProviderRequestRefused { message, resending })
             .is_ok()
     };
-    // Nothing told from here on is of the first request, though the reader
-    // may stop before the next one leaves.
-    if !refused(&refusal, true)
+    // Nothing told from here on is of the first request. The reader may stop
+    // before it hears more of the next one, so it is given its departure now.
+    let departure = swage_core::RequestDeparture::default();
+    if !refused(&refusal, Some(departure.clone()))
         || tx
             .send(StreamChunk::ProviderRequestSent {
                 request: TRYING
@@ -127,10 +128,12 @@ pub(crate) async fn resend_stream(
     {
         return;
     }
-    let mut stream = TRYING.sync_scope(true, || provider.stream(request));
+    let mut stream = crate::departure::departing_through(&departure, || {
+        TRYING.sync_scope(true, || provider.stream(request))
+    });
     while let Some(chunk) = stream.next().await {
         if correction == Correction::Guessed && ends_on_a_rejection(&chunk) {
-            if refused(&chunk, false) {
+            if refused(&chunk, None) {
                 let _ = tx.send(refusal);
             }
             return;
@@ -1351,7 +1354,7 @@ mod tests {
     #[tokio::test]
     async fn restricted_keys_are_refused_in_completions_and_streams() {
         let feature = r#"{"error":{"status":"INVALID_ARGUMENT","message":"This API key cannot use summaries"}}"#;
-        assert!(!crate::http::key_refused(403, feature, false));
+        assert!(!crate::http::key_refused(403, feature));
         let body = r#"{"error":{"code":403,"message":"test-key","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_SERVICE_BLOCKED"}]}}"#;
         for adapter in ["google", "openai", "responses", "anthropic"] {
             let endpoint = ErrorEndpoint::start(vec![403], body).await;

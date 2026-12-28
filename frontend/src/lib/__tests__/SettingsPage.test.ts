@@ -963,6 +963,11 @@ describe("SettingsPage", () => {
     expect(again().disabled).toBe(true);
     answer({ requests: 9, through: "Fireworks" });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Checked through Fireworks. 9 requests sent."));
+    expect(document.body.textContent).not.toContain("failed:");
+
+    vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 7, failures: ["the provider answered HTTP 400: Could not process image"] });
+    again().click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Checked. 7 requests sent. 1 failed: the provider answered HTTP 400: Could not process image."));
 
     vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 1, failed: "the provider did not accept the API key" });
     again().click();
@@ -2459,6 +2464,49 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("refused this key");
   });
 
+  it.each([
+    ["stored", "key_refused", "Key refused"],
+    ["none", "key_refused", "Key needed"],
+    ["environment", "key_unavailable", "Key unavailable"],
+    ["stored", "not_reached", "Cannot connect"],
+  ] as const)("says of a closed provider with its key %s that it met %s, and opened says so where nothing newer is known", async (source, problem, status) => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...configuredProvider(source), provider_problems: { proxy: problem } });
+    vi.mocked(settingsApi.discoverModels).mockReturnValue(new Promise(() => {}));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const badge = () => providerHead("proxy").querySelector(".credential-status")!;
+    expect(badge().textContent).toBe(status);
+    expect(badge().classList.contains("set")).toBe(false);
+    await openProvider();
+    expect(badge().textContent).toBe(status);
+  });
+
+  it("takes a provider that lists its models as reached, and its key as refused until a message is answered", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...settings, provider_problems: { proxy: "not_reached", second: "key_refused" } });
+    vi.mocked(settingsApi.discoverModels).mockImplementation(async (id) => ({ provider_id: id, models: [] }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("proxy");
+    await openProvider("second");
+    await vi.waitFor(() => expect(providerHead("proxy").textContent).not.toContain("Cannot connect"));
+    expect(providerHead("second").textContent).toContain("Key refused");
+    expect(document.body.textContent).toContain("Second refused this key, so its models cannot be used.");
+  });
+
+  it("says in the heading and below it that a provider's server could not be reached", async () => {
+    const { ApiError } = await import("../api/error");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    const cause = "model discovery at https://proxy.example failed: nothing is listening at that address";
+    vi.mocked(settingsApi.discoverModels).mockRejectedValue(new ApiError(502, "provider_unreachable", cause));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    expect(providerHead("proxy").querySelector(".credential-status")!.textContent).toBe("Cannot connect");
+    expect(document.body.textContent).toContain(cause);
+  });
+
   it("says at the key's field that the provider refused the key, beside no banner and no stored badge", async () => {
     const { ApiError } = await import("../api/error");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
@@ -2469,7 +2517,7 @@ describe("SettingsPage", () => {
     await openProvider();
 
     const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
-    expect(fieldError(input)?.textContent).toBe("Homelab proxy refused this key, so its models cannot be listed or used. Paste a new key here to replace it.");
+    expect(fieldError(input)?.textContent).toBe("Homelab proxy refused this key, so its models cannot be used. Paste a new key here to replace it.");
     expect(input.getAttribute("aria-invalid")).toBe("true");
     const badges = [...document.querySelectorAll(".credential-status")];
     expect(badges.map((badge) => badge.textContent)).toEqual(["Key refused", "Key refused"]);
@@ -2484,6 +2532,22 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     await vi.waitFor(() => expect(providerHead("proxy").textContent).toContain("Key stored"));
     expect(fieldError(input)).toBeNull();
+  });
+
+  it("keeps the key of a provider called good when only its listing is kept from the key", async () => {
+    const { ApiError } = await import("../api/error");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    const reason = "https://proxy.example does not let this key list its models (HTTP 403). The key may still run them: add the ones you use by their ids";
+    vi.mocked(settingsApi.discoverModels).mockRejectedValue(new ApiError(502, "provider_error", reason));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+    const mark = providerHead("proxy").querySelector(".credential-status")!;
+    expect(mark.textContent).toBe("Key saved");
+    expect(mark.classList.contains("set")).toBe(true);
+    expect(document.body.textContent).not.toContain("cannot be used");
+    expect(document.body.textContent).not.toContain("Key refused");
   });
 
   it("says an address that wants a key asks for one, where the provider has none yet, and raises no error", async () => {
@@ -4437,6 +4501,54 @@ describe("SettingsPage", () => {
     expect(name("reading")?.value).toBe("reading");
     expect(document.body.textContent).toContain("All changes saved");
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["keep", "try again"])("leaves a bundle on the page when its removal is refused, then %s", async (choice) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Name its tools in the topic's rule first."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle reading"]')!.click();
+    flushSync();
+    const row = () => document.querySelector('[role="group"][aria-label="Bundle reading"]');
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("Name its tools in the topic's rule first.");
+    expect(row()?.textContent).toContain("file_read");
+    if (choice === "keep") {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Keep the bundle reading"]')!.click();
+      await flushUi();
+      expect(document.querySelector('input[aria-label="Name of the bundle reading"]')).not.toBeNull();
+      expect(document.body.textContent).toContain("All changes saved");
+      expect(save).toHaveBeenCalledTimes(1);
+      return;
+    }
+    save.mockClear();
+    buttonNamed("Try again").click();
+    await waitForSaveCall();
+    await flushUi();
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ writing: ["file_edit"] });
+    expect(row()).toBeNull();
+  });
+
+  it("says which rules took a bundle's new name", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const renamed = structuredClone(initial);
+    renamed.tools.bundles = { looking: ["file_read"] };
+    renamed.rules_renamed = ["topics/orchard/config.toml", "agent Joiner"];
+    renamed.rules_taking_hold = ["topics/meadow/config.toml"];
+    vi.mocked(settingsApi.saveSettings).mockResolvedValueOnce(renamed);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("topics/orchard/config.toml, agent Joiner");
+    expect(document.body.textContent).toMatch(/now withholds its tools: topics\/meadow\/config.toml/);
   });
 
   it("releases a bundle name only after the rename saves", async () => {

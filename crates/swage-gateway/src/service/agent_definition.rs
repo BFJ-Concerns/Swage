@@ -290,6 +290,8 @@ pub async fn upsert_agent_definition(
         *model_id = configured_model_key(state, model_id)?;
     }
 
+    // A save that renames a bundle takes the rules here with it.
+    let _config_update = state.config_updates.lock().await;
     let prior = snapshot_definition(state, &definition.id, definition.topic_id).await?;
     let action_word = if prior.is_some() {
         "updated"
@@ -337,6 +339,18 @@ pub async fn upsert_agent_definition(
     })
 }
 
+/// Store other tool rules for a definition and leave the rest of it. The
+/// caller holds the configuration lock and records the change.
+pub(crate) async fn replace_agent_tool_permissions(
+    state: &AppState,
+    definition: &swage_storage::AgentDefinition,
+    permissions: serde_json::Value,
+) -> Result<swage_storage::AgentDefinition, GatewayError> {
+    let mut changed = stored_definition(definition.clone()).definition;
+    changed.tool_permissions = Some(permissions);
+    Ok(state.storage.upsert_agent_definition(changed).await?)
+}
+
 /// Remove a durable agent definition, recorded with the state it removed.
 pub async fn delete_agent_definition(
     state: &AppState,
@@ -351,6 +365,7 @@ pub async fn delete_agent_definition(
         ));
     }
 
+    let _config_update = state.config_updates.lock().await;
     let prior = snapshot_definition(state, agent_id, topic_id).await?;
     let removed = state
         .storage
@@ -505,7 +520,7 @@ async fn snapshot_definition(
 /// Agent ids are unique only within a scope, so the recorded identity
 /// carries the scope — a global `assistant` and a topic-scoped `assistant`
 /// must never share an audit identity.
-fn scoped_entity_id(id: &str, topic_id: Option<Uuid>) -> String {
+pub(crate) fn scoped_entity_id(id: &str, topic_id: Option<Uuid>) -> String {
     match topic_id {
         Some(topic) => format!("{id}@{topic}"),
         None => format!("{id}@global"),

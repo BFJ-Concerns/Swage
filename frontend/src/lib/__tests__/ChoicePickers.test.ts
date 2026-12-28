@@ -99,6 +99,26 @@ describe("the field that finds a choice", () => {
     expect(onpick).toHaveBeenCalledExactlyOnceWith("web_search");
   });
 
+  it("takes the match of what was typed before the installation's offer was read, and what was typed where nothing matches", () => {
+    for (const [words, taken] of [["on the machine", "shell"], ["browser_*", "browser_*"]]) {
+      const offer = writable<SettingsChoice[] | null>(null);
+      const source = fromStore(offer);
+      const onchange = vi.fn();
+      component = mount(ChoiceList, { target: document.body, props: {
+        id: "deny", label: "Deny", values: [], emptyWords: "None.", allowOther: true, onchange,
+        get choices() { return source.current ?? []; }, get known() { return source.current !== null; },
+      } });
+      flushSync();
+      typeInto(field(), words);
+      offer.set(tools);
+      flushSync();
+      press(field(), "Enter");
+      expect(onchange).toHaveBeenLastCalledWith([taken]);
+      unmount(component);
+      component = undefined;
+    }
+  });
+
   it.each(["opened", "moved", "typed"] as const)("does not redirect Enter when a choice disappears (%s)", mode => {
     const list = writable(tools);
     const source = fromStore(list);
@@ -433,7 +453,7 @@ describe("the named sets of tools", () => {
     expect(remove).toBeDisabled();
     for (const control of [name, remove]) {
       expect(control).toHaveAccessibleDescription(
-        "Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.",
+        "An approval rule in Settings → Security names this bundle. To go on being asked about its tools, first name each of them in that rule in place of the bundle. You can then rename or remove it here.",
       );
     }
     // A new name that reaches the field some other way is not taken either.

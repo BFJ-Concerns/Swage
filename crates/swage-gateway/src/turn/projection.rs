@@ -107,7 +107,7 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
 /// Price the reply at each attempt's serving model, then include the
 /// other completions the turn asked for. An unknown charge anywhere
 /// leaves the whole turn without a total.
-pub(super) fn compute_turn_cost(
+pub(super) async fn compute_turn_cost(
     turn_id: Uuid,
     report_json: &serde_json::Value,
     pricing_config: &PricingConfig,
@@ -136,10 +136,11 @@ pub(super) fn compute_turn_cost(
         None => (None, unrecorded()),
     };
     crate::completion_record::turn_cost::completed(turn_id, pricing_config, attempts, unrecorded)
+        .await
 }
 
 /// What the reply's recorded attempts cost together, where every one that
-/// may have been sent can be priced.
+/// may have been sent finished and can be priced.
 fn attempts_cost(attempts: &[serde_json::Value], prices: &PricingConfig) -> Option<i64> {
     use serde::Deserialize;
     use swage_protocol::client::context::ProviderAttemptOutcome;
@@ -147,10 +148,11 @@ fn attempts_cost(attempts: &[serde_json::Value], prices: &PricingConfig) -> Opti
     // Read just the billing fields. An attempt also contains a copy of
     // the entire request, which can be much larger than the reply.
     attempts.iter().try_fold(0_i64, |total, attempt| {
-        if ProviderAttemptOutcome::deserialize(attempt.get("outcome")?).ok()?
-            == ProviderAttemptOutcome::NotSent
-        {
-            return Some(total);
+        match ProviderAttemptOutcome::deserialize(attempt.get("outcome")?).ok()? {
+            ProviderAttemptOutcome::NotSent => return Some(total),
+            ProviderAttemptOutcome::Succeeded => {}
+            // One cut short can have cost more than it had reported.
+            _ => return None,
         }
         // A partial sum would present an unreported attempt as free.
         let usage = swage_core::TokenUsage::deserialize(attempt.get("usage")?).ok()?;
@@ -560,7 +562,8 @@ pub(super) async fn project_agent_events<T>(
                     input_tokens,
                     output_tokens,
                     cached_input,
-                );
+                )
+                .await;
                 if let Some(cost) = cost_microcents
                     && let Err(error) = state
                         .storage
@@ -576,8 +579,8 @@ pub(super) async fn project_agent_events<T>(
                     .is_none()
                     .then_some("provider reported no output count");
                 let cost_unavailable_reason = cost_microcents.is_none().then(|| {
-                    if crate::completion_record::turn_cost::awaiting_hook_costs(turn_id) {
-                        "turn end hooks are still pending"
+                    if crate::completion_record::turn_cost::more_to_come(turn_id) {
+                        "more can still be charged to the turn"
                     } else if input_tokens.is_none() || output_tokens.is_none() {
                         "provider reported no cost and token usage is incomplete"
                     } else {

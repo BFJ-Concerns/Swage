@@ -65,6 +65,8 @@ enum Images {
     Reads,
     Ignores,
     Refuses,
+    /// Takes pictures, and refuses this one in these words.
+    FindsFault(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -205,6 +207,11 @@ impl Endpoint {
         let shown_image = said.contains("data:image/png");
         if shown_image && self.reads_images == Images::Refuses {
             return refused("this model takes text only");
+        }
+        if let Images::FindsFault(words) = self.reads_images
+            && shown_image
+        {
+            return refused(words);
         }
         let has_tools = body["tools"]
             .as_array()
@@ -524,6 +531,20 @@ impl Gateway {
         settings.models[KEY].clone()
     }
 
+    /// Why a message with a picture is refused, where it is.
+    fn refuses_a_picture(&self) -> Option<String> {
+        let config = self.state.active_config();
+        crate::turn::check_attachment_support(
+            &crate::capabilities::WorkflowCapabilities::for_config(&config),
+            &config.runtime.attachments,
+            &[swage_protocol::client::turn::MessageAttachment::ImageUrl {
+                url: "data:image/png;base64,cG5n".into(),
+            }],
+        )
+        .err()
+        .map(|refusal| swage_core::GatewayError::from(refusal).to_string())
+    }
+
     /// The purposes of the recorded model calls.
     async fn recorded(&self) -> Vec<Option<String>> {
         self.storage
@@ -685,6 +706,106 @@ async fn a_check_an_agent_asks_for_is_listed_with_the_work_that_set_it_going() {
         assert_eq!(page.calls.len(), expected);
         assert!(page.calls.iter().all(|call| call.session_id == Some(asked)));
         assert!(!listed || page.sessions.iter().any(|named| named.id == asked));
+    }
+}
+
+/// A model an agent's settings change switches on is checked by the gateway
+/// a while later, as the work of the conversation the agent acted for and of
+/// whoever's message set that turn going, and not of one that only opened it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_after_an_agents_settings_change_is_listed_with_the_work_that_made_it() {
+    use swage_storage::{SessionStore, ThreadStore, TurnStore};
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.state.model_checks.start();
+    let topic = gateway.storage.general_scope().await.unwrap().id;
+    let open = async |metadata| {
+        gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                metadata,
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let opener = open(None).await;
+    let sender = open(None).await;
+    let work = crate::work_behind::of_session(&gateway.state, opener)
+        .await
+        .unwrap();
+    let asked = open(Some(json!({ crate::work_behind::METADATA_KEY: work }))).await;
+    let thread = ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::NewThread {
+            session_id: asked,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let work = crate::work_behind::of_session(&gateway.state, sender)
+        .await
+        .unwrap();
+    crate::work_behind::keep(
+        &gateway.state,
+        Some(asked),
+        crate::work_behind::TURN,
+        turn,
+        &work,
+    )
+    .await
+    .unwrap();
+
+    let caller: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
+        tool: "settings",
+        session_id: asked,
+        agent_id: "gateway".into(),
+        policy: None,
+        turn_id: Some(turn),
+        reply_control: None,
+    }
+    .into();
+    let change = json!({ "models": { "local:new": {
+        "provider_id": "local", "model_id": "new", "aliases": [],
+    }}});
+    crate::settings::apply_settings_change(
+        &gateway.state,
+        caller.config_change(),
+        crate::settings::ChangeMadeBy::Agent,
+        change.as_object().unwrap().clone(),
+    )
+    .await
+    .unwrap();
+    gateway.state.model_checks.drained().await;
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
+
+    assert!(endpoint.asked() > 0, "the new model is checked");
+    for (session, listed) in [(asked, true), (sender, true), (opener, false)] {
+        let page = gateway
+            .storage
+            .list_model_calls(swage_storage::ModelCallFilter {
+                sessions: Some(vec![session]),
+                before: None,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        let expected = if listed { endpoint.asked() } else { 0 };
+        assert_eq!(page.calls.len(), expected);
     }
 }
 
@@ -910,6 +1031,74 @@ async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
         assert_eq!(found(checked.reads_images), images);
         assert_eq!(found(checked.supports_tools), tools);
         assert_eq!(found(checked.several_tool_calls), several);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_the_picture_does_not_make_its_model_blind() {
+    for words in [
+        "Could not process image",
+        "Provided image is not valid.",
+        "Image could not be processed",
+        "The request was refused",
+    ] {
+        for api in [OpenAiApi::ChatCompletions, OpenAiApi::Responses] {
+            let endpoint = running(Endpoint {
+                only: Some(api),
+                reads_images: Images::FindsFault(words),
+                ..CARRIES
+            })
+            .await;
+            let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+            let checked = gateway.check_again().await;
+            assert_eq!(checked.failed, None);
+            assert!(
+                checked
+                    .failures
+                    .iter()
+                    .any(|failure| failure.contains("HTTP 400") && failure.contains(words)),
+                "{checked:?}"
+            );
+            let answer = gateway.row().await.answers.unwrap().reads_images;
+            assert_eq!(answer.source, CapabilitySource::NotKnown, "{words}");
+            assert_eq!(gateway.refuses_a_picture(), None, "{words}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_refused_for_a_checks_finding_says_so_and_a_person_can_overrule_it() {
+    let endpoint = running(Endpoint {
+        reads_images: Images::Refuses,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.check_again().await;
+    let refusal = gateway.refuses_a_picture().unwrap();
+    for part in [KEY, "checking", "Settings → Providers", "Check again"] {
+        assert!(refusal.contains(part), "{refusal}");
+    }
+
+    for (own, refused) in [(true, false), (false, true)] {
+        crate::settings::change_settings(
+            &gateway.state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                let model = document.models.get_mut(KEY).unwrap();
+                model.capabilities.reads_images = Some(own);
+                Ok(crate::settings::SettingsEdit {
+                    action: "save_settings",
+                    summary: "a person's own answer".to_owned(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let refusal = gateway.refuses_a_picture();
+        assert_eq!(refusal.is_some(), refused);
+        assert!(refusal.is_none_or(|words| !words.contains("checking")));
     }
 }
 

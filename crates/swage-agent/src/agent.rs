@@ -1924,8 +1924,8 @@ pub struct Agent {
 /// The record a Stop leaves of `attempt`: a settlement the provider already
 /// queued where one waits, otherwise ended now — as not sent where the
 /// adapter said its request was held (`departure`, or a
-/// `ProviderRequestHeld` waiting) and the transport had not been handed it,
-/// and as interrupted otherwise.
+/// `ProviderRequestHeld` waiting) and it had not left, and as interrupted
+/// otherwise.
 fn settle_attempt_on_stop(
     stream: &mut (impl futures::Stream<Item = swage_core::StreamChunk> + Unpin),
     mut attempt: swage_core::ProviderAttemptRecord,
@@ -1961,8 +1961,8 @@ fn settle_attempt_on_stop(
             .try_into()
             .unwrap_or_default(),
     );
-    // A request the transport was never handed never left.
-    if departure.is_some_and(|departure| !departure.may_have_left()) {
+    // A request still held is given up here, and does not leave after.
+    if departure.is_some_and(|departure| !departure.stop()) {
         attempt.outcome = swage_core::ProviderAttemptOutcome::NotSent;
         attempt.error = Some("the turn was stopped before its request was sent".to_owned());
     } else {
@@ -3028,11 +3028,9 @@ impl Agent {
                         // The retry layer settles its attempt by this; the
                         // attempt records reaching here are already settled.
                         Some(StreamChunk::ProviderRequestNotSent) => {}
-                        // Until the request replacing a refused one is held
-                        // in its turn, nothing of it has left.
                         Some(StreamChunk::ProviderRequestRefused { resending, .. }) => {
-                            if resending {
-                                attempt_departure = Some(Default::default());
+                            if resending.is_some() {
+                                attempt_departure = resending;
                             }
                         }
                         Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
