@@ -166,6 +166,11 @@ impl ThreadEvents {
     pub fn unread(&mut self) -> Option<ThreadEvent> {
         self.events.try_recv().ok()
     }
+
+    /// Refuse a request read here that came too late to be served.
+    pub fn refuse(&self, request: ServerRequest) {
+        self.client.refuse_stray(request);
+    }
 }
 
 impl Drop for ThreadEvents {
@@ -175,7 +180,7 @@ impl Drop for ThreadEvents {
         // late to be read.
         while let Some(event) = self.unread() {
             if let ThreadEvent::Request(request) = event {
-                self.client.refuse_stray(request);
+                self.refuse(request);
             }
         }
     }

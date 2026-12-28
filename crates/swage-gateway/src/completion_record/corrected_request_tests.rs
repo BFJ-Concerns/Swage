@@ -15,10 +15,10 @@ use swage_storage::{AuditEventFilter, AuditStore, SqliteStorage, Storage};
 use super::RecordingProvider;
 use crate::secret::SecretManager;
 
-const REFUSAL: &str = "System message must be at the beginning.";
+pub(super) const REFUSAL: &str = "System message must be at the beginning.";
 
 /// A request whose second system message some chat templates refuse.
-fn request() -> CompletionRequest {
+pub(super) fn request() -> CompletionRequest {
     CompletionRequest {
         messages: vec![
             ChatMessage::new(Role::System, "Be brief.".to_owned()),
@@ -92,28 +92,27 @@ async fn refusing_endpoint(always: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
     (format!("http://{address}/v1"), received)
 }
 
-fn recorded(
+pub(super) fn recorded(
     url: &str,
     wrapper: Option<Arc<dyn CallWrapper>>,
 ) -> (RecordingProvider, Arc<SqliteStorage>) {
+    recording(Arc::new(OpenAiProvider::from_config(
+        ProviderConfig::new("", "fixture-model", url).with_call_wrapper(wrapper),
+    )))
+}
+
+pub(super) fn recording(provider: Arc<dyn LlmProvider>) -> (RecordingProvider, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let backend = Arc::clone(&storage) as Arc<dyn Storage>;
-    let provider = OpenAiProvider::from_config(
-        ProviderConfig::new("", "fixture-model", url).with_call_wrapper(wrapper),
-    );
     (
-        RecordingProvider::new(
-            Arc::new(provider),
-            Arc::clone(&backend),
-            SecretManager::new(backend),
-        ),
+        RecordingProvider::new(provider, Arc::clone(&backend), SecretManager::new(backend)),
         storage,
     )
 }
 
 /// Every completion recorded, once all of them have been written, in the
 /// order their requests were sent.
-async fn completions(storage: &SqliteStorage) -> Vec<Value> {
+pub(super) async fn completions(storage: &SqliteStorage) -> Vec<Value> {
     super::completion_records_written(std::time::Duration::from_secs(5)).await;
     let mut events: Vec<Value> = storage
         .list_audit_events_filtered(AuditEventFilter {
@@ -293,7 +292,7 @@ impl LlmProvider for StopsBetweenRequests {
                 sent("first"),
                 StreamChunk::ProviderRequestRefused {
                     message: REFUSAL.into(),
-                    resending: true,
+                    resending: Some(swage_core::RequestDeparture::default()),
                 },
                 sent("second"),
             ])

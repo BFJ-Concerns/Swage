@@ -414,9 +414,10 @@ how it ended; **View record** opens the call's whole record. With the session
 field left empty the list is of the calls that belong to no session. A call
 recorded before purposes were says **Not recorded**. A request the provider
 refused and Swage corrected and sent again is two calls, since the provider
-may charge for each, and a call stopped before anything was sent says **Not
-sent**. A call that the work of several sessions asked for is listed for each
-of them, and names the one it is recorded under.
+may charge for each, and a call that ended before anything was sent, as when
+it was stopped or its provider could not be reached, says **Not sent**. A call
+that the work of several sessions asked for is listed for each of them, and
+names the one it is recorded under.
 
 A turn that runs in a program installed on Swage's computer (Codex,
 Antigravity, or Claude Code on a Claude subscription) is the one kind whose
@@ -439,21 +440,34 @@ microcents for a million tokens. The model id here is the name in the call's
 own record, which is the one the provider answered with and may differ from
 the model's key, by a date for instance. Where the price for writes kept
 longer is left out, they are charged at `cache_write_price_per_mtok`. Any
-other cache price left out prices that input as any other. A turn that ran in
-an installed program is costed the same way, from the tokens and cache use the
-program reported for each call it made in the turn. Codex and Antigravity do
-not say how long a write to the cache is kept, so the price for the longer
-lifetime applies to none of theirs.
+other cache price left out prices that input as any other. A call that failed
+or was stopped part way can have cost more than it had reported, so its cost
+reads **at least**.
 
-A turn's cost, in its context, takes in every call made for the turn, the
-calls plugins make as it ends included, whether the turn finished, failed or
-was stopped. It says the cost is not final while such a call may still come.
-Where a call reported no usage, its model has no price, or its provider left
-out a cache count that your prices need, it says what the turn cost at least,
-or that the cost is unknown. The cost is worked out once, at the prices set
-when the turn started, and a price you add or change later leaves it alone.
+A turn that ran in an installed program is costed the same way, from the tokens
+and cache use the program reported for each call it made in the turn. Codex and
+Antigravity do not say how long a write to the cache is kept, so the price
+for the longer lifetime applies to none of theirs.
+
+A turn's cost, in its context, takes in every call known to have been made for
+the turn, the calls plugins make as it ends included, whether the turn
+finished, failed, was stopped or was refused before it ran. It says the cost is
+not final while such a call may still come. Where a call was cut short or
+reported no usage, its model has no price, or its provider left out a cache
+count that your prices need, it says what the turn cost at least, or that the
+cost is unknown. So does a turn that Swage itself stopped under, and one whose
+installed program ended before it had finished: they count the calls on record
+and those the program had reported. The cost is worked out once, at the prices
+set when the turn started, and a price you add or change later leaves it alone.
 The **Model calls** list prices each call as you open it, at the prices set
 now.
+
+An agent that Codex starts for a turn is paid for by that turn, so what Codex
+reports of the agent's calls is in the turn's cost. The turn says what it cost
+at least where Codex does not say which model the agent ran on, where that
+model has no price, or where the agent was cut off, as one still at work when
+the turn ends is. The turn's own token counts are those of its reply, and leave
+the agent's out.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -500,7 +514,8 @@ A call made outside a session carries no cache key.
 model over the last 30 days, or over the number of days given as `?days=`.
 It gives the calls judged, the input tokens sent and how many of those the
 cache served or stored, and counts the calls by verdict. A call that failed
-before the provider reported any usage is left out.
+before the provider reported any usage is left out. `model` is empty for the
+calls of an agent whose model Codex did not name.
 
 | Verdict | The call |
 |---|---|

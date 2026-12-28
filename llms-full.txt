@@ -2648,7 +2648,8 @@ beside the event, in the same transaction, as a row of `model_calls`
 (`AuditStore::record_model_call`), so a page and its totals cost the same
 whatever the calls were sent. A turn run in an installed program (`codex/`,
 `installed_program/`) writes no `completion` event, so its calls are not
-listed; `turn/runtime_launch.rs` records each such turn as an
+listed (what it tells of each one is kept by
+`model_calls::record_program_call`); `turn/runtime_launch.rs` records each such turn as an
 `installed_program_turn` event, and the response's `program_turns` gives, by
 program, how many turns the list covers and what the program reported of their
 calls (`AuditStore::list_program_turn_calls`: the calls, their input and their
@@ -2833,8 +2834,9 @@ A `completion` event's `prompt_cache` metadata holds `verdict`,
 `read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
 `wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
 call that failed having reported no usage, and the report below leaves such a
-call out of every count. Any other call's account is also kept in
-`prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
+call out of every count. Any other call's account is also kept, in the same
+transaction, in `prompt_cache_observations`, which
+`GET /api/operator/prompt-cache?days=`
 (`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
 `{since, models}`. Each of `models` is one provider and model: `calls`,
 `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
@@ -6816,9 +6818,9 @@ bytes, in base64 and across reply parts too.
 - Where all declared evidence was gathered they also hold `evidence`: each
   source's `read_event`, `read_at`, `sha384` and `kept`.
 - **Whether the request was sent.** An attempt's outcome is `not_sent` where the
-  request never reached the transport: vetoed, withdrawn first, or refused a
-  connection. A Stop after the transport has it records `interrupted`, whether or
-  not it reached the endpoint; `stopped_at` says how far the call got.
+  request never left: vetoed, withdrawn first, refused a connection, or stopped
+  while one was being made. A Stop once it may have left records `interrupted`,
+  whether or not it reached the endpoint; `stopped_at` says how far the call got.
 
 ### Plugin conversation position
 
