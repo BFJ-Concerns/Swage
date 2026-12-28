@@ -21,6 +21,7 @@ use swage_context::element::ContextElement;
 use swage_context::report::AssemblyOutput;
 use swage_context::succession::{self, SuccessionError};
 use swage_context::tokeniser::Tokeniser;
+use swage_core::json::{all_same, same};
 use swage_core::{ChatMessage, CompletionRequest, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
@@ -764,13 +765,13 @@ impl PluginSlot {
                 let input = message_values(&compaction.input);
                 let output = message_values(&compaction.output);
                 if !contains_run(&composed, &output)
-                    || (input != output && contains_run(&composed, &input))
+                    || (!all_same(&input, &output) && contains_run(&composed, &input))
                 {
                     continue;
                 }
                 if let Some(element) = supplied
                     .iter_mut()
-                    .find(|element| element.rendered_messages == input)
+                    .find(|element| all_same(&element.rendered_messages, &input))
                 {
                     element.rendered_messages = output;
                     element.report.token_count = tokeniser.count_messages(&compaction.output);
@@ -815,8 +816,8 @@ impl PluginSlot {
                             .iter()
                             .zip(&composed)
                             .filter(|(_, value)| {
-                                element.rendered_messages.contains(value)
-                                    || element.messages.contains(value)
+                                contains_message(&element.rendered_messages, value)
+                                    || contains_message(&element.messages, value)
                             })
                             .map(|(message, _)| message.clone())
                             .collect();
@@ -854,7 +855,7 @@ impl PluginSlot {
         let added: Vec<ChatMessage> = messages
             .iter()
             .zip(&composed)
-            .filter(|(_, value)| !handed.contains(value))
+            .filter(|(_, value)| !contains_message(&handed, value))
             .map(|(message, _)| message.clone())
             .collect();
         if !added.is_empty() {
@@ -1304,7 +1305,15 @@ fn message_values(messages: &[ChatMessage]) -> Vec<Value> {
 
 /// Whether `run` appears in `messages` as one unbroken stretch.
 fn contains_run(messages: &[Value], run: &[Value]) -> bool {
-    run.is_empty() || messages.windows(run.len()).any(|window| window == run)
+    run.is_empty()
+        || messages
+            .windows(run.len())
+            .any(|window| all_same(window, run))
+}
+
+/// Whether `messages` holds `message`, as a script hands it back.
+fn contains_message(messages: &[Value], message: &Value) -> bool {
+    messages.iter().any(|held| same(held, message))
 }
 
 /// Who records what a `tool_call` hook did to a call: the audit trail,
@@ -2723,6 +2732,52 @@ mod tests {
         assert_eq!(written.name, "plugin report-composer");
         assert_eq!(written.full_text.as_deref(), Some("composed afresh"));
         assert!(written.token_count > 0);
+    }
+
+    /// A script writes the number `1.0` back as `1`. History it handed on as
+    /// it came is still the history's, and no message the plugin wrote.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_number_written_another_way_makes_no_message_the_composers_own() {
+        let composer = context_report_slot(
+            r#"swage.provide.slot("context_program", (input) => ({
+                messages: input.elements.flatMap((element) => element.rendered_messages),
+            }));"#,
+        )
+        .await;
+        let mut history = vec![ChatMessage::new(Role::User, "zoom in")];
+        history.extend(swage_core::build_tool_round_messages(
+            &[swage_core::ToolCall {
+                call_id: "call_1".into(),
+                name: "zoom".into(),
+                arguments: json!({ "scale": 1.0 }),
+            }],
+            &[swage_core::ToolResult {
+                call_id: "call_1".into(),
+                content: "zoomed".into(),
+                is_error: false,
+            }],
+            "",
+        ));
+        let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o");
+        let output = composer
+            .context_program(
+                &[Box::new(History(history))],
+                &Default::default(),
+                &tokeniser,
+                "default",
+                &Default::default(),
+                || panic!("no named assembly requested"),
+            )
+            .await
+            .unwrap();
+        let rows: Vec<_> = output
+            .report
+            .elements
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(rows, ["history"]);
+        assert!(output.report.declared_omissions.is_empty());
     }
 
     /// A tool round carries its call and result as replay, not as ordinary

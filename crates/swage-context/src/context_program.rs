@@ -52,6 +52,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
+use swage_core::json::all_same;
 use swage_core::{ChatMessage, incomplete_tool_round};
 use swage_protocol::plugin::{ContextProgramElement, ContextProgramInput};
 
@@ -146,7 +147,8 @@ pub struct AcceptedElements {
 /// and hold every tool round whole, as a provider requires of the context
 /// they join. At least one element holds a message.
 ///
-/// An element whose `rendered_messages` return as given, compared as JSON,
+/// An element whose `rendered_messages` return as given, compared as JSON
+/// ([`swage_core::json::same`], since a script writes `1.0` back as `1`),
 /// is `held`'s own element under the priority returned. The `report` a step
 /// returns is not read.
 pub fn accept_input(
@@ -191,7 +193,7 @@ pub fn accept_input(
                 .map_err(|reason| format!("the step wrote an element: {reason}"))?;
         }
         let unrendered = was.map_or(&[][..], |(_, given)| &given.messages[..]);
-        if !element.messages.is_empty() && element.messages != unrendered {
+        if !element.messages.is_empty() && !all_same(&element.messages, unrendered) {
             return Err(format!(
                 "element '{name}': `messages` is the element before its session values were \
                  filled in, and returns as given or not at all; change `rendered_messages`"
@@ -200,7 +202,9 @@ pub fn accept_input(
         holds_a_message |= !element.rendered_messages.is_empty();
 
         let accepted = match was {
-            Some((held, given)) if element.rendered_messages == given.rendered_messages => {
+            Some((held, given))
+                if all_same(&element.rendered_messages, &given.rendered_messages) =>
+            {
                 AcceptedElement {
                     priority: element.priority,
                     content: held.content(),
@@ -450,6 +454,35 @@ mod tests {
             texts(&accepted.elements[0].content()),
             ["The project is {{project}}."]
         );
+    }
+
+    /// A script writes the number `1.0` back as `1`, in the messages it
+    /// reads and in those it may change alike.
+    #[test]
+    fn a_number_written_another_way_leaves_an_element_as_it_was() {
+        let mut round = vec![ChatMessage::new(Role::User, "Zoom in.")];
+        round.extend(build_tool_round_messages(
+            &[ToolCall {
+                call_id: "zoom-1".into(),
+                name: "zoom".into(),
+                arguments: json!({ "scale": 1.0 }),
+            }],
+            &[ToolResult {
+                call_id: "zoom-1".into(),
+                content: "zoomed".into(),
+                is_error: false,
+            }],
+            "",
+        ));
+        let held: Vec<Box<dyn ContextElement>> = vec![Box::new(HistoryElement::new(round))];
+        let accepted = visit(&held, |input| {
+            let written = input.to_string();
+            assert!(written.contains(r#""scale":1.0"#), "{written}");
+            *input = serde_json::from_str(&written.replace(r#""scale":1.0"#, r#""scale":1"#))
+                .expect("JSON");
+        })
+        .expect("the input as given");
+        assert_eq!(accepted.elements[0].source(), held[0].source());
     }
 
     /// The whole of what a step may do, in one return: leave an element
