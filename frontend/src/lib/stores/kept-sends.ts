@@ -283,10 +283,22 @@ export interface KeptSendsLedger {
    */
   takeUp(kept: readonly KeptSend[], missingReason: string, readAt?: number, sender?: SendingPage): WaitingSend[];
   /**
+   * This page's connection heard `reason` for refusing a message another
+   * page sent, read from the browser as `kept`. The reason is saved with the
+   * message, for the page that sent it may never hear one, and the record is
+   * still checked before the message is given back.
+   */
+  refusedElsewhere(kept: KeptSend, reason: string, readAt?: number): void;
+  /**
    * Synchronise one kept send after another tab changed or removed its
    * browser record. Returns true when this ledger removed `clientId`.
    */
   syncFromStorage(clientId: string, read: () => Promise<unknown>): Promise<boolean>;
+}
+
+/** Refused by the gateway, with the conversation's record still to be checked. */
+function heardRefused(send: TrackedSend): boolean {
+  return send.state === "written" && send.reportedRefused === true;
 }
 
 function toKeptSend(send: TrackedSend): KeptSend {
@@ -299,8 +311,8 @@ function toKeptSend(send: TrackedSend): KeptSend {
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
     timestamp: send.timestamp,
     // What the record lacked is looked for again when the page next opens.
-    state: send.state === "unconfirmed" ? send.was ?? "written" : send.state,
-    ...(send.state === "returned" && send.reason !== undefined ? { reason: send.reason } : {}),
+    state: send.state === "unconfirmed" ? send.was ?? "written" : heardRefused(send) ? "returned" : send.state,
+    ...((send.state === "returned" || heardRefused(send)) && send.reason !== undefined ? { reason: send.reason } : {}),
     ...(send.page && !(send.state === "unconfirmed" && send.was === "written") ? { page: send.page } : {}),
     ...(send.left_out ? { left_out: send.left_out } : {}),
   };
@@ -385,6 +397,9 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     const changed: TrackedSend[] = [];
     updateConversation(conversationId, (current) => {
       const next = current.map((send) => {
+        // The person is clearing or replacing this one. Saving it now would
+        // put it back in the browser after its removal.
+        if (transferring.has(send.client_id)) return send;
         const updated = change(send);
         if (updated !== send) changed.push(updated);
         return updated;
@@ -607,10 +622,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       changeSends(conversationId, (send) => {
         // One given back is the person's, whatever an older read says.
         if (!turns.has(send.client_id) || send.state === "returned") return send;
-        if (send.state === "unconfirmed" && (revisions.get(send.client_id) ?? 0) > asOf) return send;
+        // A read begun before the refusal can still show the row it removed.
+        if ((send.state === "unconfirmed" || heardRefused(send)) && (revisions.get(send.client_id) ?? 0) > asOf) return send;
         const turnId = turns.get(send.client_id);
         if (send.state === "held" && send.turn_id === turnId) return send;
-        const { mayHaveArrived: _uncertain, reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, ...message } = send;
+        const { mayHaveArrived: _uncertain, reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, reportedRefused: _refused, ...message } = send;
         return { ...message, state: "held", ...(turnId ? { turn_id: turnId } : {}) };
       });
     },
@@ -763,6 +779,16 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if (taken.state === "written") waiting.push(toWaitingSend(taken));
       }
       return waiting;
+    },
+
+    refusedElsewhere(kept, reason, readAt) {
+      const { client_id: id, conversation_id: conversation } = kept;
+      this.takeUp([{ ...kept, state: "returned", reason }], reason, readAt);
+      const send = this.get(conversation, id);
+      if (!send || !heardRefused(send) || send.reason !== reason) return;
+      // The browser still has it as it was before the refusal.
+      persisted.delete(id);
+      syncPut(send);
     },
 
     async syncFromStorage(clientId, read) {

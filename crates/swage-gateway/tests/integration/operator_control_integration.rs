@@ -1134,6 +1134,12 @@ async fn operator_lists_live_runs_and_attributes_children() {
         .update_workflow_run_state(parked.id, "parked", None, None, None)
         .await
         .unwrap();
+    let interrupted = operator_run(&state, Some(parent)).await;
+    state
+        .storage
+        .update_workflow_run_state(interrupted.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
     let terminal = operator_run(&state, Some(parent)).await;
     state
         .storage
@@ -1159,8 +1165,8 @@ async fn operator_lists_live_runs_and_attributes_children() {
     let runs = body["workflow_runs"]
         .as_array()
         .expect("live workflow runs belong on the fleet");
-    assert_eq!(runs.len(), 2, "{body}");
-    for id in [running.id, parked.id] {
+    assert_eq!(runs.len(), 3, "{body}");
+    for id in [running.id, parked.id, interrupted.id] {
         let row = runs.iter().find(|row| row["id"] == id.to_string()).unwrap();
         assert_eq!(row["parent_session_id"], parent.to_string());
         assert_eq!(row["agent_id"], "gateway");

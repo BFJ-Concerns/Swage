@@ -758,8 +758,9 @@ agent has it:
 - **not sent yet** beside a message means it is waiting for the page's
   connection to the gateway. It goes as soon as it can. **Stop** takes
   back messages still being saved in the browser or waiting for that
-  connection. If a reply is running, **Stop** also stops the reply. A message
-  that cannot go within twenty seconds comes back by itself.
+  connection, whether or not a reply is running. If one is, **Stop** also
+  stops the reply. A message that cannot go within twenty seconds comes back
+  by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
   the box with **Add to draft**.
