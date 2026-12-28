@@ -444,7 +444,7 @@ it("labels a request whose attempt sent nothing as not sent", async () => {
 
 it("shows the tool permissions and workspace root the turn ran with", async () => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
-    effective_tool_permissions: { allow: ["file_read", "shell"], deny: ["web_fetch"], require_approval: ["shell", { tool: "file_write", timeout: 30 }] },
+    effective_tool_permissions: { allow: ["file_read", "shell"], deny: ["web_fetch", "old-group"], unmatched_denials: ["old-group"], require_approval: ["shell", { tool: "file_write", timeout: 30 }] },
     tool_scope: { effective_root: "/srv/topics/example" },
   }, running: false, isolation: null });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "tools", onClose: () => {} } });
@@ -452,6 +452,7 @@ it("shows the tool permissions and workspace root the turn ran with", async () =
   const tools = document.querySelector('[aria-label="Tool settings"]')!.textContent!;
   expect(tools).toContain("Allowed: file_read, shell");
   expect(tools).toContain("Denied: web_fetch");
+  expect(tools).toMatch(/old-group.*withheld no tools/);
   expect(tools).toContain("May require approval: shell, file_write");
   expect(tools).toContain("Workspace root: /srv/topics/example");
 });

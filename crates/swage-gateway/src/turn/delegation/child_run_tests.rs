@@ -1755,6 +1755,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         swage_protocol::client::context::EffectiveToolPermissions {
             sent: None,
             without_effect: vec![],
+            unmatched_denials: vec![],
             allow: vec![],
             deny: vec![],
             require_approval: vec![],

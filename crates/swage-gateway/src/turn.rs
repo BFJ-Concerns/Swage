@@ -2247,7 +2247,7 @@ async fn coordinate_turn(
         dispatcher.permissions(),
         &dispatcher.enforced_approvals(),
         &dispatcher.offered(),
-        &config.tools_without_effect,
+        &config,
         dispatcher.registry(),
     );
     assembly_report.tool_definitions =

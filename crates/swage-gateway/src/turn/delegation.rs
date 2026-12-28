@@ -537,7 +537,7 @@ impl GatewayDelegatedContextAssembler {
                     dispatcher.permissions(),
                     &dispatcher.enforced_approvals(),
                     &dispatcher.offered(),
-                    &self.config.tools_without_effect,
+                    &self.config,
                     dispatcher.registry(),
                 )
             },
@@ -2214,7 +2214,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                     target_dispatcher.permissions(),
                     &target_dispatcher.enforced_approvals(),
                     &target_dispatcher.offered(),
-                    &target_resolved.tools_without_effect,
+                    &target_resolved,
                     target_dispatcher.registry(),
                 ),
                 composition.clone(),

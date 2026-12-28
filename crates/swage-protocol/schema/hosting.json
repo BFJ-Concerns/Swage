@@ -1103,6 +1103,13 @@
             "$ref": "#/$defs/ToolWithoutEffect"
           },
           "type": "array"
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [

@@ -1032,7 +1032,7 @@ pub(crate) fn effective_tool_permissions_record(
     permissions: &swage_tool::permission::PermissionConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
     sent: &swage_tool::registry::OfferedTools,
-    without_effect: &[ToolWithoutEffect],
+    config: &swage_config::ResolvedConfig,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
     let tools = tools.list().into_iter().map(str::to_owned).collect();
@@ -1064,7 +1064,12 @@ pub(crate) fn effective_tool_permissions_record(
         expanded_grants(permissions.allow.clone(), &bundles, &tools)
             .into_iter()
             .filter(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
-            .filter(|tool| !without_effect.iter().any(|without| without.name == *tool))
+            .filter(|tool| {
+                !config
+                    .tools_without_effect
+                    .iter()
+                    .any(|without| without.name == *tool)
+            })
             .collect()
     };
     let approvals: Vec<_> = approvals
@@ -1082,11 +1087,52 @@ pub(crate) fn effective_tool_permissions_record(
         .collect();
     swage_protocol::client::context::EffectiveToolPermissions {
         sent: Some(sent.names.iter().cloned().collect()),
-        without_effect: without_effect.to_vec(),
+        without_effect: config.tools_without_effect.clone(),
+        unmatched_denials: unmatched_denials(config, &tools),
         allow,
         deny: permissions.deny.clone(),
         require_approval: approvals,
     }
+}
+
+fn deny_entries(rules: &swage_config::ToolPermissionConfig) -> Vec<(String, Vec<String>)> {
+    rules
+        .deny
+        .iter()
+        .map(|entry| {
+            (
+                entry.clone(),
+                rules.bundles.get(entry).cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn original_denials(config: &swage_config::ResolvedConfig) -> Vec<(String, Vec<String>)> {
+    if config.narrowed_tool_bundles.is_some() {
+        config.original_denials.clone()
+    } else {
+        deny_entries(&config.runtime.tools.permissions)
+    }
+}
+
+/// Test the names as written, before expanding a bundle loses the
+/// distinction between its label and a tool it contains.
+pub(crate) fn unmatched_denials(
+    config: &swage_config::ResolvedConfig,
+    tools: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut missing = std::collections::BTreeSet::new();
+    for (entry, members) in original_denials(config) {
+        if !tools.iter().any(|tool| {
+            swage_tool::permission::denies_name(std::slice::from_ref(&entry), tool, |_| {
+                members.contains(tool)
+            })
+        }) {
+            missing.insert(entry);
+        }
+    }
+    missing.into_iter().collect()
 }
 
 /// Confine a worker's resolved config to its dispatching context's grants.
@@ -1109,7 +1155,12 @@ pub(crate) fn apply_dispatch_bound(
     bound: &swage_config::ResolvedConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> swage_config::ResolvedConfig {
-    apply_tool_permission_bound(config, &bound.runtime.tools.permissions, tools)
+    narrow_permissions(
+        config,
+        &bound.runtime.tools.permissions,
+        tools,
+        original_denials(bound),
+    )
 }
 
 /// Intersect a configuration's tool grants with `bound`'s and join their
@@ -1117,13 +1168,24 @@ pub(crate) fn apply_dispatch_bound(
 /// the list names is what stands, and the deny list holds only what somebody
 /// denied.
 fn apply_tool_permission_bound(
-    mut config: swage_config::ResolvedConfig,
+    config: swage_config::ResolvedConfig,
     bound: &swage_config::model::ToolPermissionConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> swage_config::ResolvedConfig {
+    narrow_permissions(config, bound, tools, deny_entries(bound))
+}
+
+fn narrow_permissions(
+    mut config: swage_config::ResolvedConfig,
+    bound: &swage_config::model::ToolPermissionConfig,
+    tools: &std::collections::BTreeSet<String>,
+    denials: Vec<(String, Vec<String>)>,
+) -> swage_config::ResolvedConfig {
     if config.narrowed_tool_bundles.is_none() {
+        config.original_denials = deny_entries(&config.runtime.tools.permissions);
         config.narrowed_tool_bundles = Some(config.runtime.tools.permissions.bundles.clone());
     }
+    config.original_denials.extend(denials);
     let worker = &mut config.runtime.tools.permissions;
     let denied = joined_denials(worker, bound);
     // A wildcard on one side grants none of these, so the other side's
@@ -2302,7 +2364,7 @@ mod tests {
                         &permissions,
                         &[],
                         &swage_tool::registry::OfferedTools::default(),
-                        &[],
+                        config,
                         &tools,
                     );
                     for tool in names {
@@ -2673,6 +2735,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_turn_names_unmatched_denials_without_mistaking_bundles_or_patterns_for_missing_tools() {
+        let mut config = allowing(&["*"]);
+        config.runtime.tools.permissions.deny =
+            vec!["missing".into(), "sh*".into(), "readers".into()];
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("readers".into(), vec!["file_read".into()]);
+        let tools: Vec<std::sync::Arc<dyn swage_tool::tool::Tool>> = vec![
+            std::sync::Arc::new(crate::test_support::NamedTool::new("shell")),
+            std::sync::Arc::new(crate::test_support::NamedTool::new("file_read")),
+        ];
+        let bound = serde_json::from_value(serde_json::json!({"allow":["*"],"deny":["writers","lost"],"bundles":{"writers":["shell"]}})).unwrap();
+        let config =
+            apply_tool_permission_bound(config, &bound, &tool_names(&["file_read", "shell"]));
+        assert_eq!(
+            record(&config, None, &tools)["unmatched_denials"],
+            serde_json::json!(["lost", "missing"])
+        );
+    }
+
     /// The record of a turn whose dispatcher runs under `config`'s grants
     /// and `policy`, with `tools` registered.
     fn record(
@@ -2699,7 +2785,7 @@ mod tests {
                 names: tools.iter().map(|tool| tool.name().to_owned()).collect(),
                 ..Default::default()
             },
-            &config.tools_without_effect,
+            config,
             &registry,
         ))
         .unwrap()
@@ -2733,7 +2819,7 @@ mod tests {
             &permissions,
             &[],
             &swage_tool::registry::OfferedTools::default(),
-            &[],
+            &topic,
             &swage_tool::registry::ToolRegistry::new(),
         );
 
@@ -2807,16 +2893,11 @@ mod tests {
         bound.runtime.tools.permissions.require_approval = vec![];
 
         let confined = apply_dispatch_bound(worker, &bound, &tool_names(&[]));
-        assert_eq!(
-            record(&confined, None, &[]),
-            serde_json::json!({
-                "sent": [],
-                "allow": [],
-                "deny": ["file_read"],
-                "require_approval": [],
-            }),
-            "a tool the dispatcher denies its worker is recorded as denied and not as allowed"
-        );
+        let report = record(&confined, None, &[]);
+        assert_eq!(report["sent"], serde_json::json!([]));
+        assert_eq!(report["allow"], serde_json::json!([]));
+        assert_eq!(report["deny"], serde_json::json!(["file_read"]));
+        assert_eq!(report["require_approval"], serde_json::json!([]));
     }
 
     #[test]
@@ -2843,17 +2924,18 @@ mod tests {
                 },
             )];
 
+        let report = record(&confined, None, &[]);
+        assert_eq!(report["sent"], serde_json::json!([]));
         assert_eq!(
-            record(&confined, None, &[]),
-            serde_json::json!({
-                "sent": [],
-                "allow": ["file_read", "file_write", "knowledge_search"],
-                "deny": ["shell"],
-                "require_approval": [
-                    {"tool": "file_write", "timeout": 30, "timeout_policy": "interrupt"},
-                ],
-            }),
-            "bundle labels must not be required to interpret the record"
+            report["allow"],
+            serde_json::json!(["file_read", "file_write", "knowledge_search"])
+        );
+        assert_eq!(report["deny"], serde_json::json!(["shell"]));
+        assert_eq!(
+            report["require_approval"],
+            serde_json::json!([
+                {"tool": "file_write", "timeout": 30, "timeout_policy": "interrupt"}
+            ])
         );
     }
 

@@ -517,6 +517,9 @@
         {/if}
         <p>Allowed: {names(toolPermissions.allow)}</p>
         <p>Denied: {names(toolPermissions.deny)}</p>
+        {#if toolPermissions.unmatched_denials?.length}
+          <p class="notice warning">{toolPermissions.unmatched_denials.join(", ")} — these deny rules withheld no tools on this turn. Check the tool and bundle names.</p>
+        {/if}
         <p>May require approval: {names(toolPermissions.require_approval)}</p>
       {/if}
       {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}

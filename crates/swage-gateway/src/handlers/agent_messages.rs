@@ -410,7 +410,7 @@ async fn execute_external_delegate_message(
                 dispatcher_build.dispatcher.permissions(),
                 &dispatcher_build.dispatcher.enforced_approvals(),
                 &dispatcher_build.dispatcher.offered(),
-                &target_resolved.tools_without_effect,
+                &target_resolved,
                 dispatcher_build.dispatcher.registry(),
             ),
             composition,
