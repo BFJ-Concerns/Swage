@@ -218,6 +218,8 @@ enum Searched {
 }
 
 impl Searched {
+    // Keep nulls in the cursor. Filtering in SQL can leave a single
+    // rows.next() reading every turn before we can release the connection.
     fn rows(self) -> &'static str {
         match self {
             Self::Messages => {
@@ -226,12 +228,11 @@ impl Searched {
             }
             Self::SubmittedInputs => {
                 "SELECT rowid, thread_id, inbound_audit ->> '$.submitted_inputs' FROM turns
-                 WHERE rowid > ?1 AND inbound_audit ->> '$.submitted_inputs' IS NOT NULL
-                 ORDER BY rowid"
+                 WHERE rowid > ?1 ORDER BY rowid"
             }
             Self::ToolResults => {
                 "SELECT rowid, turn_id, result FROM tool_calls
-                 WHERE rowid > ?1 AND result IS NOT NULL ORDER BY rowid"
+                 WHERE rowid > ?1 ORDER BY rowid"
             }
         }
     }
@@ -665,7 +666,8 @@ impl MessageStore for SqliteStorage {
                                 &found.threads
                             };
                             if !known.contains(owner)
-                                && searched.holds(row.get_ref(2)?.as_str()?, wanted)?
+                                && let Some(text) = row.get_ref(2)?.as_str_or_null()?
+                                && searched.holds(text, wanted)?
                             {
                                 let thread = if of_turn {
                                     conn.prepare_cached(
@@ -684,6 +686,9 @@ impl MessageStore for SqliteStorage {
                         Ok(true)
                     })
                     .await?;
+                // An uncontested connection lock can be ready every time.
+                // Let Stop drop this future before taking the next slice.
+                tokio::task::yield_now().await;
             }
         }
         found
@@ -1397,6 +1402,30 @@ mod tests {
     }
 
     // --- threads_holding ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_can_be_stopped_between_rows_without_a_waiting_writer() {
+        let (storage, _, thread) = make_thread().await;
+        for position in 0..2 {
+            message_in(&storage, thread, None, Role::User, "a parcel", position).await;
+        }
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let slow_read = |_: RecordedText<'_>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(LONGEST_LOOK);
+            false
+        };
+        tokio::select! {
+            biased;
+            _ = storage.threads_holding(&slow_read) => panic!("read to completion before Stop"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(seen.into_inner(), 1);
+        assert_eq!(
+            storage.list_messages_by_thread(thread).await.unwrap().len(),
+            2
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_threads_holding_words_are_those_that_show_them() {
