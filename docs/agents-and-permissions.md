@@ -178,17 +178,17 @@ with one of them is checked and applied as the same change made on the
 Settings page is, and recorded (see [What is recorded](#what-is-recorded)).
 
 An agent with the default grants has all of them, so anything you can change
-in Swage you can also change by asking an agent. A change to how freely
-agents run, or to [what waits for your yes](#what-waits-for-your-yes), is
-made only once you have said yes to a question Swage puts to you.
+in Swage you can also change by asking an agent. Swage asks you before
+changing how freely agents run or [what waits for your yes](#what-waits-for-your-yes)
+unless you have chosen **No limits** or [skipped questions](#skipping-questions).
 
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic, and choose the agent new conversations there start as, which a session that reviews actions asks you about first, as with `topic`. |
 | `model_provider` | The configured providers, their model catalogue, the default model and the Light work model. It can select the default model, choose or clear the Light work model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, set or clear whether a change of effort loses the provider's prompt cache, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex, Antigravity, Claude subscription and plugin providers, and a new or changed default effort for a model that is served no effort control. |
 | `topic` | The topics, as the sidebar and a topic's settings page show them. It can create, rename, describe, tag and delete a topic, attach a folder to it, detach one, trust or stop trusting one and relink one that has moved, list the folders on the gateway's machine to find one to attach, choose the saved surfaces each new session in the topic opens with, and choose the agent each new conversation in the topic, or in the whole installation, starts as, from the agents it lists for that topic or for the installation. A topic's security checks are read and changed with `security_settings`, not here. Attaching, trusting or relinking a folder, and choosing the starting agent, widen what later sessions can reach, and listing the machine's folders reads outside the session's own, so a session that reviews actions asks you before any of these, even in a sandboxed turn. An agent cannot delete the topic its own conversation is in. Nobody can delete a topic that holds orientation cards, citations or curation assertions: Swage says which it holds, and what is running there goes on. |
-| `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and each change waits for your yes. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
-| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait or to the model that judges requests waits for your yes. A change to the default model or the voice is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
+| `security_settings` | The installation or topic security settings, including the preset for new sessions, the sandbox and the list of what waits for your yes. It can change those settings and clear overrides so they inherit again, and a session that asks about limits asks about each change. It reads the permission preset of the session it runs in; `conversation` changes that. The gateway token check is installation-wide. |
+| `settings` | The installation's settings as the Settings pages show them: providers and their models, the default model, generation presets, the speech models, the settings for tools, memory, context and sessions, such as web search, the shell's time limit and when a session is archived, the plugins that stand around every provider call, and how your browsers draw Swage under Appearance and Accessibility. It can change any of them by naming only what it changes, add or remove a provider or a preset, and restart the gateway where Settings offers to. In a Workspace session it asks you before it changes which plugins stand around provider calls, since their code runs outside the sandbox. [What `settings` leaves to you](#what-settings-leaves-to-you) gives its limits. A change to which tools agents are allowed or are asked about, to how long questions wait or to the model that judges requests follows the same rules as a change to security settings. A change to the default model or the voice is undone unless you [say to keep it](#changes-that-go-back-unless-you-keep-them). |
 | `skill` | The skills agents can load, each with whether it is switched on. It can switch a skill on or off for every topic. |
 | `channel` | The messaging services an agent can be reached through, the chats already linked, and which link codes are not yet used and where each leads, without the codes themselves. It can issue a link code for Telegram, which sends the linked chat's replies back to that chat and nowhere else. In a session that reviews actions you are asked before it issues one, because a code lets a messaging account talk to an agent as you do. |
 | `turn_graph` | The turn graph and its revisions, as Settings → Turn graph shows them. It can propose a revision and put an earlier one back into service. In a session that reviews actions you are asked before either, because a revision can remove a plugin's veto or replace the step that judges a request a session's grants do not cover. |
@@ -235,8 +235,8 @@ or in the general scope, branches one from a message, sets a branch aside,
 stops a running conversation as Stop does, deletes one, switches one to
 another model or another effort, and attaches reference material to one or
 removes it. It switches a conversation, its own included, to another
-[permission preset](#permission-presets) once you have said yes. It changes
-no conversation's agent, and sends no message. An agent cannot stop or delete
+[permission preset](#permission-presets), following the rules for changing
+limits. It changes no conversation's agent and sends no message. An agent cannot stop or delete
 the conversation it is running in.
 
 Two tools let an agent act in your place in another conversation or in a
@@ -660,9 +660,9 @@ takes in a configuration file.
   can do anything you can do on the machine, and asks you only about the short
   list of [what waits for your yes](#what-waits-for-your-yes).
 - **No limits** (`unrestricted`). It runs as you: it can change anything you
-  can, Swage's own files included. The one thing it still asks about is a
-  change to how freely agents run or to the short list. A location or site it
-  reaches is still recorded in the audit trail.
+  can, Swage's own files included. It asks nothing. Swage tells you when
+  it changes how freely agents run or what waits for your yes. **Ask me
+  before it changes anything** still applies if you tick it.
 
 The short list starts as administrator rights, running anything outside
 Swage's limits, and private keys and Swage's own data, and you can put a
@@ -710,7 +710,8 @@ under the new choice when it is next needed.
 An agent cannot raise its own level without you. One that starts a
 conversation for you can name a way of running for it no freer than its own.
 One you ask to switch a conversation that is already open, its own included,
-has Swage put the question to you, and the switch is made once you say yes.
+normally has Swage put the question to you. Under **No limits** it can
+make the switch without asking, and Swage tells you afterwards.
 
 ### Sites the browser opens without asking
 
@@ -735,9 +736,10 @@ does not cover the next one, and `dangerously_skip_permissions` does not
 answer in your place. A turn nobody attends, such as a scheduled one, [leaves
 the question with you](#a-question-that-waits) and goes on without the change.
 
-A command you allow can read the workspace but not write to it: the sandbox
-opens only the session's own working folder and the folders you allow by name
-with that command. A file tool you allow makes its change where it says.
+A command you allow under **No limits** runs outside the sandbox. It can
+write to the workspace and anywhere else you can write. A sandboxed command
+can write to the session's own working folder and the folders you allow by
+name with that command. A file tool you allow makes its change where it says.
 
 It goes with any of the four ways, and is chosen wherever they are: tick **Ask
 me before it changes anything**, which the button beside the **Permissions**
@@ -855,22 +857,21 @@ grants only; an explicit `require_approval` field is refused before saving.
 
 ### What waits for your yes
 
-A short list names what no agent has until you say yes, however it runs,
-except that **No limits** passes over all of it but the last entry. It
-starts as:
+The short list says what an agent needs your permission for. **No limits**
+and [skipping questions](#skipping-questions) pass over the whole list.
+These are the initial entries.
 
 - administrator rights, which include the sockets of Docker, Podman, containerd
   and CRI-O that give them;
 - private keys, stored logins and Swage's own stored data;
 - running something outside Swage's limits;
 - a change to how freely an agent runs, to the tools that an agent or a task
-  you already have may use, or to this list. This one always waits and cannot
-  be taken off.
+  you already have may use, or to this list. This entry stays on the list.
 
 Move anything on or off by asking an agent, as in "you need not ask about
-administrator rights any more". Swage puts the change to you as a question
-first. You can also change the list under **Settings → Security → What waits for your yes**, for the installation
-or for one topic. In `config.toml` it is `waits_for_yes`, a list of names:
+administrator rights any more". Where the list applies, Swage asks you
+before making the change. You can also change the list under **Settings →
+Security → What waits for your yes**, for the installation or for one topic. In `config.toml` it is `waits_for_yes`, a list of names:
 
 ```toml
 waits_for_yes = ["administrator", "unconfined", "private"]
@@ -879,9 +880,15 @@ waits_for_yes = ["administrator", "unconfined", "private"]
 You can also put a folder, a website or a service on this machine on it. Its
 name is what it is, a colon and which one: `folder:/home/you/accounts`,
 `site:bank.example.org` or `service:/run/example.sock`. A folder is listed with
-everything inside it and a website with every address on that host. What you put
-on the list closes from then on, to work already going on too and where a
-setting or an answer you gave before had opened it. A yes you give after that
+everything inside it. Give a website's host without a port. It covers all
+ports, including when another address redirects there. The list applies to
+the browser, page fetches and commands using Swage's network proxy. Only
+you can allow a listed site there, even if another setting allows it or
+a judge would approve it. **With open networking or without a sandbox,
+commands can reach listed sites without asking.**
+
+Where the list applies, each entry takes effect immediately, including
+for work already underway and access you previously allowed. A yes you give after that
 opens it as far as you say. To be asked about a tool, put it in
 `require_approval`, which can also set how long its question waits. That too
 holds from then on. Codex cannot be made to ask halfway through a turn, so
@@ -1500,8 +1507,10 @@ Answer with the buttons, or say it, typed or spoken, in the conversation or in
 a chat linked to it: "allow", "allow for this topic", "don't allow". A plain
 "yes" or "no" does as well, unless the agent has asked you something itself
 in the branch you are writing in and you have not answered it: then it goes to
-the agent. A message that says anything more is a message like any other, and so
-is one that starts with a slash. If a question runs out just as you answer it,
+the agent. In a linked chat, if your reply could answer more than one
+question, Swage leaves them all open and asks which one you mean. Add the
+code shown beside that question to your answer, as in “allow #ab123456”.
+A message with other words, or one that starts with a slash, goes to the agent. If a question runs out just as you answer it,
 or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
 saying yes does not do it. You can say "not now" from anywhere.
@@ -1550,9 +1559,10 @@ schedule's run a yes is for the schedule unless you say otherwise, so a
 schedule asks once and not again. A yes that is for more than this once allows
 every later call of the tool there, whatever it does, and a question sent to a
 chat says so. A site is never allowed for one time alone.
-Each change to how freely agents run or to the list is asked about by itself,
-and a yes to one says nothing about the next. Running without the sandbox is
-answered for the conversation; running a topic or the whole install without it
+Where the list applies, each change to how freely agents run or to the
+list is asked about by itself, and a yes to one says nothing about the next.
+Running without the sandbox is answered for the conversation. Running a
+topic or the whole install without it
 is a setting under Security.
 
 A remembered answer covers what you were asked and nothing more. When you pick
@@ -1613,11 +1623,17 @@ question shows the script the runs start with, where there is one. If the
 schedule changes before you answer, the question changes with it, and it goes
 when the schedule is deleted.
 
-Your yes belongs to the schedule. If its instructions or its script change later
-it keeps what it was allowed, and Swage tells you so, in the conversation and in
-your linked chats, with the new script. The **Schedules** page shows what each
-may do. A run that comes upon something nobody named asks then, and that answer
-is the schedule's too.
+Your yes covers the schedule's runs and the work they start. It does not
+extend to a message you send later in the same conversation. **Forget**
+takes that permission away from later runs.
+
+If the instructions, script, what it needs, what follows it or the check
+changes, the schedule keeps your permission. Swage tells you what changed
+in a conversation and its linked chats. The **Schedules** page shows what
+the schedule may do. If you reconsider a refusal after the work changes,
+Swage shows you the current work before accepting your permission. A run
+that needs something nobody named asks then, and that answer belongs to
+the schedule too.
 
 A [script the schedule runs first](interfaces-and-tooling.md#scripts-in-schedules)
 has what the schedule was allowed. It cannot ask for more: one that needs a yes

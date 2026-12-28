@@ -53,7 +53,7 @@ export const WAYS_OF_RUNNING: Record<PermissionPreset, WayOfRunning> = {
   },
   unrestricted: {
     name: "No limits",
-    meaning: "It asks only before how freely agents run is changed. It runs as you and can change anything you can, Swage's own files included.",
+    meaning: "It runs as you and can change anything you can, including Swage's own files, without asking. Swage tells you when it changes how freely agents run or what waits for your yes.",
     meaningWhereChangesWait: "It runs as you and can change anything you can, Swage's own files included, once you say yes to that change.",
     asksAboutTheShortList: false,
   },

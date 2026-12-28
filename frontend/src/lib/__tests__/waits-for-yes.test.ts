@@ -26,7 +26,7 @@ describe("what waits in a new session", () => {
     const listed = ["administrator", "unconfined"];
     expect(waitsUnder("workspace", listed)).toEqual([ALWAYS_WAITS, ...listed.map(waitsWords)]);
     expect(waitsUnder("unrestricted_but_asks", listed)).toHaveLength(3);
-    expect(waitsUnder("unrestricted", listed)).toEqual([ALWAYS_WAITS]);
+    expect(waitsUnder("unrestricted", listed)).toEqual([]);
   });
 });
 
@@ -47,7 +47,7 @@ describe("the list in Settings", () => {
 
   it("takes an entry off, and says what can never be", () => {
     const onChange = open(["administrator", "private"]);
-    expect(document.querySelector("li")?.textContent).toContain("Always");
+    expect(document.querySelector("li")?.textContent).toContain("No limits");
     button("Remove").click();
     expect(onChange).toHaveBeenCalledWith(["private"]);
   });

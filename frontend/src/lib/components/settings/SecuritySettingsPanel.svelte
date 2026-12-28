@@ -53,6 +53,7 @@
   let access = $state("inherit");
   let presetDefault = $state("inherit");
   let waitsMode = $state("inherit");
+  let waitsBaseline: string[] = [];
   let waits = $state<string[]>([]);
   let asksBeforeChanges = $state(false);
   // Each list names what a sandboxed command or the browser may reach, one entry to a line;
@@ -139,7 +140,8 @@
     }
     if (!edited.has("waits_for_yes")) {
       waitsMode = own.waits_for_yes == null ? "inherit" : "own";
-      waits = own.waits_for_yes ?? value.effective.waits_for_yes;
+      waitsBaseline = own.waits_for_yes ?? value.effective.waits_for_yes;
+      waits = waitsBaseline;
     }
     for (const field of REACH_LISTS) {
       if (edited.has(field)) continue;
@@ -246,6 +248,7 @@
       }
     }
     if ("require_approval" in overrides) overrides.list_baseline = { require_approval: approvalBaseline };
+    if ("waits_for_yes" in overrides) (overrides.list_baseline ??= {}).waits_for_yes = waitsBaseline;
     for (const field of REACH_LISTS) {
       if (field in overrides) (overrides.list_baseline ??= {})[field] = reachBaseline[field];
     }
@@ -312,7 +315,7 @@
       {:else}
         <p>Tools new sessions ask about: none</p>
       {/if}
-      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped ? "nothing" : waitsUnder(security.effective.permission_preset, security.effective.waits_for_yes).join("; ")}</p>
+      <p>{labels.waits_for_yes} in new sessions: {security.effective.questions_skipped ? "nothing" : waitsUnder(effectivePreset, security.effective.waits_for_yes).join("; ") || "nothing"}</p>
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>
@@ -395,7 +398,10 @@
           </div>
         </div>
         <div class="setting" class:stacked={waitsMode === "own"}>
-          <label class="setting-text" for="security-waits">{labels.waits_for_yes}</label>
+          <div class="setting-text">
+            <label for="security-waits">{labels.waits_for_yes}</label>
+            <small>Under No limits, agents skip this list. With an open network or without a sandbox, commands can reach listed websites without asking.</small>
+          </div>
           <div class="setting-control stack">
             <select id="security-waits" class="input" aria-label={`What waits for your yes in ${scopeLabel}`} bind:value={waitsMode} onchange={() => beginEdit("waits_for_yes")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>

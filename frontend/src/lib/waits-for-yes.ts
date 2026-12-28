@@ -9,7 +9,7 @@ import type { ResourceItem } from "./protocol/ResourceItem";
 
 export const PRIVATE_PLACES = "private";
 
-/** What always waits, listed or not. */
+/** What waits whenever the list applies. */
 export const ALWAYS_WAITS = "Change how freely an agent runs, or this list";
 
 function itemOf(entry: string): ResourceItem | null {
@@ -37,8 +37,7 @@ export function waitsWords(entry: string): string {
 
 /** What waits in a session that starts under `preset`, in words. */
 export function waitsUnder(preset: PermissionPreset, entries: string[]): string[] {
-  const passesTheList = preset === "unrestricted";
-  return [ALWAYS_WAITS, ...(passesTheList ? [] : entries.map(waitsWords))];
+  return preset === "unrestricted" ? [] : [ALWAYS_WAITS, ...entries.map(waitsWords)];
 }
 
 /** The entries that name one thing the person writes in. */

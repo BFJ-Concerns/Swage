@@ -192,7 +192,7 @@ it("shows the confinement and questions new sessions with no limits use", async 
   const readout = document.querySelector('[aria-label="Effective security checks"]')!;
   expect(readout.textContent).toContain("Sandbox for new sessions: Off");
   expect(readout.textContent).toContain("Tools new sessions ask about: none");
-  expect(readout.textContent).toContain("What waits for your yes in new sessions: Change how freely an agent runs, or this list");
+  expect(readout.textContent).toContain("What waits for your yes in new sessions: nothing");
   expect(readout.textContent).not.toContain("administrator");
 });
 
@@ -604,4 +604,33 @@ it("lets a removed approval bundle be added back alongside newly installed tools
   await settle();
   expect(document.querySelector('[aria-label="Remove review approval"]')).not.toBeNull();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({});
+});
+
+it.each(["remove", "reset"])("keeps the original list when another window changes it before save (%s)", async (edit) => {
+  const original = ["site:house.test"];
+  const reading: SecuritySettingsResponse = {
+    available_tools: [], scope: { kind: "install" },
+    effective: { waits_for_yes: original, local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], permission_preset: "workspace", ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "token", require_approval: [] },
+    overrides: { waits_for_yes: original }, relaxed: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  if (edit === "remove") {
+    document.querySelector<HTMLButtonElement>('button[aria-label^="Stop asking:"]')!.click();
+  } else {
+    const select = document.querySelector<HTMLSelectElement>("#security-waits")!;
+    select.value = "inherit";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  await settle();
+  const newer = [...original, "site:bank.test"];
+  savedElsewhere({ ...reading, overrides: { waits_for_yes: newer }, effective: { ...reading.effective, waits_for_yes: newer } });
+  await settle();
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
+    waits_for_yes: edit === "reset" ? null : [], list_baseline: { waits_for_yes: original },
+  });
 });

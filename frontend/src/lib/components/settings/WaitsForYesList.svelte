@@ -1,6 +1,6 @@
 <!--
   The list of what waits for the person's yes: each entry in words with a way
-  to take it off, and a way to add another. What always waits is shown first
+  to take it off, and a way to add another. The fixed entry is shown first
   and cannot be taken off.
 -->
 <script lang="ts">
@@ -29,7 +29,7 @@
 
 <div class="waits" role="group" aria-label="What waits for your yes">
   <ul class="ruled-list">
-    <li><span>{ALWAYS_WAITS}</span><span class="tag">Always</span></li>
+    <li><span>{ALWAYS_WAITS}</span><span class="tag">Except under No limits</span></li>
     {#each entries as listed (listed)}
       <li>
         <span>{waitsWords(listed)}</span>
