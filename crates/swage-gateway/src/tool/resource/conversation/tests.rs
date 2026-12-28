@@ -662,9 +662,10 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         .await
         .unwrap();
     let line = format!(
-        "start of file {} booking {} Delivery\nMonday parcel-secret",
+        "start of file {} booking {} Delivery\nMonday parcel-secret {} hidden-ending",
         "a".repeat(4000),
-        "b".repeat(150)
+        "b".repeat(150),
+        "c".repeat(1472)
     );
     let lookup = NewToolCall {
         turn_id: turn.id,
@@ -750,6 +751,11 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
             "query":{"around_message_id":reply.id,"around_call_id":call,"text":text}
         })
     };
+    // A value registered since the search now crosses the edge of the
+    // longer passage. Neither a partial quote nor a hit may reveal it.
+    store.registered_secret_values().replace(vec![
+        "parcel-secret".into(), "hidden-ending".into(),
+    ]);
     let detail = tool
         .execute(open("lookup-1", "monday"), &context)
         .await
@@ -761,6 +767,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     assert!(passage.contains("booking") && passage.contains("Delivery\nMonday"));
     assert!(!passage.contains("start of file"));
     assert!(!detail.to_string().contains("parcel-secret"));
+    assert!(!passage.contains("hidden"));
     assert_eq!(calls[0]["truncated"], true);
     let mut incomplete = open("lookup-1", "monday");
     incomplete["query"]["text"] = json!(null);
@@ -768,6 +775,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         incomplete,
         open("lookup-2", "monday"),
         open("lookup-1", "parcel-sec"),
+        open("lookup-1", "hidden"),
         open("history", "Monday"),
         open("lookup-1", " "),
     ] {

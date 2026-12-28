@@ -1206,11 +1206,19 @@ impl ConversationService {
             .await?
             .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
 
-        let mut branches = Vec::new();
-        for branch in self.storage.list_branches_by_session(session_id).await? {
-            branches.push(self.branch_response(branch).await?);
+        let registry = self.storage.registered_secret_values();
+        let rows = self.storage.list_branches_by_session(session_id).await?;
+        loop {
+            let secrets = registry.current();
+            let mut branches = Vec::with_capacity(rows.len());
+            for branch in &rows {
+                branches.push(self.branch_response(branch.clone()).await?);
+            }
+            // An earlier preview may already have cut through a new value.
+            if registry.current() == secrets {
+                return Ok(ConversationBranchListResponse { branches });
+            }
         }
-        Ok(ConversationBranchListResponse { branches })
     }
 
     /// Abandon a branch: the thread keeps its history and lineage and takes
@@ -1285,7 +1293,11 @@ impl ConversationService {
             .storage
             .get_message(branch.branched_from_message_id)
             .await?
-            .map(|message| message_preview(&message.content));
+            .map(|message| {
+                self.storage
+                    .registered_secret_values()
+                    .with_current(|secrets| message_preview(message.content, secrets))
+            });
         Ok(ConversationBranchResponse {
             child_thread_id: branch.child_thread_id,
             parent_thread_id: branch.parent_thread_id,
@@ -1491,7 +1503,8 @@ fn tool_call_record_to_view(record: swage_storage::model::ToolCallRecord) -> Too
 }
 
 /// The opening of a message, on one line, for telling branches apart.
-fn message_preview(content: &str) -> String {
+fn message_preview(mut content: String, secrets: &[String]) -> String {
+    swage_core::secret_masking::mask_record_text(&mut content, secrets);
     let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.chars().count() <= BRANCH_PREVIEW_CHARS {
         return single_line;
@@ -2779,6 +2792,30 @@ mod branch_tests {
         assert!(
             matches!(refused, Err(GatewayError::ValidationError(message)) if message.contains("abandoned"))
         );
+    }
+
+    #[tokio::test]
+    async fn branch_previews_mask_before_flattening_or_cutting_the_message() {
+        let (service, storage, session) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let text = format!("Public hidden\nphrase {} private-ending", "x".repeat(44));
+        let first = say(&storage, root, Role::User, &text, 0).await;
+        let child = branch_at(&service, session, first).await;
+        service
+            .storage
+            .registered_secret_values()
+            .replace(vec!["hidden\nphrase".into(), "private-ending".into()]);
+        let list = service.list_branches(session).await.unwrap();
+        let thread = service.get_thread_detail(child).await.unwrap();
+        for branch in [&list.branches[0], thread.branch.as_ref().unwrap()] {
+            let preview = branch.branched_from_preview.as_deref().unwrap();
+            assert!(preview.starts_with("Public "));
+            assert!(!preview.contains("hidden") && !preview.contains("priv"));
+        }
     }
 
     async fn branch_at(service: &ConversationService, session_id: Uuid, message: Uuid) -> Uuid {

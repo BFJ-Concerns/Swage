@@ -57,10 +57,7 @@ impl ConversationService {
         session: &Session,
         secrets: &[String],
     ) -> Result<SessionLabel, GatewayError> {
-        let preview = |mut text: String| {
-            mask_record_text(&mut text, secrets);
-            super::message_preview(&text)
-        };
+        let preview = |text| super::message_preview(text, secrets);
         if let Some(opening) = self
             .storage
             .session_opening(session.id)
@@ -380,41 +377,60 @@ impl ConversationService {
         text: &str,
     ) -> Result<(), GatewayError> {
         validate_query(text)?;
-        let sought = SoughtText::new(text, self.storage.registered_secret_values().current())?;
-        exclude_transcript_copies(message);
-        mask_message(message, &sought.secrets);
-        // Providers can reuse an id across rounds of a reply. Keep the
-        // matching passages in order, even if more than one qualifies.
-        let mut matched = false;
-        message.parts.retain_mut(|part| {
-            let MessagePart::ToolCall { call } = part else {
-                return true;
-            };
-            if call.call_id != call_id {
-                return false;
+        let registry = self.storage.registered_secret_values();
+        loop {
+            let sought = SoughtText::new(text, registry.current())?;
+            let mut candidate = message.clone();
+            let result = focus_passage(&mut candidate, call_id, &sought.text, &sought.secrets);
+            // Retry from the complete result, including the decision to match.
+            if registry.current() == sought.secrets {
+                result?;
+                *message = candidate;
+                return Ok(());
             }
-            let Some(result) = &mut call.result else {
-                return false;
-            };
-            let mut reading = ResultReading::default();
-            reading.read(result, &sought.text);
-            let Some(found) = reading.found else {
-                return false;
-            };
-            let passage = quoted(&reading.text, found, 1500);
-            call.truncated |= passage != reading.text;
-            *result = Value::String(passage);
-            matched = true;
-            true
-        });
-        if !matched {
-            return Err(GatewayError::Storage(StorageError::NotFound {
-                entity: "matching tool result".into(),
-                id: message.id.to_string(),
-            }));
         }
-        Ok(())
     }
+}
+
+fn focus_passage(
+    message: &mut MessageView,
+    call_id: &str,
+    pattern: &Regex,
+    secrets: &[String],
+) -> Result<(), GatewayError> {
+    exclude_transcript_copies(message);
+    mask_message(message, secrets);
+    // Providers can reuse an id across rounds of a reply. Keep the
+    // matching passages in order, even if more than one qualifies.
+    let mut matched = false;
+    message.parts.retain_mut(|part| {
+        let MessagePart::ToolCall { call } = part else {
+            return true;
+        };
+        if call.call_id != call_id {
+            return false;
+        }
+        let Some(result) = &mut call.result else {
+            return false;
+        };
+        let mut reading = ResultReading::default();
+        reading.read(result, pattern);
+        let Some(found) = reading.found else {
+            return false;
+        };
+        let passage = quoted(&reading.text, found, 1500);
+        call.truncated |= passage != reading.text;
+        *result = Value::String(passage);
+        matched = true;
+        true
+    });
+    if !matched {
+        return Err(GatewayError::Storage(StorageError::NotFound {
+            entity: "matching tool result".into(),
+            id: message.id.to_string(),
+        }));
+    }
+    Ok(())
 }
 
 fn result_excerpt(value: &Value, pattern: &Regex) -> Option<String> {

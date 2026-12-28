@@ -2220,7 +2220,7 @@ async fn refuse_missing_agent(
         ", so the agent did not start"
     };
     let message = agent_missing_words(&agent_id, progress);
-    let mut notice = format!("“{}”\n\n{message}", name_in_notice(schedule));
+    let mut notice = format!("“{}”\n\n{message}", name_in_notice(state, schedule));
     if schedule.kind != ScheduleKind::OneShot {
         notice.push_str(
             "\n\nNone of its runs will go ahead until then, and you will not be sent another \
@@ -2247,9 +2247,11 @@ async fn refuse_missing_agent(
 const NOTICE_NAME_CHARS: usize = 120;
 
 /// What a message about a schedule calls it: the opening of its instruction.
-fn name_in_notice(schedule: &Schedule) -> String {
+fn name_in_notice(state: &AppState, schedule: &Schedule) -> String {
+    let mut message = schedule.message.clone();
+    state.storage.registered_secret_values().mask(&mut message);
     excerpt(
-        schedule.message.lines().next().unwrap_or_default().trim(),
+        message.lines().next().unwrap_or_default().trim(),
         NOTICE_NAME_CHARS,
     )
 }
@@ -3024,6 +3026,8 @@ async fn read_gate_state_digest(
     schedule: &Schedule,
 ) -> Result<GateStateDigest, GatewayError> {
     let runs = storage.list_schedule_runs(schedule.id).await?;
+    let registry = storage.registered_secret_values();
+    let stored_excerpt = |text: &str| masked_excerpt(&registry, text, GATE_DIGEST_EXCERPT_CHARS);
     let recent_runs = runs
         .iter()
         .rev()
@@ -3040,9 +3044,9 @@ async fn read_gate_state_digest(
             gate_reasoning: run
                 .gate
                 .as_ref()
-                .map(|gate| digest_excerpt(&gate.reasoning)),
-            outcome_excerpt: run.output_text.as_deref().map(digest_excerpt),
-            error_excerpt: run.error_message.as_deref().map(digest_excerpt),
+                .map(|gate| stored_excerpt(&gate.reasoning)),
+            outcome_excerpt: run.output_text.as_deref().map(stored_excerpt),
+            error_excerpt: run.error_message.as_deref().map(stored_excerpt),
         })
         .collect();
 
@@ -3053,7 +3057,7 @@ async fn read_gate_state_digest(
             .map(|message| DigestMessage {
                 role: message.role.to_string(),
                 sent_at: message.created_at.to_rfc3339(),
-                excerpt: digest_excerpt(&message.content),
+                excerpt: stored_excerpt(&message.content),
             }),
         SessionPolicy::Fresh { .. } => None,
     };
@@ -3110,7 +3114,7 @@ async fn read_gate_state_digest(
                     seq: event.seq,
                     kind: event.kind,
                     posted_at: event.posted_at.to_rfc3339(),
-                    payload_excerpt: digest_excerpt(&event.payload.to_string()),
+                    payload_excerpt: stored_excerpt(&event.payload.to_string()),
                 })
                 .collect();
             open_workflow_runs.push(DigestWorkflowRun {
@@ -3173,6 +3177,16 @@ async fn read_gate_state_digest(
     })
 }
 
+fn masked_excerpt(
+    registry: &swage_core::RegisteredSecretValues,
+    text: &str,
+    limit: usize,
+) -> String {
+    let mut text = text.to_owned();
+    registry.mask(&mut text);
+    excerpt(&text, limit)
+}
+
 fn digest_excerpt(text: &str) -> String {
     excerpt(text, GATE_DIGEST_EXCERPT_CHARS)
 }
@@ -3208,7 +3222,13 @@ async fn run_gate_check(
             })?;
 
     let mut digest = read_gate_state_digest(&state.storage, schedule).await?;
-    digest.script_output = script_output.map(|output| excerpt(output, SCRIPT_EXCERPT_CHARS));
+    digest.script_output = script_output.map(|output| {
+        masked_excerpt(
+            &state.storage.registered_secret_values(),
+            output,
+            SCRIPT_EXCERPT_CHARS,
+        )
+    });
     let prompt = build_gate_prompt(schedule, gate, &digest);
     // The check runs before any turn of the schedule's, so in no session:
     // keep it with the target conversation and every cause of this firing,
@@ -3420,8 +3440,9 @@ async fn map_schedule(
             if let Some(current) = &schedule.script {
                 run.script = as_the_schedule_holds_it(state, run.script, current);
             }
-            run.output = excerpt(&run.output, SCRIPT_EXCERPT_CHARS);
-            run.errors = excerpt(&run.errors, SCRIPT_EXCERPT_CHARS);
+            let registry = state.storage.registered_secret_values();
+            run.output = masked_excerpt(&registry, &run.output, SCRIPT_EXCERPT_CHARS);
+            run.errors = masked_excerpt(&registry, &run.errors, SCRIPT_EXCERPT_CHARS);
             run
         });
     Ok(wire::Schedule {
@@ -3836,7 +3857,10 @@ mod tests {
             .create_message(swage_storage::fixtures::new_message(
                 thread.id,
                 Role::Assistant,
-                "The queue was empty at last check. ".repeat(20),
+                format!(
+                    "{}private-ending",
+                    "The queue was empty at last check. ".repeat(8)
+                ),
                 0,
             ))
             .await
@@ -3919,6 +3943,9 @@ mod tests {
             .await
             .expect("pending run");
 
+        dyn_storage
+            .registered_secret_values()
+            .replace(vec!["private-ending".into()]);
         let digest = read_gate_state_digest(&dyn_storage, &schedule)
             .await
             .expect("digest");
@@ -3945,6 +3972,7 @@ mod tests {
             .expect("continuation schedules read the target session");
         assert_eq!(message.role, "assistant");
         assert!(message.excerpt.ends_with('…'), "excerpts are bounded");
+        assert!(!message.excerpt.contains("private"));
 
         let prompt = build_gate_prompt(&schedule, schedule.gate.as_ref().expect("gate"), &digest);
         assert!(prompt.contains("## Current state"));

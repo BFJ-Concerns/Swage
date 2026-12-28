@@ -276,7 +276,7 @@ pub(super) async fn run_script(
                 run_id,
                 ScheduleTrouble::ScriptFailed,
                 &message,
-                &failure_notice(schedule, &record),
+                &failure_notice(state, schedule, &record),
             )
             .await?;
             ScriptOutcome::Failed { message, told }
@@ -506,8 +506,8 @@ async fn record_ending(
     Ok(())
 }
 
-fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
-    let name = super::name_in_notice(schedule);
+fn failure_notice(state: &AppState, schedule: &Schedule, record: &ScriptRun) -> String {
+    let name = super::name_in_notice(state, schedule);
     let mut notice = format!(
         "The script for the schedule “{name}” failed.\n\n{}",
         record.problem.as_deref().unwrap_or_default()
@@ -518,7 +518,11 @@ fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
         .find(|text| !text.is_empty());
     if let Some(wrote) = wrote {
         notice.push_str("\n\nIt wrote:\n");
-        notice.push_str(&super::excerpt(wrote, NOTICE_EXCERPT_CHARS));
+        notice.push_str(&super::masked_excerpt(
+            &state.storage.registered_secret_values(),
+            wrote,
+            NOTICE_EXCERPT_CHARS,
+        ));
     }
     if schedule.kind != ScheduleKind::OneShot {
         notice.push_str(
