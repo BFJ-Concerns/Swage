@@ -1423,7 +1423,7 @@ you also choose how far your answer reaches.
 |---|---|
 | A tool's call | The tool is on the `require_approval` list, a hook asked for a review, the call is one a session that reviews actions always asks about, such as installing a plugin (see [Configuration in conversation](#configuration-in-conversation)), or the call can change something and the turn runs without a sandbox that is switched on but could not start |
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
-| A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
+| A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations, or a shell command asks to use a location that needs your permission |
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
@@ -1435,14 +1435,20 @@ you also choose how far your answer reaches.
 
 | Scope | What is remembered | Where it applies |
 |---|---|---|
-| Once | Nothing | The one question you answered |
+| Once | Nothing after this turn | The requested action, or the rest of this turn for a location a shell command asks for |
 | This session | Your answer, kept with the session | Later questions in the same session, across gateway restarts |
 | This topic | Your answer, kept with the topic | Every session of that topic |
 | Everywhere | Your answer | Every session of the install |
 
+When a shell command asks for a **location**, **Allow once** opens it
+immediately. The agent can use it again until the turn ends, even if you
+deny another request and the command never runs. For a **login**, **Allow
+once** lets only that command fetch it. The next command needs its own
+permission.
+
 Each question offers only the scopes that make sense for it. A tool's call,
-a skill, a secret and a location offer all four, except that a session without a
-topic is never offered "this topic". A site is allowed for the session or
+a skill, a secret, a login and a location offer all four, except that a
+session without a topic is never offered "this topic". A site is allowed for the session or
 everywhere. Switching to unrestricted is allowed once or everywhere.
 Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
 Security.

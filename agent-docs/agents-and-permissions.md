@@ -1284,7 +1284,12 @@ is a call's error or part of the result of a command that was stopped
 
 Folders named beside a `shell` call are held this way, and the sandbox policy
 is derived from them. So are stored logins, whether a program fetches one or
-the browser types one. The file tools, the dispatcher's grants and review, the
+the browser types one. For a folder, `once` lasts until the turn ends, even
+if another refusal prevents the command from running. For a login named by
+the command, `once` allows only that command to fetch it (`LoginsOfOneCall`).
+The question says how long the permission lasts.
+
+The file tools, the dispatcher's grants and review, the
 browser's sites, local sockets, a plugin's process and the programs that run a
 turn still decide by the rules under
 [permission presets](#permission-presets).

@@ -357,7 +357,12 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
         .unwrap();
     assert_eq!(result["success"], true, "{result}");
     let person = allowed.ctx.person.clone().unwrap();
-    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    let asked = person.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("until the agent finishes this turn"),
+        "{asked:?}"
+    );
     let decided = allowed.decided().await;
     assert_eq!(decided.len(), 1, "{decided:?}");
     assert_eq!(decided[0]["decision"], "allowed");
@@ -996,7 +1001,9 @@ async fn a_marked_login_waits_for_a_yes_given_to_the_call_that_runs_the_program(
     assert!(person.asked.lock().unwrap().is_empty());
     let given = attended.shell(&fetch, &["login:bank"]).await.unwrap();
     assert_eq!(given["success"], true, "{given}");
-    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    let asked = person.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("this command only"), "{asked:?}");
     // The yes was for that command.
     let refused = attended.shell(&printed, &[]).await.unwrap();
     assert_eq!(

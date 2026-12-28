@@ -225,7 +225,7 @@ impl TurnAccess {
             let decision = match standing {
                 Standing::MustAsk => {
                     let subject = QuestionSubject::for_resource(&resource);
-                    let prompt = prompt(&subject, call.ctx);
+                    let prompt = prompt(&resource, call.ctx);
                     self.ask(subject, prompt, call).await
                 }
                 _ => Decision::Taken,
@@ -721,18 +721,19 @@ fn refusal(tool: &dyn Tool, lacks: Vec<LackedResource>, access: &RunAccess) -> R
 }
 
 /// What the person reads with the question.
-fn prompt(subject: &QuestionSubject, ctx: &dyn ToolContext) -> String {
-    match subject {
-        QuestionSubject::Location { path, access } => {
-            crate::tool::workspace::location_question(ctx, Path::new(path), *access)
-        }
-        _ => format!(
-            "Approval required to use {}",
-            subject.resource().map_or_else(
-                || subject.kind().to_string(),
-                |resource| resource.to_string()
+fn prompt(resource: &Resource, ctx: &dyn ToolContext) -> String {
+    match &resource.item {
+        ResourceItem::Folder { path, access } => {
+            let question = crate::tool::workspace::location_question(ctx, Path::new(path), *access);
+            format!(
+                "{question}\n\nAllow once opens this location until the agent finishes this turn, \
+                 even if this command never runs."
             )
+        }
+        ResourceItem::Login { name, .. } => format!(
+            "Approval required to use the login “{name}”.\n\nAllow once gives this login to this command only."
         ),
+        _ => format!("Approval required to use {resource}"),
     }
 }
 
