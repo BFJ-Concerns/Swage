@@ -2203,7 +2203,7 @@ async fn refusal_during_check(explicit: bool, router: bool) {
     let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
     let provider = json!({"protocol":protocol, "base_url":endpoint.base_url});
     let alias = if router {
-        json!({"protocol":"openai", "api":"chat_completions", "base_url":endpoint.base_url})
+        json!({"protocol":"openai", "api":"chat_completions", "base_url":format!("{}/.", endpoint.base_url)})
     } else {
         provider.clone()
     };

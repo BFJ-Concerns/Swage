@@ -68,7 +68,7 @@ impl KeyMark {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ModelServer {
     protocol: Protocol,
-    base_url: String,
+    route_prefix: String,
     adapter: Option<String>,
 }
 
@@ -82,10 +82,37 @@ impl ModelServer {
                 Protocol::OpenAiResponses | Protocol::OpenRouter => Protocol::OpenAi,
                 protocol => protocol.clone(),
             },
-            base_url: endpoint.request_base_url().to_owned(),
-            adapter: endpoint.adapter.clone(),
+            route_prefix: route_prefix(endpoint),
+            adapter: match endpoint.protocol {
+                Protocol::Plugin => endpoint.adapter.clone(),
+                _ => None,
+            },
         }
     }
+}
+
+/// Parse the address with the separator the adapter appends. Parsing a
+/// bare origin first would insert a slash and equate /messages with
+/// //messages. Plugin routes alone join with exactly one slash.
+fn route_prefix(endpoint: &ProviderEndpointConfig) -> String {
+    let base = endpoint.request_base_url();
+    if endpoint.protocol.runs_installed_program() {
+        return base.to_owned();
+    }
+    let base = match endpoint.protocol {
+        Protocol::Plugin => base.trim_end_matches('/'),
+        _ => base,
+    };
+    let prefix = format!("{base}/");
+    let Ok(mut url) = url::Url::parse(&prefix) else {
+        return prefix;
+    };
+    // Fragments never leave the client. Keep the delimiter where it
+    // also prevents the appended route from reaching the server.
+    if url.fragment().is_some() {
+        url.set_fragment(Some(""));
+    }
+    url.into()
 }
 
 /// An account on a server: what a refused key is refused for, whichever
@@ -204,6 +231,68 @@ mod tests {
 
     fn mark(digest: u8) -> Option<KeyMark> {
         Some(KeyMark::from_keyed_digest(&[digest; 48]))
+    }
+
+    #[test]
+    fn account_aliases_follow_the_http_request_address() {
+        let account = |address: &str, protocol| {
+            ProviderAccount::of(
+                &ProviderEndpointConfig {
+                    protocol,
+                    base_url: Some(address.into()),
+                    ..endpoint()
+                },
+                mark(1),
+            )
+        };
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenRouter,
+            Protocol::OpenAiResponses,
+            Protocol::Anthropic,
+            Protocol::Google,
+        ] {
+            let at = |address| account(address, protocol.clone());
+            let original = at("https://api.example/v1");
+            for alias in [
+                "https://api.example:443/v1",
+                "https://API.example/v1",
+                "https://api.example/proxy/../v1",
+            ] {
+                assert!(original == at(alias), "{alias}");
+            }
+            assert!(at("http://api.example") == at("http://API.example:80"));
+            assert!(at("http://api.example") != at("http://api.example/"));
+            assert!(at("https://api.example/v1#a") == at("https://api.example/v1#b"));
+            assert!(at("https://api.example/v1?route=a") != at("https://api.example/v1?route=b"));
+            for different in [
+                "https://api.example:8443/v1",
+                "https://api.example/V1",
+                "http://api.example/v1",
+                "https://api.example/v1/",
+                "https://other.example/v1",
+            ] {
+                assert!(original != at(different), "{different}");
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_routes_share_one_separator_but_keep_their_adapter() {
+        let account = |url: &str, adapter: &str| {
+            ProviderAccount::of(
+                &ProviderEndpointConfig {
+                    protocol: Protocol::Plugin,
+                    base_url: Some(url.into()),
+                    adapter: Some(adapter.into()),
+                    ..endpoint()
+                },
+                mark(1),
+            )
+        };
+        let original = account("https://proxy.example", "providers.first");
+        assert!(original == account("https://PROXY.example:443/", "providers.first"));
+        assert!(original != account("https://proxy.example", "providers.second"));
     }
 
     #[test]

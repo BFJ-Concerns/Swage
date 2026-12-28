@@ -533,7 +533,13 @@ async fn a_refusal_while_a_wrapper_prepares_a_shared_request_prevents_dispatch()
     )
     .account;
     let first = LiveWork::default().for_account(account.clone());
-    let second = LiveWork::default().for_account(account.clone());
+    let second = LiveWork::default().for_account(swage_config::ProviderAccount::of(
+        &swage_config::ProviderEndpointConfig {
+            base_url: Some(format!("{}/proxy/..", endpoint.base_url())),
+            ..Default::default()
+        },
+        None,
+    ));
     let shared = SharedCall::new(&first);
     let preparing = Arc::new(Preparing::default());
     let wrapper: Arc<dyn CallWrapper> = preparing.clone();
@@ -550,7 +556,7 @@ async fn a_refusal_while_a_wrapper_prepares_a_shared_request_prevents_dispatch()
             ))
             .await
     });
-    let (outcome, ()) = tokio::join!(sending, async {
+    let refuse = async {
         preparing.started.notified().await;
         shared.include(&second);
         second.refused(&ProviderError::Auth {
@@ -558,7 +564,12 @@ async fn a_refusal_while_a_wrapper_prepares_a_shared_request_prevents_dispatch()
             provider: "another name".into(),
         });
         preparing.release.notify_one();
-    });
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(sending, refuse)
+    })
+    .await
+    .expect("the refusal stops dispatch");
     assert!(matches!(outcome, Err(SendError::Stopped(_))));
     assert_eq!(endpoint.received(1).await, b"");
     assert!(
