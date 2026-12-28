@@ -21,7 +21,8 @@ and text as it writes them.
 A run that has asked a question is under *Waiting on you*, with what it asks
 and a way to its page to answer it. It stays there until somebody answers or
 the run ends. A run parked on anything else, such as a timer, is under
-*Waiting workflows*.
+*Waiting workflows*, and so is one the gateway stopped under that has not
+resumed yet, marked *Interrupted*.
 
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left
@@ -161,9 +162,13 @@ that checks one reader's work with another says in its result which model
 and family answered each side's calls, and how many of those calls answered:
 name models of two families to have the check cross families. Its
 `cross_family` is `true` only where both sides' work came back for each piece
-they were both given, from models of known families that differ. A piece only
-one reader answered for, or one where another family's model stood in, does
-not make it true.
+they were both given, from models of known families that differ. What counts is
+the model that answered. Where another model stood in for a reader, the piece
+still has its second family if the stand-in's family is known and differs from
+the other reader's. A piece only one reader answered for does not make it true.
+The commitment audit reads a transcript again where a miner found nothing in
+it, and goes by that second reading for both `cross_family` and the gaps it
+reports.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
@@ -684,8 +689,9 @@ runs that are not due but are owed an ending: one the engine reached, or a
 cancellation (see Cancellation). It then takes the interrupted runs, and after
 them the parked runs whose `wake_at` has arrived, and ends each one that is
 owed an ending or relaunches it by replaying its journal. Where the engine
-cannot be prepared for a relaunch, the run returns to interrupted for the next
-pass, and that write is tried again until it succeeds. The first pass runs
+cannot be prepared for a relaunch, or the run cannot be read back once it is
+marked running, it returns to interrupted for the next pass, and that write is
+tried again until it succeeds. Resuming a run by hand goes the same way. The first pass runs
 immediately at gateway startup — the boot resume — picking up both stale
 interrupted runs and any parked runs that became due while the gateway was
 down.
@@ -889,14 +895,14 @@ before the ending is written writes that same ending the next time the run
 is taken up, and the script never runs again. Only if neither could be
 written is the run treated as after a crash: a cancelled run is still ended
 as cancelled, and any other is replayed from its journal. A composed child
-whose parent has been stopped, has ended, or has reached an ending not yet
-written is ended rather than woken or resumed.
+whose parent has been stopped, has ended, has reached an ending not yet
+written, or can never resume because its script is no longer there is ended
+rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
-*Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page. An interrupted run
-has the button in neither place: send `POST /api/workflow-runs/{id}/cancel`
-with no body, which works for any run. What the request returns depends on the
-run:
+*Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page.
+A client sends `POST /api/workflow-runs/{id}/cancel` with no body. What the
+request returns depends on the run:
 
 - A parked or interrupted run comes back already `cancelled`.
 - A running run comes back as it stood when the cancellation was accepted,

@@ -278,7 +278,7 @@ async fn prepare_generation(
 /// engine. A write that fails is tried again apart from the caller, so the
 /// wake pass is not held up, until it succeeds; a gateway that stops first
 /// leaves the run `running`, and the next start marks it interrupted.
-async fn return_unlaunched_run(state: &AppState, run_id: Uuid) {
+pub(super) async fn return_unlaunched_run(state: &AppState, run_id: Uuid) {
     if try_return_unlaunched_run(state, run_id).await {
         return;
     }
