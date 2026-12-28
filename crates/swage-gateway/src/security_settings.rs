@@ -663,12 +663,15 @@ impl ResolvedScope {
     async fn reading(&self, state: &AppState) -> Result<Reading, ApiError> {
         let (config, layers, mut bundles, inherited, local_grants) =
             self.configuration(state).await?;
-        let effective = checks_of(state, &config);
+        let mut effective = checks_of(&config);
+        // A bypass the gateway started with holds until it stops, whatever
+        // the file says since.
+        effective.questions_skipped |= state.config.dangerously_skip_permissions;
         // A topic's or an agent's file is in force as it stands.
         let file = self.file();
         let after_restart = if file.scope == SettingsScope::Install {
             let written = read_partial(&file.path, &file.level).await?;
-            let checks = checks_of(state, &swage_config::merge::resolve(written));
+            let checks = checks_of(&swage_config::merge::resolve(written));
             (checks != effective).then_some(checks)
         } else {
             None
@@ -958,15 +961,14 @@ fn available_tools(state: &AppState, config: &swage_config::ResolvedConfig) -> V
 }
 
 /// The security checks as `config` sets them.
-fn checks_of(state: &AppState, config: &swage_config::ResolvedConfig) -> EffectiveSecurityChecks {
+fn checks_of(config: &swage_config::ResolvedConfig) -> EffectiveSecurityChecks {
     EffectiveSecurityChecks {
         sandbox_enabled: config.sandbox.enabled,
         sandbox_network: config.sandbox.network,
         require_approval: config.runtime.tools.permissions.require_approval.clone(),
         access_gate: config.server.access,
         permission_preset: config.permission_preset,
-        questions_skipped: config.dangerously_skip_permissions
-            || state.config.dangerously_skip_permissions,
+        questions_skipped: config.dangerously_skip_permissions,
         local_sockets: config.sandbox.local_sockets.clone(),
         egress_hosts: config.sandbox.egress_hosts.clone(),
         environment_passthrough: config.sandbox.environment_passthrough.clone(),
@@ -3280,6 +3282,30 @@ mod tests {
                  approval prompts relaxed"
             )
         );
+    }
+
+    /// The gateway keeps the bypass it started with until it stops, and the
+    /// file decides what the next start does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_bypass_taken_out_of_the_file_ends_at_the_restart() {
+        let (mut state, _storage, root) = fixture().await;
+        let mut started = state.active_config();
+        started.dangerously_skip_permissions = true;
+        *state.runtime_config.write().unwrap() = started.clone();
+        state.config = started;
+        let path = root.path().join("config.toml");
+        std::fs::write(&path, "dangerously_skip_permissions = true").unwrap();
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        assert!(reading.effective.questions_skipped);
+        assert_eq!(reading.after_restart, None);
+        std::fs::write(&path, "").unwrap();
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        assert!(reading.effective.questions_skipped);
+        assert!(!reading.after_restart.unwrap().questions_skipped);
     }
 
     #[tokio::test(flavor = "multi_thread")]

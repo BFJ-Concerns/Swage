@@ -251,7 +251,6 @@
         else await reload();
       }
       showControls(security!);
-      await onSaved?.();
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
     } catch (err) {
       const refused = err instanceof ApiError && err.status < 500;
@@ -259,7 +258,11 @@
       // Without a refusal the save may have landed all the same.
       if (!refused) await reload();
     }
-    finally { busy = false; }
+    if (notice) {
+      try { await onSaved?.(); }
+      catch { notice += " The other Settings pages could not be read again, so reload before you change anything there."; }
+    }
+    busy = false;
   }
 </script>
 

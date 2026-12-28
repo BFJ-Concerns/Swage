@@ -560,6 +560,23 @@ it("shows what is running after a save that got no answer, and keeps what was ty
   expect(hostsControl().value).toContain("typed.test");
 });
 
+it("says a save was made though the rest of Settings could not be read after it", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(proxiedReading(["held.test"]));
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(proxiedReading(["held.test", "typed.test"]));
+  const onSaved = vi.fn().mockRejectedValue(new ApiError(400, "validation_error", "config.toml line 3 is unfinished"));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { onSaved } });
+  await settle();
+  hostsControl().value = "held.test\ntyped.test";
+  hostsControl().dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(onSaved).toHaveBeenCalledOnce();
+  expect(document.querySelector('form [role="alert"]')).toBeNull();
+  expect(document.body.textContent).toContain("Saved.");
+  expect(document.body.textContent).toContain("could not be read again");
+  expect(document.querySelector<HTMLFieldSetElement>("form fieldset")!.disabled).toBe(false);
+});
+
 it("tells what is running from what a hand edit put in the file", async () => {
   const reading = proxiedReading(["running.test"]);
   reading.overrides.egress_hosts = ["written.test"];
