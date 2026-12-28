@@ -295,13 +295,15 @@ async fn program_result(
     limit: usize,
 ) -> Value {
     let mut result = serde_json::json!({});
+    if run.interruption.is_some() || run.output_incomplete.is_some() {
+        result["partial"] = Value::Bool(true);
+    }
     printout.report_leading(ctx, limit, &mut result).await;
     result["success"] = Value::Bool(run.traceback.is_none() && run.interruption.is_none());
     if let Some(traceback) = run.traceback {
         result["traceback"] = Value::String(traceback);
     }
     if let Some(reason) = run.interruption {
-        result["partial"] = Value::Bool(true);
         result["diagnostic"] = Value::String(reason.to_string());
         match reason {
             PythonWorkerError::Stopped => result["stopped"] = Value::Bool(true),
@@ -310,7 +312,6 @@ async fn program_result(
         }
     }
     if let Some(reason) = run.output_incomplete {
-        result["partial"] = Value::Bool(true);
         result["output_incomplete"] = Value::String(reason);
     }
     result

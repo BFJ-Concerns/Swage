@@ -4,6 +4,7 @@
 //! rejects binary files, and truncates output that exceeds the configured limit.
 
 use super::call_limits;
+use super::cut_edges::{AROUND, Cut};
 use super::output_window::optional_offset_bytes;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -255,16 +256,19 @@ fn read_window(
     if known_total.is_some_and(|total| offset as u64 > total) {
         return Err(invalid());
     }
+    let before = offset.min(AROUND);
     source
-        .seek(SeekFrom::Start(offset as u64))
+        .seek(SeekFrom::Start((offset - before) as u64))
         .map_err(|e| failure(e.to_string()))?;
-    let mut bytes = Vec::with_capacity(max_bytes.min(8192));
+    let mut around = Vec::with_capacity(before + max_bytes.min(8192));
     // Include one byte of lookahead even when a single wide character exceeds the budget.
     let window_bytes = max_bytes.saturating_add(3).max(5);
+    let wanted = window_bytes.saturating_add(before + AROUND);
     source
-        .take(window_bytes as u64)
-        .read_to_end(&mut bytes)
+        .take(wanted as u64)
+        .read_to_end(&mut around)
         .map_err(|e| failure(e.to_string()))?;
+    let (before, bytes) = around.split_at(before.min(around.len()));
 
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
@@ -297,6 +301,15 @@ fn read_window(
     let next = offset + consumed;
     let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
     let mut result = json!({"output": output});
+    let after = &bytes[consumed..];
+    if !before.is_empty() || !after.is_empty() {
+        Cut::Page {
+            before: String::from_utf8_lossy(before).into_owned(),
+            after: String::from_utf8_lossy(after).into_owned(),
+            goes_on: around.len() == wanted,
+        }
+        .note_in(&mut result);
+    }
     if offset > 0 || has_more {
         result["offset_bytes"] = json!(offset);
         result["total_bytes"] = json!(known_total);
@@ -603,7 +616,7 @@ mod regression_tests {
         let source = Guarded {
             inner: std::io::Cursor::new(vec![b'x'; 1_000_000]),
             consumed: 0,
-            allowance: 8192 + 20,
+            allowance: 8192 + 20 + 2 * AROUND,
         };
         let result = read_window(
             source,

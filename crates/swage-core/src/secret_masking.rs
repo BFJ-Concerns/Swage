@@ -7,6 +7,7 @@
 //! durable record masks through it, so a value reaches no record however it
 //! came in.
 
+mod cut;
 mod open_document;
 mod recognise;
 mod shell;
@@ -19,6 +20,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use uuid::Uuid;
 
+pub use cut::{mask_passage, value_across};
 pub use recognise::unfinished_document;
 use recognise::{Candidate, literal_forms};
 pub use stream::StreamMasking;

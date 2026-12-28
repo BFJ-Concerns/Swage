@@ -2,6 +2,8 @@
 use serde_json::{Value, json};
 use swage_core::ToolError;
 
+use super::cut_edges::{AROUND, Cut};
+
 pub(super) fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
     match params.get("offset_bytes") {
         Some(Value::Number(number)) => {
@@ -32,6 +34,10 @@ pub(super) struct OutputWindow {
     pub(super) offset: usize,
     pub(super) limit: usize,
     pub(super) boundary: bool,
+    /// What stands in the stream just before and just behind the slice
+    /// ([`AROUND`] at most of each).
+    before: String,
+    after: String,
 }
 
 impl OutputWindow {
@@ -43,15 +49,42 @@ impl OutputWindow {
             offset,
             limit,
             boundary: offset == 0,
+            before: String::new(),
+            after: String::new(),
         }
+    }
+
+    /// Stand where `other` does in the stream, with none of its slice.
+    pub(super) fn follow(&mut self, other: &Self) {
+        self.total_bytes = other.total_bytes;
+        self.matches = other.matches;
+        self.boundary = other.boundary;
+        self.before.clone_from(&other.before);
+        self.after.clone_from(&other.after);
+    }
+
+    /// Take in the beginning of a stream that `page` holds, as one entry.
+    pub(super) fn page_entry(&mut self, page: &Self) {
+        self.entry(&page.output);
+        self.matches += page.matches - 1;
+        // A page that left something out is itself as long as this slice.
+        if page.total_bytes > page.output.len() {
+            self.total_bytes += page.total_bytes - page.output.len();
+            self.push_after(&page.after);
+        }
+    }
+
+    fn push_after(&mut self, text: &str) {
+        let room = AROUND.saturating_sub(self.after.len());
+        self.after.push_str(&text[..text.floor_char_boundary(room)]);
     }
 
     /// A line retains only its own slice; earlier results never need copying.
     pub(super) fn commit_line(&mut self, line: &Self) {
+        let matches = self.matches + 1;
         self.output.push_str(&line.output);
-        self.total_bytes = line.total_bytes;
-        self.boundary = line.boundary;
-        self.matches += 1;
+        self.follow(line);
+        self.matches = matches;
     }
 
     pub(super) fn push(&mut self, text: &str) {
@@ -65,7 +98,15 @@ impl OutputWindow {
             .offset
             .saturating_add(self.limit)
             .saturating_sub(before);
+        if start > 0 {
+            let to = text.floor_char_boundary(start);
+            let near = text.ceil_char_boundary(start.saturating_sub(AROUND).min(to));
+            self.before.push_str(&text[near..to]);
+        }
         if start >= text.len() || end <= start || !self.boundary {
+            if start == 0 {
+                self.push_after(text);
+            }
             return;
         }
         let mut end = text.floor_char_boundary(end);
@@ -73,6 +114,7 @@ impl OutputWindow {
             end = text.ceil_char_boundary(start + 1);
         }
         self.output.push_str(&text[start..end]);
+        self.push_after(&text[end..]);
     }
 
     pub(super) fn entry(&mut self, text: &str) {
@@ -108,6 +150,15 @@ impl OutputWindow {
         }
         let next = self.offset + self.output.len();
         let mut result = json!({"output": self.output});
+        if !self.before.is_empty() || !self.after.is_empty() {
+            let goes_on = self.after.len() + 3 >= AROUND;
+            Cut::Page {
+                before: self.before,
+                after: self.after,
+                goes_on,
+            }
+            .note_in(&mut result);
+        }
         if self.offset > 0 || next < self.total_bytes {
             result["offset_bytes"] = json!(self.offset);
             result["total_bytes"] = json!(self.total_bytes);

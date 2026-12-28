@@ -752,6 +752,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let mut result = self
             .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
+        self.storage
+            .registered_secret_values()
+            .with_current(|values| crate::tool::cut_edges::settle(&mut result, values));
         let call = of_this_call.map(|logins| logins.id());
         if let Some(access) = runs_programs {
             if self.call_policy.is_some_and(|policy| policy.sandboxed) {
