@@ -22,6 +22,7 @@ export const settingsApi = () => ({
   fetchProviderSecrets: vi.fn(async () => ({ secrets: [] })),
   fetchProviderSignIn: vi.fn(async () => ({ status: "signed_out", account: null })),
   startProviderSignIn: vi.fn(),
+  signOutProvider: vi.fn(),
   fetchSettings: vi.fn(),
   fetchSettingsChoices: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
@@ -34,6 +35,7 @@ export const settingsApi = () => ({
 
 export const agentDefinitionsApi = () => ({
   agentCatalogue: vi.fn(),
+  listEffectiveAgentDefinitions: vi.fn(async () => []),
   globalAgentDefinitions: vi.fn(),
 });
 

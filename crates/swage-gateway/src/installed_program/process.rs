@@ -1,13 +1,15 @@
 //! Starting a maker's program and speaking with it in lines of JSON.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use swage_core::{HeldSecretValue, RegisteredSecretValues};
 use swage_sandbox::{ChildProcessManager, CommandPlacement, construct_environment};
+use tempfile::TempDir;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines,
 };
@@ -35,12 +37,51 @@ pub(crate) struct Launch {
 pub(crate) trait Launcher: Send + Sync {
     fn launch(&self, launch: Launch) -> std::io::Result<Running>;
 
-    /// The home folder the programs it starts keep what is theirs in.
-    fn home(&self) -> Option<PathBuf>;
+    /// What the person has `name` set to in the environment the programs'
+    /// folders are found by.
+    fn variable(&self, name: &str) -> Option<OsString>;
+
+    /// An empty folder for the files of one run, which nobody else on the
+    /// machine may read. It goes as it is dropped, or where that never
+    /// happens, as the gateway next starts.
+    fn folder(&self) -> std::io::Result<TempDir>;
+
+    /// Keep `value`, which a program is handed, out of all that is shown and
+    /// recorded from now on.
+    fn conceal(&self, value: &str);
 }
 
-/// Starts the program installed on this machine.
-pub(crate) struct Installed;
+/// Where the files of a run are kept, beneath the data root.
+const RUN_FILES: &str = "program-runs";
+
+/// Remove the files of runs that a gateway on `data_root` was cut off in. No
+/// run may have started yet.
+pub(crate) fn clear_run_files(data_root: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(data_root.join(RUN_FILES)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Starts the programs installed on this machine.
+pub(crate) struct Installed {
+    data_root: PathBuf,
+    secrets: RegisteredSecretValues,
+    /// The values programs have been handed. Each is kept out of what is
+    /// shown and recorded for as long as the gateway runs, since whoever a
+    /// program hands one to can repeat it after the run.
+    concealed: Mutex<Vec<HeldSecretValue>>,
+}
+
+impl Installed {
+    pub(crate) fn new(data_root: PathBuf, secrets: RegisteredSecretValues) -> Self {
+        Self {
+            data_root,
+            secrets,
+            concealed: Mutex::default(),
+        }
+    }
+}
 
 impl Launcher for Installed {
     fn launch(&self, launch: Launch) -> std::io::Result<Running> {
@@ -71,8 +112,24 @@ impl Launcher for Installed {
         Ok(running)
     }
 
-    fn home(&self) -> Option<PathBuf> {
-        std::env::var_os("HOME").map(PathBuf::from)
+    fn variable(&self, name: &str) -> Option<OsString> {
+        std::env::var_os(name).filter(|value| !value.is_empty())
+    }
+
+    fn folder(&self) -> std::io::Result<TempDir> {
+        let runs = self.data_root.join(RUN_FILES);
+        std::fs::create_dir_all(&runs)?;
+        TempDir::with_prefix_in("run-", runs)
+    }
+
+    fn conceal(&self, value: &str) {
+        let mut concealed = self
+            .concealed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if concealed.iter().all(|known| known.value() != value) {
+            concealed.push(self.secrets.hold(value));
+        }
     }
 }
 
@@ -80,7 +137,7 @@ impl Launcher for Installed {
 pub(crate) struct Running {
     input: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     output: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
-    errors: Arc<Mutex<String>>,
+    errors: Arc<Mutex<Vec<u8>>>,
     /// What reads the error output, until it has read all of it.
     reading_errors: Option<JoinHandle<()>>,
     process: Option<ChildProcessManager>,
@@ -116,13 +173,27 @@ impl Running {
     fn keep_errors(&mut self, mut from: impl AsyncRead + Send + Unpin + 'static) {
         let kept = Arc::clone(&self.errors);
         self.reading_errors = Some(tokio::spawn(async move {
+            // A cut key's suffix is no longer recognisable to the masker.
+            // Discard it through the next separator, even across reads. Keep
+            // bytes until display so a split UTF-8 character stays intact.
+            let mut skipping_word = false;
             let mut piece = [0; 1024];
             while let Ok(read @ 1..) = from.read(&mut piece).await {
                 let mut kept = kept.lock().unwrap_or_else(|error| error.into_inner());
-                kept.push_str(&String::from_utf8_lossy(&piece[..read]));
+                kept.extend_from_slice(&piece[..read]);
                 let excess = kept.len().saturating_sub(ERROR_OUTPUT_KEPT);
-                let excess = kept.ceil_char_boundary(excess);
-                kept.drain(..excess);
+                if excess > 0 {
+                    skipping_word = !kept[excess - 1].is_ascii_whitespace();
+                    kept.drain(..excess);
+                }
+                if skipping_word {
+                    if let Some(end) = kept.iter().position(u8::is_ascii_whitespace) {
+                        kept.drain(..=end);
+                        skipping_word = false;
+                    } else {
+                        kept.clear();
+                    }
+                }
             }
         }));
     }
@@ -133,7 +204,7 @@ impl Running {
             .errors
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        kept.trim().to_owned()
+        String::from_utf8_lossy(&kept).trim().to_owned()
     }
 
     pub(crate) async fn send(&mut self, message: &Value) -> std::io::Result<()> {
@@ -161,7 +232,11 @@ impl Running {
             match serde_json::from_str(&line) {
                 Ok(message) => return Ok(Some(message)),
                 Err(_) if line.trim().is_empty() => {}
-                Err(_) => tracing::debug!(%line, "a program wrote a line that is no message"),
+                // It may hold a key: nothing says what the program printed.
+                Err(_) => tracing::debug!(
+                    length = line.len(),
+                    "a program wrote a line that is no message"
+                ),
             }
         }
         Ok(None)
@@ -250,6 +325,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn installed() -> Installed {
+        Installed::new(PathBuf::new(), RegisteredSecretValues::default())
+    }
+
+    /// A run's files may hold the person's key, so those of a run that the
+    /// gateway was cut off in go as it next starts.
+    #[test]
+    fn the_files_of_a_run_cut_off_go_as_the_gateway_next_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = Installed::new(root.path().to_owned(), RegisteredSecretValues::default());
+        let kept = root.path().join("config.toml");
+        std::fs::write(&kept, "").unwrap();
+        // A run cut off drops nothing.
+        let folder = installed.folder().unwrap().keep();
+        std::fs::write(folder.join("setup.json"), "a key").unwrap();
+        clear_run_files(root.path()).unwrap();
+        assert!(!folder.exists());
+        assert!(kept.exists());
+        clear_run_files(root.path()).unwrap();
+        installed.folder().unwrap();
+    }
+
     fn shell(script: &str) -> Launch {
         Launch {
             command: "sh".into(),
@@ -261,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn messages_pass_both_ways_and_other_lines_are_passed_over() {
-        let mut running = Installed
+        let mut running = installed()
             .launch(shell(
                 r#"echo starting; read line; echo "$line"; echo "{\"given\":\"$GIVEN\"}"; echo oh no >&2"#,
             ))
@@ -281,8 +378,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_cut_from_error_output_stays_out_until_the_next_word() {
+        // The cut falls inside the key, with several more reads of it to
+        // come. The program can stop there or go on to give a useful error.
+        let key = "x".repeat(2 * ERROR_OUTPUT_KEPT + 1);
+        for (after, expected) in [("", ""), ("\npermission denied", "permission denied")] {
+            let mut running = Running::over(tokio::io::sink(), tokio::io::empty());
+            let errors = format!("refused {key}tail{after}");
+            running.keep_errors(std::io::Cursor::new(errors));
+            assert_eq!(running.output().await.unwrap().errors, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn a_program_s_output_is_all_of_both_streams_and_how_it_ended() {
-        let output = Installed
+        let output = installed()
             .launch(shell(
                 "echo listed; exec >&-; sleep 0.2; echo signed in >&2; exit 3",
             ))
@@ -298,7 +408,7 @@ mod tests {
     /// Start a program that runs `first` and then a child, and give the
     /// child's id.
     async fn with_a_child(first: &str) -> (Running, i64) {
-        let mut running = Installed
+        let mut running = installed()
             .launch(shell(&format!(
                 r#"{first} sleep 300 >/dev/null 2>&1 & echo "{{\"child\":$!}}"; wait"#
             )))

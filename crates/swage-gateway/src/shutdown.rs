@@ -620,19 +620,25 @@ async fn resume_delegating_parent(
     // A parent that drained the queue continues for the inputs it admitted:
     // their attendance and destinations, not those of a neighbour refused
     // at admission. Any other parent keeps its own attribution.
-    let (attended, delivery_targets) = match storage.admitted_queued_sources(parent.id).await? {
-        Some(sources) => (
-            sources.iter().any(|source| source.attended),
-            sources
-                .iter()
-                .flat_map(|source| source.delivery_targets.iter().cloned())
-                .collect(),
-        ),
-        None => (
-            parent.attribution.attended,
-            parent.attribution.delivery_targets.clone(),
-        ),
-    };
+    // Work it had taken up goes on under the Stops and for the schedules it
+    // already had.
+    let (attended, delivery_targets, turn_options) =
+        match storage.admitted_queued_sources(parent.id).await? {
+            Some(sources) => (
+                sources.iter().any(|source| source.attended),
+                sources
+                    .iter()
+                    .flat_map(|source| source.delivery_targets.iter().cloned())
+                    .collect(),
+                Some(crate::resumption::carried_by(storage, parent.id, &sources).await?)
+                    .filter(swage_storage::QueuedTurnOptions::continues_work),
+            ),
+            None => (
+                parent.attribution.attended,
+                parent.attribution.delivery_targets.clone(),
+                None,
+            ),
+        };
     let channel_message_ids = storage
         .list_channel_messages_by_turn(parent.id)
         .await?
@@ -646,7 +652,7 @@ async fn resume_delegating_parent(
             NewQueuedTurnInput {
                 own_turn: false,
                 requested_model: None,
-                turn_options: None,
+                turn_options,
                 skill_names: Vec::new(),
                 delivery_targets,
                 client_id: None,

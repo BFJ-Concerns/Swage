@@ -339,6 +339,9 @@ async fn stop_work(
         .stop_and_drain(crate::session_authority::AuthorityChange::Removal)
         .await;
     state.plugins.stop_session(session_id).await;
+    if let Some(turn_id) = turn {
+        crate::resumption::stop_what_follows(state, turn_id, None).await;
+    }
     recorded?;
     Ok(turn.is_some() || stopped > 0)
 }

@@ -327,9 +327,13 @@ async fn run_admitted(
     let io_root = held.io_root();
     // Every record written from here on is masked against the registered
     // values, so they are read before the start records anything.
+    let background_shutdown = stop.child_token();
+    let _cancel_on_exit = background_shutdown.clone().drop_guard();
     let startup_secret_manager = crate::secret::SecretManager::new(
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
-    );
+    )
+    .stopping_on(background_shutdown.clone())
+    .storing_in(&config.runtime.logins);
     startup_secret_manager
         .read_registered_values_at_start()
         .await
@@ -346,6 +350,9 @@ async fn run_admitted(
         config.sandbox.environment_passthrough.clone(),
     );
     info!(root = %root.display(), "Swage data root resolved");
+    // Beside the start, which a locked password store must not hold up.
+    let other_stores = startup_secret_manager.clone();
+    tokio::spawn(async move { other_stores.read_other_stores().await });
     if let Err(problem) = swage_config::ModelListings::load(&root) {
         warn!(%problem, "the saved model listings could not be read");
     }
@@ -390,10 +397,10 @@ async fn run_admitted(
         provider_call_wrapper,
     )
     .await;
-    let telegram = create_telegram_client(&config, &startup_secret_manager).await;
 
     state.replace_voice_provider(voice_provider);
-    state.telegram = telegram;
+    state.secret_manager = Arc::new(startup_secret_manager);
+    state.telegram = create_telegram_client(&state);
     state.fresh_start = Some(Arc::new(fresh_start));
     // The wrappers are served from the plugins this state holds, loaded
     // below; a call made before they load is stopped, never sent unwrapped.
@@ -603,6 +610,9 @@ async fn run_admitted(
             "Failed to register the Codex auth store as governed secrets: {error}"
         ));
     }
+    if let Err(error) = crate::installed_program::process::clear_run_files(&state.config_root) {
+        warn!(%error, "files an installed program was given in an earlier run could not be removed");
+    }
     if let Err(error) = recover_worktrees_after_crash(&state).await {
         return Err(format!("Worktree startup recovery failed: {error}"));
     }
@@ -697,7 +707,6 @@ async fn run_admitted(
     })?;
     state.start_agent_message_expiry();
     let router = crate::server::build_router(state.clone());
-    let background_shutdown = stop.child_token();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
         state.clone(),
         background_shutdown.clone(),
@@ -713,6 +722,22 @@ async fn run_admitted(
     // The inactivity archive: hides sessions nobody has spoken in for the
     // configured delay, first pass at startup.
     let archive_handle = crate::session_archive::spawn_archive_loop_until_cancelled(
+        state.clone(),
+        background_shutdown.clone(),
+    );
+    let login_answer_handle = crate::background_loop::spawn_periodic_loop(
+        std::time::Duration::from_secs(30),
+        background_shutdown.clone(),
+        "could not deliver outstanding login answers",
+        {
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                async move { crate::login::request::recover(&state).await }
+            }
+        },
+    );
+    let login_removal_handle = crate::login::spawn_removal_loop_until_cancelled(
         state.clone(),
         background_shutdown.clone(),
     );
@@ -859,6 +884,8 @@ async fn run_admitted(
             ("workflow wake", workflow_wake_handle),
             ("attachment ingestion", attachment_handle),
             ("session archive", archive_handle),
+            ("login answers", login_answer_handle),
+            ("login removal", login_removal_handle),
             ("memory curation", curation_handle),
             ("channel queue", queue_handle),
         ] {
@@ -1065,30 +1092,28 @@ pub(crate) async fn read_provider_api_key(
     })
 }
 
-async fn create_telegram_client(
-    config: &swage_config::ResolvedConfig,
-    secret_manager: &crate::secret::SecretManager,
+pub(crate) fn create_telegram_client(
+    state: &crate::state::AppState,
 ) -> Option<Arc<crate::telegram::TelegramClient>> {
-    let telegram = config.channels.telegram.as_ref()?;
+    use crate::telegram::{TelegramClient, TelegramClientConfig};
 
-    let token = match resolve_telegram_token(telegram, secret_manager).await {
-        Ok(token) => token,
-        Err(error) => {
-            tracing::warn!(
-                "Telegram channel credential resolution failed: {error}. \
-                 The server will start, but Telegram polling will stay disabled \
-                 until configuration is fixed."
-            );
-            return None;
-        }
-    };
-
+    let telegram = state.config.channels.telegram.as_ref()?;
     let timeout = std::time::Duration::from_secs(telegram.poll_timeout_secs.saturating_add(10));
-    match crate::telegram::TelegramClient::new(crate::telegram::TelegramClientConfig {
-        base_url: telegram.api_base_url.clone(),
-        token,
-        request_timeout: timeout,
-    }) {
+    let client = if let Some(reference) = &telegram.bot_token_secret_ref {
+        // A revoked token can be restored while the gateway is running.
+        TelegramClient::with_secret(&telegram.api_base_url, timeout, state, reference.clone())
+    } else {
+        resolve_telegram_env_token(telegram)
+            .map_err(swage_core::GatewayError::ValidationError)
+            .and_then(|token| {
+                TelegramClient::new(TelegramClientConfig {
+                    base_url: telegram.api_base_url.clone(),
+                    token,
+                    request_timeout: timeout,
+                })
+            })
+    };
+    match client {
         Ok(client) => Some(Arc::new(client)),
         Err(error) => {
             tracing::warn!(
@@ -1101,23 +1126,9 @@ async fn create_telegram_client(
     }
 }
 
-async fn resolve_telegram_token(
+fn resolve_telegram_env_token(
     telegram: &swage_config::TelegramChannelConfig,
-    secret_manager: &crate::secret::SecretManager,
 ) -> Result<String, String> {
-    if let Some(reference) = telegram.bot_token_secret_ref.as_deref() {
-        let resolved = secret_manager.resolve(reference).await.map_err(|error| {
-            format!("failed to resolve telegram credential {reference}: {error}")
-        })?;
-        if resolved.record.material_kind != "channel_token" {
-            return Err(format!(
-                "telegram credential {reference} has material_kind '{}', expected 'channel_token'",
-                resolved.record.material_kind
-            ));
-        }
-        return Ok(resolved.value);
-    }
-
     if let Some(env_var) = telegram.bot_token_env.as_deref() {
         warn!(
             "Telegram channel is using legacy bot_token_env credential resolution. \
@@ -1741,6 +1752,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(WorkflowHoldTool),
         Arc::new(SessionVariableTool),
         Arc::new(crate::tool::session_effort::SessionEffortTool),
+        Arc::new(crate::tool::login::LoginTool),
         // Knowledge-base tools: the topic's gathered external evidence.
         // Host-only; read, capture authoring, and curation authoring are
         // separately grantable.
@@ -3892,6 +3904,7 @@ mod tests {
                             base_url: Some(primary_base_url),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                             api: None,
                         },
@@ -3908,6 +3921,7 @@ mod tests {
                             base_url: Some(secondary_base_url),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                             api: None,
                         },
@@ -4025,6 +4039,7 @@ mod tests {
                         base_url: None,
                         command: None,
                         state_dir: None,
+                        program_setup: false,
                         plaintext_credentials: Default::default(),
                         api: None,
                     },
@@ -4131,6 +4146,7 @@ mod tests {
             base_url: Some("https://provider.invalid".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
             api: None,
         };
@@ -4175,8 +4191,7 @@ mod tests {
                     None,
                 )
                 .await;
-                resolve_telegram_token(&telegram, &secret_manager)
-                    .await
+                resolve_telegram_env_token(&telegram)
                     .expect("legacy Telegram environment credential should still resolve")
             })
             .await;
@@ -4226,6 +4241,7 @@ mod tests {
                             base_url: Some("http://localhost/openai".to_string()),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                             api: None,
                         },
@@ -4242,6 +4258,7 @@ mod tests {
                             base_url: Some("http://localhost/anthropic".to_string()),
                             command: None,
                             state_dir: None,
+                            program_setup: false,
                             plaintext_credentials: Default::default(),
                             api: None,
                         },
@@ -4297,6 +4314,7 @@ mod tests {
             base_url: Some(base_url),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
             api: None,
         }
@@ -5913,6 +5931,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_PROVIDER_SECRET_REF_TEST".into()),
+                details: Default::default(),
             })
             .await
             .expect("secret should be created");
@@ -5927,6 +5946,7 @@ mod tests {
             base_url: Some("https://provider.invalid".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
             api: None,
         };
@@ -6001,6 +6021,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some(file.path().to_string_lossy().into_owned()),
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -6045,6 +6066,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_PROVIDER_KEY_READ_ONCE_TEST".into()),
+                details: Default::default(),
             })
             .await
             .expect("secret should be created");

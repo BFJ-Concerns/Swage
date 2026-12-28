@@ -198,9 +198,9 @@ parameters and body schema and runs nothing.
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
 | `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; `get_thread` with `around_message_id` reads the few messages about a match. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
-| `secret` (not in the bundle; outside `*`) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
+| `secret` (not in the bundle; outside `*`) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
-| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
+| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env`, `file` or `command` secret, a login in the person's own password store included, by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | The questions in Activity's *Waiting on you*. See [Answering another conversation's question](#answering-another-conversations-question) |
 | `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `restore_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `restore_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
@@ -251,7 +251,7 @@ session.
 | `create_channel_link_code` | `configuration_change`, `entity_kind` `channel_link_code`, with the code left out | `source`, `session_id` |
 | By `turn_graph` | `turn_graph_revision_activated` or `turn_graph_revision_failed` | `session_id` |
 | By `plugin_package` | `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` or `secret_revoked` | `session_id`; `source` too on the last three |
-| By `secret` | `created`, `generated`, `rotated`, `revoked` or `restored` | `source`, `session_id` |
+| By `secret` | `created`, `generated`, `changed`, `rotated`, `revoked`, `restored` or `removed` | `source`, `session_id` |
 | `forget_remembered_answer` | `answer_forgotten` | `source`, `agent_id`, `agent_session_id`, `agent_turn_id`; `session_id` is the session the answer was remembered for, if any |
 | By a stand-in | `agent_stood_in` | `source`, `agent_id`, `agent_session_id`, `agent_turn_id`; `acted_on_session_id` is the conversation acted in, where there is one, and `session_id` too unless the record has to outlast it |
 | By `surface` | The surface's own events | `author` (the agent's id), `agent_id`, `agent_session_id`, `agent_turn_id`; `session_id` is the surface's session, where there is one |
@@ -321,8 +321,10 @@ Refused from an agent:
 | Change | Refused |
 |---|---|
 | Python `runtime_path`, browser `binary_path`, browser `allow_hosts` | Setting or clearing |
-| A provider's `api_key_env`, `api_key_secret_ref`, `command` or `state_dir` | Unless `null`. Give a key the agent has as `api_key` |
-| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or any field of the row above. Removing the provider is allowed |
+| A provider's `api_key_env` or `api_key_secret_ref` | Unless `null`. Give a key the agent has as `api_key` |
+| A provider's `command` or `state_dir` | Setting, or clearing one the person set: it decides which program the turns run in and whose sign-in they use |
+| A provider's `program_setup` (whether Claude Code may run turns on whatever it is set up with, not only the person's subscription) | Any new value: it decides what turns are billed to |
+| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or an `api_key_env`, `api_key_secret_ref`, `command` or `state_dir`. Removing the provider is allowed |
 | A provider's `base_url`, the search backend's `base_url` | Where the address resolves to a private, loopback, link-local or metadata address or one this machine holds, unless its scheme, host and port are already a provider's or the search backend's in the person's settings |
 
 Later calls to an address an agent set are held to the same rule by the peer
@@ -570,7 +572,10 @@ dispatching one as `acted_on_session_id`.
 
 - `create_secret` takes only `backend_kind` `managed` with `owner_kind` `agent`.
   Anyone else naming the owner `agent` gets `validation_error`.
-- `rotate_secret` takes only a managed secret, and no `external_reference`.
+- `rotate_secret` takes only a managed secret, or a login kept in the person's
+  own password store, and no `external_reference`.
+- `change_secret` leaves `agents`, `waits_for_yes` and `kept_until` as they
+  stand, and `remove_secret` takes only an agent-owned secret.
 - `create_secret`, `generate_secret` and `rotate_secret` leave out
   `revealed_value`, so nobody is shown a generated value. Use it by `id` or
   `secret://` reference.
@@ -937,25 +942,26 @@ plugin and nested Python dispatchers:
   unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
   skipped.
-- The Codex harness (`codex/`) follows the preset within the grants. What
-  Codex does by itself is confined to the reach of the session's own commands
-  and to the actions whose tools (`shell`, `file_edit`, `file_write`) are
-  granted, each for itself (`codex/confinement.rs`; the table is under the
-  [Codex provider](interfaces-and-tooling.md#codex)). Read-only gives it no
-  commands and declines every file change. No preset starts it without its
-  sandbox, but a command it was given leave to run may run outside it. The
-  commands and file changes it asks to make are judged as calls of those tools
-  (`ToolDispatcher::review_action`), and raise the same questions.
-- Turns in Antigravity and Claude Code (`installed_program/`) follow the
-  preset by the same review. Claude Code is started without tools of its own,
-  so all it does is a call of the session's tools. Antigravity asks leave for
-  each action of its own, which is judged as `shell`, `file_read`,
-  `file_write` or `file_edit` (`installed_program/requests.rs`). With the
-  session's sandbox off, a command that is not confined asks only where
-  `shell` is under `require_approval`. Its command
-  counts as confined only where every root of the session is writable with
-  nothing narrower inside it (`reach::holds_whole`) and the command does not
-  ask to leave Antigravity's sandbox.
+- Turns in Codex, Antigravity and Claude Code (`installed_program/`) follow the
+  preset within the grants by one review (`installed_program/requests.rs`):
+  each action a program asks leave for is judged as a call of the session's
+  tools it amounts to (`ToolDispatcher::review_action`), `shell`,
+  `file_read`, `file_write` or `file_edit`, and raises the same questions.
+  With the session's sandbox off, a command that is not confined asks only
+  where `shell` is under `require_approval`.
+  - What **Codex** does without asking is confined to the reach of the
+    session's own commands and to the actions whose tools (`shell`,
+    `file_edit`, `file_write`) are granted, each for itself
+    (`installed_program/codex/confinement.rs`; the table is under the
+    [Codex provider](interfaces-and-tooling.md#codex)). Read-only gives it no
+    commands and declines every file change. No preset starts it without its
+    sandbox, but a command it was given leave to run may run outside it.
+  - **Claude Code** is started without tools of its own, so all it does is a
+    call of the session's tools.
+  - **Antigravity** asks leave for each action of its own. Its command counts
+    as confined only where every root of the session is writable with nothing
+    narrower inside it (`reach::holds_whole`) and the command does not ask to
+    leave Antigravity's sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
@@ -1055,8 +1061,8 @@ re-exported by `swage-config/src/model.rs`) is:
   session's preset decide what runs inside the workspace. A
   `require_approval` list at any configuration level replaces this list
   (`merge.rs`).
-- Default bundles: `browsing`, `browser_actions`, `scheduling`,
-  `session-authoring`, `definition-authoring`, `configuration` (see
+- Default bundles: `browsing`, `browser_actions`, `logins` (`login`),
+  `scheduling`, `session-authoring`, `definition-authoring`, `configuration` (see
   [Configuration in conversation](#configuration-in-conversation)),
   `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
@@ -1251,10 +1257,42 @@ again at its first tool call after a change to the grants it is derived
 from; where it comes out different, the turn's next call runs in a sandbox
 started under the new policy, a Python worker takes the new policy at its
 next start, and a `sandbox_policy_changed` audit event on the turn carries
-the policy. Attaching or detaching a topic's folder, relinking it and
-changing its trust are such changes. A turn keeps the isolation it started
-at: a policy the sandbox cannot be started under again, or that cannot be
-recorded, fails the call.
+the policy. Attaching or detaching a topic's folder, relinking it, changing
+its trust and a turn's taking a folder are such changes. A turn keeps the
+isolation it started at: a policy the sandbox cannot be started under again,
+or that cannot be recorded, fails the call.
+
+#### What a run may use
+
+Everything an agent could use is a `Resource`
+(`swage-protocol/src/client/resource.rs`): one named thing on one machine,
+such as `folder:/srv/notes`. How a run stands towards one (`Standing`: has
+it, can take it, must ask, cannot have it) is worked out in
+`RunAccess::standing` (`swage-tool/src/run_access.rs`) from the run's preset,
+what the person refused, what waits for a yes, what the run was given and what
+the run that handed it its work could use. Code that opens something to a run
+asks that rule and compares no preset or list of its own.
+
+`TurnAccess` (`swage-gateway/src/turn/access.rs`) is the live account of one
+turn. A call names what it lacks in `needs`, which the execution strategy
+takes out before the tool sees the call; `TurnAccess::obtain` takes each thing,
+asks for it, or refuses the call with none of it run, and writes a
+`resource_decided` audit event for each decision. What a turn takes ends with
+the turn. A refusal is a `ResourceRefusal` in the field `refused`, whether it
+is a call's error or part of the result of a command that was stopped
+(`TurnAccess::explain`).
+
+Folders named beside a `shell` call are held this way, and the sandbox policy
+is derived from them. So are stored logins, whether a program fetches one or
+the browser types one. For a folder, `once` lasts until the turn ends, even
+if another refusal prevents the command from running. For a login named by
+the command, `once` allows only that command to fetch it (`LoginsOfOneCall`).
+The question says how long the permission lasts.
+
+The file tools, the dispatcher's grants and review, the
+browser's sites, local sockets, a plugin's process and the programs that run a
+turn still decide by the rules under
+[permission presets](#permission-presets).
 
 A file tool runs in the gateway, so it reads the session's folders at each
 call instead (`turn::session_folders`, kept on `GatewayToolContext::folders`):
@@ -1364,7 +1402,9 @@ shown as a user-owned copy kept under `<data root>/sandbox/ssh-configuration`
 (masked), refreshed with each policy. Over HTTPS the sandboxed
 git's one credential helper asks the gateway (`git_credential.rs`), which
 runs `git credential fill` on the host with the operator's helpers, never
-prompting; a secret registered with the gateway is never an answer.
+prompting; a secret registered with the gateway is never an answer to git.
+A sandboxed command fetches a stored login the run may use over the turn's
+login socket ([Logins](interfaces-and-tooling.md#fetching-one-from-a-program)).
 Cargo's home (`CARGO_HOME`, else `~/.cargo`) holds the Cargo caches
 granted, `registry` and `git`, and its token files, which are masked;
 the rest of it stays read-only. Commit
@@ -1709,12 +1749,13 @@ the reason that ended it. A reason already written is kept:
 `record_turn_questions_stopped` and `update_approval_state` change only a
 pending row. Where nothing else wrote one (a delegation's cancel, shutdown, or
 a Stop whose listing or write of the questions failed, which is logged and not
-retried), the agent's approval gate writes `TURN_STOPPED_REASON` ("its turn
-was stopped before it was answered"). The question about running without the
-sandbox (`turn/sandbox_approval.rs`) is settled by its own gate, with the
-reason the Stop gave (`stop_reason`), else "The gateway shut down while the
-turn was running." at shutdown, else "turn cancelled". An agent's Stop reads
-"stopped by <agent id>, from another conversation".
+retried), the agent's approval gate writes `WORK_STOPPED_REASON` ("the work it
+was about was stopped before it was answered"), as it does for a question an
+installed program stopped waiting on while its turn went on. The question
+about running without the sandbox (`turn/sandbox_approval.rs`) is settled by
+its own gate, with the reason the Stop gave (`stop_reason`), else "The gateway
+shut down while the turn was running." at shutdown, else "turn cancelled". An
+agent's Stop reads "stopped by <agent id>, from another conversation".
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
@@ -2043,9 +2084,16 @@ settles it for ordinary and delegated turns alike.
   drew on (`turn::opening::lent`), and a turn that no longer has one of them
   opens afresh. So does one whose opening, notes or new note hold a stored
   secret's value: `SentOpening::held_a_secret` says so of an opening whose
-  record is masked. Such a turn also clears the thread's Codex setup and kept
+  record is masked. Such a turn also clears the thread's kept
   program conversation, so a program that holds the conversation itself is
-  handed it anew.
+  handed it anew. So does any other turn that opens afresh, but for one that
+  does so for `model`, `tools` or `assembly`, or for a note a token budget cut:
+  there the same provider's program goes on. `SentOpening::still_held` keeps
+  the notes and texts sent before, which it still holds, to be checked for
+  secrets as the rest is. A note in its own conversation outlasts the opening
+  it was told under, so `SentOpening::told_before` keeps which parts it was
+  told of, and the turn tells it those that say something else by now. It does
+  not go on where the assembly now leaves such a part out.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:
@@ -2059,9 +2107,10 @@ settles it for ordinary and delegated turns alike.
   as above; `unrecoverable`, the stored secrets could not be read to check the
   opening, or there was a change to tell and no message to tell it on. An
   opening that cannot be read back is reported as `first`.
-- A turn that opens afresh tells of one thing: each skill a `skill_activate`
-  call in the history loaded that the session no longer has. The call's result
-  is still in the conversation, and the note that withdrew the skill is not.
+- Where no program goes on, a turn that opens afresh tells of one thing: each
+  skill a `skill_activate` call in the history loaded that the session no
+  longer has. The call's result is still in the conversation, and the note that
+  withdrew the skill is not.
 - An element the program left out of the opening (`SentOpening::left_out`) is
   handed to it as it stands on each turn, and no change to it is told.
 - An element that returns no `opening_text` is built for each turn: memory,

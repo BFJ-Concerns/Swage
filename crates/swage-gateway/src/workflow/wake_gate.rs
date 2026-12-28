@@ -17,7 +17,7 @@ pub(super) async fn complete_gate_entry(
     request: GateRequest,
     cancellation: CancellationToken,
 ) -> Result<Value, String> {
-    match evaluate_run_gate(state, run_id, &request, cancellation).await {
+    match Box::pin(evaluate_run_gate(state, run_id, &request, cancellation)).await {
         Ok(outcome) => {
             state
                 .complete_workflow_journal_entry(entry_id, outcome.clone())

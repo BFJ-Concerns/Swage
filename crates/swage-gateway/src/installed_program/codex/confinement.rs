@@ -17,7 +17,7 @@ use swage_core::ToolError;
 use swage_sandbox::{CommandPlacement, SandboxConfig, constructed_environment};
 use swage_tool::dispatch::ToolDispatcher;
 
-use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
+use super::super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
 
 /// Requests for leave come to the turn, which asks the person. Codex's own
 /// default for some accounts has a model of its choosing answer them.
@@ -181,11 +181,6 @@ fn access(places: &BTreeMap<PathBuf, Access>, path: &Path) -> Access {
     path.ancestors()
         .find_map(|place| places.get(place).copied())
         .unwrap_or(Access::Read)
-}
-
-/// Whether the session may write `path`, with its links resolved.
-pub(super) fn may_write(reach: &SandboxConfig, path: &Path) -> bool {
-    access(&places(reach), path) == Access::Write
 }
 
 /// The places `reach` says something about, writable only where `writes`

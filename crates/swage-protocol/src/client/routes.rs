@@ -18,9 +18,11 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 
 use crate::hosting::{
-    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
-    CreateSecretRequest, EffectiveAgentDefinitionListResponse, GenerateSecretRequest,
-    RotateSecretRequest, SecretListResponse, SecretResponse, SecretValidationResponse,
+    AllowStoredLoginRequest, ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery,
+    ApprovalListResponse, ChangeSecretRequest, CreateSecretRequest,
+    EffectiveAgentDefinitionListResponse, GenerateSecretRequest, LoginRequest,
+    LoginRequestListResponse, LoginRequestQuery, RotateSecretRequest, SecretListResponse,
+    SecretRemovalResponse, SecretResponse, SecretValidationResponse, StoreRequestedLoginRequest,
 };
 
 use super::{
@@ -2112,7 +2114,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host.",
+            summary: "Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused.",
             request_optional: false,
             request: schema::<CreateSecretRequest>(),
             response: Response {
@@ -2152,6 +2154,40 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "change_secret",
+            method: Method::Put,
+            path: "/api/secrets/{id}/details",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused.",
+            request_optional: false,
+            request: schema::<ChangeSecretRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "remove_secret",
+            method: Method::Delete,
+            path: "/api/secrets/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Remove a stored secret and its value for good.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SecretRemovalResponse>(),
+            },
+        },
+        Route {
             operation_id: "rotate_secret",
             method: Method::Post,
             path: "/api/secrets/{id}/rotate",
@@ -2160,7 +2196,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on.",
+            summary: "Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there.",
             request_optional: false,
             request: schema::<RotateSecretRequest>(),
             response: Response {
@@ -2217,6 +2253,71 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SecretValidationResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_login_requests",
+            method: Method::Get,
+            path: "/api/login-requests",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<LoginRequestQuery>(),
+            summary: "List the logins agents are waiting for the person to store, in one conversation or in all.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequestListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "store_requested_login",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/store",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Store the login the person entered for an agent's request, among the logins that agent may use.",
+            request_optional: false,
+            request: schema::<StoreRequestedLoginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
+            },
+        },
+        Route {
+            operation_id: "allow_stored_login",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/allow",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Let the agent that asked for a login use the one of that name the person already has.",
+            request_optional: false,
+            request: schema::<AllowStoredLoginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
+            },
+        },
+        Route {
+            operation_id: "decline_login_request",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/decline",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Decline to give an agent the login it asked for.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
             },
         },
         Route {

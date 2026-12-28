@@ -925,12 +925,16 @@ export function createConversationStore(
     },
 
     removeMessages(messageIds, conversationId) {
+      // A read begun before the removal must not bring a queued one back.
+      rememberDrained(conversationId, messageIds);
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || activeConversation.id !== conversationId) return;
       const removed = new Set(messageIds);
       const messages = activeConversation.messages.filter((message) => !message.id || !removed.has(message.id));
-      if (messages.length !== activeConversation.messages.length) {
-        activeConversationStore.set({ ...activeConversation, messages });
+      const waiting = activeConversation.queued ?? [];
+      const queued = waiting.filter((item) => !removed.has(item.id));
+      if (messages.length !== activeConversation.messages.length || queued.length !== waiting.length) {
+        activeConversationStore.set({ ...activeConversation, messages, queued });
       }
     },
 

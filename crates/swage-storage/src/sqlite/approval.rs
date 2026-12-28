@@ -225,6 +225,106 @@ fn store_remembered_answer(
     )
 }
 
+pub(super) fn every_remembered_answer(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<StoredRememberedAnswer>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {REMEMBERED_ANSWER_COLUMNS}
+         FROM remembered_answers
+         ORDER BY created_at ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_remembered_answer)?;
+    rows.collect()
+}
+
+/// Write what the remembered answer `id` allows, which names the same thing
+/// as before under another name, unless another answer kept for the same place
+/// allows exactly that. Says whether it was written.
+pub(super) fn store_answers_subject(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    subject: &QuestionSubject,
+) -> rusqlite::Result<bool> {
+    let written = conn.execute(
+        "UPDATE OR IGNORE remembered_answers SET subject = ?2 WHERE id = ?1",
+        params![id.to_string(), to_json_text(subject)?],
+    )?;
+    Ok(written > 0)
+}
+
+/// Delete a remembered answer and record that it was forgotten, in the
+/// caller's transaction.
+pub(super) fn forget_remembered_answer(
+    conn: &rusqlite::Connection,
+    kept: &StoredRememberedAnswer,
+    source: &str,
+    forgotten_by: Option<ActingAgent>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM remembered_answers WHERE id = ?1",
+        params![kept.id.to_string()],
+    )?;
+    let mut metadata = serde_json::json!({
+        "kind": kept.answer.subject.kind(),
+        "subject": kept.answer.subject,
+        "remembered_for": kept.answer.remembered_for,
+        "leaves_out": kept.answer.leaves_out,
+        "source": source,
+    });
+    if let Some(agent) = forgotten_by {
+        agent.name_in(&mut metadata);
+    }
+    crate::sqlite::audit::insert_audit_event(
+        conn,
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: match kept.answer.remembered_for {
+                RememberedFor::Session { session_id } => Some(session_id),
+                RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+            },
+            entity_kind: "remembered_answer".to_string(),
+            entity_id: kept.id.to_string(),
+            event_kind: "answer_forgotten".to_string(),
+            summary: "remembered answer forgotten".to_string(),
+            metadata,
+        },
+    )?;
+    Ok(())
+}
+
+/// Settle the question `id`, where it still waits. A question somebody else
+/// settled first keeps their answer.
+fn settle(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    state: ApprovalState,
+    reason: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let settled = conn.execute(
+        "UPDATE approval_requests
+         SET state = ?1, decision_reason = ?2, decided_at = ?3
+         WHERE id = ?4 AND state = 'pending'",
+        params![
+            state.to_string(),
+            reason,
+            Utc::now().to_rfc3339(),
+            id.to_string()
+        ],
+    )?;
+    Ok(settled > 0)
+}
+
+/// Whether the login `id` can be used and has been marked `marks` times, as
+/// it had when a question about it was answered.
+fn login_stands(conn: &rusqlite::Connection, id: Uuid, marks: u32) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND times_marked = ?2
+         AND status = 'active' AND ended_at IS NULL)",
+        params![id.to_string(), marks],
+        |row| row.get(0),
+    )
+}
+
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
     async fn create_approval_as(
@@ -446,21 +546,9 @@ impl ApprovalStore for SqliteStorage {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError> {
-        let state_str = state.to_string();
         let reason = reason.map(|s| s.to_owned());
-        self.with_conn(move |conn| {
-            let now_str = Utc::now().to_rfc3339();
-            // Only update rows that are still Pending — the WHERE clause on
-            // state='pending' implements optimistic concurrency control.
-            let rows_changed = conn.execute(
-                "UPDATE approval_requests
-                 SET state = ?1, decision_reason = ?2, decided_at = ?3
-                 WHERE id = ?4 AND state = 'pending'",
-                params![&state_str, &reason, &now_str, id.to_string()],
-            )?;
-            Ok(rows_changed > 0)
-        })
-        .await
+        self.with_conn(move |conn| settle(conn, id, state, reason.as_deref()))
+            .await
     }
 
     async fn set_approval_deadline(
@@ -487,13 +575,35 @@ impl ApprovalStore for SqliteStorage {
     ) -> Result<u64, StorageError> {
         let reason = reason.to_owned();
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             let now_str = Utc::now().to_rfc3339();
-            let rows_changed = conn.execute(
+            let rows_changed = tx.execute(
                 "UPDATE approval_requests
                  SET state = 'expired', decision_reason = ?1, decided_at = ?2
                  WHERE turn_id = ?3 AND state = 'pending'",
                 params![&reason, &now_str, turn_id.to_string()],
             )?;
+            let session_id = tx
+                .query_row(
+                    "SELECT h.session_id FROM turns t JOIN threads h ON h.id = t.thread_id
+                     WHERE t.id = ?1",
+                    [turn_id.to_string()],
+                    |row| parse_uuid(&row.get::<_, String>(0)?),
+                )
+                .optional()?;
+            super::audit::insert_audit_event(
+                &tx,
+                crate::model::NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id,
+                    entity_kind: "turn".into(),
+                    entity_id: turn_id.to_string(),
+                    event_kind: super::turn_queue::TURN_STOP_REQUESTED.into(),
+                    summary: reason,
+                    metadata: serde_json::json!({}),
+                },
+            )?;
+            tx.commit()?;
             Ok(rows_changed as u64)
         })
         .await
@@ -513,13 +623,52 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn remember_answer(
+    async fn remember_answer_if_current(
         &self,
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
+        login: Option<(Uuid, u32)>,
     ) -> Result<StoredRememberedAnswer, StorageError> {
-        self.with_conn(move |conn| store_remembered_answer(conn, answer, approval_id))
-            .await
+        self.with_conn(move |conn| {
+            let Some((id, marks)) = login else {
+                return store_remembered_answer(conn, answer, approval_id).map(Some);
+            };
+            let transaction = conn.unchecked_transaction()?;
+            let kept = store_remembered_answer(&transaction, answer, approval_id)?;
+            if !login_stands(&transaction, id, marks)? {
+                return Ok(None);
+            }
+            transaction.commit()?;
+            Ok(Some(kept))
+        })
+        .await?
+        .ok_or_else(|| StorageError::ConstraintViolation("The login changed.".into()))
+    }
+
+    async fn approve_and_remember(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        answer: RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+    ) -> Result<Option<bool>, StorageError> {
+        let reason = reason.map(str::to_owned);
+        self.with_conn(move |conn| {
+            let transaction = conn.unchecked_transaction()?;
+            if !settle(&transaction, id, ApprovalState::Approved, reason.as_deref())? {
+                return Ok(None);
+            }
+            let stands = match login {
+                Some((login, marks)) => login_stands(&transaction, login, marks)?,
+                None => true,
+            };
+            if stands {
+                store_remembered_answer(&transaction, answer, Some(id))?;
+            }
+            transaction.commit()?;
+            Ok(Some(stands))
+        })
+        .await
     }
 
     async fn remembered_answers(
@@ -548,16 +697,7 @@ impl ApprovalStore for SqliteStorage {
     }
 
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {REMEMBERED_ANSWER_COLUMNS}
-                 FROM remembered_answers
-                 ORDER BY created_at ASC"
-            ))?;
-            let rows = stmt.query_map([], row_to_remembered_answer)?;
-            rows.collect()
-        })
-        .await
+        self.with_conn(every_remembered_answer).await
     }
 
     async fn forget_answer(
@@ -582,35 +722,7 @@ impl ApprovalStore for SqliteStorage {
             let Some(kept) = kept else {
                 return Ok(None);
             };
-            transaction.execute(
-                "DELETE FROM remembered_answers WHERE id = ?1",
-                params![id.to_string()],
-            )?;
-            let mut metadata = serde_json::json!({
-                "kind": kept.answer.subject.kind(),
-                "subject": kept.answer.subject,
-                "remembered_for": kept.answer.remembered_for,
-                "leaves_out": kept.answer.leaves_out,
-                "source": source,
-            });
-            if let Some(agent) = forgotten_by {
-                agent.name_in(&mut metadata);
-            }
-            crate::sqlite::audit::insert_audit_event(
-                &transaction,
-                NewAuditEvent {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: match kept.answer.remembered_for {
-                        RememberedFor::Session { session_id } => Some(session_id),
-                        RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
-                    },
-                    entity_kind: "remembered_answer".to_string(),
-                    entity_id: id.to_string(),
-                    event_kind: "answer_forgotten".to_string(),
-                    summary: "remembered answer forgotten".to_string(),
-                    metadata,
-                },
-            )?;
+            forget_remembered_answer(&transaction, &kept, &source, forgotten_by)?;
             transaction.commit()?;
             Ok(Some(kept.answer))
         })
@@ -1124,6 +1236,48 @@ mod tests {
             path: path.to_string(),
             access: LocationAccess::Read,
         }
+    }
+
+    /// A gateway that stops between the two would otherwise have allowed a
+    /// call and lost how long the person allowed it for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_approved_and_its_answer_kept_in_one_write() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let (topic_id, session_id) = make_session(&storage, "answers").await;
+        let place = QuestionPlace {
+            session_id,
+            topic_id: Some(topic_id),
+        };
+        let answer =
+            |path| RememberedAnswer::given(read_of(path), AnswerScope::Session, &place).unwrap();
+        let question = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+        let approve = async |id, path, login| {
+            storage
+                .approve_and_remember(id, Some("yes"), answer(path), login)
+                .await
+                .unwrap()
+        };
+        assert_eq!(approve(question.id, "/srv/data", None).await, Some(true));
+        assert_eq!(approve(question.id, "/srv/late", None).await, None);
+        let settled = storage.get_approval(question.id).await.unwrap().unwrap();
+        assert_eq!(settled.state, ApprovalState::Approved);
+
+        // The login it was about can no longer be used: this once stands.
+        let gone = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+        let login = Some((Uuid::new_v4(), 0));
+        assert_eq!(approve(gone.id, "/srv/gone", login).await, Some(false));
+        let settled = storage.get_approval(gone.id).await.unwrap().unwrap();
+        assert_eq!(settled.state, ApprovalState::Approved);
+        let kept = storage.every_remembered_answer().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].answer, answer("/srv/data"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

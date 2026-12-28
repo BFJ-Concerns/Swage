@@ -225,7 +225,8 @@ one. It cannot:
   variable in `config.toml`;
 - change where or how a provider that holds a key sends it: its address, its
   protocol, or whether the key may travel unencrypted;
-- sign a provider in or out, such as Codex;
+- sign a provider in or out, such as Codex, or choose whether Claude Code may
+  run turns on whatever it is set up with;
 - choose or clear a program the gateway runs on its own machine, such as the
   Python interpreter or the browser, or change the hosts the browser may reach
   beyond its defaults. You set these in `config.toml`;
@@ -347,19 +348,23 @@ action. See [Installing from a
 conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
-stores, rotates, revokes, restores and checks them. The secrets an agent
+stores, changes, rotates, revokes, restores, removes and checks them. It
+removes only a secret an agent stored. Once a login is stored, which agents may
+use it, whether it waits for your yes and how long it is kept are yours to
+change, under Settings → Logins. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
 `agent`, an owner Swage gives to no secret anyone else stores. No answer gives
 the agent a value, one it had generated included, and nobody is shown a value
 an agent had generated, so it is used only through the secret: by a plugin
-granted it, or by a tool given its `secret://` reference. Registering a secret
-read from the gateway's environment or a file on its host, or changing where
-one is read from, stays yours. It can rotate a managed secret you stored by
-giving its new value, so it can put a new key you give it in place. A secret
-an agent stored becomes yours once you give it a new value, and any plugin an
-agent had granted it to loses the grant. A wildcard grant excludes this tool,
-because a rotated or restored secret changes whose account a service is used
-on.
+granted it, by a tool given its `secret://` reference, or by a program that
+[fetches it by name](interfaces-and-tooling.md#logins-in-programs). Registering
+a secret read from the gateway's environment, a file on its host or a command,
+or changing where one is read from, stays yours. It can rotate a managed secret
+you stored by giving its new value, so it can put a new key you give it in
+place. A secret an agent stored becomes yours once you give it a new value, and
+any plugin an agent had granted it to loses the grant. A wildcard grant
+excludes this tool, because a rotated or restored secret changes whose account
+a service is used on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
@@ -370,7 +375,8 @@ the conversation it worked in.
 export](interfaces-and-tooling.md#recovery-exports) and lists those captured, as
 Settings → Recovery does, each by what it counts. An export carries the value of
 every secret Swage stores itself, so no agent reads one: you download it from
-Settings → Recovery.
+Settings → Recovery. A login that a command reads, one in your own password
+store included, is in it without its value.
 
 None of these tools changes the permission preset of a conversation, the
 agent's own or any other. You switch it from the **Permissions** menu in
@@ -1097,14 +1103,19 @@ each such included file as a copy owned by the operator. Over HTTPS, the
 sandboxed git's one credential helper asks the gateway through the turn's
 private socket, and the gateway runs `git credential fill` on the host, so the
 operator's own helpers answer with their own stores. A secret registered with
-the gateway is never an answer: governed secrets do not reach the sandbox.
-Nothing prompts, and every lookup is in the audit trail.
+the gateway is never an answer to git. Nothing prompts, and every lookup is in
+the audit trail.
 
 Git over SSH works in the sandbox only while the SSH agent the gateway was
 started with holds a key, so load one with `ssh-add` in your own shell. `swage
 gateway start` and `status` tell you when it holds none. The sandbox cannot
 add to `~/.ssh/known_hosts` either: connect to a new host once from your own
 shell and check its key there.
+
+A sandboxed command can also ask the gateway for a stored login by name, over
+a private socket of its own, where the agent running it may use that login. No
+other secret is given to it. See [Logins in
+programs](interfaces-and-tooling.md#logins-in-programs).
 
 Commit signing runs on the host: when the operator signs commits with SSH
 (`gpg.format ssh` and a `user.signingkey`), the sandboxed git is configured
@@ -1301,7 +1312,9 @@ is passed as it stands, with no exception for credentials: naming a provider
 key or the secret store's key there hands it to every command. The programs of
 an Antigravity or Claude subscription provider are the exception: they are
 given none of the list, so that a key on it is never billed for a turn meant
-to run on your subscription.
+to run on your subscription. To have Claude Code use a gateway or a key, see
+[Claude Code on a gateway or a
+key](interfaces-and-tooling.md#claude-code-on-a-gateway-or-a-key).
 
 ```toml
 [sandbox]
@@ -1410,10 +1423,11 @@ you also choose how far your answer reaches.
 |---|---|
 | A tool's call | The tool is on the `require_approval` list, a hook asked for a review, the call is one a session that reviews actions always asks about, such as installing a plugin (see [Configuration in conversation](#configuration-in-conversation)), or the call can change something and the turn runs without a sandbox that is switched on but could not start |
 | Trusting a skill | In a sandboxed turn, a call that needs review loads a skill or runs one of an active skill's scripts directly |
-| A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations |
+| A location, for reading or for writing | A file tool reaches a directory outside the session's granted locations, or a shell command asks to use a location that needs your permission |
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| A login | The agent wants to use a login you marked to be asked about first or, under the **Workspace** preset, any login that names no agents. A schedule's run, with nobody to ask, is refused it. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked under every preset, since nobody else can do it |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 
@@ -1421,14 +1435,20 @@ you also choose how far your answer reaches.
 
 | Scope | What is remembered | Where it applies |
 |---|---|---|
-| Once | Nothing | The one question you answered |
+| Once | Nothing after this turn | The requested action, or the rest of this turn for a location a shell command asks for |
 | This session | Your answer, kept with the session | Later questions in the same session, across gateway restarts |
 | This topic | Your answer, kept with the topic | Every session of that topic |
 | Everywhere | Your answer | Every session of the install |
 
+When a shell command asks for a **location**, **Allow once** opens it
+immediately. The agent can use it again until the turn ends, even if you
+deny another request and the command never runs. For a **login**, **Allow
+once** lets only that command fetch it. The next command needs its own
+permission.
+
 Each question offers only the scopes that make sense for it. A tool's call,
-a skill, a secret and a location offer all four, except that a session without a
-topic is never offered "this topic". A site is allowed for the session or
+a skill, a secret, a login and a location offer all four, except that a
+session without a topic is never offered "this topic". A site is allowed for the session or
 everywhere. Switching to unrestricted is allowed once or everywhere.
 Running without the sandbox is answered for the session; running a topic or the whole install without it is a setting under
 Security.

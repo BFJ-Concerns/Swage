@@ -2079,6 +2079,7 @@ async fn a_granted_secret_reaches_its_header_and_is_masked_in_the_record() {
             metadata: None,
             value: None,
             external_reference: Some(file.display().to_string()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -2165,6 +2166,7 @@ async fn a_wrapper_around_an_agents_address_is_handed_no_granted_secret() {
                 metadata: None,
                 value: None,
                 external_reference: Some(file.display().to_string()),
+                details: Default::default(),
             })
             .await
             .unwrap();
@@ -2629,6 +2631,7 @@ async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
             metadata: None,
             value: None,
             external_reference: Some(file.display().to_string()),
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -2986,6 +2989,7 @@ async fn a_wrapper_is_handed_the_evidence_it_declares_read_over_its_requests_con
             metadata: None,
             value: None,
             external_reference: Some(KEY_VARIABLE.into()),
+            details: Default::default(),
         })
         .await
         .unwrap();

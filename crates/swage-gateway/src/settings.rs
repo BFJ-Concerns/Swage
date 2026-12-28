@@ -135,6 +135,7 @@ fn settings_from_config(
                         || provider.api_key_env.is_some(),
                     command: provider.command.clone(),
                     state_dir: provider.state_dir.clone(),
+                    program_setup: provider.program_setup,
                     plaintext_credentials: Some(try_wire_from_config(
                         provider.plaintext_credentials,
                     )?),
@@ -544,6 +545,7 @@ pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest
                         command: provider.command.clone(),
                         adapter: provider.adapter.clone(),
                         state_dir: provider.state_dir.clone(),
+                        program_setup: Some(provider.program_setup),
                         plaintext_credentials: provider.plaintext_credentials,
                     },
                 )
@@ -1271,8 +1273,9 @@ fn says_nothing(value: &Value) -> bool {
 }
 
 /// Clear each setting `change` gives `null` that a save takes the absence
-/// of as leaving it be: the Light work model, and a provider's
-/// plaintext-credential policy, which returns to its default.
+/// of as leaving it be: the Light work model, and what a provider says of
+/// plaintext credentials and of its program's own setup, which return to
+/// their defaults.
 fn clear_what_a_save_would_keep(
     document: &mut SaveSettingsRequest,
     change: &serde_json::Map<String, Value>,
@@ -1286,14 +1289,17 @@ fn clear_what_a_save_would_keep(
         .into_iter()
         .flatten()
     {
-        if provider
-            .get("plaintext_credentials")
-            .is_some_and(Value::is_null)
-            && let Some(provider) = document.providers.get_mut(id)
-        {
-            provider.plaintext_credentials = Some(try_wire_from_config(
+        let Some(saved) = document.providers.get_mut(id) else {
+            continue;
+        };
+        let clears = |field: &str| provider.get(field).is_some_and(Value::is_null);
+        if clears("plaintext_credentials") {
+            saved.plaintext_credentials = Some(try_wire_from_config(
                 swage_config::PlaintextCredentialPolicy::default(),
             )?);
+        }
+        if clears("program_setup") {
+            saved.program_setup = Some(false);
         }
     }
     Ok(())
@@ -1357,6 +1363,11 @@ pub enum ChangeMadeBy {
 const HELD_CREDENTIAL_FIELDS: [&str; 4] =
     ["api_key_env", "api_key_secret_ref", "command", "state_dir"];
 
+/// Those of them that say which program runs a provider's turns and where that
+/// keeps its sign-in. Without one the provider's agents would run on another
+/// program, or signed in as another, so clearing it is choosing too.
+const PROGRAM_FIELDS: [&str; 2] = ["command", "state_dir"];
+
 /// A provider's fields that say where and how its requests, and its key,
 /// are sent: its endpoint, and whether a key may travel unencrypted.
 const KEY_TRANSPORT_FIELDS: [&str; 4] =
@@ -1401,7 +1412,9 @@ fn refuse_what_an_agent_may_not_reach(
 /// variable, a stored secret or a program as a provider's key, or changing
 /// where or how a provider that holds a key sends it: its endpoint, or
 /// whether the key may travel unencrypted. A key the agent gives
-/// itself, as `api_key`, reaches nothing it did not already have.
+/// itself, as `api_key`, reaches nothing it did not already have. What the
+/// person chose for the program ([`PROGRAM_FIELDS`]) is not the agent's to
+/// clear either.
 fn refuse_credentials_an_agent_does_not_hold(
     document: &Value,
     change: &serde_json::Map<String, Value>,
@@ -1414,13 +1427,36 @@ fn refuse_credentials_an_agent_does_not_hold(
         let Some(entry) = entry.as_object() else {
             continue;
         };
+        let held = &document["providers"][id.as_str()];
         let given = |field: &str| entry.get(field).is_some_and(|value| !value.is_null());
+        // The page has a field for the command of the one program a person may
+        // start through another of their own.
+        let on_the_page = |field: &str| {
+            let protocol = entry.get("protocol").unwrap_or(&held["protocol"]);
+            field == "command" && *protocol == "claude-subscription"
+        };
+        if let Some(field) = PROGRAM_FIELDS
+            .into_iter()
+            .find(|field| !held[*field].is_null() && entry.get(*field).is_some_and(Value::is_null))
+        {
+            let place = if on_the_page(field) {
+                "on the Providers page"
+            } else {
+                "in the gateway's `config.toml`"
+            };
+            return Err(ApiError::validation(format!(
+                "An agent cannot clear `{field}` on provider '{id}': the person chose with it what \
+                 the provider's turns run on. Ask the person to clear it {place}."
+            )));
+        }
         if let Some(field) = HELD_CREDENTIAL_FIELDS
             .into_iter()
             .find(|field| given(field))
         {
             let the_person = if field == "api_key_secret_ref" {
                 "ask the person to choose the stored secret on the Providers page"
+            } else if on_the_page(field) {
+                "ask the person to set it on the Providers page"
             } else {
                 "ask the person to set it in the gateway's `config.toml`"
             };
@@ -1430,7 +1466,13 @@ fn refuse_credentials_an_agent_does_not_hold(
                  `api_key`, or {the_person}."
             )));
         }
-        let held = &document["providers"][id.as_str()];
+        let chosen = |provider: &Value| provider["program_setup"].as_bool().unwrap_or_default();
+        if entry.contains_key("program_setup") && chosen(&json!(entry)) != chosen(held) {
+            return Err(ApiError::validation(format!(
+                "An agent cannot change `program_setup` on provider '{id}': it decides what the \
+                 program's turns are billed to. Ask the person to choose it on the Providers page."
+            )));
+        }
         let holds_a_credential = HELD_CREDENTIAL_FIELDS
             .into_iter()
             .chain(["api_key"])
@@ -1921,6 +1963,14 @@ async fn change_catalogue_locked(
                 base_url: provider.base_url.clone(),
                 command: provider.command.clone(),
                 state_dir: provider.state_dir.clone(),
+                program_setup: provider.program_setup.unwrap_or_else(|| {
+                    // A save that does not speak of it leaves it be.
+                    previous_config
+                        .providers
+                        .entries
+                        .get(provider_id)
+                        .is_some_and(|entry| entry.program_setup)
+                }),
                 // A save that does not speak of the policy leaves it as it
                 // stands; a new provider starts at the default.
                 plaintext_credentials: match provider.plaintext_credentials {
@@ -2673,12 +2723,18 @@ pub async fn discover_models_for(
                 .api_key
                 .clone()
                 .filter(|value| !value.trim().is_empty());
-            // A draft that does not speak of the policy is judged by the
-            // provider's running one, as a save would keep it.
+            // What a draft does not speak of is judged by the running
+            // provider, as a save would keep it.
             let speaks_of_policy = provider.plaintext_credentials.is_some();
+            let speaks_of_setup = provider.program_setup.is_some();
             let mut endpoint = save_provider_into_endpoint_config(provider)?;
-            if !speaks_of_policy && let Some(running) = config.providers.entries.get(&provider_id) {
-                endpoint.plaintext_credentials = running.plaintext_credentials;
+            if let Some(running) = config.providers.entries.get(&provider_id) {
+                if !speaks_of_policy {
+                    endpoint.plaintext_credentials = running.plaintext_credentials;
+                }
+                if !speaks_of_setup {
+                    endpoint.program_setup = running.program_setup;
+                }
             }
             (endpoint, key)
         }
@@ -2689,15 +2745,18 @@ pub async fn discover_models_for(
     };
     // Listing a program's models runs it, so only the one saved is asked.
     let runs_unsaved = Program::of(&provider.protocol).is_some_and(|program| {
-        let command = installed_program::account::command(program, &provider);
+        let runs = |provider: &swage_config::ProviderEndpointConfig| {
+            (
+                provider.protocol.clone(),
+                installed_program::account::command(program, provider),
+                installed_program::account::on_own_setup(program, provider),
+            )
+        };
         !config
             .providers
             .entries
             .get(&provider_id)
-            .is_some_and(|saved| {
-                saved.protocol == provider.protocol
-                    && installed_program::account::command(program, saved) == command
-            })
+            .is_some_and(|saved| runs(saved) == runs(&provider))
     });
     if runs_unsaved {
         return Err(ApiError::validation(
@@ -2777,8 +2836,7 @@ fn note_listing<T>(
     })
 }
 
-/// Whether two provider entries reach the same listing: the same protocol,
-/// address, adapter and credential.
+/// Whether two provider entries reach the same listing.
 pub(crate) fn same_endpoint(
     a: &swage_config::ProviderEndpointConfig,
     b: &swage_config::ProviderEndpointConfig,
@@ -2900,49 +2958,12 @@ pub(crate) async fn list_models(
             .await?
         }
         swage_config::Protocol::Antigravity => {
-            program_models(Program::Antigravity, &provider).await?
+            program_models(state, Program::Antigravity, &provider).await?
         }
         swage_config::Protocol::ClaudeSubscription => {
-            program_models(Program::ClaudeCode, &provider).await?
+            program_models(state, Program::ClaudeCode, &provider).await?
         }
-        swage_config::Protocol::Codex => {
-            let response = state
-                .codex_supervisor
-                .client()
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))?
-                .request("model/list", json!({}))
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))?;
-            response
-                .get("data")
-                .or_else(|| response.get("models"))
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| {
-                    ApiError::internal(
-                        "the Codex App Server answered without a list of models".to_owned(),
-                    )
-                })?
-                .iter()
-                .filter_map(|model| {
-                    let id = model.get("id")?.as_str()?.to_string();
-                    Some(DiscoveredModel {
-                        id,
-                        listed: ListedCapabilities {
-                            name: model
-                                .get("displayName")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned),
-                            context_window: model
-                                .get("contextWindow")
-                                .and_then(serde_json::Value::as_u64)
-                                .and_then(|value| u32::try_from(value).ok()),
-                            ..ListedCapabilities::default()
-                        },
-                    })
-                })
-                .collect()
-        }
+        swage_config::Protocol::Codex => program_models(state, Program::Codex, &provider).await?,
     };
     named_models(models)
 }
@@ -3060,10 +3081,11 @@ fn next_runtime_config(
 
 /// The models an installed program offers the person signed in to it.
 async fn program_models(
+    state: &AppState,
     program: Program,
     provider: &swage_config::ProviderEndpointConfig,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
-    installed_program::account::models(program, provider)
+    installed_program::account::models(state, program, provider)
         .await
         .map_err(|error| {
             ApiError::from(swage_core::GatewayError::ProviderRuntimeUnavailable(error))
@@ -3162,6 +3184,7 @@ fn save_provider_into_endpoint_config(
         api_key_env: provider.api_key_env,
         command: provider.command,
         state_dir: provider.state_dir,
+        program_setup: provider.program_setup.unwrap_or_default(),
         plaintext_credentials: provider
             .plaintext_credentials
             .map(config_from_wire)
@@ -3200,6 +3223,7 @@ fn settings_response_from_saved_config(
                         || provider.api_key_env.is_some(),
                     command: provider.command.clone(),
                     state_dir: provider.state_dir.clone(),
+                    program_setup: provider.program_setup,
                     plaintext_credentials: Some(wire_from_config(provider.plaintext_credentials)),
                 },
             )
@@ -3561,6 +3585,7 @@ async fn provider_credential_write(
             metadata: Some(json!({ "provider_id": provider_id, "description": description })),
             value: Some(value.to_string()),
             external_reference: None,
+            details: Default::default(),
         })?,
     ))))
 }
@@ -4121,6 +4146,7 @@ mod tests {
             command: None,
             adapter: None,
             state_dir: None,
+            program_setup: None,
             plaintext_credentials: None,
             api: None,
         };
@@ -4468,6 +4494,7 @@ mod tests {
             api_key: Some("discovery-fixture-key".into()),
             command: None,
             state_dir: None,
+            program_setup: None,
             plaintext_credentials: Some(policy),
             api: None,
         };
@@ -5691,6 +5718,40 @@ model_id = "two"
         );
     }
 
+    /// The person's yes to a program running on its own setup stands until
+    /// they take it back: a save that says nothing of it keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_program_goes_on_using_its_own_setup_until_the_person_says_not_to() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+
+        for (said, stands) in [
+            (None, false),
+            (Some(true), true),
+            (None, true),
+            (Some(false), false),
+        ] {
+            let mut request = succession_settings_request(None);
+            request.providers.get_mut("local").unwrap().program_setup = said;
+            let saved = save_settings(&state, request).await.unwrap();
+            assert_eq!(saved.providers["local"].program_setup, stands, "{said:?}");
+            assert_eq!(
+                state.active_config().providers.entries["local"].program_setup,
+                stands,
+                "{said:?}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn provider_settings_rotate_the_reference_created_by_the_first_save() {
         let home = SwageHomeGuard::new();
@@ -5816,6 +5877,7 @@ model_id = "two"
                     metadata: None,
                     value: None,
                     external_reference: Some(external),
+                    details: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -7103,6 +7165,7 @@ max_tokens = 256
                 api_key_env: None,
                 command: None,
                 state_dir: None,
+                program_setup: false,
                 plaintext_credentials: Default::default(),
                 api: None,
             },
@@ -7276,6 +7339,7 @@ max_tokens = 256
                     api_key: None,
                     command: None,
                     state_dir: None,
+                    program_setup: None,
                     plaintext_credentials: None,
                     api: None,
                 },
@@ -7583,6 +7647,7 @@ max_tokens = 256
                     api_key: None,
                     command: None,
                     state_dir: None,
+                    program_setup: None,
                     plaintext_credentials: None,
                     api: None,
                 },
@@ -7848,6 +7913,7 @@ max_tokens = 256
                     api_key_env: None,
                     command: None,
                     state_dir: None,
+                    program_setup: false,
                     plaintext_credentials: Default::default(),
                     api: None,
                 },
@@ -7892,6 +7958,7 @@ max_tokens = 256
                         api_key: None,
                         command: provider.command.clone(),
                         state_dir: provider.state_dir.clone(),
+                        program_setup: Some(provider.program_setup),
                         plaintext_credentials: None,
                         api: None,
                     },
@@ -7998,6 +8065,7 @@ max_tokens = 256
                     api_key: None,
                     command: None,
                     state_dir: None,
+                    program_setup: None,
                     plaintext_credentials: None,
                     api: None,
                 },
@@ -8170,6 +8238,7 @@ max_tokens = 256
                     api_key: None,
                     command: None,
                     state_dir: None,
+                    program_setup: None,
                     plaintext_credentials: None,
                     api: None,
                 },

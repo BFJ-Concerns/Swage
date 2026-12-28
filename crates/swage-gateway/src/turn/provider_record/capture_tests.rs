@@ -184,6 +184,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -317,6 +318,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
             metadata: None,
             value: Some(secret.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
@@ -698,11 +700,16 @@ async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
             metadata: None,
             value: Some(secret_value.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();
+    // One that asks first would wait for somebody to say yes.
+    let mut config = state.active_config();
+    config.permission_preset =
+        swage_protocol::client::permission::PermissionPreset::TakesWhatItNeeds;
     state.replace_runtime(
-        state.active_config(),
+        config,
         Arc::new(MultiRoundMockProvider::new(vec![
             vec![
                 StreamChunk::ToolUse {
@@ -785,6 +792,7 @@ async fn provider_visible_capture_fails_closed_when_secret_inventory_is_unavaila
             metadata: None,
             value: Some(secret_value.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .expect("create managed secret");

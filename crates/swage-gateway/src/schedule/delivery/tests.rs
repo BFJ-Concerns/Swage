@@ -26,11 +26,16 @@ enum Answer {
 }
 use Answer::{Hold, Status};
 
+/// The bot of every token a [`Destination`] is asked about.
+const BOT: i64 = 7;
+
 /// A web address, or a Telegram, that answers each request as told and then
 /// takes everything.
 struct Destination {
     url: String,
     received: Arc<Mutex<Vec<String>>>,
+    /// What a Telegram answers when asked which bot a token is for.
+    identity: Arc<Mutex<StatusCode>>,
     holding: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -39,35 +44,45 @@ impl Destination {
     async fn new(answers: impl IntoIterator<Item = Answer>) -> Self {
         let answers = Arc::new(Mutex::new(answers.into_iter().collect::<VecDeque<_>>()));
         let received = Arc::new(Mutex::new(Vec::new()));
+        let identity = Arc::new(Mutex::new(StatusCode::OK));
         let (holding, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let app = axum::Router::new().fallback({
-            let (received, holding, release) = (received.clone(), holding.clone(), release.clone());
-            move |axum::Json(body): axum::Json<serde_json::Value>| {
-                let answer = answers.lock().unwrap().pop_front();
-                let text = body.get("text").or(body.get("content")).unwrap();
-                received
-                    .lock()
-                    .unwrap()
-                    .push(text.as_str().unwrap().trim_end().to_owned());
-                async move {
-                    match answer {
-                        Some(Status(code)) => StatusCode::from_u16(code).unwrap(),
-                        Some(Hold) => {
-                            holding.notify_one();
-                            release.notified().await;
-                            StatusCode::OK
+        let bot = serde_json::json!({ "ok": true, "result": { "id": BOT } });
+        let get_me = axum::routing::post({
+            let identity = identity.clone();
+            move || async move { (*identity.lock().unwrap(), axum::Json(bot)) }
+        });
+        let app = axum::Router::new()
+            .route("/{token}/getMe", get_me)
+            .fallback({
+                let (received, holding, release) =
+                    (received.clone(), holding.clone(), release.clone());
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let answer = answers.lock().unwrap().pop_front();
+                    let text = body.get("text").or(body.get("content")).unwrap();
+                    received
+                        .lock()
+                        .unwrap()
+                        .push(text.as_str().unwrap().trim_end().to_owned());
+                    async move {
+                        match answer {
+                            Some(Status(code)) => StatusCode::from_u16(code).unwrap(),
+                            Some(Hold) => {
+                                holding.notify_one();
+                                release.notified().await;
+                                StatusCode::OK
+                            }
+                            None => StatusCode::OK,
                         }
-                        None => StatusCode::OK,
                     }
                 }
-            }
-        });
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,
             received,
+            identity,
             holding,
             release,
         }
@@ -172,7 +187,7 @@ async fn with_telegram(fixture: &mut Fixture, telegram: &Destination) -> (Uuid, 
     let mut routing = to(&[]);
     routing.explicit_targets = vec![DeliveryTarget::Channel {
         integration: swage_protocol::client::delivery::ExternalChannelIntegration::Telegram,
-        account: "bot".into(),
+        account: BOT.to_string(),
         conversation: "42".into(),
     }];
     let command = format!("cat '{}'", file.display());
@@ -236,6 +251,30 @@ async fn a_part_with_no_answer_is_uncertain_and_the_parts_before_it_are_not_sent
         telegram.received(),
         [&one, &two, &two, &three].map(String::clone)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_kept_back_until_telegram_names_the_bot_is_known_not_to_have_gone() {
+    let mut fixture = fixture(0, |_| {}).await;
+    let telegram = Destination::new([]).await;
+    *telegram.identity.lock().unwrap() = StatusCode::GATEWAY_TIMEOUT;
+    let (id, parts) = with_telegram(&mut fixture, &telegram).await;
+
+    let run = fixture.run(id).await;
+    assert_eq!(statuses(&run), [Failed]);
+    assert!(telegram.received().is_empty());
+
+    *telegram.identity.lock().unwrap() = StatusCode::OK;
+    send_run_again(
+        &fixture.state,
+        id,
+        run.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
+    assert_eq!(telegram.received(), parts);
 }
 
 #[tokio::test(flavor = "multi_thread")]

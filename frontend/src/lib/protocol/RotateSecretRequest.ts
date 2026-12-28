@@ -2,12 +2,15 @@
 
 export type RotateSecretRequest = {
 /**
- * The new value, for a `managed` secret.
+ * The new value, for a `managed` secret and for a login that was saved in
+ * the person's own password store. That login's value is saved there
+ * again, in an entry of its own, and the secret is read from it.
  */
 value?: string | null,
 /**
- * Where an `env` or `file` secret is read from now on. An agent cannot
- * change it.
+ * Where an `env`, `file` or `command` secret is read from now on. An
+ * agent cannot change it, and it is refused for a login that was saved in
+ * the person's own password store, which stays there.
  */
 external_reference?: string | null,
 /**

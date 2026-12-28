@@ -32,6 +32,9 @@ pub type ApprovalChannelRegistrar = Arc<
 /// Removes a gate's registration when its wait and storage settlement end.
 #[derive(Default)]
 pub struct ApprovalChannelRegistration {
+    /// The count when the person answered a login question, set by the
+    /// gateway before it delivers the answer. Never supplied by a client.
+    pub login_marks: Arc<std::sync::OnceLock<u32>>,
     asked: Option<Box<dyn Fn() + Send + Sync>>,
     unregister: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
@@ -39,6 +42,7 @@ pub struct ApprovalChannelRegistration {
 impl ApprovalChannelRegistration {
     pub fn new(unregister: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self {
+            login_marks: Arc::default(),
             asked: None,
             unregister: Some(Box::new(unregister)),
         }
@@ -87,7 +91,10 @@ pub(crate) enum PreToolUseOutcome {
 pub(crate) enum ApprovalGateOutcome {
     /// Human approved — proceed with tool execution. The scope is carried
     /// so the tool result can tell the model how the call was approved.
-    Approved { scope: AnswerScope },
+    Approved {
+        scope: AnswerScope,
+        login_marks: Option<u32>,
+    },
     /// Approval timed out — deliver the existing timeout feedback with an expired status.
     Expired { feedback: String },
     /// Human rejected — deliver this
@@ -99,10 +106,11 @@ pub(crate) enum ApprovalGateOutcome {
     Interrupted,
 }
 
-/// Why a question was left unanswered when its turn was stopped and nothing
-/// recorded who stopped it: an agent cancelling its delegation, or the
-/// gateway shutting down.
-pub const TURN_STOPPED_REASON: &str = "its turn was stopped before it was answered";
+/// Why a question was left unanswered when the work that raised it was
+/// stopped and nothing recorded who stopped it: an agent cancelling its
+/// delegation, the gateway shutting down, or a program the turn runs in
+/// giving up on what it had asked.
+pub const WORK_STOPPED_REASON: &str = "the work it was about was stopped before it was answered";
 
 /// Model-facing tool result for a call the person denied. The decision is
 /// stated in fixed words; the UI's reason string describes which control was

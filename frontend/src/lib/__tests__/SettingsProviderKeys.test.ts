@@ -48,7 +48,7 @@ describe("SettingsPage: provider keys", () => {
     const reference = "secret://" + backend + "/chosen";
     settings.providers.proxy.api_key_secret_ref = reference;
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: backend, scope_kind: "global", scope_id: null, external_reference: backend === "env" ? "PROXY_KEY" : "/run/keys/proxy", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: backend, scope_kind: "global", scope_id: null, external_reference: backend === "env" ? "PROXY_KEY" : "/run/keys/proxy", metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
@@ -77,7 +77,7 @@ describe("SettingsPage: provider keys", () => {
     const settings = configuredProvider("stored");
     settings.providers.proxy.api_key_secret_ref = "secret://env/chosen";
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret://env/chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "env", scope_kind: "global", scope_id: null, external_reference: "PROXY_KEY", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret://env/chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "env", scope_kind: "global", scope_id: null, external_reference: "PROXY_KEY", metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.saveSettings).mockImplementation(() => new Promise(() => {}));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
@@ -94,7 +94,7 @@ describe("SettingsPage: provider keys", () => {
 
   it("uses no key once the person says so, and says the provider has none", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
@@ -118,7 +118,7 @@ describe("SettingsPage: provider keys", () => {
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({
       secrets: ["first", "second"].map(id => ({
         id, name: "Proxy API key", reference: `secret:${id}`, material_kind: "provider_key", owner_kind: "provider",
-        backend_kind: "managed", scope_kind: "global", metadata: { provider_id: id }, status: "active",
+        backend_kind: "managed", scope_kind: "global", metadata: { provider_id: id }, details: {}, status: "active",
         created_at: "2026-01-01", updated_at: "2026-01-01",
       })), problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
@@ -132,7 +132,7 @@ describe("SettingsPage: provider keys", () => {
 
   it("replaces the provider's own stored key with a pasted one", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
@@ -153,7 +153,7 @@ describe("SettingsPage: provider keys", () => {
     const settings = configuredProvider("stored");
     settings.providers.second = { ...settings.providers.proxy, display_name: "Second proxy" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider("proxy");
@@ -178,7 +178,7 @@ describe("SettingsPage: provider keys", () => {
     const managedBackend = { status: "ready", detail: "", key_source: null };
     vi.mocked(settingsApi.fetchProviderSecrets)
       .mockResolvedValueOnce({ secrets: [], problems: [], managed_backend: managedBackend })
-      .mockResolvedValue({ secrets: [{ id: "00000000-0000-4000-8000-000000000004", name: "Homelab proxy API key", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: managedBackend });
+      .mockResolvedValue({ secrets: [{ id: "00000000-0000-4000-8000-000000000004", name: "Homelab proxy API key", reference, material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: { provider_id: "proxy" }, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: managedBackend });
     if (record === "missing") vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [], problems: [], managed_backend: managedBackend });
     if (record === "failed") vi.mocked(settingsApi.fetchProviderSecrets).mockRejectedValue(new Error("List unavailable"));
     const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
@@ -232,7 +232,7 @@ describe("SettingsPage: provider keys", () => {
     const settings = configuredProvider("stored");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     vi.mocked(settingsApi.fetchProviderSecrets).mockRejectedValueOnce(new Error("Service unavailable"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
@@ -568,7 +568,7 @@ describe("SettingsPage: provider keys", () => {
 
   it("offers owned provider secrets alongside global secrets and excludes other scopes", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
-    const global = { id: "global", name: "Global key", reference: "secret://managed/00000000-0000-4000-8000-000000000001", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null };
+    const global = { id: "global", name: "Global key", reference: "secret://managed/00000000-0000-4000-8000-000000000001", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null };
     const owned = { ...global, id: "owned", name: "Owned key", reference: "secret://file/00000000-0000-4000-8000-000000000002", backend_kind: "file", scope_kind: "provider", scope_id: "proxy" };
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [global, owned, { ...owned, id: "other", name: "Other provider key", scope_id: "other" }, { ...owned, id: "revoked", name: "Revoked key", status: "revoked" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();

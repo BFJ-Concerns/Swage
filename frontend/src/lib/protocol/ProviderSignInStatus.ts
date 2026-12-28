@@ -3,6 +3,6 @@
 /**
  * Where a provider's sign-in stands. `not_on_plan` is a program signed in
  * with something other than the person's plan, such as an API key, which is
- * given no turn.
+ * given no turn until the person says it may work on that.
  */
 export type ProviderSignInStatus = "signed_out" | "signing_in" | "signed_in" | "not_on_plan" | "expired";

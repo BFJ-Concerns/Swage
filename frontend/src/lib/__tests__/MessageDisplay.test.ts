@@ -1175,6 +1175,25 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
   });
 
+  it("says that a turn Swage began itself was stopped before a reply, and leaves an account of another's alone", () => {
+    const began: MessageView = {
+      role: "user", origin: "platform", content: "The login you asked for is now stored.",
+      timestamp: "2026-10-05T12:00:01Z", turn_id: "went-on", turn_state: "cancelled",
+    };
+    const show = (messages: MessageView[]) => {
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: { store: makeConversationStore(messages), streamingStore: makeStreamingStore() },
+      });
+      return document.body.textContent!.split("Stopped before a reply.").length - 1;
+    };
+    expect(show([began])).toBe(1);
+    unmount(component!);
+    document.body.innerHTML = "";
+    const asked = makeRequest({ turn_state: "cancelled", turn_id: "went-on" });
+    expect(show([asked, { ...began, content: "The step was stopped." }])).toBe(0);
+  });
+
   it("says what stopped a turn in place of the bare account, and not as a failure", () => {
     const account = "Stopped because this conversation's permissions were changed.";
     component = mount(MessageDisplay, {

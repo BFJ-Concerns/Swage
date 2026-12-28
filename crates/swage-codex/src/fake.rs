@@ -49,6 +49,10 @@ impl Opened {
 /// A scenario that keeps the server open goes on answering, with an empty
 /// result, whatever it is asked after the last step.
 ///
+/// A `wait_ms` among the frames to send holds back the ones after it for that
+/// long. A step with an `anyOrder` list of steps in place of its own receives
+/// one frame for each of them, in whichever order they come.
+///
 /// A thread opened under a named permission profile is reported to run under
 /// it, as the real server reports it, unless the scenario says otherwise.
 pub async fn run_scenario<R, W>(
@@ -68,76 +72,85 @@ where
     let mut opened = Opened::default();
     let mut received = Vec::with_capacity(steps.len());
     for (index, step) in steps.iter().enumerate() {
-        line.clear();
-        if input
-            .read_line(&mut line)
-            .await
-            .map_err(|error| error.to_string())?
-            == 0
-        {
-            return Err(format!("scenario step {index} expected a client frame"));
-        }
-        let frame: Value = serde_json::from_str(&line)
-            .map_err(|error| format!("scenario step {index} received malformed JSON: {error}"))?;
-        let expected = step
-            .get("receive")
-            .ok_or_else(|| format!("scenario step {index} omitted receive"))?;
-        let matches = if step
-            .get("receiveExact")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            expected == &frame
-        } else {
-            contains(expected, &frame)
+        let mut expected: Vec<&Value> = match step.get("anyOrder").and_then(Value::as_array) {
+            Some(steps) => steps.iter().collect(),
+            None => vec![step],
         };
-        if !matches {
-            return Err(format!(
-                "scenario step {index} mismatch\nexpected: {expected}\nactual: {frame}"
-            ));
-        }
-        let request_id = frame.get("id").cloned();
-        let profile = frame.pointer("/params/permissions").cloned();
-        received.push(frame);
-        for scripted in step
-            .get("send")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(raw) = scripted.get("raw").and_then(Value::as_str) {
+        while !expected.is_empty() {
+            line.clear();
+            if input
+                .read_line(&mut line)
+                .await
+                .map_err(|error| error.to_string())?
+                == 0
+            {
+                return Err(format!("scenario step {index} expected a client frame"));
+            }
+            let frame: Value = serde_json::from_str(&line).map_err(|error| {
+                format!("scenario step {index} received malformed JSON: {error}")
+            })?;
+            let mut at = None;
+            for (candidate, step) in expected.iter().enumerate() {
+                if receives(step, &frame, index)? {
+                    at = Some(candidate);
+                    break;
+                }
+            }
+            let Some(at) = at else {
+                let expected: Vec<_> = expected.iter().map(|step| &step["receive"]).collect();
+                return Err(format!(
+                    "scenario step {index} mismatch\nexpected: {expected:?}\nactual: {frame}"
+                ));
+            };
+            let step = expected.remove(at);
+            let request_id = frame.get("id").cloned();
+            let profile = frame.pointer("/params/permissions").cloned();
+            received.push(frame);
+            for scripted in step
+                .get("send")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(raw) = scripted.get("raw").and_then(Value::as_str) {
+                    output
+                        .write_all(raw.as_bytes())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    output
+                        .write_all(b"\n")
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
+                if let Some(wait) = scripted.get("wait_ms").and_then(Value::as_u64) {
+                    output.flush().await.map_err(|error| error.to_string())?;
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                    continue;
+                }
+                let mut frame = scripted.clone();
+                if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
+                    frame["id"] = request_id.clone().unwrap_or(Value::Null);
+                    if let Some(profile) = &profile
+                        && let Some(result) = frame.get_mut("result").and_then(Value::as_object_mut)
+                    {
+                        result
+                            .entry("activePermissionProfile")
+                            .or_insert_with(|| serde_json::json!({ "id": profile }));
+                    }
+                }
+                opened.stamp(&mut frame);
                 output
-                    .write_all(raw.as_bytes())
+                    .write_all(frame.to_string().as_bytes())
                     .await
                     .map_err(|error| error.to_string())?;
                 output
                     .write_all(b"\n")
                     .await
                     .map_err(|error| error.to_string())?;
-                continue;
             }
-            let mut frame = scripted.clone();
-            if frame.get("id").and_then(Value::as_str) == Some("$request_id") {
-                frame["id"] = request_id.clone().unwrap_or(Value::Null);
-                if let Some(profile) = &profile
-                    && let Some(result) = frame.get_mut("result").and_then(Value::as_object_mut)
-                {
-                    result
-                        .entry("activePermissionProfile")
-                        .or_insert_with(|| serde_json::json!({ "id": profile }));
-                }
-            }
-            opened.stamp(&mut frame);
-            output
-                .write_all(frame.to_string().as_bytes())
-                .await
-                .map_err(|error| error.to_string())?;
-            output
-                .write_all(b"\n")
-                .await
-                .map_err(|error| error.to_string())?;
+            output.flush().await.map_err(|error| error.to_string())?;
         }
-        output.flush().await.map_err(|error| error.to_string())?;
         if step.get("close").and_then(Value::as_bool).unwrap_or(false) {
             output.shutdown().await.map_err(|error| error.to_string())?;
             break;
@@ -168,6 +181,22 @@ where
         }
     }
     Ok(received)
+}
+
+/// Whether `step` is there to receive `frame`.
+fn receives(step: &Value, frame: &Value, index: usize) -> Result<bool, String> {
+    let expected = step
+        .get("receive")
+        .ok_or_else(|| format!("scenario step {index} omitted receive"))?;
+    let exactly = step
+        .get("receiveExact")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(if exactly {
+        expected == frame
+    } else {
+        contains(expected, frame)
+    })
 }
 
 fn contains(expected: &Value, actual: &Value) -> bool {

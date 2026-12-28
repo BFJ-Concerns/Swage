@@ -51,7 +51,7 @@ describe("SettingsPage: pasted provider keys", () => {
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{
       id: "existing", name: "Saved credential", reference: "secret:existing", material_kind: "provider_key",
       owner_kind: "provider", backend_kind: "managed", scope_kind: "global",
-      metadata: source === "selected" ? {} : { provider_id: "proxy" },
+      metadata: source === "selected" ? {} : { provider_id: "proxy" }, details: {},
       status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
     }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     const tab = writable<"tools" | "providers">("providers");
@@ -139,10 +139,10 @@ describe("SettingsPage: pasted provider keys", () => {
     if (source === "shared") initial.providers.second = { ...initial.providers.proxy, display_name: "Second" };
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [
       { id: "existing", name: "Original key", reference: "secret:existing", material_kind: "provider_key",
-        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" },
+        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {},
         status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" },
       { id: "theirs", name: "Other key", reference: "secret:theirs", material_kind: "provider_key",
-        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" },
+        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {},
         status: "active", created_at: "2026-01-02", updated_at: "2026-01-02" },
     ], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     return initial;

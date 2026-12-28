@@ -6,12 +6,14 @@
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderProblem } from "../../protocol/ProviderProblem";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
+  import type { SignInMethod } from "../../protocol/SignInMethod";
   import { ApiError } from "../../api/error";
   import { installedProgram } from "../../installed-programs";
   import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
   import { providerAddresses } from "../../protocol/provider-addresses";
   import { providerBaseUrlError, type KeyReviewReason } from "./provider-endpoint";
+  import type { DeviceCode } from "./CodexProviderAuthentication.svelte";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
@@ -73,7 +75,12 @@
   let listings = $state<Record<string, Listing>>({});
   const pending = new Map<string, symbol>();
   let signInByProvider = $state<Record<string, ProviderSignInState>>({});
-  let deviceCode = $state<{ code: string; verificationUrl: string } | null>(null);
+  // The sign-in waiting on the person, at most one for each provider. What
+  // the page shows of a sign-in in hand is read from here alone, so it goes
+  // when the attempt does.
+  let signInAttempts = $state<Record<string, { deviceCode: DeviceCode | null }>>({});
+  let signInErrors = $state<Record<string, string>>({});
+  const signInStarts = new Map<string, symbol>();
   const signInPolls = new Map<string, ReturnType<typeof setTimeout>>();
 
   let secrets = $state<import("../../protocol/SecretResponse").SecretResponse[]>([]);
@@ -220,12 +227,13 @@
   });
 
   // Someone may have signed in to a provider's program already, so each one
-  // is asked once its provider is saved: its closed heading says whether
-  // anyone is.
+  // is asked once its provider is saved, and again once a change to what it
+  // is run as has been: its closed heading says whether anyone is.
   $effect(() => {
-    for (const [id, provider] of Object.entries(settings.providers)) {
-      if (!installedProgram(provider.protocol) || !savedProviders[id]) continue;
-      untrack(() => { if (!signInByProvider[id]) void loadSignInState(id); });
+    for (const [id, saved] of Object.entries(savedProviders)) {
+      if (!installedProgram(saved.protocol)) continue;
+      const run = programRun(saved);
+      untrack(() => { if (signInChecks.get(id)?.run !== run) void loadSignInState(id); });
     }
   });
 
@@ -252,6 +260,7 @@
   onDestroy(() => {
     left = true;
     pending.clear();
+    signInChecks.clear();
     for (const poll of signInPolls.values()) clearTimeout(poll);
     signInPolls.clear();
   });
@@ -263,7 +272,7 @@
     return JSON.stringify([
       provider.protocol, provider.adapter ?? null, provider.base_url ?? null,
       provider.api_key_secret_ref ?? null, provider.api_key_env ?? null, provider.plaintext_credentials ?? "warn",
-      provider.command ?? null, provider.state_dir ?? null,
+      provider.command ?? null, provider.state_dir ?? null, provider.program_setup ?? false,
     ]);
   }
 
@@ -369,6 +378,7 @@
           ...(installedProgram(provider.protocol) ? {
             command: provider.command,
             state_dir: provider.state_dir,
+            program_setup: provider.program_setup,
           } : {}),
         };
     try {
@@ -385,9 +395,8 @@
       if (err instanceof ApiError && err.is("provider_key_unavailable")) {
         listings[id].problem = "key_unavailable";
         listings[id].keyUnavailable = reason;
-      } else if (err instanceof ApiError && err.is("provider_refused_key")) {
-        // An address that keeps its listing from a request without a key may
-        // still answer messages.
+      } else if (!installedProgram(provider.protocol) && err instanceof ApiError && err.is("provider_refused_key")) {
+        // An installed program has no address or key here to give.
         if (hasKey(provider)) listings[id].problem = "key_refused";
         else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
       } else {
@@ -406,43 +415,76 @@
     void loadSignInState(id);
   }
 
-  // The latest check of each provider's sign-in, whose answer alone counts.
-  const signInChecks = new Map<string, symbol>();
+  /** What a provider's program is run as, which decides whose sign-in it finds. */
+  function programRun(provider: ProviderSettings): string {
+    return JSON.stringify([
+      provider.protocol, provider.command ?? null, provider.state_dir ?? null, provider.program_setup ?? false,
+    ]);
+  }
+
+  // The latest check of each provider's sign-in, whose answer alone counts,
+  // and what the provider's program was run as for it.
+  const signInChecks = new Map<string, { run: string }>();
 
   async function loadSignInState(id: string): Promise<void> {
     const provider = settings.providers[id];
-    if (!provider || !installedProgram(provider.protocol) || !savedProviders[id]) return;
-    const check = Symbol(id);
+    const saved = savedProviders[id];
+    if (!provider || !installedProgram(provider.protocol) || !saved) return;
+    const check = { run: programRun(saved) };
     signInChecks.set(id, check);
     try {
       const state = await fetchProviderSignIn(id);
       if (signInChecks.get(id) !== check) return;
-      // The gateway reports the account alone: until there is one, a sign-in
-      // begun here is still waiting on the person.
-      signInByProvider[id] = state.status !== "signed_in" && signInPolls.has(id)
-        ? { status: "signing_in", account: null }
-        : state;
-      if (state.status === "signed_in" && openProviders.includes(id)) void loadModels(id);
+      delete signInErrors[id];
+      signInByProvider[id] = state;
+      if (state.status !== "signed_in") return;
+      const arrived = id in signInAttempts;
+      endAttempt(id);
+      if (arrived) for (const other of sharingSignIn(id)) void loadSignInState(other);
+      if (openProviders.includes(id)) void loadModels(id);
+      // The person closed this provider while it was being signed in to.
+      else if (arrived) void discoverModels(id).catch((err) => { signInErrors[id] = wordsOf(err, "Could not load models from this provider."); });
     } catch (err) {
       if (signInChecks.get(id) !== check) return;
-      // What an installed program said before may no longer hold.
-      if (installedProgram(provider.protocol)?.signInArguments) delete signInByProvider[id];
-      error = err instanceof Error ? err.message : "Could not load sign-in status.";
+      // What the program said before may no longer hold.
+      delete signInByProvider[id];
+      signInErrors[id] = wordsOf(err, "Could not load sign-in status.");
     }
   }
 
-  // A device code can be used for a quarter of an hour, so that is how long a
-  // sign-in is waited for.
-  function pollSignInState(id: string, remaining = 450): void {
-    if (left) return;
+  function wordsOf(err: unknown, otherwise: string): string {
+    return err instanceof Error ? err.message : otherwise;
+  }
+
+  // A sign-in is waited for as long as a device code can be used.
+  const SIGN_IN_LASTS_MS = 15 * 60 * 1_000;
+  const SIGN_IN_POLL_MS = 2_000;
+
+  /**
+   * The other saved providers that stand on the sign-in `id` does: the page
+   * signs in to a program Swage keeps one of, whichever provider asks.
+   */
+  function sharingSignIn(id: string): string[] {
+    const protocol = settings.providers[id]?.protocol;
+    return Object.keys(savedProviders).filter((other) => other !== id && savedProviders[other]?.protocol === protocol);
+  }
+
+  /** Have done with the sign-in in hand for a provider, and with any still being started. */
+  function endAttempt(id: string): void {
+    signInStarts.delete(id);
     clearTimeout(signInPolls.get(id));
+    signInPolls.delete(id);
+    delete signInAttempts[id];
+  }
+
+  function pollSignInState(id: string, until: number): void {
     const poll = setTimeout(async () => {
-      if (remaining <= 1) signInPolls.delete(id);
       await loadSignInState(id);
       if (signInPolls.get(id) !== poll) return;
-      if (signInByProvider[id]?.status === "signing_in") pollSignInState(id, remaining - 1);
-      else signInPolls.delete(id);
-    }, 2_000);
+      if (Date.now() < until) return pollSignInState(id, until);
+      endAttempt(id);
+      signInErrors[id] = "That sign-in was not finished in time. Start another to sign in.";
+    }, Math.max(0, Math.min(SIGN_IN_POLL_MS, until - Date.now())));
     signInPolls.set(id, poll);
   }
 
@@ -450,32 +492,50 @@
     return signInByProvider[id]?.status === "signed_in";
   }
 
-  async function beginSignIn(id: string, method: "browser" | "device_code"): Promise<void> {
+  async function beginSignIn(id: string, method: SignInMethod): Promise<void> {
+    // The program drops the sign-in it was waiting on for a newer one.
+    for (const each of [id, ...sharingSignIn(id)]) {
+      endAttempt(each);
+      delete signInErrors[each];
+    }
+    const start = Symbol(id);
+    signInStarts.set(id, start);
     try {
       const response = await startProviderSignIn(id, method);
-      if (response.method === "browser") {
-        window.open(response.auth_url, "_blank", "noopener,noreferrer");
-      } else {
-        deviceCode = { code: response.user_code, verificationUrl: response.verification_url };
-        window.open(response.verification_url, "_blank", "noopener,noreferrer");
-      }
-      signInByProvider[id] = { status: "signing_in", account: null };
-      pollSignInState(id);
+      if (signInStarts.get(id) !== start) return;
+      const [page, deviceCode] = response.method === "browser"
+        ? [response.auth_url, null]
+        : [response.verification_url, { code: response.user_code, verificationUrl: response.verification_url }];
+      window.open(page, "_blank", "noopener,noreferrer");
+      // The person asked to open the page even if they have since left Settings.
+      if (left) return;
+      signInAttempts[id] = { deviceCode };
+      pollSignInState(id, Date.now() + SIGN_IN_LASTS_MS);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not start sign-in.";
+      if (!left && signInStarts.get(id) === start) signInErrors[id] = wordsOf(err, "Could not start sign-in.");
     }
   }
 
-  async function copyDeviceCode(): Promise<void> {
-    if (deviceCode) await navigator.clipboard.writeText(deviceCode.code);
+  async function copyDeviceCode(id: string): Promise<void> {
+    const code = signInAttempts[id]?.deviceCode?.code;
+    if (code) await navigator.clipboard.writeText(code);
   }
 
   async function endSignIn(id: string): Promise<void> {
+    const sharing = sharingSignIn(id);
+    for (const each of [id, ...sharing]) endAttempt(each);
+    // A check already on its way would answer from before the sign-out.
+    const check = { run: signInChecks.get(id)?.run ?? "" };
+    signInChecks.set(id, check);
     try {
-      signInByProvider[id] = await signOutProvider(id);
-      deviceCode = null;
+      const state = await signOutProvider(id);
+      if (left) return;
+      for (const other of sharing) void loadSignInState(other);
+      if (signInChecks.get(id) !== check) return;
+      signInByProvider[id] = state;
+      delete signInErrors[id];
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not sign out.";
+      if (signInChecks.get(id) === check) signInErrors[id] = wordsOf(err, "Could not sign out.");
     }
   }
 
@@ -581,6 +641,10 @@
       discardHeld("models", modelId);
       if (settings.models[modelId]?.provider_id === id) removeModel(modelId);
     }
+    endAttempt(id);
+    signInChecks.delete(id);
+    delete signInByProvider[id];
+    delete signInErrors[id];
     delete settings.providers[id];
     if (settings.default_provider === id) settings.default_provider = defaultModel?.provider_id ?? "";
   }
@@ -665,7 +729,7 @@
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} reviewReason={keysAwaitingReview[id]} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
-        {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} problem={providerProblem(id)} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} problem={providerProblem(id)} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

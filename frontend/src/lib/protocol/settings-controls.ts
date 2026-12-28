@@ -722,6 +722,46 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "read_command": {
+        "default": "",
+        "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. Where there is no such entry it must succeed and print nothing, unless all three commands use SWAGE_LOGIN_ID, when it may fail as well: a locked store fails too, and Swage cannot tell the two apart.",
+        "title": "Command that reads a login",
+        "type": "string",
+        "x-input-label": "Read a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "remove_command": {
+        "default": "",
+        "description": "A shell command that removes the entry SWAGE_LOGIN_ID identifies from your own password store.",
+        "title": "Command that removes a login",
+        "type": "string",
+        "x-input-label": "Remove a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "save_command": {
+        "default": "",
+        "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there, and saves a new one only where it can tell that nothing would be written over. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+        "title": "Command that saves a login",
+        "type": "string",
+        "x-input-label": "Save a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "logins"
+  },
+  {
+    "fields": {
       "curator": {
         "default": true,
         "description": "Whether the curator reads conversations you are in into your memory once they go quiet. Off stops every pass it would run unasked; an instruction you give it in Settings still runs.",

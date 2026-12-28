@@ -529,8 +529,9 @@ pub enum ServerEvent {
         message: super::conversation::MessageView,
     },
     /// Messages the conversation no longer holds: queued input that a plugin
-    /// refused, which is not kept, or that a stop returned to the queue. The
-    /// views showing them drop them. `message_refused` follows for a refused
+    /// refused, which is not kept, that a stop returned to the queue, or, by
+    /// its queued ID, that was to go on with work since stopped. The views
+    /// showing them drop them. `message_refused` follows for a refused
     /// one, and `queue_restored` for those returned.
     MessagesRemoved {
         session_id: Uuid,

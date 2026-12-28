@@ -12,6 +12,8 @@ pub enum ExecutePayload {
     PythonExecute {
         code: String,
         working_directory: String,
+        /// What the program's environment has beside the worker's own.
+        environment: std::collections::BTreeMap<String, String>,
     },
 }
 

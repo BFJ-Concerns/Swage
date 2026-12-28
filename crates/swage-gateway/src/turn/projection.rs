@@ -107,7 +107,7 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
 /// Price the reply at each attempt's serving model, then include the
 /// other completions the turn asked for. An unknown charge anywhere
 /// leaves the whole turn without a total.
-pub(super) async fn compute_turn_cost(
+pub(crate) async fn compute_turn_cost(
     turn_id: Uuid,
     report_json: &serde_json::Value,
     pricing_config: &PricingConfig,

@@ -459,7 +459,7 @@ async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale:
 /// rebuild run on a task of their own, so a request dropped while they run
 /// does not leave a committed change unfollowed; and the rebuild follows a
 /// change that committed whatever `change` then returned, such as a failed
-/// audit write after the secret was written. Held under
+/// audit write after the secret was written. A change of a provider key holds
 /// `state.config_updates`, so a catalogue change already building waits out
 /// the change or is followed by this rebuild.
 pub(crate) async fn rebuild_for_secret<T, F>(
@@ -473,9 +473,21 @@ where
 {
     let state = state.clone();
     let task = async move {
+        // Only a provider key is in a catalogue build. Waiting for somebody to
+        // unlock a login, or to clear a notice about one, must not delay an
+        // unrelated key expiry.
+        let manager = state
+            .secret_manager
+            .as_ref()
+            .clone()
+            .storing_in(&state.active_config().runtime.logins);
+        let secret = state.storage.get_secret(id).await?;
+        if secret.is_none_or(|secret| secret.material_kind != "provider_key") {
+            return change(manager).await;
+        }
         let _config_update = Arc::clone(&state.config_updates).lock_owned().await;
         let before = state.secret_manager.last_changed(id).await.ok();
-        let changed = change(state.secret_manager.as_ref().clone()).await;
+        let changed = change(manager).await;
         let after = state.secret_manager.last_changed(id).await.ok();
         if before.is_none() || after.is_none() || before != after {
             follow_secret_change(&state, id).await;
@@ -824,6 +836,7 @@ mod tests {
             base_url: Some("https://provider.invalid".into()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
         }
     }
@@ -847,6 +860,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some(path.display().to_string()),
+                details: Default::default(),
             })
             .await
             .expect("secret should be created")
@@ -1301,6 +1315,176 @@ mod tests {
             running_built(&state, "local"),
             BuiltKey::Sent(Some(_))
         ));
+    }
+
+    /// Clearing a notice waits for the login it is about, whose store the
+    /// person may be asked to unlock, and changes no provider's key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clearing_a_password_store_notice_leaves_the_providers_alone() {
+        use swage_protocol::hosting::{SecretProblem, SecretProblemKind};
+
+        let (state, _home) = gateway();
+        let notice = Uuid::new_v4();
+        state
+            .storage
+            .record_password_store_notice(
+                Uuid::new_v4(),
+                SecretProblem {
+                    secret_id: notice,
+                    name: "mail (unused entry)".into(),
+                    kind: SecretProblemKind::LeftInOwnStore,
+                    detail: "It may still be there.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let changes = state.provider_key_changes();
+        // A change of the providers is under way meanwhile.
+        let _held = state.config_updates.lock().await;
+        tokio::time::timeout(
+            crate::test_support::HANG_BOUND,
+            rebuild_for_secret(&state, notice, move |secrets| async move {
+                secrets.remove_secret(notice).await
+            }),
+        )
+        .await
+        .expect("the notice waits for no provider")
+        .unwrap();
+        assert_eq!(state.provider_key_changes(), changes);
+    }
+
+    /// A key that has reached its end is no more used by the provider that was
+    /// built with it than by one built since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_reaches_its_end_leaves_the_running_providers() {
+        let _key = crate::secret::tests::with_secret_env().await;
+        let (state, _home) = gateway();
+        let until = |hours| swage_storage::LoginDetails {
+            kept_until: Some(swage_storage::KeptUntil::Date {
+                at: chrono::Utc::now() + chrono::Duration::hours(hours),
+            }),
+            ..Default::default()
+        };
+        let sent = state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "key".into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some("sk-until-noon".into()),
+                external_reference: None,
+                details: until(1),
+            })
+            .await
+            .unwrap();
+        save_provider_sending(&state, &sent.reference).await;
+        assert!(matches!(
+            running_built(&state, "local"),
+            BuiltKey::Sent(Some(_))
+        ));
+        state
+            .storage
+            .set_secret_details(
+                sent.id,
+                "key".into(),
+                until(-1),
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let store = swage_protocol::client::runtime_settings::LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+            read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
+            remove_command: format!(
+                "echo attempt >> '{at}/attempts'; sleep 60; rm '{at}/'$SWAGE_LOGIN_ID"
+            ),
+        };
+        state.runtime_config.write().unwrap().runtime.logins = store.clone();
+        let manager = state.secret_manager.as_ref().clone().storing_in(&store);
+        for name in ["mail", "bank"] {
+            let login = manager
+                .create_secret(crate::secret::CreateSecretRequest {
+                    name: name.into(),
+                    material_kind: "password".into(),
+                    owner_kind: "operator".into(),
+                    backend_kind: "managed".into(),
+                    scope_kind: "global".into(),
+                    scope_id: None,
+                    metadata: None,
+                    value: Some("another-value".into()),
+                    external_reference: None,
+                    details: until(1),
+                })
+                .await
+                .unwrap();
+            state
+                .storage
+                .set_secret_details(
+                    login.id,
+                    name.into(),
+                    until(-1),
+                    crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+                )
+                .await
+                .unwrap();
+        }
+        let stopping = CancellationToken::new();
+        let sweep = crate::login::remove_ended(state.clone(), stopping.clone());
+        tokio::pin!(sweep);
+        let attempts = root.path().join("attempts");
+        tokio::select! {
+            result = &mut sweep => panic!("expected a pending unlock: {result:?}"),
+            () = async {
+                while std::fs::read_to_string(&attempts).unwrap_or_default().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("no unlock"),
+        }
+        assert_eq!(running_built(&state, "local"), BuiltKey::Unread);
+        stopping.cancel();
+        sweep.await.unwrap();
+        assert_eq!(std::fs::read_to_string(attempts).unwrap(), "attempt\n");
+        assert_eq!(manager.list_secrets().await.unwrap().problems.len(), 1);
+    }
+
+    /// A turn runs on its own copy of the providers it began with, which may
+    /// send a key that no provider in use now does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_of_a_key_no_provider_uses_now_reaches_the_turns_running_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _home) = gateway();
+        let key = file_secret(&state.secret_manager, &dir.path().join("key"), Some("sk-k")).await;
+        let before = state.provider_key_changes();
+        crate::login::remove_ended(state.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(state.provider_key_changes(), before);
+        state
+            .storage
+            .set_secret_details(
+                key.id,
+                key.name.clone(),
+                swage_protocol::hosting::LoginDetails {
+                    kept_until: Some(swage_storage::KeptUntil::Date {
+                        at: chrono::Utc::now() - chrono::Duration::hours(1),
+                    }),
+                    ..Default::default()
+                },
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await
+            .unwrap();
+        crate::login::remove_ended(state.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(state.provider_key_changes() > before);
     }
 
     /// A change that commits and then fails, as one whose audit write fails

@@ -93,8 +93,11 @@ impl Tool for PythonExecuteTool {
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
          can change files under the working directory and little outside it, and it reaches \
-         the network only as far as the operator lets sandboxed commands reach it. The \
-         `swage` module, already in scope, calls the session's other tools from inside the \
+         the network only as far as the operator lets sandboxed commands reach it. A command \
+         it starts can fetch a stored login with `swage-login NAME`, as `shell` describes, and \
+         `refused` in the result says which login was not given and why. A login that waits \
+         for the person's yes has to be named by a `shell` call, so sign in with that one from \
+         there. The `swage` module, already in scope, calls the session's other tools from inside the \
          program. Each of its functions makes one call to the tool it is named for and returns \
          that tool's result object, the same fields a direct call gives: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
@@ -242,6 +245,12 @@ impl Tool for PythonExecuteTool {
                 name: self.name().to_owned(),
                 message: error.to_string(),
             })?;
+
+        if policy.is_none() {
+            lease
+                .worker_mut()
+                .set_program_environment(ctx.program_environment());
+        }
 
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let mut printout = Printout {
