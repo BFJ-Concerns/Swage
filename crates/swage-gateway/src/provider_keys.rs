@@ -459,7 +459,7 @@ async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale:
 /// rebuild run on a task of their own, so a request dropped while they run
 /// does not leave a committed change unfollowed; and the rebuild follows a
 /// change that committed whatever `change` then returned, such as a failed
-/// audit write after the secret was written. Provider key changes hold
+/// audit write after the secret was written. A change of a provider key holds
 /// `state.config_updates`, so a catalogue change already building waits out
 /// the change or is followed by this rebuild.
 pub(crate) async fn rebuild_for_secret<T, F>(
@@ -473,16 +473,16 @@ where
 {
     let state = state.clone();
     let task = async move {
-        // Only provider keys participate in a catalogue build. Waiting for
-        // somebody to unlock a login must not delay an unrelated key expiry.
+        // Only a provider key is in a catalogue build. Waiting for somebody to
+        // unlock a login, or to clear a notice about one, must not delay an
+        // unrelated key expiry.
         let manager = state
             .secret_manager
             .as_ref()
             .clone()
             .storing_in(&state.active_config().runtime.logins);
-        if let Some(secret) = state.storage.get_secret(id).await?
-            && secret.material_kind != "provider_key"
-        {
+        let secret = state.storage.get_secret(id).await?;
+        if secret.is_none_or(|secret| secret.material_kind != "provider_key") {
             return change(manager).await;
         }
         let _config_update = Arc::clone(&state.config_updates).lock_owned().await;
@@ -1287,6 +1287,42 @@ mod tests {
         ));
     }
 
+    /// Clearing a notice waits for the login it is about, whose store the
+    /// person may be asked to unlock, and changes no provider's key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clearing_a_password_store_notice_leaves_the_providers_alone() {
+        use swage_protocol::hosting::{SecretProblem, SecretProblemKind};
+
+        let (state, _home) = gateway();
+        let notice = Uuid::new_v4();
+        state
+            .storage
+            .record_password_store_notice(
+                Uuid::new_v4(),
+                SecretProblem {
+                    secret_id: notice,
+                    name: "mail (unused entry)".into(),
+                    kind: SecretProblemKind::LeftInOwnStore,
+                    detail: "It may still be there.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let changes = state.provider_key_changes();
+        // A change of the providers is under way meanwhile.
+        let _held = state.config_updates.lock().await;
+        tokio::time::timeout(
+            crate::test_support::HANG_BOUND,
+            rebuild_for_secret(&state, notice, move |secrets| async move {
+                secrets.remove_secret(notice).await
+            }),
+        )
+        .await
+        .expect("the notice waits for no provider")
+        .unwrap();
+        assert_eq!(state.provider_key_changes(), changes);
+    }
+
     /// A key that has reached its end is no more used by the provider that was
     /// built with it than by one built since.
     #[tokio::test(flavor = "multi_thread")]
@@ -1335,7 +1371,9 @@ mod tests {
         let store = swage_protocol::client::runtime_settings::LoginsConfig {
             save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
             read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
-            remove_command: format!("echo attempt >> '{at}/attempts'; sleep 60"),
+            remove_command: format!(
+                "echo attempt >> '{at}/attempts'; sleep 60; rm '{at}/'$SWAGE_LOGIN_ID"
+            ),
         };
         state.runtime_config.write().unwrap().runtime.logins = store.clone();
         let manager = state.secret_manager.as_ref().clone().storing_in(&store);

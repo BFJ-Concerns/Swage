@@ -220,7 +220,6 @@ async fn handle_inbound(
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    // Refused now rather than once the reply has nowhere to go.
     let targets = resolve_delivery_targets(
         Some(&origin),
         DeliveryRoutingRequest {
@@ -248,7 +247,7 @@ async fn handle_inbound(
     let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        answer_message(state, session_id, text.clone(), &targets, &reply_to).await
+        answer_message(state, session_id, text.clone(), &reply_to, &targets).await
     };
     let reply = match result {
         Ok(reply) => reply,
@@ -670,8 +669,26 @@ async fn linked_session_of(
         .and_then(|link| link.session_id))
 }
 
-/// Where the reply to `input`, answered by the turn `turn_id` of
-/// `conversation`, goes now.
+/// Where the reply to a queued input goes.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyTargets {
+    /// What is sent whatever came of the turn.
+    pub(crate) replied: Vec<DeliveryTarget>,
+    /// Where the schedules behind the input send their output, which only a
+    /// written reply is.
+    pub(crate) output: Vec<DeliveryTarget>,
+}
+
+/// Whether `input` goes on with work begun earlier, so that where its reply
+/// goes is asked again as it is sent.
+pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSource) -> bool {
+    matches!(
+        input.origin,
+        swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
+    )
+}
+
+/// Where the reply to `input`, answered by a turn of `conversation`, goes now.
 ///
 /// The reply to a message itself goes to its chat whatever has become of the
 /// link. Work that went on after a wait or a restart asks again: a chat
@@ -679,13 +696,9 @@ async fn linked_session_of(
 pub(crate) async fn reply_targets(
     state: &AppState,
     conversation: Uuid,
-    turn_id: Uuid,
     input: swage_storage::turn_input_account::QueuedInputSource,
-) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let goes_on = matches!(
-        input.origin,
-        swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
-    );
+) -> Result<ReplyTargets, GatewayError> {
+    let goes_on = goes_on(&input);
     let mut destinations = input
         .delivery_targets
         .into_iter()
@@ -693,7 +706,7 @@ pub(crate) async fn reply_targets(
         .collect::<Result<Vec<ReplyDestination>, _>>()
         .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
     destinations.extend(
-        chats_answered(state, turn_id, &input.channel_message_ids)
+        chats_answered(state, &input.channel_message_ids)
             .await?
             .into_iter()
             .map(ReplyDestination::linked),
@@ -734,8 +747,9 @@ pub(crate) async fn reply_targets(
             // that chat's link.
             let own = origin.home_target();
             routing
-                .explicit_targets
+                .home_target
                 .into_iter()
+                .chain(routing.explicit_targets)
                 .filter(|target| *target != own)
                 .chain(
                     routing
@@ -753,28 +767,32 @@ pub(crate) async fn reply_targets(
         .and_then(|queue| queue.turn_options)
         .map(|options| options.resume_schedules)
         .unwrap_or_default();
+    let mut output = Vec::new();
     for schedule in schedules {
         for target in crate::schedule::output_targets(state, schedule).await? {
-            push_unique_target(&mut targets, target);
+            push_unique_target(&mut output, target);
         }
     }
-    Ok(targets)
+    Ok(ReplyTargets {
+        replied: targets,
+        output,
+    })
 }
 
-/// The chats whose messages, among `messages`, the turn `turn_id` answers.
+/// The chats that sent `messages`, whichever turn answers them: a restart hands
+/// them on to the turn that carries the work on.
 pub(crate) async fn chats_answered(
     state: &AppState,
-    turn_id: Uuid,
     messages: &[Uuid],
 ) -> Result<Vec<PendingChannelOrigin>, GatewayError> {
     let mut chats: Vec<PendingChannelOrigin> = Vec::new();
-    for row in state.storage.list_channel_messages_by_turn(turn_id).await? {
+    for row in state.storage.channel_messages(messages).await? {
         let chat = PendingChannelOrigin {
             integration: row.integration,
             account: row.account,
             conversation: row.conversation,
         };
-        if messages.contains(&row.id) && !chats.contains(&chat) {
+        if !chats.contains(&chat) {
             chats.push(chat);
         }
     }
@@ -782,15 +800,14 @@ pub(crate) async fn chats_answered(
 }
 
 /// Run a chat's message as a turn of its own and send `targets` what came
-/// of that turn. `reply_to` is kept with the turn, for work that goes on from
-/// it to ask where its own reply belongs. `None` where the answer is still to come from the turn that
+/// of that turn. `None` where the answer is still to come from the turn that
 /// carries the work on after a restart.
 async fn answer_message(
     state: &AppState,
     session_id: Uuid,
     text: String,
-    targets: &[DeliveryTarget],
     reply_to: &[ReplyDestination],
+    targets: &[DeliveryTarget],
 ) -> Result<Option<reply::Reply>, GatewayError> {
     let _sending = state.sends.token();
     let ended = run_channel_turn(state, session_id, text, reply_to).await?;
@@ -1031,6 +1048,19 @@ pub(crate) enum DeliveryOutcome {
     NotSent(&'static str),
 }
 
+/// Whether `account` is a Telegram bot that has a chat linked here or has had
+/// its messages read here.
+async fn names_a_known_bot(state: &AppState, account: &str) -> Result<bool, GatewayError> {
+    let cursor = state.storage.get_channel_cursor("telegram", account);
+    if cursor.await?.is_some() {
+        return Ok(true);
+    }
+    let links = state.storage.list_channel_links().await?;
+    Ok(links
+        .iter()
+        .any(|link| link.integration == "telegram" && link.account == account))
+}
+
 pub(crate) async fn deliver_to_target(
     state: &AppState,
     session_id: Option<Uuid>,
@@ -1091,13 +1121,20 @@ pub(crate) async fn deliver_to_target(
                     "Telegram is not set up on this gateway, which has no bot token".into(),
                 )
             })?;
-            telegram
-                .send_message_for_bot(account, conversation, content)
-                .await
-                .map_err(|error| DeliveryFailure {
-                    unanswered: error.unanswered,
-                    error: error.into(),
-                })?;
+            // A schedule or a home address written by hand can name the bot
+            // any way its writer liked. Only a chat of a bot Swage has met is
+            // known to be out of another's reach.
+            let sent = if names_a_known_bot(state, account).await? {
+                telegram
+                    .send_message_for_bot(account, conversation, content)
+                    .await
+            } else {
+                telegram.send_message(conversation, content).await
+            };
+            sent.map_err(|error| DeliveryFailure {
+                unanswered: error.unanswered,
+                error: error.into(),
+            })?;
             Ok(DeliveryOutcome::Sent)
         }
         DeliveryTarget::Webhook { url } => {

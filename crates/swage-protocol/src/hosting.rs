@@ -1422,13 +1422,27 @@ pub struct CreateSecretRequest {
     pub details: LoginDetails,
 }
 
+/// The header, set to anything, with which `POST /api/secrets` adds a login
+/// that nobody asked for. An addition that would answer an agent's waiting
+/// request is then refused. Without it, the login answers the request.
+pub const SEPARATE_LOGIN_HEADER: &str = "x-swage-separate-login";
+
+/// The header that carries, to `PUT /api/secrets/{id}/details`, the
+/// `updated_at` the secret had when it was read. The change is refused where
+/// the secret has changed since. Without it, the change is made whatever the
+/// secret has become.
+pub const SECRET_VERSION_HEADER: &str = "x-swage-secret-version";
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RotateSecretRequest {
-    /// The new value, for a `managed` secret.
+    /// The new value, for a `managed` secret and for a login that was saved in
+    /// the person's own password store. That login's value is saved there
+    /// again, in an entry of its own, and the secret is read from it.
     pub value: Option<String>,
     /// Where an `env`, `file` or `command` secret is read from now on. An
-    /// agent cannot change it.
+    /// agent cannot change it, and it is refused for a login that was saved in
+    /// the person's own password store, which stays there.
     pub external_reference: Option<String>,
     /// Replaces the notes kept with the secret; left out, they stay.
     #[ts(optional, type = "unknown | null")]
@@ -1521,7 +1535,8 @@ pub struct SecretResponse {
 #[ts(optional_fields = nullable)]
 pub struct SecretListResponse {
     pub secrets: Vec<SecretResponse>,
-    /// The active secrets among them that need the person's attention.
+    /// The active secrets among them that need the person's attention, and what
+    /// may be left in the person's own password store.
     pub problems: Vec<SecretProblem>,
     pub managed_backend: ManagedSecretEncryptionDiagnostics,
 }
@@ -1543,9 +1558,12 @@ pub enum SecretProblemKind {
     Unreadable,
     /// Its value is so short that it is left as it is wherever it appears.
     TooShortToHide,
-    /// It was kept only until a time that has come, and nothing can use it,
-    /// but its value is still in the person's own password store: the
-    /// commands that work the store have changed since it was saved there.
+    /// A value is left in the person's own password store, or may be. Either a
+    /// login's time has come and the commands that work the store have changed
+    /// since it was saved, so it was not removed. Or the login was removed,
+    /// replaced or not saved to the end, and its entry could not be seen to
+    /// go; `secret_id` is then the notice's own, and removing that clears the
+    /// notice.
     LeftInOwnStore,
 }
 

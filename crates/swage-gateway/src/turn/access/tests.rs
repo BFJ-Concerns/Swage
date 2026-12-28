@@ -114,6 +114,17 @@ async fn turn_for(
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
     delegated: bool,
 ) -> Option<Turn> {
+    turn_placed(preset, answer, delegated, false).await
+}
+
+/// As [`turn_for`]. A worker with a `placed` directory of its own has none of
+/// the conversation's folders.
+async fn turn_placed(
+    preset: PermissionPreset,
+    answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
+    delegated: bool,
+    placed: bool,
+) -> Option<Turn> {
     if let Err(problem) = swage_sandbox::probe_host() {
         eprintln!("not run: this machine has no sandbox: {problem}");
         return None;
@@ -161,6 +172,8 @@ async fn turn_for(
         ToolRootSource::ManagedScratch,
     );
     let turn_id = Uuid::new_v4();
+    let placement =
+        placed.then(|| json!({ "worker_placement_cwd": own, "worker_placement_can_write": true }));
     let build = build_gateway_dispatcher(
         &state,
         GatewayDispatcherRequest {
@@ -169,7 +182,7 @@ async fn turn_for(
             browser: None,
             config: &config,
             agent_config: &agent_config,
-            session_metadata: None,
+            session_metadata: placement.as_ref(),
             topic_id: Some(topic.id),
             active_workspace_attachment_id: None,
             ws_tx: tokio::sync::mpsc::unbounded_channel().0,
@@ -1394,4 +1407,54 @@ async fn a_fetch_that_still_waits_does_not_keep_the_turns_logins_open() {
     }
     drop(dispatcher);
     assert!(!socket.exists(), "nothing is given once the run has ended");
+}
+
+/// A folder the person opens to a worker with a directory of its own is open
+/// to the command that asked, for however long they said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_allowed_to_a_placed_worker_is_open_to_its_command() {
+    let answers: [fn() -> Result<AnswerScope, QuestionError>; 2] =
+        [|| Ok(AnswerScope::Once), || Ok(AnswerScope::Session)];
+    for answer in answers {
+        let Some(turn) = turn_placed(PermissionPreset::Workspace, Some(answer), false, true).await
+        else {
+            return;
+        };
+        let name = turn.notes_name();
+        let result = turn
+            .write("a", Some(std::slice::from_ref(&name)))
+            .await
+            .unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert!(turn.notes.join("a").exists());
+        turn.end().await;
+    }
+}
+
+/// Each command hears of the logins it was refused and of no other's,
+/// whatever its output holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_is_told_to_the_command_that_asked_for_it() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    turn.store_login("mail", "a-stored-password", Some(&["accounts"]), false)
+        .await;
+    let quiet = turn
+        .shell(
+            &format!("{ASK_FOR_LOGIN} mail value > /dev/null 2>&1; true"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lacks(&quiet),
+        json!([{ "name": "login:mail", "standing": "cannot_have" }])
+    );
+    for mentioned in ["login:mail2", "login:mail"] {
+        let other = turn.shell(&format!("echo {mentioned}"), &[]).await.unwrap();
+        assert!(other.get(REFUSED).is_none(), "{other}");
+    }
+    turn.end().await;
 }

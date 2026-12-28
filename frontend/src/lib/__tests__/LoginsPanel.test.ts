@@ -443,3 +443,17 @@ it("keeps the answer being typed when its request is settled elsewhere, to be st
   expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({ name: "mail", value: "hunter2" }));
   expect(document.querySelector('[aria-label="Logins agents are waiting for"]')).toBeNull();
 });
+
+it("restores a credential of Swage's own that was revoked here", async () => {
+  holds(
+    secret({ id: "k1", name: "Model key", material_kind: "provider_key", presented_by_swage: "a model provider's key", status: "revoked" }),
+    secret({ id: "k2", name: "Bot token", material_kind: "channel_token", presented_by_swage: "a channel's token" }),
+  );
+  vi.mocked(generated.restoreSecret).mockResolvedValue(secret() as never);
+  await open();
+  expect(button("Restore Bot token")).toBeUndefined();
+  button("Restore Model key").click();
+  await settle();
+  expect(generated.restoreSecret).toHaveBeenCalledWith("k1");
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Model key can be used again.");
+});

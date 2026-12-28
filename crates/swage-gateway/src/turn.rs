@@ -767,7 +767,6 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
-        delivery_targets,
         resume_from,
         client_id,
         retry_of,
@@ -1097,12 +1096,12 @@ async fn coordinate_turn(
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
                         client_id,
-                        delivery_targets,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
+                        ..Default::default()
                     },
                 )
                 .await

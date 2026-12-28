@@ -4904,7 +4904,7 @@ impl ApprovalStore for MockStorage {
             session_id,
             entity_kind: "turn".into(),
             entity_id: turn_id.to_string(),
-            event_kind: "stop_requested".into(),
+            event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
             summary: reason.to_owned(),
             metadata: serde_json::json!({}),
             created_at: chrono::Utc::now(),
@@ -5195,6 +5195,19 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
             .channel_messages
             .iter()
             .filter(|row| row.turn_id == Some(turn_id))
+            .cloned()
+            .collect())
+    }
+
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<swage_storage::ChannelInboundMessage>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .channel_messages
+            .iter()
+            .filter(|row| ids.contains(&row.id))
             .cloned()
             .collect())
     }
@@ -5770,13 +5783,18 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let db = self.db.lock().await;
         let asked = |kind: &str, id: Uuid, stops: &[&str]| {
             db.audit_events.iter().any(|event| {
-                event.entity_kind == kind
+                let earlier = db
+                    .turns
+                    .get(&id)
+                    .is_some_and(|turn| event.created_at < turn.created_at);
+                !earlier
+                    && event.entity_kind == kind
                     && event.entity_id == id.to_string()
                     && stops.contains(&event.event_kind.as_str())
             })
         };
         let turns = options.resume_turns.iter().any(|id| {
-            asked("turn", *id, &["stop_requested"])
+            asked("turn", *id, &[swage_storage::TURN_STOP_REQUESTED])
                 || db
                     .turns
                     .get(id)
@@ -6388,16 +6406,19 @@ impl swage_storage::store::SecretStore for MockStorage {
         &self,
         id: Uuid,
         _maker: swage_storage::model::SecretChangeMaker<'_>,
+        event: swage_storage::NewAuditEvent,
     ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        db.managed_secret_values.remove(&id);
-        db.secrets
-            .remove(&id)
-            .map(|_| ())
-            .ok_or_else(|| StorageError::NotFound {
+        if !self.db.lock().await.secrets.contains_key(&id) {
+            return Err(StorageError::NotFound {
                 entity: "secret".into(),
                 id: id.to_string(),
-            })
+            });
+        }
+        swage_storage::store::AuditStore::create_audit_event(self, event).await?;
+        let mut db = self.db.lock().await;
+        db.managed_secret_values.remove(&id);
+        db.secrets.remove(&id);
+        Ok(())
     }
 
     async fn ended_secrets(
@@ -6466,13 +6487,16 @@ impl swage_storage::store::SecretStore for MockStorage {
             });
             db.login_request_schedules.remove(&previous);
         }
-        if let Some(waiting) = db.login_requests.iter().find(|waiting| {
+        if let Some(waiting) = db.login_requests.iter_mut().find(|waiting| {
             waiting.state == swage_storage::LoginRequestState::Waiting
                 && waiting.session_id == request.session_id
                 && waiting.agent_id == request.agent_id
                 && waiting.asks_for(&request.name)
         }) {
-            return Ok((waiting.clone(), false));
+            waiting.turn_id = request.turn_id;
+            let waiting = waiting.clone();
+            db.login_request_schedules.insert(waiting.id, schedule_ids);
+            return Ok((waiting, false));
         }
         db.login_request_schedules.insert(request.id, schedule_ids);
         db.login_requests.push(request.clone());

@@ -352,18 +352,18 @@ removes only a secret an agent stored. Once a login is stored, which agents may
 use it, whether it waits for your yes and how long it is kept are yours to
 change, under Settings → Logins. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
-`agent`, an owner Swage gives to no secret anyone else stores. No answer
-gives the agent a value, one it had generated included, and no page shows you
-one, so a generated value is used only through the secret: by a plugin
+`agent`, an owner Swage gives to no secret anyone else stores. No answer gives
+the agent a value, one it had generated included, and nobody is shown a value
+an agent had generated, so it is used only through the secret: by a plugin
 granted it, by a tool given its `secret://` reference, or by a program that
-[fetches it by name](interfaces-and-tooling.md#logins-in-programs).
-Registering a secret read from the gateway's environment, a file on its host
-or a command, or changing where one is read from, stays yours. It can rotate a managed secret you
-stored by giving its new value, so it can put a new key you give it in place.
-A secret an agent stored becomes yours once you give it a new value, and any
-plugin an agent had granted it to loses the grant. A wildcard grant excludes
-this tool, because a rotated or restored secret changes whose account a
-service is used on.
+[fetches it by name](interfaces-and-tooling.md#logins-in-programs). Registering
+a secret read from the gateway's environment, a file on its host or a command,
+or changing where one is read from, stays yours. It can rotate a managed secret
+you stored by giving its new value, so it can put a new key you give it in
+place. A secret an agent stored becomes yours once you give it a new value, and
+any plugin an agent had granted it to loses the grant. A wildcard grant
+excludes this tool, because a rotated or restored secret changes whose account
+a service is used on.
 
 `remembered_answer` lists the answers the installation remembers, as Settings
 → Security shows them, and forgets one, so that what it allowed is asked about
@@ -374,7 +374,8 @@ the conversation it worked in.
 export](interfaces-and-tooling.md#recovery-exports) and lists those captured, as
 Settings → Recovery does, each by what it counts. An export carries the value of
 every secret Swage stores itself, so no agent reads one: you download it from
-Settings → Recovery.
+Settings → Recovery. A login that a command reads, one in your own password
+store included, is in it without its value.
 
 None of these tools changes the permission preset of a conversation, the
 agent's own or any other. You switch it from the **Permissions** menu in
@@ -1090,10 +1091,16 @@ include. Inside the sandbox's user namespace a file owned by root or another
 user shows as owned by nobody, which OpenSSH refuses, so the sandbox shows
 each such included file as a copy owned by the operator. Over HTTPS, the
 sandboxed git's one credential helper asks the gateway through the turn's
-private socket, and the gateway runs `git credential fill` on the host, so
-the operator's own helpers answer with their own stores. A secret
-registered with the gateway is never an answer to git. Nothing prompts, and
-every lookup is in the audit trail.
+private socket, and the gateway runs `git credential fill` on the host, so the
+operator's own helpers answer with their own stores. A secret registered with
+the gateway is never an answer to git. Nothing prompts, and every lookup is in
+the audit trail.
+
+Git over SSH works in the sandbox only while the SSH agent the gateway was
+started with holds a key, so load one with `ssh-add` in your own shell. `swage
+gateway start` and `status` tell you when it holds none. The sandbox cannot
+add to `~/.ssh/known_hosts` either: connect to a new host once from your own
+shell and check its key there.
 
 A sandboxed command can also ask the gateway for a stored login by name, over
 a private socket of its own, where the agent running it may use that login. No
@@ -1410,7 +1417,7 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
-| A login | The agent wants to use a login you marked to be asked about first |
+| A login | The agent wants to use a login you marked to be asked about first or, under the **Workspace** preset, any login that names no agents. A schedule's run, with nobody to ask, is refused it. Choose the agent by name [under the login](interfaces-and-tooling.md#logins) and it has the login without this question, unless you marked it |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked under every preset, since nobody else can do it |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 

@@ -2062,7 +2062,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host.",
+            summary: "Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused.",
             request_optional: false,
             request: schema::<CreateSecretRequest>(),
             response: Response {
@@ -2110,7 +2110,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these.",
+            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused.",
             request_optional: false,
             request: schema::<ChangeSecretRequest>(),
             response: Response {
@@ -2144,7 +2144,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on.",
+            summary: "Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there.",
             request_optional: false,
             request: schema::<RotateSecretRequest>(),
             response: Response {

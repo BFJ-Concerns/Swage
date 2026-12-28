@@ -918,11 +918,13 @@ pub trait SecretStore: AuditStore + Send + Sync {
         version: Option<DateTime<Utc>>,
     ) -> Result<SecretRecord, StorageError>;
     /// Delete a secret and its value, taking back every grant of it to a
-    /// plugin, forgetting every remembered yes to it, and recording each.
+    /// plugin, forgetting every remembered yes to it, and recording each. The
+    /// removal is recorded with `event`, and does not happen without it.
     async fn remove_secret(
         &self,
         id: Uuid,
         maker: SecretChangeMaker<'_>,
+        event: NewAuditEvent,
     ) -> Result<(), StorageError>;
     /// The secrets that have reached their end: a date at or before `now`, a
     /// conversation that is archived or gone, or a schedule that has made its
@@ -935,7 +937,8 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
     /// Record that an agent asks for a login, in place of the request
     /// `replaces`. An agent that already waits for one of that name in the
-    /// same conversation has that request back, with `false`.
+    /// same conversation has that request back, with `false`, and it is then
+    /// the later turn's, whose Stop ends it and whose schedules hear of it.
     async fn create_login_request(
         &self,
         request: NewLoginRequest,
@@ -2346,6 +2349,11 @@ pub trait ChannelQueueStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// The inbox rows with these ids, in the order they arrived.
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
     /// Attribute presented inbox rows to `turn_id`: the failed turn a
     /// queued channel message refused at admission took, which presented
     /// it in place of the turn that drained it. Rows not presented are left
@@ -3395,6 +3403,12 @@ mod tests {
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
             unimplemented!()
         }
+        async fn channel_messages(
+            &self,
+            _: &[Uuid],
+        ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
+            unimplemented!()
+        }
         async fn present_channel_messages_on(
             &self,
             _: Uuid,
@@ -3810,6 +3824,7 @@ mod tests {
             &self,
             _: Uuid,
             _: SecretChangeMaker<'_>,
+            _: NewAuditEvent,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

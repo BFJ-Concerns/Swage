@@ -197,10 +197,10 @@ parameters and body schema and runs nothing.
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
-| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
+| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `search_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `search_conversations` (`service/conversation/search.rs`) looks in the text recorded for every thread, and builds and masks the view of only those that can match, so a search shows no more than `get_thread` does; `get_thread` with `around_message_id` reads the few messages about a match. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
 | `secret` (not in the bundle; outside `*`) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
-| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
+| `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env`, `file` or `command` secret, a login in the person's own password store included, by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | The questions in Activity's *Waiting on you*. See [Answering another conversation's question](#answering-another-conversations-question) |
 | `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
@@ -4224,16 +4224,21 @@ logs or documentation.
 ### Masking registered values
 
 `SecretManager::known_values` reads every active secret and makes the result
-the set each record writer masks through (`RegisteredSecretValues` in
-`swage-core/src/secret_masking.rs`). The gateway reads it before the start
-records anything. A secret that cannot be read keeps the last value read for
-it and leaves the others alone. `store_value` holds a new value in the set
-from before the store is written. Readings are ordered by when they began,
-so one that a change or a newer reading overtook never drops a stored value.
+the set that is masked, as `[REDACTED_SECRET]`, in every record, every
+conversation event (streamed text, reasoning and tool arguments included) and
+every JSON answer under `/api/` except those under `/api/secrets`,
+`/api/recovery` and `/api/settings` (`RegisteredSecretValues` in
+`swage-core/src/secret_masking.rs`). It is no promise about logs, and is
+separate from the pattern-based filtering of tool results. The gateway reads
+it before the start records anything. A secret that cannot be read keeps the
+last value read for it and leaves the others alone. `store_value` holds a new
+value in the set from before the store is written. Readings are ordered by
+when they began, so one that a change or a newer reading overtook never drops
+a stored value, nor calls a secret unreadable that has been given a value since.
 A value handed to a program or a tool (`keep_given`) stays in the set until the
-process ends, whatever becomes of its secret.
-A value under four characters (`SHORTEST_MASKED_SECRET`) is not masked,
-because it occurs by chance in ordinary text.
+process ends, whatever becomes of its secret. A value under four characters
+(`SHORTEST_MASKED_SECRET`) is not masked, because it occurs by chance in
+ordinary text.
 
 `GET /api/secrets` answers with `problems` beside `secrets`: each active
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
@@ -4278,9 +4283,9 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `backend_kind` | Yes | `"file"`, `"env"`, `"command"` or `"managed"` |
 | `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. `"provider"` keeps the key from plugins and websites and does not hold it to the provider in `scope_id`: every provider entry that names the reference sends it |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
-| `external_reference` | No | File path (for `file`), env var name (for `env`) or command line (for `command`) |
+| `external_reference` | For `file`, `env` and `command` | File path (for `file`), env var name (for `env`) or command line (for `command`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
-| `value` | No | The secret material (for `managed` backend) |
+| `value` | For `managed` | The secret material, never blank; for `totp_secret`, base32 of at least 16 characters, and for `ssh_key`, a private-key PEM block |
 | `details` | No | What is kept with a login (`LoginDetails`): `purpose`, `username`, `agents`, `waits_for_yes`, `kept_until` |
 
 The response includes a `reference` field (`secret://file/{id}`). Point the
@@ -4324,7 +4329,9 @@ require a non-empty `value` that suits the `material_kind`. A login saved
 through `[logins]` refuses a change of `external_reference` and can be
 replaced only while all three commands match. A directly registered
 `env`, `file` or `command` secret refuses a `value` and keeps the
-`external_reference` and `metadata` the request leaves out.
+`external_reference` and `metadata` the request leaves out. `POST
+/api/secrets/{id}/revoke` and `/restore` take the secret out of use and put it
+back.
 
 `PUT /api/secrets/{id}/details` (`ChangeSecretRequest`: `name`, `details`)
 replaces the name and every detail, recorded as `changed` with both states.
@@ -4392,7 +4399,7 @@ value is `LoginDetails`:
 
 | Detail | Meaning |
 |---|---|
-| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
+| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.3.0 and earlier have none. Under the `workspace` preset a login that names no agent is asked about, and refused where nobody can answer |
 | `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
 | `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` checks for removals every minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
 
@@ -4436,11 +4443,13 @@ program named it in `needs`. A login at the `site` scope, or any scope but
 `global`, is refused. Each fetch is an `accessed` event whose
 `metadata.detail` has `by` `swage-login`, `part`, `agent_id` and `turn_id`; a
 refusal is a `resource_decided` event and is told in the `refused` field of
-the result of the command whose output names the login. The refusal of a login
+the result of the call whose program asked, which `SWAGE_LOGIN_CALL` names. One
+from a program that names no running call, such as a Python program, is told
+with the output that names the login. The refusal of a login
 the agent may not use says that it exists. The value is registered for masking
 when it is stored, so a printed one is blanked, one under four characters
-excepted. A one-time code is registered while the turn goes on and for ten
-minutes from when it is given.
+excepted. A one-time code is registered while the turn goes on and until ten
+minutes after the next code takes its place.
 
 #### Asking the person for one
 
@@ -4459,8 +4468,9 @@ unless a separate addition was requested. A login that leaves the agent out meet
 nothing: the list gives it to the person as `already_stored`,
 `POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
 `ask` does not mention it. The same agent asking again in the same conversation
-makes the same request unless the original work was stopped. In that case
-the new request replaces the old one under a fresh id.
+makes the same request, which is from then on the later turn's: a Stop of that
+turn ends it, and the answer goes to its chat and schedules. Where the original
+work was stopped, the new request replaces the old one under a fresh id.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
@@ -4477,7 +4487,11 @@ turn and workflow run behind it, those of an earlier answer included
 A stop or a missing link in the chain prevents resumption through admission.
 A Stop that lands later takes a waiting answer out of its queue, with a
 `messages_removed` event, and stops a turn already running on one
-(`resumption::stop_what_follows`).
+(`resumption::stop_what_follows`). A workflow outlives a Stop of the turn that
+started it, so the turns above the workflow are not in the chain. A turn whose
+own agent, or a helper of it, stops the work it went on from is let go on, with
+a `went_on_without_stopped_work` event, and what it asks for later no longer
+hangs on that work.
 A settled request answers `validation_error`. The settlement, any grant and
 `pending_name` commit together. The gateway retries pending answers at
 startup and every 30 seconds. The `login_answer_queued` receipt commits
@@ -4514,11 +4528,13 @@ without running another command on a later sweep or restart.
 `publish_entry` first runs `read_command` for the new entry, under
 `SWAGE_LOGIN_ID` and `SWAGE_LOGIN_NAME`, and refuses the save where it prints
 something: the store files entries by name, and the save would write over the
-one in use. `metadata.kept_with.entry_name` keeps the name an entry was saved
-under, which every later command for it is given, so a renamed login is still
-found. After a replacement the old entry is removed only where the store is
-known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or a
-read under an id nobody has finds nothing.
+one in use. Where it fails, the place may be empty or the store locked, so the
+save is refused unless all three commands contain `SWAGE_LOGIN_ID`.
+`metadata.kept_with.entry_name` keeps the name an entry was saved under, which
+every later command for it is given, so a renamed login is still found. After a
+replacement the old entry is removed only where the store is known to keep the
+two apart: all three commands contain `SWAGE_LOGIN_ID`, or a read under an id
+nobody has succeeds and prints nothing.
 
 ### Codex auth store registration
 
@@ -5152,8 +5168,9 @@ or import one.
 
 A bundle holds topics, attached folders (path, permissions, trust), sessions
 (agent and metadata, without messages), secrets, channel links, devices and
-schedules. A `managed` secret carries its value in clear; an `env` or `file`
-secret carries its reference alone. Messages, memory, the knowledge base,
+schedules. A `managed` secret carries its value in clear; an `env`, `file` or
+`command` secret, a login in the person's own password store included, carries
+its reference alone. Messages, memory, the knowledge base,
 `config.toml` and the audit trail are not in it.
 
 A topic is carried without its own `config.toml` or instructions, and a

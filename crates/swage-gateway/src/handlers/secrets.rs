@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use swage_protocol::hosting::{
     AllowStoredLoginRequest, LoginRequest, LoginRequestListResponse, LoginRequestQuery,
-    StoreRequestedLoginRequest,
+    SECRET_VERSION_HEADER, SEPARATE_LOGIN_HEADER, StoreRequestedLoginRequest,
 };
 
 use crate::{
@@ -51,11 +51,10 @@ pub async fn list_secrets(
 
 /// An agent may be waiting for the login `secret` now is, in a box that shows
 /// elsewhere.
-async fn settle_requests_met_by(state: &AppState, secret: &SecretResponse) -> Result<(), ApiError> {
+async fn settle_requests_met_by(state: &AppState, secret: &SecretResponse) {
     if secret.presented_by_swage.is_none() {
-        crate::login::request::settle_met(state).await?;
+        crate::login::request::settle_others(state).await;
     }
-    Ok(())
 }
 
 /// `POST /api/secrets` — create a governed secret.
@@ -66,12 +65,12 @@ pub async fn create_secret(
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
-    if headers.contains_key("x-swage-separate-login") {
+    if headers.contains_key(SEPARATE_LOGIN_HEADER) {
         let created = secrets.add_separate_login(req).await?;
         return Ok((StatusCode::CREATED, saved(&state, created)));
     }
     let created = secrets.create_secret(req).await?;
-    settle_requests_met_by(&state, &created).await?;
+    settle_requests_met_by(&state, &created).await;
     Ok((StatusCode::CREATED, saved(&state, created)))
 }
 
@@ -83,7 +82,7 @@ pub async fn generate_secret(
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
     let generated = secrets.generate_secret(req).await?;
-    settle_requests_met_by(&state, &generated).await?;
+    settle_requests_met_by(&state, &generated).await;
     Ok((StatusCode::CREATED, saved(&state, generated)))
 }
 
@@ -108,7 +107,7 @@ pub async fn change_secret(
 ) -> Result<Json<SecretResponse>, ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
     let version = headers
-        .get("x-swage-secret-version")
+        .get(SECRET_VERSION_HEADER)
         .map(|header| {
             header
                 .to_str()
@@ -122,7 +121,7 @@ pub async fn change_secret(
         })
         .transpose()?;
     let changed = secrets.change_if_current(id, req, version).await?;
-    settle_requests_met_by(&state, &changed).await?;
+    settle_requests_met_by(&state, &changed).await;
     Ok(saved(&state, changed))
 }
 
@@ -194,7 +193,7 @@ pub async fn restore_secret(
                 .await
         })
         .await?;
-    settle_requests_met_by(&state, &restored).await?;
+    settle_requests_met_by(&state, &restored).await;
     Ok(saved(&state, restored))
 }
 

@@ -5,6 +5,7 @@ import type { SecretResponse } from "./SecretResponse";
 
 export type SecretListResponse = { secrets: Array<SecretResponse>,
 /**
- * The active secrets among them that need the person's attention.
+ * The active secrets among them that need the person's attention, and what
+ * may be left in the person's own password store.
  */
 problems: Array<SecretProblem>, managed_backend: ManagedSecretEncryptionDiagnostics, };
