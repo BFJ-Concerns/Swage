@@ -16,6 +16,7 @@ import {
   closeInstallation,
   configuredProvider,
   descriptionOf,
+  editingAcrossReadings,
   fieldError,
   flushUi,
   gatewayAnswers,
@@ -1248,6 +1249,33 @@ describe("SettingsPage: providers", () => {
     const selected = document.querySelector('[data-provider-id="second"]');
     expect(selected).not.toBeNull();
     expect(vi.mocked(settingsApi.discoverModels).mock.calls[0]?.[0]).toBe("second");
+  });
+
+  it("starts a provider closed where it takes the name of the one a link opened", async () => {
+    const refresh = await editingAcrossReadings("providers", configuredProvider(), { provider: "proxy" });
+    expect(providerHead("proxy").getAttribute("aria-expanded")).toBe("true");
+    await refresh(emptySettings());
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    const live = configuredProvider();
+    live.providers.proxy.base_url = "https://theirs.example";
+    await refresh(live);
+    expect(providerHead("proxy").getAttribute("aria-expanded")).toBe("false");
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+  });
+
+  it("asks a provider for nothing when its sign-in is confirmed after the page is left", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const answer = Promise.withResolvers<Awaited<ReturnType<typeof settingsApi.fetchProviderSignIn>>>();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockReturnValue(answer.promise);
+    await openProvider("codex");
+    await unmount(component);
+    component = undefined;
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    answer.resolve({ status: "signed_in", account: { kind: "subscription", email: "person@example.com", plan: null } });
+    await flushUi();
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
   });
 
   it("explains the empty state and each protocol choice", async () => {
