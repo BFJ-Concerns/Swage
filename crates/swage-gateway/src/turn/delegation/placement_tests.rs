@@ -4,7 +4,7 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewSession, NewThread, NewTurn, NewWorkspaceAttachment, TurnState};
 use swage_storage::store::{
-    AgentMessageStore, ApprovalStore, SessionStore, TaskDefinitionStore, ThreadStore,
+    AgentMessageStore, ApprovalStore, AuditStore, SessionStore, TaskDefinitionStore, ThreadStore,
     ToolCallStore, TopicStore, TurnStore, WorkspaceAttachmentStore,
 };
 use swage_tool::tool::Tool;
@@ -1424,6 +1424,13 @@ async fn withdraw_during_delegation(worktree: bool, change: Withdrawal) {
         "{calls:?}"
     );
     if read_remains {
+        let events = storage.list_audit_events().await.unwrap();
+        let changed = events
+            .iter()
+            .find(|event| event.event_kind == "sandbox_policy_changed")
+            .expect("the worker lost write access");
+        assert_eq!(changed.session_id, Some(child.id));
+        assert_eq!(changed.entity_id, turn.id.to_string());
         assert_eq!(calls[4].status.as_deref(), Some("success"), "{calls:?}");
     } else {
         assert!(

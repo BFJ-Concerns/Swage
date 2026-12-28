@@ -1950,13 +1950,14 @@ impl DelegatedTools {
         &self,
         session: &swage_storage::Session,
         turn_id: Uuid,
+        stop: &tokio_util::sync::CancellationToken,
         conversation_position: Option<ConversationPosition>,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
         self.environment
             .turn_sandbox
-            .bind_placement(session.id)
+            .bind_placement(session.id, turn_id, stop)
             .await?;
         // The build had no session to hold to its placement; this is it.
         self.environment

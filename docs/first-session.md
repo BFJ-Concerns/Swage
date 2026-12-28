@@ -168,10 +168,12 @@ restores the configured access.
 directory. You can detach the workspace sessions are working in: their next
 turns work in the topic's remaining default workspace, or in their scratch
 directory if there is none, and no other attachment becomes the default on its
-own. A turn already working in a folder you detach, or stop trusting, has
-its next sandboxed command refused. If a file tool needs the folder again,
-it asks for access. A separate permission you gave in answer to a question
-still applies.
+own. Detaching a folder or stopping trust removes the access that attachment
+gave. A parent folder you trust or a separate permission you gave in answer
+to a question may still cover it. If that leaves only read access, sandboxed
+commands can still run there and read files, but cannot write to them.
+Without read access to the working folder, the next sandboxed command is
+refused. File tools ask for access if they need the folder again.
 
 ## Choose an agent
 

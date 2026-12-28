@@ -173,9 +173,11 @@ worker's `cwd` too, at every further hand-over
 (`TrustedWorkspacePolicy::nearest_attachment_allows_write`). Revocation keeps
 the access mode and attachment. Detach clears active references to it. Later
 turns use the remaining default attachment if eligible, or session scratch if
-none is eligible. A running turn whose working attachment is revoked or
-detached has its next sandboxed command refused. File tools need fresh permission
-to reach the folder unless a separate grant still covers it.
+none is eligible. Revoking or detaching the working attachment removes its
+grant. A trusted parent folder or a separate answer can still cover the
+working directory. With read access alone, sandboxed commands can continue
+there but cannot write there. Without read access the next sandboxed command
+is refused. File tools need fresh permission for paths no grant covers.
 
 ## Start a conversation with a chosen agent
 
