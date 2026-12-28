@@ -2290,12 +2290,18 @@ new module, and any of it discarded. All of this is kept in the open page,
 so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes the
-module and its notes from the surface at once, and there is no undo.
+module and its notes from the surface at once. A line where it stood says what
+was deleted, with **Undo**, which puts it back in its place with its notes.
+**Remove** on a note works the same way. The line stays until you undo or
+dismiss it, also while the pane is closed or another surface is open. A reload
+of the page takes it away.
 
 The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
+Until then an agent that has the `surface` tool can put a deleted module or a
+removed note back for you.
 
 ### The shared library
 

@@ -56,6 +56,38 @@ pub(crate) fn row_to_annotation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sur
 pub(crate) const COLUMNS: &str = "id, surface_id, module_id, body, tags, author, created_at, updated_at, \
      resolved_at, edited_by";
 
+/// Write a note back as it was, its times and author with it.
+pub(crate) fn insert_annotation(
+    conn: &rusqlite::Connection,
+    annotation: &SurfaceAnnotation,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO surface_annotations ({COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
+        params![
+            annotation.id.to_string(),
+            annotation.surface_id.to_string(),
+            annotation.module_id.to_string(),
+            &annotation.body,
+            encode_tags(&annotation.tags),
+            &annotation.author,
+            annotation.created_at.to_rfc3339(),
+            annotation.updated_at.to_rfc3339(),
+            annotation.resolved_at.map(|at| at.to_rfc3339()),
+            &annotation.edited_by,
+        ],
+    )?;
+    Ok(())
+}
+
+/// A note as the event of its removal holds it.
+#[derive(serde::Deserialize)]
+struct RemovedAnnotation {
+    removed: SurfaceAnnotation,
+}
+
 #[async_trait]
 impl SurfaceAnnotationStore for SqliteStorage {
     async fn create_surface_annotation(
@@ -197,18 +229,26 @@ impl SurfaceAnnotationStore for SqliteStorage {
 
     async fn delete_surface_annotation_with_audit(
         &self,
-        annotation: SurfaceAnnotation,
-        audit_event: NewAuditEvent,
+        id: Uuid,
+        mut audit_event: NewAuditEvent,
     ) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let deleted = tx.execute(
-                "DELETE FROM surface_annotations WHERE id = ?1",
-                params![annotation.id.to_string()],
-            )?;
-            if deleted == 0 {
+            // A concurrent edit may have landed after the caller looked up
+            // the surface. Undo and the audit must agree with the row lost.
+            let Some(annotation) = tx
+                .query_row(
+                    &format!("DELETE FROM surface_annotations WHERE id = ?1 RETURNING {COLUMNS}"),
+                    [id.to_string()],
+                    row_to_annotation,
+                )
+                .optional()?
+            else {
                 return Ok(false);
-            }
+            };
+            audit_event.metadata["prior_body"] = serde_json::json!(annotation.body);
+            audit_event.metadata["prior_tags"] = serde_json::json!(annotation.tags);
+            audit_event.metadata["removed"] = serde_json::json!(annotation);
 
             let now = Utc::now();
             tx.execute(
@@ -218,6 +258,56 @@ impl SurfaceAnnotationStore for SqliteStorage {
             super::audit::insert_audit_event_at(&tx, audit_event, now)?;
             tx.commit()?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn restore_surface_annotation(
+        &self,
+        surface_id: Uuid,
+        annotation_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceAnnotation>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let note = |conn: &rusqlite::Connection| {
+                conn.query_row(
+                    &format!("SELECT {COLUMNS} FROM surface_annotations WHERE id = ?1"),
+                    [annotation_id.to_string()],
+                    row_to_annotation,
+                )
+                .optional()
+            };
+            if let Some(note) = note(&tx)? {
+                return Ok((note.surface_id == surface_id).then_some(note));
+            }
+            let Some(RemovedAnnotation { removed }) = super::audit::last_removal(
+                &tx,
+                surface_id,
+                "surface_annotation_deleted",
+                "$.annotation_id",
+                annotation_id,
+            )?
+            else {
+                return Ok(None);
+            };
+            let module_is_there: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM surface_modules WHERE id = ?1 AND surface_id = ?2)",
+                params![removed.module_id.to_string(), surface_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if !module_is_there {
+                return Ok(None);
+            }
+            insert_annotation(&tx, &removed)?;
+            tx.execute(
+                "UPDATE surfaces SET updated_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), surface_id.to_string()],
+            )?;
+            super::audit::insert_audit_event(&tx, audit)?;
+            let restored = note(&tx)?;
+            tx.commit()?;
+            Ok(restored)
         })
         .await
     }
@@ -390,11 +480,11 @@ mod tests {
             entity_id: annotation.id.to_string(),
             event_kind: "surface_annotation_deleted".into(),
             summary: "deleted a note".into(),
-            metadata: serde_json::json!({ "prior_body": body }),
+            metadata: serde_json::json!({}),
         };
         assert!(
             storage
-                .delete_surface_annotation_with_audit(annotation, event)
+                .delete_surface_annotation_with_audit(annotation.id, event)
                 .await
                 .unwrap()
         );
@@ -406,17 +496,16 @@ mod tests {
             .find(|event| event.id == "deleted")
             .unwrap();
         assert_eq!(recorded.metadata["prior_body"], body);
+        assert_eq!(recorded.metadata["removed"]["body"], body);
         let surface = storage.get_page(surface_id).await.unwrap().unwrap();
         assert_eq!(recorded.created_at, surface.updated_at);
-        let references: i64 = storage
+        let payloads: i64 = storage
             .with_conn(|conn| {
-                conn.query_row("SELECT count(*) FROM audit_payload_refs", [], |row| {
-                    row.get(0)
-                })
+                conn.query_row("SELECT count(*) FROM audit_payloads", [], |row| row.get(0))
             })
             .await
             .unwrap();
-        assert_eq!(references, 1);
+        assert_eq!(payloads, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

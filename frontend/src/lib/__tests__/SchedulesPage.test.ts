@@ -1257,6 +1257,7 @@ describe("SchedulesPage", () => {
     expect(run.textContent).toContain("Could not be sent to Telegram · 42 via bot: Telegram could not be reached.");
     // What was to be sent is still there to read.
     expect(run.textContent).toContain("did the thing");
+    expect(run.textContent!.indexOf("Send again")).toBeLessThan(run.textContent!.indexOf("did the thing"));
 
     vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
       vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
@@ -1266,7 +1267,7 @@ describe("SchedulesPage", () => {
     });
     buttonIn(run, "Send again")!.click();
     await flushUi();
-    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, undefined);
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, { expected: [{ position: 0, at: RUN.created_at }, { position: 1, at: RUN.created_at }] });
     expect(item.querySelector(".notice.error")).toBeNull();
     expect(item.querySelector("ol li")?.textContent).toContain("Sent to Telegram · 42");
     expect(buttonIn(item, "Send again")).toBeUndefined();
@@ -1328,11 +1329,15 @@ describe("SchedulesPage", () => {
     expect(item.querySelector("ol li")!.textContent).toContain(
       "Send again goes to refuses.example (web address 2). It leaves out unsure.example (web address 1), which may have it already, until nothing else is left to send.",
     );
+    buttonIn(item, "Send again")!.click();
+    await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, { expected: [{ position: 1, at: RUN.created_at }] });
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockClear();
     const alone = item.querySelector<HTMLButtonElement>('button[aria-label="Send again to unsure.example (web address 1) only"]')!;
     vi.mocked(operatorApi.sendScheduleRunAgain).mockResolvedValue();
     alone.click();
     await flushUi();
-    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, 0);
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, { destination: 0, expected: [{ position: 0, at: RUN.created_at }] });
   });
 
   it("says that a schedule's agent was deleted and what to do", async () => {

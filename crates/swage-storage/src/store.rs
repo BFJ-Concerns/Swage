@@ -272,6 +272,20 @@ pub trait SessionStore: Send + Sync {
     /// it, whether or not it is archived.
     async fn get_session_activity(&self, id: Uuid)
     -> Result<Option<SessionActivity>, StorageError>;
+    /// The opening words shown in the session list, without needing its activity.
+    async fn session_opening(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get_session_activity(id)
+            .await?
+            .and_then(|activity| activity.opening_message))
+    }
+    /// The latest visible message used as a session list preview.
+    async fn session_preview(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get_session_activity(id)
+            .await?
+            .and_then(|activity| activity.latest_message))
+    }
     /// Archive every live session whose latest user-or-assistant message (or
     /// creation, when it has none) is older than `inactive_before`, except
     /// the ids in `exempt` — the sessions with work executing right now.
@@ -2658,6 +2672,10 @@ pub trait ProviderRoundStore: Send + Sync {
     ) -> Result<Vec<ProviderRoundText>, StorageError>;
 }
 
+/// Builds the event of a module's removal from what was removed.
+pub type SurfaceModuleRemovalRecord =
+    Box<dyn FnOnce(&RemovedSurfaceModule) -> NewAuditEvent + Send>;
+
 #[async_trait]
 pub trait SurfaceStore: Send + Sync {
     /// Rename and audit one surface atomically, returning the displaced title.
@@ -2709,11 +2727,24 @@ pub trait SurfaceStore: Send + Sync {
         delivery: Option<ModuleDelivery>,
     ) -> Result<Option<ModuleSourceReplacement>, StorageError>;
     /// Remove a module instance and the notes hung on it, closing the gap in
-    /// the surface's positions. `None` when there is no such module.
+    /// the surface's positions, and write `record`'s event of it in the same
+    /// transaction. `None` when there is no such module.
     async fn remove_surface_module(
         &self,
         id: Uuid,
+        record: SurfaceModuleRemovalRecord,
     ) -> Result<Option<RemovedSurfaceModule>, StorageError>;
+    /// Put a removed module back on its surface as it was, notes and all,
+    /// from the last `surface_module_deleted` event of it, and write `audit`
+    /// in the same transaction. A module that is on the surface is returned
+    /// as it stands, with nothing written. `None` when no record holds it
+    /// whole.
+    async fn restore_surface_module(
+        &self,
+        surface_id: Uuid,
+        module_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceModule>, StorageError>;
     /// Place a module instance at `position` among its surface's modules —
     /// 0 first, anything past the end last — renumbering the rest
     /// contiguously. Returns the surface's modules in their new order;
@@ -2827,14 +2858,25 @@ pub trait SurfaceAnnotationStore: Send + Sync {
         tags: &[String],
         edited_by: &str,
     ) -> Result<(), StorageError>;
-    /// Delete an annotation, advance its surface timestamp, and append its
-    /// provenance event in one transaction. `false` means another writer
-    /// removed the annotation first, so no audit event was written.
+    /// Delete an annotation, advance its surface timestamp and record the
+    /// removed note in the audit event, all in one transaction. `false`
+    /// means another writer removed it first, so no event was written.
     async fn delete_surface_annotation_with_audit(
         &self,
-        annotation: SurfaceAnnotation,
+        id: Uuid,
         audit_event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
+    /// Put a removed note back on its module as it was, from the last
+    /// `surface_annotation_deleted` event of it, and write `audit` in the
+    /// same transaction. A note that is there is returned as it stands, with
+    /// nothing written. `None` when no record holds it whole, or its module
+    /// is no longer on the surface.
+    async fn restore_surface_annotation(
+        &self,
+        surface_id: Uuid,
+        annotation_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceAnnotation>, StorageError>;
 }
 
 pub trait Storage:
@@ -3932,7 +3974,16 @@ mod tests {
         async fn remove_surface_module(
             &self,
             _: Uuid,
+            _: SurfaceModuleRemovalRecord,
         ) -> Result<Option<RemovedSurfaceModule>, StorageError> {
+            unimplemented!()
+        }
+        async fn restore_surface_module(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<Option<SurfaceModule>, StorageError> {
             unimplemented!()
         }
         async fn move_surface_module(
@@ -4033,9 +4084,17 @@ mod tests {
         }
         async fn delete_surface_annotation_with_audit(
             &self,
-            _: SurfaceAnnotation,
+            _: Uuid,
             _: NewAuditEvent,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn restore_surface_annotation(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<Option<SurfaceAnnotation>, StorageError> {
             unimplemented!()
         }
     }

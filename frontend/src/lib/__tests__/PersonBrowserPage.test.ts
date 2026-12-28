@@ -47,7 +47,7 @@ beforeEach(() => {
     return view;
   });
   vi.mocked(generated.useBrowserPage).mockImplementation(async (_id, body) => ({ done: body.inputs.length, typed: 0 }));
-  vi.mocked(generated.closeBrowserPage).mockResolvedValue(undefined as never);
+  vi.mocked(generated.closeBrowserPage).mockResolvedValue({ agent_pictures_withheld: false });
 });
 afterEach(() => {
   if (component) unmount(component);
@@ -87,6 +87,15 @@ const settle = async () => { await new Promise((resolve) => setTimeout(resolve, 
 const ENTER = { kind: "key", key: "Enter", shift: false, control: false, alt: false, meta: false };
 
 describe("a page as controls", () => {
+  it("tells the person when the agent can no longer get pictures, while keeping their own picture", async () => {
+    await open(showing({}));
+    expect(document.body.textContent).not.toContain("no pictures");
+    give(showing({ stamp: "s2", agent_pictures_withheld: true }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("no pictures until this page closes"));
+    expect(document.querySelector("img")).not.toBeNull();
+    expect(button("Hand back to agent").disabled).toBe(false);
+  });
+
   it("keeps the keyboard's place when the page moves on", async () => {
     await open(showing({ parts: [field({})] }));
     (document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement).focus();

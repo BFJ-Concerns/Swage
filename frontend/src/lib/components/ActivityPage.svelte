@@ -16,7 +16,7 @@
   import { takeSessionPage } from "../browser-page";
   import { allowLabel, refuseLabel } from "../question-words";
   import { conversationPath, type ModelCallsAddress } from "../router";
-  import { momentWords, scheduleName, scriptRunning, scriptTrouble } from "../schedule-words";
+  import { momentWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
   import { workedRun } from "../session-origin-label";
   import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
@@ -262,18 +262,10 @@
       (name) => `The script for the schedule “${name}” is failing.`,
       "schedules have a script that is failing.",
     );
-    const uncertain = ({ undelivered }: Schedule) =>
-      undelivered?.deliveries.every(({ status }) => status === "uncertain") ?? false;
-    tellOfSchedules(
-      schedules.filter((schedule) => schedule.undelivered && !uncertain(schedule)),
-      (name) => `What the schedule “${name}” last sent did not arrive.`,
-      "schedules last sent something that did not arrive.",
-    );
-    tellOfSchedules(
-      schedules.filter(uncertain),
-      (name) => `What the schedule “${name}” last sent may not have arrived.`,
-      "schedules last sent something that may not have arrived.",
-    );
+    for (const schedule of schedules) {
+      const words = undeliveredWords(schedule, `the schedule “${scheduleName(schedule, 80)}”`);
+      if (words) found.push({ words, href: "/schedules", link: "Schedules" });
+    }
     return found;
   });
 
@@ -511,7 +503,7 @@
       {#if overview.gateway.shutdown_requested}
         <p class="notice warning" role="status"><span>The gateway is shutting down.</span></p>
       {/if}
-      {#each troubles as trouble (trouble.words)}
+      {#each troubles as trouble}
         <p class="notice warning">
           <span>{trouble.words}</span>
           <a href={trouble.href} onclick={follow}>{trouble.link}</a>

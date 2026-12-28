@@ -28,7 +28,7 @@ use super::{
     browser_page::{
         BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
         BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
-        OpenBrowserPageRequest,
+        CloseBrowserPageResponse, OpenBrowserPageRequest,
     },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
@@ -374,9 +374,11 @@ fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter
 
 pub const SEARCH_CONVERSATIONS_SUMMARY: &str = "Find `query.text` (required, literal, \
     case-insensitive) in messages from people and agents and in tool results across all topics \
-    and general conversations, including archived conversations and branches. Each match shows \
-    a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the \
-    next page, pass `next_cursor` as `query.cursor`.";
+    and general conversations, including archived conversations and branches. Excludes copies \
+    inherited by branches and results of earlier conversation searches. Each match shows a \
+    masked excerpt, time and speaker. Identify the conversation by its opening words in \
+    `opening_message` when available. Open a match with `get_thread`. For the next page, repeat \
+    the search with `next_cursor` unchanged as `query.cursor`.";
 
 /// Every route on the client surface, in registration order.
 ///
@@ -965,8 +967,10 @@ pub fn routes() -> Vec<Route> {
             }],
             query_parameters: query_parameters::<ThreadQuery>(),
             summary: "Read the whole thread and its branch lineage with `thread_id` as `path.id`. \
-                      To read just a search match and nearby messages, also pass its `message_id` \
-                      as `query.around_message_id`.",
+                      Add `message_id` as `query.around_message_id` to read just that message and \
+                      its neighbours. For a match in a tool result, also pass the match's \
+                      `call_id` as `query.around_call_id` and the original search text as \
+                      `query.text` to open the matching passage.",
             request_optional: false,
 
             request: None,
@@ -1963,6 +1967,54 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "restore_surface_module",
+            method: Method::Post,
+            path: "/api/surfaces/{surface_id}/modules/{module_id}/restore",
+            path_parameters: vec![
+                Parameter {
+                    name: "surface_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "module_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SurfaceResponse>(),
+            },
+        },
+        Route {
+            operation_id: "restore_surface_annotation",
+            method: Method::Post,
+            path: "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore",
+            path_parameters: vec![
+                Parameter {
+                    name: "surface_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "annotation_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Put a removed note back on its module as it was. Refused where the module is no longer on the surface.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SurfaceAnnotationView>(),
+            },
+        },
+        Route {
             operation_id: "move_surface_module",
             method: Method::Post,
             path: "/api/surfaces/{surface_id}/modules/{module_id}/position",
@@ -2557,8 +2609,8 @@ pub fn routes() -> Vec<Route> {
 
             request: schema::<CloseBrowserPageRequest>(),
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<CloseBrowserPageResponse>(),
             },
         },
         Route {

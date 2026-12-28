@@ -53,6 +53,9 @@ impl Drop for SendingRun<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
+        // A page that read the last receipt while we held the run saw
+        // no retry choices. Tell it when those choices are available.
+        super::notify_schedules_changed(self.state);
     }
 }
 
@@ -134,23 +137,23 @@ pub(super) async fn send(
     until: Until<'_>,
 ) {
     let _sending = state.sends.token();
-    for mut delivery in deliveries {
+    let mut remaining = deliveries.into_iter().peekable();
+    while let Some(mut delivery) = remaining.next() {
         let recorded = match send_one(state, schedule_id, &mut delivery, until).await {
             Ok(true) => state
                 .storage
                 .settle_schedule_delivery(&delivery, settle)
                 .await
                 .map_err(GatewayError::from),
-            Ok(false) => {
-                super::notify_schedules_changed(state);
-                break;
-            }
+            Ok(false) => break,
             Err(unrecorded) => Err(unrecorded),
         };
         if let Err(error) = recorded {
             tracing::warn!(run_id = %delivery.run_id, %error, "a schedule's delivery was not recorded");
         }
-        super::notify_schedules_changed(state);
+        if remaining.peek().is_some() {
+            super::notify_schedules_changed(state);
+        }
     }
 }
 

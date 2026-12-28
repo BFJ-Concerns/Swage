@@ -149,8 +149,11 @@ const SESSION_ACTIVITY_COLUMNS: &str = "
     turn_activity.state AS latest_turn_state,
     COALESCE(turn_activity.has_processing_turn, 0) AS has_processing_turn,
     turn_activity.active_turn_id,
-    turn_activity.active_turn_state,
-    (
+    turn_activity.active_turn_state";
+
+// Search needs just the label, without ranking messages and turns
+// across every session for each conversation on the page.
+const OPENING_MESSAGE: &str = "(
         SELECT messages.content
         FROM threads JOIN messages ON messages.thread_id = threads.id
         WHERE threads.session_id = sessions.id
@@ -160,19 +163,23 @@ const SESSION_ACTIVITY_COLUMNS: &str = "
         LIMIT 1
     ) AS opening_message";
 
+const PREVIEW_ELIGIBLE: &str = "messages.role IN ('user', 'assistant')
+          AND messages.origin != 'platform'
+          AND messages.content != ''";
+const PREVIEW_ORDER: &str = "messages.created_at DESC, messages.position DESC";
+
 // Equal-time turns resolve to the one recorded last.
-const SESSION_ACTIVITY_JOIN: &str = "
+fn session_activity_join() -> String {
+    format!("
     LEFT JOIN (
         SELECT threads.session_id, messages.created_at, messages.content,
                ROW_NUMBER() OVER (
                    PARTITION BY threads.session_id
-                   ORDER BY messages.created_at DESC, messages.position DESC
+                   ORDER BY {PREVIEW_ORDER}
                ) AS recency
         FROM messages
         JOIN threads ON threads.id = messages.thread_id
-        WHERE messages.role IN ('user', 'assistant')
-          AND messages.origin != 'platform'
-          AND messages.content != ''
+        WHERE {PREVIEW_ELIGIBLE}
     ) AS latest ON latest.session_id = sessions.id AND latest.recency = 1
     LEFT JOIN (
         SELECT threads.session_id, turns.id, turns.state,
@@ -196,7 +203,8 @@ const SESSION_ACTIVITY_JOIN: &str = "
             ORDER BY (turns.state IN ('pending', 'processing', 'delegating', 'awaiting_approval')) DESC,
                      turns.created_at DESC, turns.rowid DESC
         )
-    ) AS turn_activity ON turn_activity.session_id = sessions.id AND turn_activity.recency = 1";
+    ) AS turn_activity ON turn_activity.session_id = sessions.id AND turn_activity.recency = 1")
+}
 
 fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     s.parse::<Uuid>().map_err(|e| {
@@ -538,11 +546,12 @@ impl SessionStore for SqliteStorage {
     ) -> Result<Vec<SessionActivity>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT {SESSION_COLUMNS}, {SESSION_ACTIVITY_COLUMNS}
-                 FROM sessions {SESSION_ACTIVITY_JOIN}
+                "SELECT {SESSION_COLUMNS}, {SESSION_ACTIVITY_COLUMNS}, {OPENING_MESSAGE}
+                 FROM sessions {}
                  WHERE (?1 IS NULL OR sessions.topic_id = ?1)
                    AND (?3 OR (sessions.archived_at IS NULL) = (?2 = 0))
-                 ORDER BY last_activity DESC, sessions.created_at DESC"
+                 ORDER BY last_activity DESC, sessions.created_at DESC",
+                session_activity_join()
             ))?;
             let rows = stmt.query_map(
                 params![
@@ -557,6 +566,36 @@ impl SessionStore for SqliteStorage {
         .await
     }
 
+    async fn session_opening(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                &format!("SELECT {OPENING_MESSAGE} FROM sessions WHERE sessions.id = ?1"),
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+        })
+        .await
+    }
+
+    async fn session_preview(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT messages.content
+                          FROM threads JOIN messages ON messages.thread_id = threads.id
+                          WHERE threads.session_id = ?1 AND {PREVIEW_ELIGIBLE}
+                          ORDER BY {PREVIEW_ORDER} LIMIT 1"
+                ),
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .await
+    }
+
     async fn get_session_activity(
         &self,
         id: Uuid,
@@ -564,9 +603,10 @@ impl SessionStore for SqliteStorage {
         self.with_conn(move |conn| {
             conn.query_row(
                 &format!(
-                    "SELECT {SESSION_COLUMNS}, {SESSION_ACTIVITY_COLUMNS}
-                     FROM sessions {SESSION_ACTIVITY_JOIN}
-                     WHERE sessions.id = ?1"
+                    "SELECT {SESSION_COLUMNS}, {SESSION_ACTIVITY_COLUMNS}, {OPENING_MESSAGE}
+                     FROM sessions {}
+                     WHERE sessions.id = ?1",
+                    session_activity_join()
                 ),
                 params![id.to_string()],
                 row_to_session_activity,
@@ -591,10 +631,11 @@ impl SessionStore for SqliteStorage {
                  WHERE archived_at IS NULL
                    AND id NOT IN (SELECT value FROM json_each(?2))
                    AND id IN (
-                       SELECT sessions.id FROM sessions {SESSION_ACTIVITY_JOIN}
+                       SELECT sessions.id FROM sessions {}
                        WHERE COALESCE(latest.created_at, sessions.created_at) < ?3
                    )
-                 RETURNING id"
+                 RETURNING id",
+                session_activity_join()
             ))?;
             let rows = stmt.query_map(
                 params![now_str, exempt_json, inactive_before.to_rfc3339()],
