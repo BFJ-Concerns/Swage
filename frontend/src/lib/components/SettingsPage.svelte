@@ -210,6 +210,7 @@
     if (editsPending && !isPersisting && !saveFailed) void persist();
   });
 
+  let ruleChanges = $state<string[]>([]);
   let status = $state("");
   let saveSucceeded = $state(false);
   $effect(() => {
@@ -916,6 +917,11 @@
     const after: Partial<SettingsPayload> = saveRequest(live, live);
     return (Object.keys(request) as (keyof SettingsPayload)[]).every(section => {
       if (requestKey(request[section]) === requestKey(before[section])) return true;
+      // Replay only the Tools edits we sent. Another window may have
+      // changed an unrelated bundle since this save reached the gateway.
+      if (section === "tools" && request.tools && before.tools && after.tools) {
+        return requestKey(adoptFields(request.tools, before.tools, after.tools, "tools")) === requestKey(after.tools);
+      }
       if (section !== "providers") return requestKey(request[section]) === requestKey(after[section]);
       // A pasted key comes back only as the reference it was stored under.
       const unkeyed = (rows: SettingsPayload["providers"]) => Object.fromEntries(Object.entries(rows).map(([id, row]) =>
@@ -1008,16 +1014,16 @@
         },
       });
       takeAnswer(sent, response);
+      if (response.rules_renamed?.length) {
+        ruleChanges.push(`The bundle's new name is now in the tool rules of ${response.rules_renamed.join(", ")} too.`);
+      }
+      if (response.rules_taking_hold?.length) {
+        ruleChanges.push(`A deny rule already named this bundle and now withholds its tools: ${response.rules_taking_hold.join(", ")}.`);
+      }
       await onSettingsSaved?.();
       status = archiveDelayChanged
         ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
         : "Saved. Changes apply to new turns.";
-      if (response.rules_renamed?.length) {
-        status += ` The bundle's new name is now in the tool rules of ${response.rules_renamed.join(", ")} too.`;
-      }
-      if (response.rules_taking_hold?.length) {
-        status += ` A deny rule already named this bundle and now withholds its tools: ${response.rules_taking_hold.join(", ")}.`;
-      }
       saveSucceeded = true;
       return true;
     } catch (err) {
@@ -1240,6 +1246,13 @@
     {/if}
   {:else if status}
     <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}><span>{status}</span></div>
+  {/if}
+
+  {#if ruleChanges.length}
+    <div class="notice" role="status">
+      <ul>{#each ruleChanges as change}<li>{change}</li>{/each}</ul>
+      <button type="button" class="btn small" onclick={() => ruleChanges = []}>Dismiss rule changes</button>
+    </div>
   {/if}
 
   <div class="settings-content">
