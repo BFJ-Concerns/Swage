@@ -549,3 +549,34 @@ async fn a_run_stopped_while_its_work_drained_is_not_run_again() {
     let journal = storage.list_workflow_journal(run).await.expect("journal");
     assert!(journal.iter().all(|entry| entry.kind != "log"));
 }
+
+/// A run set going again after an account said it could not resume leaves
+/// that account behind, so a second interruption finds it owed a resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_could_be_resumed_after_all_no_longer_reads_as_ended() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let run = interrupted_run(
+        &storage,
+        NewWorkflowRun {
+            source: None,
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        },
+    )
+    .await;
+    resume_owed_workflow_runs(&state).await;
+    let read = async || storage.get_workflow_run(run).await.unwrap().unwrap();
+    assert!(read().await.terminal_account.is_some());
+
+    assert!(
+        storage
+            .try_transition_workflow_run_state(run, "interrupted", "running")
+            .await
+            .unwrap()
+    );
+    storage
+        .update_workflow_run_state(run, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    assert!(read().await.terminal_account.is_none());
+}

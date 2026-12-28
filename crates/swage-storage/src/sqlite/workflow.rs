@@ -409,6 +409,13 @@ const ANSWERED_QUESTION: &str = "EXISTS (
            OR json_extract(a.payload_json,'$.verdict') IN
               (SELECT value FROM json_each(q.payload_json,'$.options'))))";
 
+/// A run nothing will run again: it has ended, or it was interrupted and its
+/// account says it cannot resume. It keeps the state it was interrupted in,
+/// and wants no answer.
+const NEVER_GOES_ON: &str =
+    "(r.state IN ('completed','failed','cancelled') OR (r.state = 'interrupted' AND
+    json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume'))";
+
 /// The questions run `?1` posted as events that nobody has answered, `q` the
 /// event and `asked` the journal entry that posted it.
 fn open_event_questions() -> String {
@@ -700,13 +707,19 @@ impl WorkflowStore for SqliteStorage {
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError> {
         self.with_conn(move |conn| {
             conn.query_row(
-                &format!("SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
+                &format!(
+                    "SELECT r.state, CASE WHEN {NEVER_GOES_ON} THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM {})
-                 END FROM workflow_runs WHERE id = ?1", open_event_questions()),
-                [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))
-            ).optional()
-        }).await
+                 END FROM workflow_runs r WHERE r.id = ?1",
+                    open_event_questions()
+                ),
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })
+        .await
     }
 
     async fn open_workflow_questions(
@@ -716,7 +729,7 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             let going: Option<bool> = conn
                 .query_row(
-                    "SELECT state NOT IN ('completed','failed','cancelled') FROM workflow_runs WHERE id = ?1",
+                    &format!("SELECT NOT {NEVER_GOES_ON} FROM workflow_runs r WHERE r.id = ?1"),
                     [run_id.to_string()],
                     |row| row.get(0),
                 )
@@ -841,9 +854,12 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             // A terminal target stamps its completion here rather than in a
             // second write, so a claimed cancellation needs no follow-up to
-            // be a finished run.
+            // be a finished run. A run set going again leaves behind the
+            // account of having stopped for good.
             let count = conn.execute(
                 "UPDATE workflow_runs SET state=?3, wake_at=NULL, timer_wake_at=NULL, \
+                 terminal_account_json=CASE WHEN ?3='running' THEN NULL \
+                     ELSE terminal_account_json END, \
                  completed_at=CASE WHEN ?3 IN ('completed', 'failed', 'cancelled') \
                      THEN ?4 ELSE NULL END \
                  WHERE id=?1 AND state=?2",
@@ -1334,7 +1350,7 @@ impl WorkflowStore for SqliteStorage {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {} FROM workflow_run_holds h \
                  JOIN workflow_runs r ON r.id = h.run_id \
-                 WHERE r.topic_id = ?1 AND h.state = 'open' AND r.state NOT IN ('completed', 'failed', 'cancelled') \
+                 WHERE r.topic_id = ?1 AND h.state = 'open' AND NOT {NEVER_GOES_ON} \
                  ORDER BY h.raised_at ASC",
                 RUN_HOLD_COLUMNS
                     .split(", ")

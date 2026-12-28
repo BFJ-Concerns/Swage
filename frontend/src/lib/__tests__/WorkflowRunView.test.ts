@@ -986,6 +986,29 @@ describe("a run the gateway stopped under", () => {
     expect(button("Resume run")?.disabled).toBe(true);
   });
 
+  it("can be cancelled or resumed again where the gateway stops under it a second time", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+    const interrupted = (times: number): WorkflowRunDetailResponse => detail({
+      ...run(null),
+      state: "interrupted",
+      interruptions: Array.from({ length: times }, () => ({ detected_at: "2026-09-02T10:00:00Z", run_state: "running" as const })),
+    });
+    const shown = writable(interrupted(1));
+    const current = fromStore(shown);
+    page = mount(WorkflowRunView, { target: document.body, props: {
+      get detail() { return current.current; }, loadState: "loaded", errorMessage: "",
+    } });
+    const button = (name: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("header button"))
+      .find((each) => each.textContent === name);
+    flushSync(() => button("Resume run")!.click());
+    await vi.waitFor(() => expect(button("Cancel run")?.disabled).toBe(true));
+
+    // The page was not told of the run going on in between.
+    flushSync(() => shown.set(interrupted(2)));
+    expect(button("Cancel run")?.disabled).toBe(false);
+    expect(button("Resume run")?.disabled).toBe(false);
+  });
+
   it("offers no resuming of a run that is going or has ended", () => {
     page = render(run(emptyAccount({ ending: "threw", error: "Error: no plan" })));
     expect(document.body.textContent).not.toContain("Resume run");

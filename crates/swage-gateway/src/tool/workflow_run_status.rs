@@ -23,6 +23,13 @@ pub fn is_terminal_run_state(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "cancelled")
 }
 
+/// Whether nothing will run `run` again: it has ended, or it was interrupted
+/// and its account says it cannot resume.
+fn never_goes_on(run: &WorkflowRunRecord) -> bool {
+    is_terminal_run_state(&run.state)
+        || (run.state == "interrupted" && run.terminal_account.is_some())
+}
+
 const PAGE_SIZE: usize = 5;
 const DECISION_BYTES: usize = 1024;
 
@@ -97,7 +104,7 @@ async fn run_value(
     request: &WorkflowRunStatusRequest,
 ) -> Result<Value, String> {
     let worker_id = request.worker_id;
-    let ended = is_terminal_run_state(&run.state);
+    let ended = never_goes_on(run);
     let mut pending = state
         .storage
         .list_pending_workflow_run_events(run.id)
@@ -877,6 +884,55 @@ mod tests {
         assert!(row["next_before_worker_seq"].is_null());
         assert_eq!(row["workers"].as_array().unwrap().len(), 1);
         assert_eq!(row["workers"][0]["result"]["output"], "private result 1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_can_never_go_on_asks_for_no_answer() {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let run_id = run_in(&storage, topic.id, "stranded").await;
+        let session_id = session_in(&storage, topic.id).await;
+        post(
+            &storage,
+            run_id,
+            "decision.needed",
+            json!({"nonce": "n", "content": "Ship?", "options": ["ship"]}),
+        )
+        .await;
+        storage
+            .update_workflow_run_state(run_id, "interrupted", None, None, None)
+            .await
+            .expect("interrupt");
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let status = async || {
+            status_for_session(&state, session_id, &WorkflowRunStatusRequest::default())
+                .await
+                .expect("status")["runs"][0]
+                .clone()
+        };
+        let resumable = status().await;
+        assert_eq!(resumable["ended"], false);
+        assert!(!resumable["latest_decision_seq"].is_null());
+
+        storage
+            .set_workflow_run_terminal_account(
+                run_id,
+                json!({"ending": {"ending": "interrupted_without_resume"}}),
+            )
+            .await
+            .expect("the run cannot resume");
+        let stranded = status().await;
+        assert_eq!(stranded["state"], "interrupted");
+        assert_eq!(stranded["ended"], true);
+        assert!(stranded["latest_decision_seq"].is_null());
+        assert_eq!(stranded["pending_events"], json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

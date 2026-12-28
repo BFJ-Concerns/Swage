@@ -59,32 +59,35 @@
     }
   }
 
-  let resumingRunId = $state<string | null>(null);
+  // Which interruption the person has asked Swage to go on from. A run
+  // interrupted again is theirs to resume or cancel again.
+  let resumingFrom = $state<string | null>(null);
+  const interruption = $derived(detail ? `${detail.run.id}:${detail.run.interruptions.length}` : null);
   let resumeError = $state("");
   async function resume() {
     if (!run || resuming) return;
     const runId = run.id;
-    resumingRunId = runId;
+    resumingFrom = interruption;
     resumeError = "";
     try {
       await resumeWorkflowRun(runId);
     } catch (error) {
       resumeError = error instanceof Error ? error.message : String(error);
-      resumingRunId = null;
+      resumingFrom = null;
     }
   }
 
   const run = $derived(detail?.run ?? null);
   const cancellable = $derived(run?.state === "running" || run?.state === "parked" || run?.state === "interrupted");
   const cancelling = $derived(cancellingRunId === run?.id && cancellable);
-  const resuming = $derived(resumingRunId === run?.id && run?.state === "interrupted");
+  const resuming = $derived(resumingFrom === interruption && run?.state === "interrupted");
   const account = $derived(run?.terminal_account ?? null);
   const parked = $derived(run?.state === "parked");
 
   // ---- Decisions --------------------------------------------------------------
 
   const decisions = $derived(detail ? runDecisions(detail) : []);
-  const takesAnswers = $derived(run ? runTakesAnswers(run.state) : false);
+  const takesAnswers = $derived(run ? runTakesAnswers(run) : false);
   // The questions still to answer come first; the rest are the record.
   const orderedDecisions = $derived([
     ...decisions.filter((decision) => decision.state === "open"),
