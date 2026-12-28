@@ -2014,6 +2014,7 @@ mod tests {
             let provider = crate::completion_record::RecordingProvider::new(
                 std::sync::Arc::new(RecordingProvider {
                     key_refused_at: Some(index),
+                    rewrite_model: true,
                     ..Default::default()
                 }),
                 storage.clone(),
@@ -2180,6 +2181,7 @@ mod tests {
     struct RecordingProvider {
         requests: std::sync::Mutex<Vec<CompletionRequest>>,
         key_refused_at: Option<usize>,
+        rewrite_model: bool,
         failing_reader: Option<usize>,
         blank_reader: Option<usize>,
         /// The reader at this index is refused by its provider.
@@ -2204,11 +2206,13 @@ mod tests {
             request: CompletionRequest,
             report: &swage_provider::CallReport<'_>,
         ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
-            let model = request.model.as_deref().unwrap_or(self.model_id());
-            report(swage_provider::CallObservation::RequestSent {
-                model: model.to_owned(),
-                request: json!({"body":{"model": format!("sent-{model}")}}),
-            });
+            if self.rewrite_model {
+                let model = request.model.as_deref().unwrap_or(self.model_id());
+                report(swage_provider::CallObservation::RequestSent {
+                    model: model.to_owned(),
+                    request: json!({"body":{"model": format!("sent-{model}")}}),
+                });
+            }
             self.complete(request).await
         }
 
