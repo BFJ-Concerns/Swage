@@ -1705,6 +1705,7 @@ pub(crate) async fn build_gateway_dispatcher(
         // would otherwise sit in every future that builds a dispatcher.
         Box::pin(TurnSandbox::start(
             PolicySource {
+                delegated_session: Default::default(),
                 skill_files: skill_files.clone(),
                 state: state.clone(),
                 config: config.clone(),
@@ -1904,6 +1905,10 @@ impl DelegatedTools {
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
+        self.environment
+            .turn_sandbox
+            .bind_placement(session.id)
+            .await?;
         // The build had no session to hold to its placement; this is it.
         self.environment
             .state
@@ -3081,6 +3086,7 @@ mod tests {
         )
         .unwrap();
         PolicySource {
+            delegated_session: Default::default(),
             skill_files: Default::default(),
             state: state.clone(),
             config,

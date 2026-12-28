@@ -403,6 +403,22 @@ impl ResolvedToolRoot {
     }
 }
 
+/// Replace the topic's folders and location answers together. A worker's
+/// only grant is its placement, which can be withdrawn even when it names
+/// a subdirectory or a separate worktree.
+pub(super) fn place_worker(
+    mut config: AgentConfig,
+    path: PathBuf,
+) -> (AgentConfig, ResolvedToolRoot) {
+    let root = ResolvedToolRoot::worker_placement(path);
+    config = config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
+    config.withdrawable_paths.clone_from(&config.allowed_paths);
+    config.remembered_answers.retain(|subject| {
+        subject.kind() != swage_protocol::client::question::QuestionKind::Location
+    });
+    (config, root)
+}
+
 pub(super) fn resolve_turn_tool_root(
     config_root: &Path,
     policy: &TrustedWorkspacePolicy,

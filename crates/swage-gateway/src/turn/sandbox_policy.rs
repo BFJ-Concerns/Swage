@@ -82,6 +82,9 @@ pub(super) struct PolicySource {
     pub(super) topic_id: Option<Uuid>,
     pub(super) active_workspace_attachment_id: Option<Uuid>,
     pub(super) session_id: Option<Uuid>,
+    /// A delegation builds the sandbox before its child session exists.
+    /// The build and its audit still belong to the sender.
+    pub(super) delegated_session: std::sync::OnceLock<Uuid>,
     pub(super) turn_id: Option<Uuid>,
     /// The turn's git credential bridge, which every policy derived for the
     /// turn points git at.
@@ -142,24 +145,27 @@ impl PolicySource {
 
     /// Whether a placed worker still has the directory it was placed in, as
     /// a file tool asks at each of its calls. True of a turn that was not
-    /// placed, and of one with no session to read the placement from.
+    /// placed, and during provisioning before a child can run tools.
     async fn placement_stands(&self) -> bool {
         let Some(session_id) = self
             .session_id
+            .or_else(|| self.delegated_session.get().copied())
             .filter(|_| super::worker_placement_metadata_present(self.session_metadata.as_ref()))
         else {
             return true;
         };
         let session = match self.state.storage.get_session(session_id).await {
             Ok(Some(session)) => session,
-            Ok(None) => return true,
+            Ok(None) => return false,
             Err(error) => {
                 tracing::warn!(%session_id, %error, "cannot read the session a worker's placement is recorded in");
                 return false;
             }
         };
         match super::reauthorise_session_worker_placement(&self.state, &session).await {
-            Ok(_) => true,
+            Ok(placement) => {
+                placement.is_some_and(|place| place.path == self.agent_config.working_directory)
+            }
             Err(error) => {
                 tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
                 false
@@ -433,6 +439,29 @@ impl TurnSandbox {
             _ended_on_drop: ended.clone().drop_guard(),
             ended,
         })
+    }
+
+    /// Use the same placement record as the child's file tools. Check it
+    /// before the first call too, since the attachment may have changed
+    /// between choosing a directory and starting this sandbox.
+    pub(super) async fn bind_placement(
+        &self,
+        session_id: Uuid,
+    ) -> Result<(), swage_core::SandboxError> {
+        if !super::worker_placement_metadata_present(self.source.session_metadata.as_ref()) {
+            return Ok(());
+        }
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        let mut current = live.write().await;
+        if *self.source.delegated_session.get_or_init(|| session_id) != session_id {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "the worker's folder belongs to another session".into(),
+            });
+        }
+        self.derive_again(&mut current, self.grants.revision())
+            .await
     }
 
     /// How the turn is isolated, settled when it started and the same for
@@ -760,6 +789,7 @@ mod tests {
         )
         .unwrap();
         let mut source = PolicySource {
+            delegated_session: Default::default(),
             state,
             config,
             credentials,
@@ -832,6 +862,7 @@ mod tests {
         let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
         attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
         let source = PolicySource {
+            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -900,6 +931,7 @@ mod tests {
             .await
             .unwrap();
         let source = PolicySource {
+            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -957,6 +989,7 @@ mod tests {
         let worktree = state.config_root.join(&made);
         std::fs::create_dir_all(&worktree).unwrap();
         let source = PolicySource {
+            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -1132,6 +1165,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                delegated_session: Default::default(),
                 skill_files: Default::default(),
                 state: state.clone(),
                 config,
@@ -1235,6 +1269,7 @@ mod tests {
             .unwrap();
             let sandbox = TurnSandbox::start(
                 PolicySource {
+                    delegated_session: Default::default(),
                     skill_files: Default::default(),
                     state: state.clone(),
                     config,
@@ -1293,196 +1328,6 @@ mod tests {
         }
     }
 
-    /// A worker placed in a folder, which `allowed` gives it as the person's
-    /// answer where nothing else does, and what its turn runs its file tools
-    /// and commands with.
-    async fn placed_worker(
-        state: &AppState,
-        topic_id: Uuid,
-        folder: &std::path::Path,
-        allowed: Option<swage_protocol::client::question::LocationAccess>,
-    ) -> (
-        TurnSandbox,
-        crate::tool_executor::GatewayExecutionStrategy,
-        swage_tool::context::MockToolContext,
-    ) {
-        use crate::turn::{
-            ToolRootSource, WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY,
-            WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-            WORKER_PLACEMENT_CWD_METADATA_KEY,
-        };
-        let mut session = state
-            .storage
-            .create_session(swage_storage::NewSession {
-                metadata: Some(serde_json::json!({
-                    WORKER_PLACEMENT_CWD_METADATA_KEY: folder,
-                    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: false,
-                    WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: folder,
-                    WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: Uuid::new_v4(),
-                })),
-                ..swage_storage::fixtures::new_session(topic_id)
-            })
-            .await
-            .unwrap();
-        if let Some(access) = allowed {
-            crate::turn::test_support::remember_for_test(
-                state,
-                crate::turn::test_support::location_question(folder, access),
-                swage_protocol::client::question::RememberedFor::Session {
-                    session_id: session.id,
-                },
-            )
-            .await;
-        }
-        crate::turn::reauthorise_worker_placement_for_turn(state, &mut session)
-            .await
-            .unwrap();
-        let mut agent_config = AgentConfig::new("worker").with_tool_root(
-            folder,
-            vec![folder.to_owned()],
-            ToolRootSource::WorkerPlacement,
-        );
-        agent_config.withdrawable_paths = vec![folder.to_owned()];
-        let mut ctx = swage_tool::context::MockToolContext::new("worker", session.id.to_string());
-        ctx.working_directory = folder.to_owned();
-        ctx.allowed_paths = agent_config.standing_paths();
-        let (ws_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
-            None,
-            ws_tx,
-            None,
-            Arc::new(crate::secret::SecretManager::new(state.storage.clone())),
-            state.storage.clone(),
-            Some(state.clone()),
-        )
-        .with_working_folder_from(agent_config.working_directory_source);
-        let credentials = crate::git_credential::CredentialServer::start(
-            state.storage.clone(),
-            None,
-            None,
-            Some(folder.to_owned()),
-        )
-        .unwrap();
-        let sandbox = TurnSandbox::start(
-            PolicySource {
-                skill_files: Default::default(),
-                state: state.clone(),
-                config: sandboxed_turn_config(),
-                agent_config,
-                session_metadata: session.metadata,
-                topic_id: Some(topic_id),
-                active_workspace_attachment_id: None,
-                session_id: Some(session.id),
-                turn_id: None,
-                credentials,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        (sandbox, strategy, ctx)
-    }
-
-    /// A worker placed in a folder loses it when the person takes it away
-    /// while the worker's turn runs, for its file tools and its commands
-    /// alike.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_placed_workers_folder_is_closed_to_it_when_the_person_takes_it_away() {
-        use swage_protocol::client::topic::UpdateWorkspaceTrustRequest;
-        use swage_tool::dispatch::ToolExecutionStrategy;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let folder = fixture.path().canonicalize().unwrap().join("folder");
-        std::fs::create_dir(&folder).unwrap();
-        let (state, topic_id) =
-            sandboxed_gateway(fixture.path(), sandboxed_turn_config(), Vec::new()).await;
-        attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
-        let (sandbox, strategy, ctx) = placed_worker(&state, topic_id, &folder, None).await;
-        let write = async |name: &str| {
-            strategy
-                .execute(
-                    &crate::tool::file_write::FileWriteTool,
-                    "file_write",
-                    &serde_json::json!({ "path": folder.join(name), "content": "words" }),
-                    &ctx,
-                )
-                .await
-        };
-        write("before.txt")
-            .await
-            .expect("the folder is the worker's");
-        assert!(sandbox.policy().await.unwrap().is_some());
-
-        let attachments = WorkspaceAttachmentService::from_state(state.clone());
-        let attached = attachments
-            .list_workspaces(topic_id)
-            .await
-            .unwrap()
-            .workspaces
-            .remove(0);
-        attachments
-            .set_trust(
-                topic_id,
-                attached.id,
-                UpdateWorkspaceTrustRequest { is_trusted: false },
-            )
-            .await
-            .unwrap();
-
-        let refused = write("after.txt").await;
-        assert!(refused.is_err(), "{refused:?}");
-        assert!(!folder.join("after.txt").exists());
-        assert!(
-            sandbox.policy().await.is_err(),
-            "the next command still ran in the folder"
-        );
-        sandbox.shutdown().await.unwrap();
-    }
-
-    /// A worker placed where the person allowed only reading reads there
-    /// with its file tools and writes nothing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_worker_placed_where_it_may_only_read_writes_nothing_there() {
-        use swage_protocol::client::question::LocationAccess;
-        use swage_tool::dispatch::ToolExecutionStrategy;
-
-        let fixture = tempfile::tempdir().unwrap();
-        let folder = fixture.path().canonicalize().unwrap().join("folder");
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::write(folder.join("notes.txt"), "to be read").unwrap();
-        let (state, topic_id) =
-            sandboxed_gateway(fixture.path(), sandboxed_turn_config(), Vec::new()).await;
-        let (sandbox, strategy, ctx) =
-            placed_worker(&state, topic_id, &folder, Some(LocationAccess::Read)).await;
-
-        let read = strategy
-            .execute(
-                &crate::tool::file_read::FileReadTool {
-                    max_output_bytes: 1_000,
-                },
-                "file_read",
-                &serde_json::json!({ "path": folder.join("notes.txt") }),
-                &ctx,
-            )
-            .await
-            .expect("the worker may read there");
-        assert_eq!(read["output"], "to be read");
-        let refused = strategy
-            .execute(
-                &crate::tool::file_write::FileWriteTool,
-                "file_write",
-                &serde_json::json!({ "path": folder.join("notes.txt"), "content": "changed" }),
-                &ctx,
-            )
-            .await;
-        assert!(refused.is_err(), "{refused:?}");
-        assert_eq!(
-            std::fs::read_to_string(folder.join("notes.txt")).unwrap(),
-            "to be read"
-        );
-        sandbox.shutdown().await.unwrap();
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_that_leaves_the_reach_as_it_was_replaces_nothing() {
         let fixture = tempfile::tempdir().unwrap();
@@ -1502,6 +1347,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                delegated_session: Default::default(),
                 skill_files: Default::default(),
                 state: state.clone(),
                 config,

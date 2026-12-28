@@ -7,22 +7,19 @@
 //! dispatcher as that agent's own `shell` call. Nobody is there to answer a
 //! question, so a command that would need a person's yes does not run.
 
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionPreset;
-use swage_protocol::client::question::QuestionKind;
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
 
 use super::configuration::worker_placement_path;
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
-    GatewayDispatcherRequest, GatewayError, ResolvedToolRoot, Uuid,
-    build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
-    load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
-    resolve_swage_root, resolve_turn_admission_config, shutdown_sandbox_guard,
+    GatewayDispatcherRequest, GatewayError, Uuid, build_agent_config_for_topic_workspace,
+    build_gateway_dispatcher_for_unattended_execution, load_active_skills_for_agent,
+    load_agent_config, mpsc, reauthorise_worker_placement_for_turn, resolve_swage_root,
+    resolve_turn_admission_config, shutdown_sandbox_guard,
 };
 use crate::tool_executor::GatewayToolContext;
 use crate::work_behind::Behind;
@@ -174,7 +171,7 @@ pub(crate) async fn run_unattended_command(
                 agent_id: agent_config.agent_id.clone(),
                 session_id: folder.to_string(),
                 working_directory: agent_config.working_directory.clone(),
-                allowed_paths: agent_config.allowed_paths.clone(),
+                allowed_paths: agent_config.standing_paths(),
                 tool_output_directory: agent_config
                     .tool_output_directory
                     .clone()
@@ -259,7 +256,7 @@ async fn resolve(
             )
             .await;
             if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
-                agent_config = in_placement(agent_config, path);
+                (agent_config, _) = super::configuration::place_worker(agent_config, path);
             }
             Ok(Resolved {
                 topic,
@@ -323,18 +320,6 @@ async fn topic(
         .get(topic_id)
         .await?
         .ok_or(GatewayError::TopicNotFound { id: topic_id })
-}
-
-/// A placed worker's directory is its whole filesystem authority, as it is
-/// for the worker's turns.
-fn in_placement(agent_config: AgentConfig, path: PathBuf) -> AgentConfig {
-    let root = ResolvedToolRoot::worker_placement(path);
-    let mut agent_config =
-        agent_config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
-    agent_config
-        .remembered_answers
-        .retain(|subject| subject.kind() != QuestionKind::Location);
-    agent_config
 }
 
 /// Why a command did not run, for the person whose command it was.
