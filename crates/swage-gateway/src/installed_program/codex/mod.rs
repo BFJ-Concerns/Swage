@@ -89,24 +89,34 @@ async fn client(state: &AppState) -> Result<AppServerClient, Failure> {
 /// [`client`], for what the person asks of Codex outside a turn.
 async fn answering(state: &AppState) -> Result<AppServerClient, String> {
     let client = client(state).await;
-    client.map_err(|failure| account::unanswered(Program::Codex, failure))
+    client.map_err(|failure| {
+        account::without_keys(state, account::unanswered(Program::Codex, failure))
+    })
 }
 
 pub async fn sign_in_state(state: &AppState) -> Result<ProviderSignInState, String> {
     let client = answering(state).await?;
     let secrets = Arc::clone(&state.secret_manager);
-    // Codex can replace both tokens even if the check fails or the page
-    // closes. Once asked, finish the reading independently of the caller.
+    // Only the caller's wait ends at the timeout or when Settings closes.
+    // Follow the token file through the actual reply or disconnection.
+    let limit = client.time_limit();
     secrets.hold_codex_tokens().await;
-    let response = tokio::spawn(async move {
+    let checking = tokio::spawn(async move {
+        let _renewing = secrets.renewing_codex_tokens();
         let response = client
-            .request("account/read", json!({"refreshToken":true}))
+            .request_until_answered("account/read", json!({"refreshToken":true}))
             .await;
         secrets.hold_codex_tokens().await;
         response
-    })
-    .await
-    .map_err(|_| "Could not finish checking the Codex sign-in.".to_owned())?;
+    });
+    let response = match tokio::time::timeout(limit, checking).await {
+        Ok(result) => {
+            result.map_err(|_| "Could not finish checking the Codex sign-in.".to_owned())?
+        }
+        Err(_) => Err(ClientError::Timeout {
+            method: "account/read".to_owned(),
+        }),
+    };
     let response = match response {
         Ok(response) => response,
         Err(ClientError::Rpc { message, .. }) if is_authentication_error(&message) => {
@@ -203,7 +213,7 @@ pub async fn start_sign_in(
     let response = client
         .request("account/login/start", json!({"type":login_type}))
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| account::without_keys(state, error.to_string()))?;
     let login_id = response
         .get("loginId")
         .and_then(Value::as_str)
@@ -241,7 +251,7 @@ pub async fn sign_out(state: &AppState) -> Result<ProviderSignInState, String> {
         .await?
         .request("account/logout", json!({}))
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| account::without_keys(state, error.to_string()))?;
     Ok(ProviderSignInState {
         status: ProviderSignInStatus::SignedOut,
         account: None,

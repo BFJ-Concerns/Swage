@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use swage_core::secret_masking::{
-    RegisteredSecretValues, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
+    RegisteredSecretValues, RenewingSecretFile, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
 };
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
@@ -1485,6 +1485,16 @@ impl SecretManager {
         self.codex_auth_stores
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Follow the folders known when the check starts. A running server
+    /// can finish a renewal in its original folder after a settings change.
+    pub(crate) fn renewing_codex_tokens(&self) -> Vec<RenewingSecretFile> {
+        let secrets = self.storage.registered_secret_values();
+        self.codex_auth_stores()
+            .iter()
+            .map(|path| secrets.renewing_json_fields(path.clone(), swage_codex::auth::TOKEN_FIELDS))
+            .collect()
     }
 
     /// Mask the tokens Codex keeps now in each folder it has been given.

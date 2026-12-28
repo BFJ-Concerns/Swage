@@ -1,6 +1,7 @@
 //! Codex turns run against an App Server a test scripts, frame by frame.
 
 mod costs;
+mod sign_in;
 
 use std::path::Path;
 
@@ -29,88 +30,6 @@ use super::*;
 use crate::test_support::NamedTool;
 use swage_protocol::client::conversation::{ToolCompletion, ToolOutcome};
 use swage_tool::dispatch::ToolDispatcher;
-
-/// The account check itself can renew both tokens. A reply or an error can
-/// repeat either generation before the next turn reads any credentials.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_codex_sign_in_check_masks_both_generations_of_tokens_before_returning() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let (mut state, _) = crate::test_support::sqlite_state_with_session().await;
-    let folder = tempfile::tempdir().unwrap();
-    state
-        .secret_manager
-        .register_codex_auth_store(folder.path())
-        .await
-        .unwrap();
-    let (client, server) = tokio::io::duplex(4096);
-    let (read, write) = tokio::io::split(client);
-    state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
-        swage_codex::AppServerConfig::codex(folder.path().to_owned()),
-        AppServerClient::new(write, read, Duration::from_secs(5)),
-    );
-    let mut server = BufReader::new(server);
-    let renew = |generation: &str| {
-        let tokens = json!({
-            "access_token": format!("access-{generation}"),
-            "refresh_token": format!("refresh-{generation}"),
-        });
-        std::fs::write(
-            folder.path().join("auth.json"),
-            json!({"tokens":tokens}).to_string(),
-        )
-        .unwrap();
-    };
-    renew("first");
-    for generation in ["second", "third"] {
-        let answer = async {
-            let mut line = String::new();
-            server.read_line(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "account/read");
-            assert_eq!(request["params"]["refreshToken"], true);
-            renew(generation);
-            let response = if generation == "second" {
-                json!({"id":request["id"], "result":{"account":{
-                    "type":"chatgpt", "email":"user@example.org",
-                    "workspaceName":"Team access-first access-second"
-                }}})
-            } else {
-                json!({"id":request["id"], "error":{"code":-1,"message":"refused refresh-third"}})
-            };
-            server
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-        };
-        let (checked, ()) = tokio::join!(sign_in_state(&state), answer);
-        if generation == "second" {
-            let checked = checked.unwrap();
-            assert!(matches!(checked.status, ProviderSignInStatus::SignedIn));
-            let details = checked.account.unwrap();
-            assert_eq!(details.email.as_deref(), Some("user@example.org"));
-            let name = details.named.unwrap();
-            assert!(
-                name.starts_with("Team ") && !name.contains("access-"),
-                "{name}"
-            );
-        } else {
-            let error = checked.unwrap_err();
-            assert!(
-                error.contains("refused") && !error.contains("refresh-third"),
-                "{error}"
-            );
-        }
-        let mut reply =
-            format!("found access-first refresh-first access-{generation} refresh-{generation}");
-        crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut reply).await;
-        assert!(reply.starts_with("found "));
-        assert!(
-            !reply.contains("access-") && !reply.contains("refresh-"),
-            "{reply}"
-        );
-    }
-}
 
 fn permissions(allow: &[&str], approval: &[&str]) -> PermissionConfig {
     PermissionConfig {

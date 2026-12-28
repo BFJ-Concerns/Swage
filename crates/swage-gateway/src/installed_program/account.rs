@@ -3,8 +3,8 @@
 //!
 //! The person signs in through the program, in a terminal, or for Codex from
 //! Settings, which has the program do it ([`super::codex`]). Swage asks the
-//! program where that stands, as anyone at the terminal could, and never
-//! opens what the program keeps of it.
+//! program where that stands, as anyone at the terminal could. Swage reads
+//! the tokens Codex keeps on disk to hide them from output and records.
 
 use std::ffi::OsString;
 use std::path::Path;
