@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use swage_core::secret_masking::{mask_passage, value_across};
+use swage_core::secret_masking::{mask_passage, value_across, whole_characters};
 use swage_core::{HeldSecretValue, RegisteredSecretValues};
 use swage_sandbox::{ChildProcessManager, CommandPlacement, construct_environment};
 use tempfile::TempDir;
@@ -170,11 +170,14 @@ struct ErrorOutput {
 
 impl ErrorOutput {
     fn shown(&self, values: &[String]) -> String {
-        let text = String::from_utf8_lossy(&self.bytes);
+        let text = String::from_utf8_lossy(match self.ended {
+            true => &self.bytes,
+            false => whole_characters(&self.bytes),
+        });
         let mut from = text.ceil_char_boundary(text.len().saturating_sub(ERROR_OUTPUT_KEPT));
         // Begin behind a stored value and behind a word: a key that Swage
         // does not know can be cut as well.
-        while from > 0 {
+        while from > 0 && from < text.len() {
             if let Some(value) = value_across(&text, from, false, values) {
                 from = value.end;
             } else if text[..from].ends_with(|last: char| last.is_ascii_whitespace()) {
@@ -183,9 +186,6 @@ impl ErrorOutput {
                 from = text[from..]
                     .find(|next: char| next.is_ascii_whitespace())
                     .map_or(text.len(), |space| from + space + 1);
-                if from == text.len() {
-                    break;
-                }
             }
         }
         let to = match self.ended {
@@ -482,6 +482,28 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(running.errors(), "refused [REDACTED_SECRET]");
         running.stop().await;
+    }
+
+    #[test]
+    fn errors_that_end_in_a_split_character_show_none_of_the_key() {
+        let key = "QZJKéVWXY";
+        for written in 1..key.len() {
+            let errors = ErrorOutput {
+                bytes: [b"refused ", &key.as_bytes()[..written]].concat(),
+                ended: false,
+            };
+            assert_eq!(errors.shown(&[key.into()]), "refused", "{written}");
+        }
+    }
+
+    /// Text encoded too deeply to be searched is withheld from any cut on.
+    #[test]
+    fn long_errors_encoded_too_deeply_to_search_are_withheld() {
+        let errors = ErrorOutput {
+            bytes: format!("{}%{}20", "word ".repeat(1_000), "25".repeat(12)).into_bytes(),
+            ended: true,
+        };
+        assert_eq!(errors.shown(&["fixture-secret".into()]), "");
     }
 
     /// A program that has said all it will may end on a letter that a key
