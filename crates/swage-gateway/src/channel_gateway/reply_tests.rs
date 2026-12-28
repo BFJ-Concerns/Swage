@@ -436,13 +436,6 @@ async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
             )),
             false,
         ),
-        (
-            StreamChunk::ProviderCallStopped {
-                message: "private detail".into(),
-                sent: false,
-            },
-            false,
-        ),
     ] {
         let chat = Chat::open().await;
         let state = gateway(vec![vec![chunk.clone()]]);
@@ -455,6 +448,45 @@ async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
         assert!(!received[0].contains("private detail"));
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_hears_that_a_plugin_stopped_the_call_and_the_conversation_keeps_why() {
+    for sent in [false, true] {
+        for chunk in [
+            StreamChunk::ProviderCallStopped {
+                message: "private detail".into(),
+                sent,
+            },
+            StreamChunk::ProviderFailure(swage_core::ProviderError::CallStopped {
+                provider: "local".into(),
+                reason: "private detail".into(),
+                sent,
+            }),
+        ] {
+            let chat = Chat::open().await;
+            let state = gateway(vec![vec![chunk]]);
+            let session = send(&state, &chat, "hello").await.unwrap().session_id;
+            assert_eq!(
+                chat.received(),
+                [
+                    "No answer came to your message. A plugin in Swage stopped the model call. \
+                 The conversation in Swage says more."
+                ]
+            );
+            let thread = resolve_thread_for_session(state.storage.as_ref(), session, None)
+                .await
+                .unwrap();
+            let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
+            assert!(
+                turns[0]
+                    .failure_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("private detail")
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

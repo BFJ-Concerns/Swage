@@ -546,6 +546,10 @@ pub struct ProviderFailure {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub key_failure: bool,
+    /// A plugin stopped the request or its reply.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub stopped_by_plugin: bool,
     pub provider_id: Option<String>,
     pub model: String,
     pub cause: String,

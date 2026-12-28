@@ -8,4 +8,8 @@ export type ProviderFailure = {
 /**
  * True only when the key was unavailable or the provider refused it.
  */
-key_failure?: boolean, provider_id?: string | null, model: string, cause: string, };
+key_failure?: boolean,
+/**
+ * A plugin stopped the request or its reply.
+ */
+stopped_by_plugin?: boolean, provider_id?: string | null, model: string, cause: string, };

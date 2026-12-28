@@ -136,12 +136,13 @@ fn failure(turn: &Turn) -> String {
     let Some(recorded) = turn.failure_message.as_deref() else {
         return UNEXPLAINED.into();
     };
-    if turn
-        .provider_failure
-        .as_ref()
-        .is_some_and(|failure| failure.key_failure)
-    {
-        return "Swage could not use the key it has for the model.".into();
+    if let Some(failure) = &turn.provider_failure {
+        if failure.key_failure {
+            return "Swage could not use the key it has for the model.".into();
+        }
+        if failure.stopped_by_plugin {
+            return "A plugin in Swage stopped the model call. The conversation in Swage says more.".into();
+        }
     }
     if turn.provider_failure.is_some() || crate::turn::is_provider_failure(recorded) {
         return "The model could not be reached, or gave no usable answer. The conversation in Swage says more.".into();

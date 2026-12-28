@@ -9072,6 +9072,11 @@
               "string",
               "null"
             ]
+          },
+          "stopped_by_plugin": {
+            "default": false,
+            "description": "A plugin stopped the request or its reply.",
+            "type": "boolean"
           }
         },
         "required": [

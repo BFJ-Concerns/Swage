@@ -366,6 +366,7 @@ mod tests {
             failure_message: Some("Failed top-secret-value".into()),
             provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
                 key_failure: true,
+                stopped_by_plugin: false,
                 provider_id: Some("id-top-secret-value".into()),
                 model: "model-top-secret-value".into(),
                 cause: "Cannot use top-secret-value".into(),

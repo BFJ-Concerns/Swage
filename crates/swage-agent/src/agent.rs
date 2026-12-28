@@ -2832,32 +2832,35 @@ impl Agent {
         // The attempt settles before the error arrives. Keep the route it
         // actually used, which can differ from the first one requested.
         let mut serving_route = None;
-        let failed_request =
-            |route: Option<(Option<String>, String)>, failure: &AgentError, cause: &str| {
-                let (provider_id, model) = route.unwrap_or_else(|| {
-                    (
-                        None,
-                        request
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| self.provider.model_id().to_owned()),
-                    )
-                });
-                let provider_id = provider_id
-                    .or_else(|| self.provider.configured_provider_id().map(str::to_owned));
-                // A key refusal may have stopped this call locally. In that
-                // case the refusal itself identifies the earlier request.
-                AgentEvent::ProviderFailure(
-                    failure
-                        .key_failure(&model, provider_id.as_deref())
-                        .unwrap_or_else(|| swage_protocol::client::conversation::ProviderFailure {
-                            key_failure: false,
-                            cause: cause.to_owned(),
-                            provider_id,
-                            model,
-                        }),
+        let failed_request = |route: Option<(Option<String>, String)>,
+                              failure: &AgentError,
+                              cause: &str,
+                              stopped_by_plugin: bool| {
+            let (provider_id, model) = route.unwrap_or_else(|| {
+                (
+                    None,
+                    request
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| self.provider.model_id().to_owned()),
                 )
-            };
+            });
+            let provider_id =
+                provider_id.or_else(|| self.provider.configured_provider_id().map(str::to_owned));
+            // A key refusal may have stopped this call locally. In that
+            // case the refusal itself identifies the earlier request.
+            AgentEvent::ProviderFailure(
+                failure
+                    .key_failure(&model, provider_id.as_deref())
+                    .unwrap_or_else(|| swage_protocol::client::conversation::ProviderFailure {
+                        key_failure: false,
+                        stopped_by_plugin,
+                        cause: cause.to_owned(),
+                        provider_id,
+                        model,
+                    }),
+            )
+        };
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
         let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
@@ -3103,6 +3106,11 @@ impl Agent {
                             | StreamChunk::ProviderCallStopped { .. }
                         )) => {
                             use swage_core::ProviderError;
+                            let stopped_by_plugin = matches!(
+                                &chunk,
+                                StreamChunk::ProviderCallStopped { .. }
+                                    | StreamChunk::ProviderFailure(ProviderError::CallStopped { .. })
+                            );
                             let (error, message) = match chunk {
                                 StreamChunk::ProviderFailure(error) => {
                                     let message = error.to_string();
@@ -3141,7 +3149,7 @@ impl Agent {
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
                             let failure = AgentError::ProviderFailed(error);
-                            let failed = failed_request(serving_route, &failure, &message);
+                            let failed = failed_request(serving_route, &failure, &message, stopped_by_plugin);
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -3189,7 +3197,7 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
                             );
-                            let failed = failed_request(serving_route, &failure, &message);
+                            let failed = failed_request(serving_route, &failure, &message, false);
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
