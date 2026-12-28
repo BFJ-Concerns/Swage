@@ -814,15 +814,87 @@ fn ensure_connected_peer_is_safe(
     ensure_public_ip(remote_addr.ip(), tool_name)
 }
 
-/// Convert HTML bytes to readable plain text using html2text.
+/// Convert an HTML page to readable plain text: navigation, scripts and style
+/// elements are left out.
 ///
-/// We use a wide render width to avoid forced line breaks that would fragment
-/// URLs and code snippets. The output is reader-mode style — navigation,
-/// scripts, and style elements are stripped automatically.
+/// A line ends only where the page ends one. The text is searched for stored
+/// secrets afterwards, each as a whole, so one broken over two lines would be
+/// given to the agent.
 pub(crate) fn html_to_text(bytes: &[u8]) -> String {
-    // html2text::from_read expects a `Read` impl and a terminal width in chars.
-    // 120 is wide enough to avoid wrapping most prose and code blocks.
-    html2text::from_read(bytes, 120).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+    page_text(bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn page_text(bytes: &[u8]) -> Result<String, html2text::Error> {
+    let config = html2text::config::plain();
+    let page = config.parse_html(bytes)?;
+    // Kept whole: a node that goes empties every one beneath it.
+    let holder = config.parse_html(BETWEEN_CELLS)?.document;
+    let mut between_cells = holder.clone();
+    while let Some(inner) = between_cells.clone().children.borrow().last() {
+        between_cells = inner.clone();
+    }
+    set_out_as_lines(&page.document, &between_cells);
+    let tree = config.dom_to_render_tree(&page)?;
+    config.render_to_string(tree, UNBROKEN)
+}
+
+/// A width no line of a page reaches.
+const UNBROKEN: usize = u32::MAX as usize;
+
+/// What a page is made of. The renderer gives its type no name of its own.
+type PageNode = <html2text::Handle as std::ops::Deref>::Target;
+
+/// What sets two cells of a row apart.
+const BETWEEN_CELLS: &[u8] = b"<span> | </span>";
+
+/// Make each row of each table in `page` a line, with `between` its cells,
+/// and take out the places where a word may be broken. A table laid out in
+/// columns pads every cell to the longest of its column, which with lines of
+/// any length makes a small page a very large text.
+fn set_out_as_lines(page: &html2text::Handle, between: &html2text::Handle) {
+    let mut left = vec![page.clone()];
+    while let Some(parent) = left.pop() {
+        let children = parent.children.take();
+        let mut set_out = Vec::with_capacity(children.len());
+        let mut cells = 0;
+        for child in children {
+            let name = match &child.data {
+                html2text::Element { name, .. } => name.local.as_ref(),
+                _ => "",
+            };
+            let child = match name {
+                "wbr" => continue,
+                "table" | "thead" | "tbody" | "tfoot" | "tr" => laid_out_as(&child, true),
+                "td" | "th" => {
+                    cells += 1;
+                    if cells > 1 {
+                        set_out.push(between.clone());
+                    }
+                    laid_out_as(&child, false)
+                }
+                _ => child,
+            };
+            left.push(child.clone());
+            set_out.push(child);
+        }
+        parent.children.replace(set_out);
+    }
+}
+
+/// The element `node` with all that is in it, as a block of its own or as
+/// part of the line it is in.
+fn laid_out_as(node: &html2text::Handle, block: bool) -> html2text::Handle {
+    let mut data = node.data.clone();
+    if let html2text::Element { name, .. } = &mut data {
+        name.local = if block {
+            html2text::local_name!("div")
+        } else {
+            html2text::local_name!("span")
+        };
+    }
+    let laid_out = PageNode::new(data);
+    laid_out.children.replace(node.children.take());
+    laid_out
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +1202,62 @@ mod tests {
         assert!(text.contains("Hello"), "got: {text}");
         assert!(text.contains("World"), "got: {text}");
         assert!(!text.contains("<h1>"), "tags should be stripped: {text}");
+    }
+
+    /// What is searched for a stored value is this text, a value at a time.
+    #[test]
+    fn a_long_value_in_a_page_is_whole_in_its_text_wherever_it_stands() {
+        let token = "t0k3n".repeat(60);
+        let phrase = "correct horse battery staple";
+        for lead in [0, 90, 100, 110] {
+            let lead = "a ".repeat(lead / 2);
+            for (kind, page) in [
+                ("paragraph", format!("<p>{lead}{phrase} {token} end</p>")),
+                ("list", format!("<ul><li>{lead}{phrase}<li>{token}</ul>")),
+                (
+                    "table",
+                    format!(
+                        "<table><tr><th>{lead}<th>Value<tr><td>key<td>{phrase}\
+                         <tr><td>token<td><p>{token}</p></table>"
+                    ),
+                ),
+                ("code", format!("<pre>{lead}{phrase}\n{token}</pre>")),
+                (
+                    "quote",
+                    format!("<blockquote>{lead}{phrase} {token}</blockquote>"),
+                ),
+                (
+                    "link",
+                    format!("<a href='https://example.org/?t={token}'>{lead}{phrase}</a>"),
+                ),
+                (
+                    "breaks",
+                    format!("<p>{lead}{phrase} {}</p>", token.replace('n', "n<wbr>")),
+                ),
+            ] {
+                let text = html_to_text(page.as_bytes());
+                assert!(text.contains(&token), "{kind}: {text}");
+                assert!(text.contains(phrase), "{kind}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_reads_a_row_to_a_line_and_one_long_cell_pads_no_other() {
+        let page = "<table><caption>Ports</caption><tr><th>Name</th><th>Port</th></tr>\
+            <tr><td>web</td><td>80</td></tr></table><p>after</p>";
+        assert_eq!(
+            html_to_text(page.as_bytes())
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            ["Ports", "Name | Port", "web | 80", "after"]
+        );
+
+        let rows = "<tr><td>a</td><td>b</td></tr>".repeat(2000);
+        let long = "word ".repeat(5000);
+        let page = format!("<table>{rows}<tr><td>{long}</td><td>c</td></tr></table>");
+        assert!(html_to_text(page.as_bytes()).len() < page.len());
     }
 
     #[test]
