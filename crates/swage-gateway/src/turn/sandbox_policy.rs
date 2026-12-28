@@ -6,8 +6,8 @@
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
 //! given. It derives again as well where a path the policy opens has come to
-//! lead somewhere else, or a folder it had to leave out has been made, which no
-//! change to the record tells of. Where the
+//! lead somewhere else, or a missing folder or service has appeared, which
+//! no change to the record tells of. Where the
 //! derivation comes out different, [`TurnSandbox`] starts a sandbox under the
 //! new policy, records the change as a `sandbox_policy_changed` audit event
 //! on the turn, puts the new sandbox in the old one's place and shuts the old
@@ -100,7 +100,7 @@ impl PolicySource {
         let (folders, access) = self.access.folders().await;
         // Before the policy looks, so that one made meanwhile is derived for
         // again.
-        let absent = absent_from(&folders);
+        let mut absent = absent_from(&folders);
         let mut policy = build_sandbox_config_with_placement(
             agent_config,
             Some(&folders),
@@ -118,7 +118,7 @@ impl PolicySource {
                 policy.reachable_sockets.push(service);
             }
         }
-        shut_what_waits(&mut policy, &access);
+        shut_what_waits(&mut policy, &access, &mut absent);
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
@@ -177,7 +177,19 @@ impl PolicySource {
 fn shut_what_waits(
     policy: &mut swage_sandbox::SandboxConfig,
     access: &swage_tool::run_access::RunAccess,
+    absent: &mut Vec<std::path::PathBuf>,
 ) {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    // A path we cannot mask yet must bring the next call back here once
+    // it exists, even if the person has changed nothing in the meantime.
+    let mut present = |path: &std::path::Path| {
+        let found = path.metadata().ok();
+        if found.is_none() {
+            absent.push(path.to_path_buf());
+        }
+        found
+    };
     let writes = |path: &std::path::Path| {
         path.to_str().is_none_or(|path| {
             access.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
@@ -201,7 +213,9 @@ fn shut_what_waits(
     // it, whatever folder it is in; a folder in it that they allowed is seen.
     for folder in access.listed_folders() {
         let named = |level| Resource::folder(folder.to_string_lossy(), level);
-        if !folder.exists() || access.standing(&named(LocationAccess::Write)) == Standing::Has {
+        if access.standing(&named(LocationAccess::Write)) == Standing::Has
+            || present(folder).is_none()
+        {
             continue;
         }
         if access.standing(&named(LocationAccess::Read)) == Standing::Has {
@@ -214,8 +228,11 @@ fn shut_what_waits(
         if let ResourceItem::LocalService { path } = &listed.item
             && access.standing(listed) != Standing::Has
             && let path = std::path::Path::new(path)
-            && path.exists()
-            && !swage_sandbox::refuses_socket(policy, path)
+            && let Some(found) = present(path)
+            // Older kernels rely on the sockets covered at sandbox start.
+            // Give a new socket its own mask even where it was never granted.
+            && (found.file_type().is_socket() || !swage_sandbox::refuses_socket(policy, path))
+            && !policy.masked_paths.iter().any(|masked| masked == path)
         {
             policy.masked_paths.push(path.to_path_buf());
         }
@@ -337,8 +354,7 @@ struct Live {
     /// The paths the policy rests on, as they led when it was derived
     /// ([`places_told_by`]).
     places: Vec<Place>,
-    /// The folders the policy leaves out until they are there
-    /// ([`absent_from`]).
+    /// Missing folders and services the policy must reconsider once present.
     absent: Vec<std::path::PathBuf>,
     /// The sockets of hidden places the sandbox was started with
     /// ([`swage_sandbox::reopened_sockets`]).
@@ -353,7 +369,7 @@ struct Live {
 
 impl Live {
     /// Whether every path the policy rests on still leads where it did, the
-    /// folders it left out are still not there, and the listed folders hold
+    /// paths it left out are still absent, and the listed folders hold
     /// the sockets they held. Nothing tells of a folder replaced by a link,
     /// and a process started under the policy would be given wherever the
     /// link leads; nor of a folder that is made, as a file tool makes the one
@@ -924,7 +940,7 @@ mod tests {
                 .reachable_socket(&engine)
                 .build()
                 .unwrap();
-            shut_what_waits(&mut policy, access);
+            shut_what_waits(&mut policy, access, &mut Vec::new());
             (policy.read_only_paths, policy.masked_paths)
         };
         let documents = vec![home.join("Documents")];
@@ -936,19 +952,14 @@ mod tests {
         assert_eq!(shut(&access), (documents, vec![private.clone()]));
     }
 
-    /// Nothing tells of a folder replaced by a link while a turn runs, so the
-    /// next command looks: the folder's grant does not follow the link.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_folder_replaced_by_a_link_leaves_a_running_turns_policy() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let (folder, private) = (root.join("folder"), root.join("private"));
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::create_dir(&private).unwrap();
-        let config = sandboxed_turn_config();
-        let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
-        attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
+    async fn turn_in_writable_folder(
+        root: &std::path::Path,
+        folder: &std::path::Path,
+        config: swage_config::ResolvedConfig,
+    ) -> TurnSandbox {
+        let (state, topic_id) = sandboxed_gateway(root, config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, folder, &["read", "write"]).await;
         let source = PolicySource {
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
@@ -962,7 +973,7 @@ mod tests {
                 state,
                 config,
                 agent_config: AgentConfig::new("gateway")
-                    .with_workspace(&folder, vec![folder.clone()]),
+                    .with_workspace(folder, vec![folder.to_path_buf()]),
                 session_metadata: None,
                 topic_id: Some(topic_id),
                 active_workspace_attachment_id: None,
@@ -974,7 +985,61 @@ mod tests {
             skill_files: Default::default(),
             turn_id: None,
         };
-        let sandbox = TurnSandbox::start(source, None).await.unwrap();
+        TurnSandbox::start(source, None).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_folder_made_during_a_turn_is_hidden_from_its_next_command() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let private = work.join("private");
+        let mut config = sandboxed_turn_config();
+        config
+            .waits_for_yes
+            .0
+            .push(format!("folder:{}", private.display()).parse().unwrap());
+        let sandbox = turn_in_writable_folder(&root, &work, config).await;
+
+        std::fs::create_dir(&private).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().write_paths.contains(&work));
+        assert!(policy.reach().masked_paths.contains(&private));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_socket_made_during_a_turn_is_hidden_from_its_next_command() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let service = work.join("engine.sock");
+        let mut config = sandboxed_turn_config();
+        config
+            .waits_for_yes
+            .0
+            .push(format!("service:{}", service.display()).parse().unwrap());
+        let sandbox = turn_in_writable_folder(&root, &work, config).await;
+
+        let _listener = std::os::unix::net::UnixListener::bind(&service).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().masked_paths.contains(&service));
+    }
+
+    /// Nothing tells of a folder replaced by a link while a turn runs, so the
+    /// next command looks: the folder's grant does not follow the link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_replaced_by_a_link_leaves_a_running_turns_policy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let (folder, private) = (root.join("folder"), root.join("private"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        let sandbox = turn_in_writable_folder(&root, &folder, sandboxed_turn_config()).await;
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().write_paths.contains(&folder));
 
