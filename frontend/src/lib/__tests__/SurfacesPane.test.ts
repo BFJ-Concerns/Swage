@@ -378,6 +378,27 @@ describe("SurfacesPane module controls", () => {
     expect(store.deleteModule).toHaveBeenCalledWith(SURFACE_ID, "m-1");
   });
 
+  it("continues typing at the same selection when the agent removes the module", async () => {
+    const store = fakeStore(surface([module("m-1", "My work", 0)]));
+    component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
+    flushSync();
+    button("Edit").click();
+    flushSync();
+    const editor = document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
+    editor.focus();
+    editor.setSelectionRange(3, 7);
+    store.setActive(surface([]));
+    await settled();
+    const draft = document.querySelector<HTMLTextAreaElement>('[aria-label="Draft of a removed module"] textarea')!;
+    expect(document.activeElement).toBe(draft);
+    draft.setRangeText("plan");
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    button("Add as new module").click();
+    await settled();
+    expect(store.writeModule).toHaveBeenCalledWith(SURFACE_ID, null, "My plan", null);
+  });
+
   it("keeps a draft whose module was removed meanwhile, as a new module or discarded", async () => {
     const opened = module("m-1", "# Mine", 0);
     const store = fakeStore(surface([opened]));
@@ -1442,6 +1463,30 @@ describe("changing a library entry from the library page", () => {
     return { store, form, field, type };
   }
 
+  it("can undo a tag sent straight from the input without losing a newer catalogue row", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { store, form, field, type } = showEntry();
+    type("Tag to add", " Daily ");
+    button("Save", form).click();
+    flushSync();
+    type("Tag to add", "");
+    Object.assign(store.library[0]!, { name: "Later", tags: ["ops", "daily", "north"], updated_at: "2026-10-02T10:00:00.000002Z" });
+    pending.resolve({
+      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00.000001Z",
+    } as LibraryEntryResponse);
+    await settled();
+    const known = store.refreshLibrary.mock.lastCall![0]!;
+    expect(known(store.library)).toEqual(store.library);
+    expect(field("Entry name").value).toBe("Later");
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), tag => tag.textContent)).toEqual(["ops", "north"]);
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { remove_tags: ["daily"] });
+  });
+
   it("changes an entry's tags on the entry itself, sending only what the person altered", async () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
     onTestFinished(() => update.mockRestore());
@@ -1457,7 +1502,7 @@ describe("changing a library entry from the library page", () => {
     button("Save", form).click();
     await settled();
 
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["ops", "planning"] });
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, add_tags: ["planning"] });
     // The catalogue is read again, after its read as the page opened.
     expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
     expect(store.saveToLibrary).not.toHaveBeenCalled();
@@ -1503,7 +1548,7 @@ describe("changing a library entry from the library page", () => {
     button("Save", form).click();
     await settled();
     expect(update).toHaveBeenCalledExactlyOnceWith("saved", {
-      name: undefined, description: undefined, tags: ["ops", "plans, north", "daily, weekly"],
+      name: undefined, description: undefined, add_tags: ["daily, weekly"],
     });
   });
 
@@ -1517,7 +1562,7 @@ describe("changing a library entry from the library page", () => {
     button("Save", form).click();
     await settled();
 
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["ops", "north", "daily"] });
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, add_tags: ["daily"] });
   });
 
   it("keeps a tag somebody else added during a save, when a further tag was typed while it was out", async () => {
@@ -1545,7 +1590,7 @@ describe("changing a library entry from the library page", () => {
 
     button("Save", form).click();
     await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, tags: ["ops", "north", "daily"] });
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, add_tags: ["daily"] });
   });
 
   it("keeps a tag the person's own save added, when a further one is added before the catalogue is read again", async () => {
@@ -1569,7 +1614,7 @@ describe("changing a library entry from the library page", () => {
     await settled();
 
     expect(update).toHaveBeenLastCalledWith("saved", {
-      name: undefined, description: "For the morning call", tags: ["ops", "daily", "weekly"],
+      name: undefined, description: "For the morning call", add_tags: ["weekly"],
     });
   });
 
@@ -1650,7 +1695,7 @@ describe("changing a library entry from the library page", () => {
 
     button("Save", form).click();
     await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, tags: ["daily", "ops"] });
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, add_tags: ["ops"] });
   });
 
   it("takes a tag off again that was added, saved so, and taken off while that save was out", async () => {
@@ -1677,7 +1722,7 @@ describe("changing a library entry from the library page", () => {
 
     button("Save", form).click();
     await settled();
-    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, tags: ["ops"] });
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: undefined, remove_tags: ["daily"] });
   });
 
   it("takes one tag off an entry and leaves the rest as they were", async () => {
@@ -1688,7 +1733,7 @@ describe("changing a library entry from the library page", () => {
     flushSync();
     button("Save", form).click();
     await settled();
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["plans, north"] });
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, remove_tags: ["ops"] });
   });
 
   it("sends no tags when none was added or taken off", async () => {
@@ -1714,10 +1759,10 @@ describe("changing a library entry from the library page", () => {
     flushSync();
     expect(button("Saving…", form).disabled).toBe(true);
     type("Entry description", "For the morning call");
-    pending.resolve({ name: "Morning plan", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
+    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Morning plan", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
     await settled();
 
-    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: ["ops", "daily"] });
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, add_tags: ["daily"] });
     expect(form.isConnected).toBe(true);
     expect(field("Entry description").value).toBe("For the morning call");
     // What was saved is the entry's now: the tag that was added is one it keeps.
@@ -1743,7 +1788,7 @@ describe("changing a library entry from the library page", () => {
     type("Entry description", "For the morning call");
     // The entry was renamed elsewhere while the form was open: the save of
     // its tags left the name alone, and answers with the name it now has.
-    pending.resolve({ name: "Renamed elsewhere", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
+    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Renamed elsewhere", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
     await settled();
 
     expect(field("Entry name").value).toBe("Renamed elsewhere");
@@ -1766,7 +1811,7 @@ describe("changing a library entry from the library page", () => {
     flushSync();
     // Second thoughts, before the save has answered.
     type("Entry name", "Plan");
-    pending.resolve({ name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
+    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
     await settled();
 
     expect(form.isConnected).toBe(true);
@@ -1798,7 +1843,7 @@ describe("changing a library entry from the library page", () => {
     description.value = "For the morning call";
     description.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
-    pending.resolve({ name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
+    pending.resolve({ updated_at: "2026-10-02T10:00:00Z", name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
     await settled();
 
     expect(reopened.isConnected).toBe(true);

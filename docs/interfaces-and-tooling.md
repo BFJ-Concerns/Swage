@@ -2362,9 +2362,10 @@ open Library page without a reload.
 Open the Library from the session and choose **Add to session** on the entry.
 It becomes one of that session's surfaces, and opens. If you leave the page
 before the surface is made, you are not taken back to it. The surface is in
-the session's list, and the Library says beside the entry that it was added,
-or why it could not be, when you next open it for that session. A Library
-opened outside a session has no **Add to session**.
+the session's list. When you next open the Library for that session, it
+offers **Open it** beside the entry or says why the addition failed. If the
+entry is gone, look above the list for the same message. A Library opened
+outside a session has no **Add to session**.
 
 #### Change an entry
 
@@ -2377,9 +2378,10 @@ through the `surface` tool when asked to.
 Several entries can be open for change at once. What you have typed stays
 until you save or cancel it, or reload the page. A change that is refused says
 so in its own form. If somebody removes the entry meanwhile, your text is
-shown at the head of the page to read and discard. A tag somebody else added
-stays when you save, once the page has shown it to you. One added in the
-moment between the page's last reading and your save can still be lost.
+shown at the head of the page to read and discard. Saving changes only the
+tags you add or remove. A tag somebody else added stays even if the page
+has yet to show it. Edits you make while saving stay in the form for your
+next save.
 
 The audit trail records a `surface_library_entry_updated` event holding what
 the entry had before.

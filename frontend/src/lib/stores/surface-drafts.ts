@@ -195,6 +195,7 @@ export interface SurfaceDrafts {
   writeNewSurface(sessionId: string, change: Partial<NewSurfaceForm>): void;
   readonly entries: EntryEdits;
   /** How adding a library entry to a session stands: not asked for, where it was not. */
+  additionsFor(sessionId: string): [string, Addition][];
   addition(sessionId: string, entryId: string): Addition;
   /** Record how one stands, or with null forget it. */
   writeAddition(sessionId: string, entryId: string, next: Addition | null): void;
@@ -371,6 +372,12 @@ export function createSurfaceDrafts(): SurfaceDrafts {
         return entries.current;
       },
       ...entryEdits,
+    },
+    additionsFor(sessionId) {
+      const prefix = additionOf(sessionId, "");
+      return Object.entries(additions.current)
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, addition]) => [key.slice(prefix.length), addition]);
     },
     addition(sessionId, entryId): Addition {
       return additions.current[additionOf(sessionId, entryId)] ?? NOT_ADDED;

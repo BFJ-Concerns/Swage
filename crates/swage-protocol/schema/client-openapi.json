@@ -17470,6 +17470,16 @@
       "UpdateLibraryEntryRequest": {
         "description": "Change a library entry's name, description or tags. A field left out\nstays as it is, and so do the modules the entry saved and every surface\nalready started from it.",
         "properties": {
+          "add_tags": {
+            "description": "Add these tags to the current list, keeping concurrent additions.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "description": {
             "description": "The entry's new description, which cannot be blank. An agent later\nchooses the entry by it: say what the surface does and when to use\nit.",
             "type": [
@@ -17484,8 +17494,18 @@
               "null"
             ]
           },
+          "remove_tags": {
+            "description": "Remove these tags from the current list. Additions take precedence.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "tags": {
-            "description": "The entry's whole list of tags, replacing the one it has: to add a\ntag, send those to keep along with it. Absent leaves the tags as they\nare; an empty list clears them. Each is trimmed and lower-cased, and\na repeated one is kept once. Agents in a topic with one of these tags\nare shown the entry ahead of those that carry none of the topic's.",
+            "description": "Replace all tags, clearing them with an empty list. Omit this when\nediting individual tags. Tags are trimmed, lower-cased and deduplicated.",
             "items": {
               "type": "string"
             },

@@ -1930,6 +1930,9 @@ pub struct NewLibraryEntry {
 /// is. The entry's modules are no part of this: what was saved stays saved.
 #[derive(Debug, Clone, Default)]
 pub struct LibraryEntryChange {
+    /// Applied to the current tags within the update transaction, removals first.
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub tags: Option<Vec<String>>,

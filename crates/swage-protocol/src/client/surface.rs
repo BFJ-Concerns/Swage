@@ -45,12 +45,13 @@ pub struct UpdateLibraryEntryRequest {
     /// chooses the entry by it: say what the surface does and when to use
     /// it.
     pub description: Option<String>,
-    /// The entry's whole list of tags, replacing the one it has: to add a
-    /// tag, send those to keep along with it. Absent leaves the tags as they
-    /// are; an empty list clears them. Each is trimmed and lower-cased, and
-    /// a repeated one is kept once. Agents in a topic with one of these tags
-    /// are shown the entry ahead of those that carry none of the topic's.
+    /// Replace all tags, clearing them with an empty list. Omit this when
+    /// editing individual tags. Tags are trimmed, lower-cased and deduplicated.
     pub tags: Option<Vec<String>>,
+    /// Add these tags to the current list, keeping concurrent additions.
+    pub add_tags: Option<Vec<String>>,
+    /// Remove these tags from the current list. Additions take precedence.
+    pub remove_tags: Option<Vec<String>>,
 }
 
 /// A library entry as the catalogue shows it: what it is, what it is for and

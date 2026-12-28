@@ -718,6 +718,19 @@ describe("ambient channel control path", () => {
       expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
     });
 
+    it("shows the rescued draft when the library was opened from the active session", async () => {
+      const signal = mockSessionSignal();
+      await mountAppOnConversation();
+      button("Surfaces", sessionRegion)!.click();
+      await vi.waitFor(() => expect(document.querySelector(surfacesPane)).not.toBeNull());
+      flushSync(() => button("Library", surfacesPane)!.click());
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+      writeDraftText("conv-1", "Half a thought");
+      deleteElsewhere("conv-1");
+      signal({ type: "session_updated", session_id: "conv-1" });
+      await vi.waitFor(() => expect(button("Open new conversation")?.isConnected).toBe(true));
+    });
+
     it("says where the words kept for a session went when it is deleted elsewhere with only its library in view", async () => {
       const signal = mockSessionSignal();
       await mountAtLibrary("/library?session=conv-2");

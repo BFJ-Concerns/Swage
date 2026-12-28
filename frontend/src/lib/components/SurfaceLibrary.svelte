@@ -25,12 +25,12 @@
   import { ApiError } from "../api/error";
   import { deleteLibraryEntry, updateLibraryEntry } from "../api/surfaces";
   import { momentWords } from "../schedule-words";
-  import { withTag } from "../tag-lists";
+  import { tagAsKept, withTag } from "../tag-lists";
   import Icon from "./Icon.svelte";
   import TagsField from "./TagsField.svelte";
   import type { SurfacesStore } from "../stores/surfaces";
   import { NOT_ADDED } from "../stores/surface-drafts";
-  import type { EntryEdit } from "../stores/surface-drafts";
+  import type { Addition, EntryEdit } from "../stores/surface-drafts";
   import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import type { SurfaceResponse } from "../protocol/SurfaceResponse";
@@ -162,13 +162,19 @@
     return [...kept, ...change.added.filter((tag) => !kept.includes(tag))];
   }
 
+  // Gateway times are UTC. Compare the fractional seconds too, as two
+  // writes can share the same JavaScript millisecond.
+  function later(a: string, b: string): boolean {
+    return a.replace(/Z$/, "") > b.replace(/Z$/, "");
+  }
+
   // The tags an entry has, as far as this page knows. The catalogue follows
   // what anybody changes, and the form has the entry as its own last save
   // left it, which a catalogue not read again since does not show yet: the
   // later of the two is how the entry stands.
   function tagsOf(entryId: string, edit: EntryEdit): readonly string[] {
     const listed = store.library.find((entry) => entry.id === entryId);
-    return listed && Date.parse(listed.updated_at) >= Date.parse(edit.from.updated_at) ? listed.tags : edit.from.tags;
+    return listed && !later(edit.from.updated_at, listed.updated_at) ? listed.tags : edit.from.tags;
   }
 
   function startEditing(entry: LibraryEntrySummary): void {
@@ -202,9 +208,13 @@
   }
 
   function removeTag(entryId: string, edit: EntryEdit, tag: string): void {
-    changeEdit(entryId, edit.added.includes(tag)
-      ? { added: edit.added.filter((added) => added !== tag) }
-      : { removed: [...edit.removed, tag] });
+    changeEdit(entryId, {
+      // A refresh can show a tag sent from the input before Save answers.
+      ...(tagAsKept(edit.newTag) === tag ? { newTag: "" } : {}),
+      ...(edit.added.includes(tag)
+        ? { added: edit.added.filter((added) => added !== tag) }
+        : { removed: [...edit.removed, tag] }),
+    });
   }
 
   // Save the edit as a change to the entry itself. Only what the person
@@ -218,20 +228,17 @@
     const description = sent.description.trim();
     if (!name || !description) return;
     // A tag typed and not yet added is one the person means the entry to have.
-    const added = withTag(sent.added, sent.newTag);
-    // The gateway takes an entry's tags as one whole list. The change is
-    // made to the tags the entry has now, and not to those the form opened
-    // on, so that a tag somebody else has added since stays.
-    const tags = sent.removed.length > 0 || added.length > 0
-      ? tagsAfter(tagsOf(entryId, sent), { removed: sent.removed, added })
-      : undefined;
+    const typed = tagAsKept(sent.newTag);
+    const added = tagsOf(entryId, sent).includes(typed) ? sent.added : withTag(sent.added, typed);
+    const taken = sent.removed.filter((tag) => tag !== typed);
     const answer = store.drafts.entries.send(entryId);
     let saved: LibraryEntryResponse;
     try {
       saved = await updateLibraryEntry(entryId, {
         name: name === sent.from.name ? undefined : name,
         description: description === sent.from.description ? undefined : description,
-        tags,
+        ...(added.length ? { add_tags: [...added] } : {}),
+        ...(taken.length ? { remove_tags: taken } : {}),
       });
     } catch (err) {
       answer(() => ({ error: said(err, "Could not save this change.") }));
@@ -247,13 +254,14 @@
       // save went out, and what was sent and has been undone since. A tag
       // taken off, saved so and put back is to be added again, and one
       // added, saved so and taken off is to be taken off.
+      const sameInput = tagAsKept(held.newTag) === typed;
       const removed = [...new Set([
-        ...held.removed.filter((tag) => !sent.removed.includes(tag)),
-        ...sent.added.filter((tag) => !held.added.includes(tag)),
+        ...held.removed.filter((tag) => !taken.includes(tag) && !(sameInput && tag === typed)),
+        ...added.filter((tag) => !held.added.includes(tag) && !(sameInput && tag === typed)),
       ])];
       const stillToAdd = [...new Set([
         ...held.added.filter((tag) => !added.includes(tag)),
-        ...sent.removed.filter((tag) => !held.removed.includes(tag)),
+        ...taken.filter((tag) => !held.removed.includes(tag)),
       ])];
       const nameAsSent = held.name === sent.name;
       const descriptionAsSent = held.description === sent.description;
@@ -272,11 +280,13 @@
       // send the older text back over theirs. A field typed in since the
       // save went out is theirs, even where they have put it back as it
       // was before.
+      const listed = store.library.find((entry) => entry.id === entryId);
+      const latest = listed && later(listed.updated_at, saved.updated_at) ? listed : saved;
       const from = {
-        name: saved.name,
-        description: saved.description,
-        tags: [...saved.tags],
-        updated_at: saved.updated_at,
+        name: latest.name,
+        description: latest.description,
+        tags: [...latest.tags],
+        updated_at: latest.updated_at,
       };
       return {
         from,
@@ -292,7 +302,7 @@
     // The catalogue has the entry as it was saved meanwhile, so a change
     // begun before that read starts from these tags and not the older ones.
     const { name: savedName, description: savedDescription, tags: savedTags, updated_at } = saved;
-    await store.refreshLibrary((entries) => entries.map((entry) => entry.id === entryId
+    await store.refreshLibrary((entries) => entries.map((entry) => entry.id === entryId && later(updated_at, entry.updated_at)
       ? { ...entry, name: savedName, description: savedDescription, tags: savedTags, updated_at }
       : entry));
   }
@@ -314,6 +324,22 @@
     }
   }
 </script>
+
+{#snippet outcome(sessionId: string, entryId: string, addition: Addition)}
+  {#if addition.error}
+    <p class="notice error addition" role="alert">
+      <span>{addition.error}</span>
+      <button type="button" class="text-btn" onclick={() => store.drafts.writeAddition(sessionId, entryId, null)}>Dismiss</button>
+    </p>
+  {:else if addition.added}
+    {@const added = addition.added}
+    <p class="notice success addition" role="status">
+      <span>Added to the session as “{added.title}”.</span>
+      <button type="button" class="text-btn" onclick={() => openAdded(sessionId, entryId, added.surfaceId)}>Open it</button>
+      <button type="button" class="text-btn" onclick={() => store.drafts.writeAddition(sessionId, entryId, null)}>Dismiss</button>
+    </p>
+  {/if}
+{/snippet}
 
 <section class="page-column surface-library" aria-label="Surface library">
   <header class="page-head">
@@ -352,6 +378,14 @@
       <span>{store.library.length ? "Could not refresh the library. Showing the last list." : "Could not load the library."}</span>
       <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
     </p>
+  {/if}
+
+  {#if sessionId}
+    {#each store.drafts.additionsFor(sessionId) as [entryId, addition] (entryId)}
+      {#if !entries.some((entry) => entry.id === entryId)}
+        {@render outcome(sessionId, entryId, addition)}
+      {/if}
+    {/each}
   {/if}
 
   {#each editsOfRemoved as [entryId, edit] (entryId)}
@@ -426,19 +460,7 @@
               <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
-          {#if sessionId && addition.error}
-            <p class="notice error addition" role="alert">
-              <span>{addition.error}</span>
-              <button type="button" class="text-btn" onclick={() => store.drafts.writeAddition(sessionId, entry.id, null)}>Dismiss</button>
-            </p>
-          {:else if sessionId && addition.added}
-            {@const added = addition.added}
-            <p class="notice success addition" role="status">
-              <span>Added to the session as “{added.title}”.</span>
-              <button type="button" class="text-btn" onclick={() => openAdded(sessionId, entry.id, added.surfaceId)}>Open it</button>
-              <button type="button" class="text-btn" onclick={() => store.drafts.writeAddition(sessionId, entry.id, null)}>Dismiss</button>
-            </p>
-          {/if}
+          {#if sessionId}{@render outcome(sessionId, entry.id, addition)}{/if}
           {#if edit}
             <form
               class="entry-edit"

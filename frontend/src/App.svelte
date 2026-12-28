@@ -753,7 +753,7 @@
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
     // The library's address names the session it adds to, open here or not.
-    // Where it is not open, the library stays in view and the new draft
+    // The library stays in view even if the session was open. The new draft
     // does not, so the person is told where their words went.
     const namedByLibrary = currentRoute.library && currentRoute.librarySessionId === id;
     if (rescuing.has(id) || rescueFailed.includes(id)) return;
@@ -771,7 +771,7 @@
         rescueFailed = [...rescueFailed, id];
         return;
       }
-      if (!inViewHere && rescuedCount > 0) {
+      if ((!inViewHere || namedByLibrary) && rescuedCount > 0) {
         rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];
       }
       // A tab may have handed over more sends while IndexedDB was busy.
