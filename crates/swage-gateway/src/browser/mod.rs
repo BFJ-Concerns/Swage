@@ -67,7 +67,7 @@ pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, prepare_snapshot, tail_truncate};
 use session_pages::SessionPages;
 
-use crate::tool::browser::message_box_definition;
+use crate::tool::browser::{message_box_definition, result_definition};
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
@@ -388,7 +388,7 @@ impl StoppedNavigation {
             PagePlace::Unknown => "the page's address could not be read".to_owned(),
         };
         let host = self.host;
-        let message = match (self.refusal, self.frame) {
+        let mut message = match (self.refusal, self.frame) {
             (SiteRefusal::Rejected(reason), false) => format!("{reason}; {place}"),
             (SiteRefusal::Rejected(reason), true) => {
                 format!("a frame in the page could not open {host}: {reason}; {place}")
@@ -410,13 +410,11 @@ impl StoppedNavigation {
                 "a frame in the page tried to open {host}, which this session has not allowed; {place}"
             ),
         };
-        mask_browser_error(
-            ToolError::ExecutionFailed {
-                name: tool.to_string(),
-                message,
-            },
-            secrets,
-        )
+        mask_record_text(&mut message, secrets);
+        ToolError::ExecutionFailed {
+            name: tool.to_string(),
+            message: short_detail(&message),
+        }
     }
 
     /// How a refusal no call was failed with is told beside what the
@@ -1162,7 +1160,15 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<BrowserObservation, ToolError> {
         let parsed = parse_browser_url(url)?;
-        self.ensure_navigation_is_allowed(&parsed).await?;
+        self.ensure_navigation_is_allowed(&parsed)
+            .await
+            .map_err(|error| {
+                let mut error = mask_browser_error(error, &self.registered_values());
+                if let ToolError::ExecutionFailed { message, .. } = &mut error {
+                    *message = short_detail(message);
+                }
+                error
+            })?;
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
@@ -2315,8 +2321,16 @@ impl BrowserTurn {
         {
             return Ok(());
         }
-        crate::tool::url_fetch::ensure_url_target_is_safe(url, "browser_navigate").await
+        check_destination(url, "browser_navigate").await
     }
+}
+
+pub(crate) async fn check_destination(url: &Url, tool: &str) -> Result<(), ToolError> {
+    let host = url.host_str().unwrap_or_default();
+    crate::tool::url_fetch::check_url_target(url, tool, |reason| {
+        format!("{} {host}: {reason}", result_definition::PRIVATE_ADDRESS)
+    })
+    .await
 }
 
 /// A page whose document requests are held, and the authority that decides
@@ -2819,6 +2833,18 @@ fn unknown_box_site(tool_name: &str) -> ToolError {
     }
 }
 
+/// Bound a notice only after masking, so a cut cannot leave part of a secret.
+fn short_detail(message: &str) -> String {
+    use swage_agent::agent::MAX_MODEL_TOOL_ERROR_DETAIL_CHARS as LIMIT;
+    let mut line = message.replace(['\r', '\n'], " ");
+    if let Some((end, _)) = line.char_indices().nth(LIMIT) {
+        line.truncate(end);
+        line.pop();
+        line.push('…');
+    }
+    line
+}
+
 /// The error of a call the page cannot take while it shows a message box.
 fn answer_first(tool_name: &str, boxes: &MessageBoxes) -> ToolError {
     if boxes.now().is_some_and(|open| open.url.is_none()) {
@@ -3054,8 +3080,11 @@ impl Hop {
                 }
             }
         }
-        match crate::tool::url_fetch::ensure_url_target_is_safe(&parsed, "browser_navigate").await {
+        match check_destination(&parsed, "browser_navigate").await {
             Ok(()) => None,
+            Err(ToolError::ExecutionFailed { message, .. }) => {
+                stopped(SiteRefusal::Rejected(message))
+            }
             Err(error) => stopped(SiteRefusal::Rejected(error.to_string())),
         }
     }

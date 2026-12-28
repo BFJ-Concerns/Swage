@@ -313,6 +313,9 @@ impl CrossSiteFixture {
                     Redirect::temporary(&format!("http://localhost:{port}/landing"))
                 }),
             )
+            .route("/public-redirect", get(|| async {
+                Redirect::temporary("https://1.1.1.1/landing")
+            }))
             .route("/within", get(|| async { Redirect::temporary("/form") }))
             .route(
                 "/form",
@@ -1535,7 +1538,7 @@ async fn browser_site_question_leaves_another_conversation_free_to_browse() {
     for chunk in send_tool(
         "held-navigation",
         "browser_navigate",
-        json!({"url": fixture.url("/away")}),
+        json!({"url": fixture.url("/public-redirect")}),
     ) {
         first_tx.send(chunk).await.unwrap();
     }
@@ -1549,7 +1552,7 @@ async fn browser_site_question_leaves_another_conversation_free_to_browse() {
     .await;
     assert_eq!(
         question["subject"],
-        json!({"kind": "site", "host": "localhost"})
+        json!({"kind": "site", "host": "1.1.1.1"})
     );
     assert_eq!(fixture.landed(), 0);
 
@@ -2295,8 +2298,14 @@ async fn browser_survives_settings_save_and_grant_update() {
             })
             .collect()
     }
-    let (status, initially_blocked, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
+    let (status, initially_blocked, asked) =
+        navigate(&state, session_id, fixture.url("/whoami")).await;
     assert_eq!(status, "error", "{initially_blocked}");
+    assert!(asked.is_none(), "a private address cannot be approved");
+    assert!(
+        initially_blocked.to_string().contains("allow_hosts"),
+        "{initially_blocked}"
+    );
     assert!(
         initially_blocked.to_string().contains("Blocked private"),
         "{initially_blocked}"
@@ -2428,9 +2437,15 @@ async fn browser_survives_settings_save_and_grant_update() {
     assert_eq!(status, "success", "{reopened}");
     assert_eq!(profile_pids(temp.path()).len(), 1);
     let cross_site = CrossSiteFixture::spawn().await;
+    let (status, refused, question) = navigate(&state, session_id, cross_site.url("/away")).await;
+    assert_eq!(status, "error", "{refused}");
+    assert!(question.is_none(), "the redirect cannot be approved");
+    assert!(refused.to_string().contains("allow_hosts"), "{refused}");
+    assert!(refused.to_string().contains("localhost"), "{refused}");
+    assert_eq!(cross_site.landed(), 0);
     let (status, timed_out, question_id) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        navigate(&state, session_id, cross_site.url("/away")),
+        navigate(&state, session_id, cross_site.url("/public-redirect")),
     )
     .await
     .expect("the Site timer rejects the redirect without a reply");
@@ -2914,7 +2929,7 @@ async fn a_site_question_that_interrupts_its_turn_is_told_to_the_next_navigation
 
     let (interrupted, asked) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        navigate(&state, session_id, fixture.url("/away")),
+        navigate(&state, session_id, fixture.url("/public-redirect")),
     )
     .await
     .expect("the Site timer interrupts the turn");
