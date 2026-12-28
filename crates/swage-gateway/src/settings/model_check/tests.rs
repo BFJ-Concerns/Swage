@@ -122,10 +122,14 @@ impl Running {
 }
 
 async fn running(endpoint: Endpoint) -> Running {
+    running_with_routes(endpoint, axum::Router::new()).await
+}
+
+async fn running_with_routes(endpoint: Endpoint, routes: axum::Router) -> Running {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let behaves = Arc::new(Mutex::new(endpoint));
     let sent_first_key = Arc::new(Mutex::new(Vec::new()));
-    let router = axum::Router::new().fallback({
+    let router = routes.fallback({
         let (asked, behaves) = (Arc::clone(&asked), Arc::clone(&behaves));
         let sent_first_key = Arc::clone(&sent_first_key);
         move |uri: Uri, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
@@ -2100,6 +2104,77 @@ async fn a_topics_first_completion_uses_its_own_discovered_api() {
         assert_eq!(server.paths().last().unwrap(), "/v1/responses", "{reply:?}");
         assert_eq!(reply.unwrap().content, "OK");
         gateway.state.model_checks.drained().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_a_listing_to_a_check_already_asking() {
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const SOURCE: &str = "SWAGE_TEST_LISTING_CHECK_KEY";
+    env.set_var(SOURCE, "first");
+    for (scheduled, forbidden, other_key) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let wait = Arc::new(tokio::sync::Notify::new());
+        let routes = axum::Router::new().route(
+            "/v1/v1beta/models",
+            axum::routing::get(move || async move {
+                if forbidden {
+                    StatusCode::FORBIDDEN.into_response()
+                } else {
+                    axum::Json(json!({"error":{"details":[{"reason":"API_KEY_INVALID"}]}}))
+                        .into_response()
+                }
+            }),
+        );
+        let endpoint = running_with_routes(
+            Endpoint {
+                wait: Some(wait.clone()),
+                ..CARRIES
+            },
+            routes,
+        )
+        .await;
+        let gateway = Gateway::on(&endpoint, "google", json!({})).await;
+        gateway.set_provider("api_key_env", SOURCE).await;
+        let state = &gateway.state;
+        state.model_checks.start();
+        let refuse = async {
+            crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+                .await
+                .expect("the greeting reached the server");
+            if scheduled {
+                crate::settings::listing_refresh::refresh_every_listing(
+                    state,
+                    &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+            } else {
+                let draft = other_key.then(|| {
+                    serde_json::from_value(json!({
+                        "protocol":"google", "base_url":endpoint.base_url, "api_key":"second"
+                    }))
+                    .unwrap()
+                });
+                assert!(
+                    crate::settings::discover_models(state, "local".into(), None, draft)
+                        .await
+                        .is_err()
+                );
+            }
+            wait.notify_one();
+        };
+        let (result, ()) = tokio::join!(gateway.check_again(), refuse);
+        if forbidden || other_key {
+            assert!(endpoint.asked() > 1, "{result:?}");
+        } else {
+            assert_eq!(endpoint.asked(), 1, "scheduled={scheduled}: {result:?}");
+            assert!(result.failed.is_some(), "{result:?}");
+        }
     }
 }
 

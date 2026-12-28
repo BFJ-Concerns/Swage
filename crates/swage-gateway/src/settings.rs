@@ -2795,26 +2795,62 @@ pub(crate) async fn list_models(
     provider: &swage_config::ProviderEndpointConfig,
     draft_api_key: Option<String>,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
-    let provider_id = provider_id.to_owned();
-    let provider = provider.clone();
+    if provider.protocol.runs_installed_program() {
+        return read_models(state, provider_id, provider, None).await;
+    }
+    let key = discovery_credential_for_endpoint(
+        state,
+        keys,
+        provider_id,
+        provider,
+        provider.request_base_url(),
+        draft_api_key,
+    )
+    .await?;
+    // Use the mark of this very request, even for a draft or a key
+    // replaced while a page was in flight.
+    let account = swage_config::ProviderAccount::of(
+        provider,
+        key.as_deref().map(crate::model_connection::key_mark),
+    );
+    let checks = model_check::PendingChecks::new(&state.model_checks, account);
+    let work = checks.work();
+    if let Some(error) = work.refusal() {
+        return Err(adapter_listing_failure(&error));
+    }
+    let listing = work
+        .clone()
+        .within(read_models(state, provider_id, provider, key.as_deref()))
+        .await;
+    // A server can withhold its catalogue without rejecting the key.
+    if matches!(
+        listing_call::outcome(&listing, false),
+        crate::provider_standing::ListingOutcome::KeyRefused
+    ) {
+        let error = swage_core::ProviderError::Auth {
+            provider: provider_id.to_owned(),
+            model: None,
+        };
+        work.refused(&error);
+        checks.failed(&error);
+    }
+    listing
+}
+
+async fn read_models(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+    api_key: Option<&str>,
+) -> Result<Vec<DiscoveredModel>, ApiError> {
     let models = match provider.protocol {
         swage_config::Protocol::OpenAi
         | swage_config::Protocol::OpenAiResponses
         | swage_config::Protocol::OpenRouter => {
-            let base_url = provider.request_base_url();
-            let api_key = discovery_credential_for_endpoint(
-                state,
-                keys,
-                &provider_id,
-                &provider,
-                base_url,
-                draft_api_key,
-            )
-            .await?;
             discover_openai_compatible_models(
-                &provider,
-                api_key.as_deref(),
-                listing_call(state, &provider_id, &provider)?,
+                provider,
+                api_key,
+                listing_call(state, provider_id, provider)?,
             )
             .await?
         }
@@ -2838,71 +2874,42 @@ pub(crate) async fn list_models(
                             .to_owned(),
                     )
                 })?;
-            let api_key = discovery_credential_for_endpoint(
-                state,
-                keys,
-                &provider_id,
-                &provider,
-                base_url,
-                draft_api_key,
-            )
-            .await?;
             crate::plugin::provider::discover_models(
                 state,
-                &provider_id,
+                provider_id,
                 &adapter,
                 &state.active_config().experimentation,
                 state
                     .active_config()
-                    .provider_endpoint_chosen_by(&provider_id, &provider),
+                    .provider_endpoint_chosen_by(provider_id, provider),
                 base_url,
-                api_key.as_deref(),
-                listing_wrapper(state, &provider_id, &provider),
+                api_key,
+                listing_wrapper(state, provider_id, provider),
             )
             .await
             .map_err(|error| adapter_listing_failure(&error))?
         }
         swage_config::Protocol::Anthropic => {
-            let base_url = provider.request_base_url();
-            let api_key = discovery_credential_for_endpoint(
-                state,
-                keys,
-                &provider_id,
-                &provider,
-                base_url,
-                draft_api_key,
-            )
-            .await?;
             anthropic_discovery::discover_models(
-                &provider,
-                api_key.as_deref(),
-                listing_call(state, &provider_id, &provider)?,
+                provider,
+                api_key,
+                listing_call(state, provider_id, provider)?,
             )
             .await?
         }
         swage_config::Protocol::Google => {
-            let base_url = provider.request_base_url();
-            let api_key = discovery_credential_for_endpoint(
-                state,
-                keys,
-                &provider_id,
-                &provider,
-                base_url,
-                draft_api_key,
-            )
-            .await?;
             google_discovery::discover_models(
-                &provider,
-                api_key.as_deref(),
-                listing_call(state, &provider_id, &provider)?,
+                provider,
+                api_key,
+                listing_call(state, provider_id, provider)?,
             )
             .await?
         }
         swage_config::Protocol::Antigravity => {
-            program_models(Program::Antigravity, &provider).await?
+            program_models(Program::Antigravity, provider).await?
         }
         swage_config::Protocol::ClaudeSubscription => {
-            program_models(Program::ClaudeCode, &provider).await?
+            program_models(Program::ClaudeCode, provider).await?
         }
         swage_config::Protocol::Codex => {
             let response = state
@@ -3676,7 +3683,7 @@ async fn discover_openai_compatible_models(
 
 /// The refusal of `api_key` by OpenRouter, asked at the address where it
 /// describes the key a request carries (`/key`), which answers HTTP 401 to
-/// one it does not know. Only that plain refusal counts: an address that
+/// one it does not know. Only a key refusal counts: an address that
 /// speaks OpenRouter's protocol without that path, or does not answer, says
 /// nothing against the key, and the listing stands as read.
 async fn openrouter_key_refusal(
@@ -3686,18 +3693,12 @@ async fn openrouter_key_refusal(
 ) -> Option<ApiError> {
     let url = reqwest::Url::parse(&format!("{}/key", provider.request_base_url().trim())).ok()?;
     let client = call.client(&url, reqwest::redirect::Policy::default).ok()?;
-    let response = call.send(client.get(url).bearer_auth(api_key)).await.ok()?;
-    if matches!(
-        response.status(),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) {
-        let failure = call.failed_status(response, true).await;
-        return (failure.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey)
-            .then_some(failure);
-    }
-    // Whatever stands around the call reads the reply whole.
-    let _ = response.bytes().await;
-    None
+    call.page::<serde_json::Value>(client.get(url).bearer_auth(api_key), true)
+        .await
+        .err()
+        .filter(|failure| {
+            failure.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey
+        })
 }
 
 /// The model listing for `provider`, at the address its turns' requests
@@ -4300,14 +4301,21 @@ mod tests {
                 "/known/key",
                 axum::routing::get(move |headers: axum::http::HeaderMap| {
                     key_asked.lock().unwrap().push("/known/key".to_owned());
-                    let taken = headers
-                        .get("authorization")
-                        .is_some_and(|key| key == "Bearer the-right-key");
                     async move {
-                        if taken {
-                            (axum::http::StatusCode::OK, "{\"data\":{}}")
-                        } else {
-                            (axum::http::StatusCode::UNAUTHORIZED, "secret-echo")
+                        use axum::http::StatusCode;
+                        match headers
+                            .get("authorization")
+                            .and_then(|key| key.to_str().ok())
+                        {
+                            Some("Bearer the-right-key") => (StatusCode::OK, r#"{"data":{}}"#),
+                            Some("Bearer expired") => {
+                                (StatusCode::OK, r#"{"type":"authentication_error"}"#)
+                            }
+                            Some("Bearer invalid") => (
+                                StatusCode::BAD_REQUEST,
+                                r#"{"error":{"code":"invalid_api_key"}}"#,
+                            ),
+                            _ => (StatusCode::UNAUTHORIZED, "secret-echo"),
                         }
                     }
                 }),
@@ -4349,6 +4357,14 @@ mod tests {
             swage_protocol::client::error::ErrorCode::ProviderRefusedKey
         );
         assert!(!refused.to_string().contains("secret-echo"), "{refused}");
+
+        for key in ["expired", "invalid"] {
+            let (refused, _) = read("openrouter", "known", Some(key)).await;
+            assert_eq!(
+                refused.unwrap_err().code(),
+                swage_protocol::client::error::ErrorCode::ProviderRefusedKey
+            );
+        }
 
         let (taken, _) = read("openrouter", "known", Some("the-right-key")).await;
         assert_eq!(taken.unwrap().models.len(), 1);
