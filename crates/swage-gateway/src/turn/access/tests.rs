@@ -1134,6 +1134,41 @@ async fn forget_what_is_remembered(state: &AppState) {
     }
 }
 
+/// The agent can still see the tool it obtained during this turn.
+/// Once the answer goes, that is no authority for a later schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_tool_answer_cannot_be_saved_with_a_new_schedule() {
+    let Some(turn) = turn_with(
+        PermissionPreset::Workspace,
+        Some(|| Ok(AnswerScope::Agent)),
+        None,
+        |config| {
+            config.runtime.tools.permissions.allow = vec!["file_read".into()];
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    turn.call("mail", json!({})).await.unwrap();
+    assert_eq!(
+        turn.state
+            .storage
+            .every_remembered_answer()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    forget_what_is_remembered(&turn.state).await;
+    let access = turn.reach.as_ref().unwrap().access();
+    let stored = access.hand_on().await.stored_for_schedule();
+    let limits = Limits::from_stored(stored.as_ref()).unwrap();
+    let sender = limits.hold(&mut sandboxed_turn_config()).unwrap();
+    assert_eq!(sender.standing(&tool_named("mail")), Standing::MustAsk);
+    turn.end().await;
+}
+
 /// A yes given while the turn runs and remembered for the session is the
 /// remembered one, and goes when that does. One given for the turn stays.
 #[tokio::test(flavor = "multi_thread")]

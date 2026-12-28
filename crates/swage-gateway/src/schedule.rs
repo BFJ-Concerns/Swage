@@ -293,7 +293,7 @@ pub(crate) async fn create_schedule_change(
         script::refuse_stored_secret(state, script)?;
     }
     let intended = NewSchedule {
-        limits_handed_on: limits.stored(),
+        limits_handed_on: limits.stored_for_schedule(),
         ..resolve_create_schedule(state, request, creator).await?
     };
     validate_schedule_shape(&intended)?;

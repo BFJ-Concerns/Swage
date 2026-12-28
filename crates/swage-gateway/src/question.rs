@@ -377,6 +377,8 @@ pub(crate) struct SessionAnswers {
 /// When the person gave an answer, and the schedule they gave it to, if any.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Given {
+    /// Browser handovers have no remembered answer to forget.
+    id: Option<Uuid>,
     at: chrono::DateTime<chrono::Utc>,
     schedule: Option<Uuid>,
 }
@@ -470,6 +472,7 @@ impl SessionAnswers {
             for host in browser.given_sites(&session_id.to_string()) {
                 answers.allowed.push(QuestionSubject::Site { host });
                 answers.given.push(Given {
+                    id: None,
                     at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
                     schedule: None,
                 });
@@ -494,6 +497,7 @@ impl SessionAnswers {
                     _ => None,
                 };
                 let given = Given {
+                    id: Some(stored.id),
                     at: stored.created_at,
                     schedule,
                 };
@@ -575,6 +579,24 @@ impl SessionAnswers {
         self.allowed.clone()
     }
 
+    /// The remembered answers in force, with their identities so that a
+    /// later firing can tell whether each one still stands.
+    pub(crate) fn remembered(&self) -> impl Iterator<Item = (Uuid, &QuestionSubject)> {
+        self.given
+            .iter()
+            .zip(&self.allowed)
+            .filter_map(|(given, subject)| Some((given.id?, subject)))
+    }
+
+    /// The places given directly through the browser do not come from
+    /// the remembered answers store.
+    pub(crate) fn given_directly(&self) -> impl Iterator<Item = &QuestionSubject> {
+        self.given
+            .iter()
+            .zip(&self.allowed)
+            .filter_map(|(given, subject)| given.id.is_none().then_some(subject))
+    }
+
     /// What the person allowed that reaches work held to `limits` whatever
     /// they say ([`Given::reaches`]).
     pub(crate) fn reaching(
@@ -586,6 +608,29 @@ impl SessionAnswers {
             .zip(&self.given)
             .filter(move |(_, given)| given.reaches(limits))
             .map(|(subject, _)| subject)
+    }
+
+    /// Answers still in force at the destination that the sender already
+    /// had, or that the person gave the work after it was handed on.
+    pub(crate) fn for_handover<'a>(
+        &'a self,
+        limits: &'a swage_tool::run_access::RunAccess,
+    ) -> impl Iterator<Item = (Uuid, &'a QuestionSubject)> {
+        self.given
+            .iter()
+            .zip(&self.allowed)
+            .filter_map(move |(given, subject)| {
+                let id = given.id?;
+                if !given.reaches(limits) && !limits.earlier_answers.contains(&id) {
+                    return None;
+                }
+                if let QuestionSubject::Location { path, .. } = subject
+                    && crate::tool::workspace::led_elsewhere(Path::new(path)).is_some()
+                {
+                    return None;
+                }
+                Some((id, subject))
+            })
     }
 
     /// The locations the person has allowed, each with the access it was

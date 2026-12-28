@@ -116,6 +116,8 @@ impl Default for SinceItBegan {
 #[derive(Debug, Clone)]
 pub(crate) struct Taken {
     resource: Resource,
+    /// Offered to this turn, but no grant to save for a schedule.
+    by_answer: bool,
     /// For a login, how often it had been marked to wait for a yes by then. A
     /// mark made since ends the turn's hold on it.
     times_marked: Option<u32>,
@@ -260,14 +262,66 @@ impl TurnAccess {
 
     /// The limits to keep with work the turn hands on now.
     pub(crate) async fn hand_on(&self) -> Limits {
-        let (mut account, logins) = self.now_with_logins().await;
-        if self.skips_questions() {
-            account = account.asking_nothing();
+        let logins = self.stored_logins().await;
+        let (policy, answers) = self.given().await;
+        let hand_on = |mut account: RunAccess| {
+            self.add_logins(&mut account, &logins);
+            if self.skips_questions() {
+                account = account.asking_nothing();
+            }
+            RunAccess {
+                login_marks: logins.marks(),
+                ..account.hand_on()
+            }
+        };
+        let mut base = self.before_answers(&policy);
+        let inherited = base
+            .handed_on
+            .as_ref()
+            .is_some_and(|by| by.independent.is_some());
+        let by_answer: Vec<_> = self
+            .taken()
+            .iter()
+            .filter(|taken| taken.by_answer)
+            .map(|taken| taken.resource.clone())
+            .collect();
+        if !inherited && by_answer.is_empty() && answers.remembered().next().is_none() {
+            return Limits::of(hand_on(self.with_answers(base, &policy, &answers)));
         }
-        Limits::of(RunAccess {
-            login_marks: logins.marks(),
-            ..account.hand_on()
-        })
+
+        // Immediate work has what the turn had. Keep its independent
+        // grants too, in case this turn or a later worker saves a schedule.
+        let mut now = hand_on(self.with_answers(base.clone(), &policy, &answers));
+        // An offered tool can outlast its answer in the running turn.
+        base.own.retain(|resource| !by_answer.contains(resource));
+        base.handed_on = base.handed_on.map(|by| Box::new(by.without_answers()));
+        base.held.extend(
+            answers
+                .given_directly()
+                .filter_map(QuestionSubject::resource),
+        );
+        now.keep_independent(hand_on(base));
+        if now.independent.is_some() {
+            now.earlier_answers = answers
+                .remembered()
+                .filter_map(|(id, subject)| {
+                    if let QuestionSubject::Location { path, access } = subject
+                        && !policy.remembered_locations.iter().any(|(held, granted)| {
+                            held == Path::new(path)
+                                && (granted == access || *granted == LocationAccess::Write)
+                        })
+                    {
+                        return None;
+                    }
+                    let allowed = match subject.resource() {
+                        Some(resource) => now.standing(&resource) == Standing::Has,
+                        None => now.was_answered(subject),
+                    };
+                    allowed.then_some(id)
+                })
+                .collect();
+        }
+        Limits::of(now)
     }
 
     /// The account to hold a call's own writes to, for a turn that may be shut
@@ -704,6 +758,7 @@ impl TurnAccess {
             }
             let had = Taken {
                 resource,
+                by_answer: matches!(decision, Decision::Allowed(scope) if !scope.is_once()),
                 times_marked,
                 at: Instant::now(),
             };
@@ -727,6 +782,7 @@ impl TurnAccess {
     pub(crate) async fn keep(&self, resource: Resource) {
         self.take(Taken {
             resource,
+            by_answer: false,
             times_marked: None,
             at: Instant::now(),
         })
@@ -1273,6 +1329,40 @@ impl TurnAccess {
         policy: &TrustedWorkspacePolicy,
         answers: &crate::question::SessionAnswers,
     ) -> RunAccess {
+        self.with_answers(self.before_answers(policy), policy, answers)
+    }
+
+    fn with_answers(
+        &self,
+        mut account: RunAccess,
+        policy: &TrustedWorkspacePolicy,
+        answers: &crate::question::SessionAnswers,
+    ) -> RunAccess {
+        // A folder's answer stands as the policy takes it.
+        let subjects = answers.subjects();
+        account.held = policy
+            .remembered_locations
+            .iter()
+            .filter_map(|(path, access)| {
+                path_text(&sandbox_path(path)).map(|path| Resource::folder(path, *access))
+            })
+            .chain(
+                subjects
+                    .iter()
+                    .filter(|subject| !matches!(subject, QuestionSubject::Location { .. }))
+                    .filter_map(QuestionSubject::resource),
+            )
+            .chain(account.held)
+            .collect();
+        account.own.extend(self.allowed_since(policy, answers));
+        account.answers = subjects
+            .into_iter()
+            .filter(|subject| subject.resource().is_none())
+            .collect();
+        account
+    }
+
+    fn before_answers(&self, policy: &TrustedWorkspacePolicy) -> RunAccess {
         let folder = |path: &Path, access| {
             path_text(&sandbox_path(path)).map(|path| Resource::folder(path, access))
         };
@@ -1357,19 +1447,8 @@ impl TurnAccess {
         // With the sandbox switched off, no command of the run is confined.
         let unconfined =
             (!self.config.sandbox.enabled).then(|| Resource::here(ResourceItem::Unconfined));
-        // A folder's answer stands as the policy takes it, not as given.
-        let held = policy
-            .remembered_locations
-            .iter()
-            .filter_map(|(path, access)| folder(path, *access))
-            .chain(
-                answers
-                    .subjects()
-                    .iter()
-                    .filter(|subject| !matches!(subject, QuestionSubject::Location { .. }))
-                    .filter_map(QuestionSubject::resource),
-            )
-            .chain(granted_tools)
+        let held = granted_tools
+            .into_iter()
             .chain(listed_sites)
             .chain(listed_services)
             .chain(unconfined)
@@ -1402,7 +1481,6 @@ impl TurnAccess {
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(worktree)
             .chain(self.taken_resources())
-            .chain(self.allowed_since(policy, answers))
             .collect();
         // A denied bundle refuses each tool in it.
         let refused_by = |rules: &swage_config::ToolPermissionConfig| {
@@ -1440,12 +1518,7 @@ impl TurnAccess {
             held,
             reviewed,
             own,
-            answers: answers
-                .subjects()
-                .iter()
-                .filter(|subject| subject.resource().is_none())
-                .cloned()
-                .collect(),
+            answers: Vec::new(),
             home: home_folder(),
             // A command that runs outside the sandbox has the machine's.
             network: if confined {
@@ -1458,6 +1531,8 @@ impl TurnAccess {
             login_marks: Default::default(),
             handed_on_at: None,
             schedule: None,
+            earlier_answers: Vec::new(),
+            independent: None,
             handed_on: self
                 .handed_on
                 .as_ref()

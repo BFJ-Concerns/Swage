@@ -464,6 +464,7 @@ impl TurnAccess {
                 self.write_record(Some(&wanted), standing, &Decision::Taken, &run.asking())
                     .await?;
                 self.take(Taken {
+                    by_answer: false,
                     resource: wanted,
                     times_marked: Some(login.times_marked),
                     at: std::time::Instant::now(),
@@ -882,6 +883,7 @@ mod tests {
             let mut grant = LoginsOfOneCall::none(&turn);
             if once {
                 grant.add(Taken {
+                    by_answer: false,
                     resource: resource(&login),
                     times_marked: Some(login.times_marked),
                     at: std::time::Instant::now(),

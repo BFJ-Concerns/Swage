@@ -91,29 +91,47 @@ impl Limits {
             .collect()
     }
 
-    /// Combine handovers unless a live answer was given in between. In that
-    /// case it can open the earlier limits, but only as far as the later
-    /// agent could go. Never write the answer itself into either account.
+    /// A schedule holds the independent grants and references to
+    /// answers that still have to apply at the next firing.
+    fn for_saving_schedule(self) -> Self {
+        self.0
+            .map_or(Self::NONE, |access| Self::of(access.without_answers()))
+    }
+
+    pub(crate) fn stored_for_schedule(self) -> Option<Value> {
+        self.for_saving_schedule().stored()
+    }
+
+    /// Combine handovers where the same live answers reach both.
     pub(crate) fn kept_with_schedule(
         self,
         stored: Option<&Value>,
         answers: &crate::question::SessionAnswers,
     ) -> Result<Option<Value>, GatewayError> {
-        let mut groups: Vec<Self> = Vec::new();
-        let mut last = None;
-        for limits in Self::accounts(stored)?.into_iter().chain([self]) {
-            let Some(access) = &limits.0 else { continue };
-            // The answers newer than a handover form a suffix by date.
-            let reaching = answers.reaching(access).count();
-            if last == Some(reaching)
-                && let Some(previous) = groups.last_mut()
+        let mut groups: Vec<RunAccess> = Vec::new();
+        for limits in Self::accounts(stored)?
+            .into_iter()
+            .chain([self.for_saving_schedule()])
+        {
+            let Some(mut access) = limits.0 else { continue };
+            // A grant can precede one handover but follow another. Compare
+            // identities since agents can have different answers.
+            let reaching = answers
+                .for_handover(&access)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>();
+            if let Some(previous) = groups
+                .iter_mut()
+                .find(|group| group.earlier_answers == reaching)
             {
-                *previous = std::mem::take(previous).within(limits);
+                *previous = std::mem::take(previous).within(&access);
+                previous.earlier_answers = reaching;
             } else {
-                groups.push(limits);
-                last = Some(reaching);
+                access.earlier_answers = reaching;
+                groups.push(*access);
             }
         }
+        let groups = groups.into_iter().map(Self::of).collect::<Vec<_>>();
         Ok(match groups.as_slice() {
             [] => None,
             [one] => one.stored(),
@@ -132,7 +150,7 @@ impl Limits {
         for account in Self::accounts(schedule.limits_handed_on.as_ref())? {
             let account = account
                 .for_schedule(schedule.id)
-                .with_answers_since(state, answers)
+                .with_live_answers(state, answers)
                 .await?;
             limits = limits.within(account);
         }
@@ -148,7 +166,19 @@ impl Limits {
     /// The smaller of the two, for work more than one run had a hand in.
     pub(crate) fn within(self, other: Self) -> Self {
         match (self.0, other.0) {
-            (Some(mine), Some(theirs)) => Self::of(mine.within(&theirs)),
+            (Some(mine), Some(theirs)) => {
+                let base =
+                    (mine.independent.is_some() || theirs.independent.is_some()).then(|| {
+                        mine.clone()
+                            .without_answers()
+                            .within(&theirs.clone().without_answers())
+                    });
+                let mut both = mine.within(&theirs);
+                if let Some(base) = base {
+                    both.keep_independent(base);
+                }
+                Self::of(both)
+            }
             (mine, theirs) => Self(mine.or(theirs)),
         }
     }
@@ -174,11 +204,9 @@ impl Limits {
         self
     }
 
-    /// These limits with what the person has allowed since they were kept,
-    /// which would reach the work by itself but for being older than the
-    /// limits they are about to meet. `answers` are those that apply where
-    /// the work is done.
-    async fn with_answers_since(
+    /// Apply the live answers for this run. Keep independent grants
+    /// separate in case this run makes or changes another schedule.
+    async fn with_live_answers(
         mut self,
         state: &AppState,
         answers: &crate::question::SessionAnswers,
@@ -186,8 +214,16 @@ impl Limits {
         let Some(access) = &mut self.0 else {
             return Ok(self);
         };
-        let since: Vec<_> = answers.reaching(access).cloned().collect();
-        for subject in since {
+        let live: Vec<_> = answers
+            .for_handover(access)
+            .map(|(_, subject)| subject.clone())
+            .collect();
+        access.earlier_answers.clear();
+        if live.is_empty() {
+            return Ok(self);
+        }
+        let base = access.clone();
+        for subject in live {
             let Some(resource) = subject.resource() else {
                 access.answers.push(subject);
                 continue;
@@ -202,6 +238,7 @@ impl Limits {
             }
             access.held.push(resource);
         }
+        access.keep_independent(*base);
         Ok(self)
     }
 

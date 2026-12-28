@@ -3239,3 +3239,283 @@ async fn a_resumed_schedules_check_loses_access_when_the_answer_is_forgotten() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum FirstHandover {
+    Create,
+    Edit,
+    Resume,
+}
+
+async fn first_handover(
+    state: &AppState,
+    topic_id: Uuid,
+    how: FirstHandover,
+    limits: Limits,
+) -> Uuid {
+    let agent_id = "gateway".to_owned();
+    let mut schedule = request("echo ready", ScriptFollowUp::DeliverOutput);
+    schedule.session = SessionPolicy::Fresh {
+        topic_id: Some(topic_id),
+        agent_id: agent_id.clone(),
+    };
+    if matches!(how, FirstHandover::Create) {
+        return crate::schedule::create_schedule_change(
+            state,
+            schedule,
+            ScheduleCreator::Agent { agent_id },
+            "test",
+            None,
+            limits,
+        )
+        .await
+        .unwrap()
+        .id;
+    }
+    let id = crate::schedule::create_schedule(state, schedule, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    if matches!(how, FirstHandover::Edit) {
+        crate::schedule::update_schedule_change(
+            state,
+            id,
+            wire::UpdateScheduleRequest {
+                message: Some("Check the queue.".into()),
+                ..Default::default()
+            },
+            "test",
+            None,
+            limits,
+        )
+        .await
+        .unwrap();
+    } else {
+        crate::schedule::pause_schedule(state, id).await.unwrap();
+        crate::schedule::resume_schedule_change(state, id, "test", None, limits)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+async fn reviewed_resources(fixture: &Fixture) -> [swage_protocol::client::resource::Resource; 5] {
+    use swage_protocol::client::question::LocationAccess;
+    use swage_protocol::client::resource::{Resource, ResourceItem};
+    let state = &fixture.state;
+    let login = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Photos".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("test-password".into()),
+            external_reference: None,
+            details: swage_protocol::hosting::LoginDetails {
+                waits_for_yes: true,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let folder = fixture._dir.path().canonicalize().unwrap();
+    [
+        Resource::here(ResourceItem::Tool {
+            name: "shell".into(),
+        }),
+        Resource::folder(folder.to_str().unwrap(), LocationAccess::Write),
+        Resource::here(ResourceItem::Site {
+            host: "photos.example".into(),
+        }),
+        Resource::here(ResourceItem::LocalService {
+            path: folder.join("photos.sock").to_str().unwrap().into(),
+        }),
+        Resource::here(ResourceItem::Login {
+            id: Some(login.id),
+            name: "Photos".into(),
+        }),
+    ]
+}
+
+async fn making_turn(
+    fixture: &Fixture,
+    resources: &[swage_protocol::client::resource::Resource],
+) -> (crate::turn::TurnAccess, Uuid, Uuid) {
+    use swage_protocol::client::resource::WaitsForYes;
+    let state = &fixture.state;
+    let topic_id = TopicStore::create(
+        &*fixture.storage,
+        swage_storage::NewTopic {
+            name: "Orchard".into(),
+            slug: "orchard".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let agent_id = "gateway".to_owned();
+    let session = fixture
+        .storage
+        .create_session(swage_storage::NewSession {
+            agent_id,
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
+
+    // Only the turn making this handover reviews commands. A second
+    // review at the destination would conceal a stale grant.
+    let destination = state.active_config();
+    let mut maker = destination.clone();
+    maker.runtime.tools.permissions.require_approval =
+        vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
+    maker
+        .waits_for_yes
+        .0
+        .extend(resources[1..4].iter().cloned().map(WaitsForYes::Resource));
+    *state.runtime_config.write().unwrap() = maker;
+    let turn =
+        crate::turn::TurnAccess::for_tests(state, session.id, PermissionPreset::TakesWhatItNeeds);
+    *state.runtime_config.write().unwrap() = destination;
+    (turn, topic_id, session.id)
+}
+
+/// An answer already held by the maker, editor or agent resuming a
+/// schedule must still be live when the schedule next fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_an_answer_older_than_the_first_handover_stops_the_script() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::ApprovalStore;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (turn, topic_id, session_id) = making_turn(&fixture, &resources).await;
+    // An unrelated grant survives even if the person also allowed it
+    // by a remembered answer that they later withdrew.
+    let independent = "tool:file_read".parse().unwrap();
+    for remembered_for in [
+        RememberedFor::Agent {
+            agent_id: "gateway".into(),
+        },
+        RememberedFor::Topic { topic_id },
+        RememberedFor::Everywhere,
+        RememberedFor::Session { session_id },
+    ] {
+        for how in [
+            FirstHandover::Create,
+            FirstHandover::Edit,
+            FirstHandover::Resume,
+        ] {
+            let before = turn.now().await;
+            assert_eq!(
+                resources.each_ref().map(|r| before.standing(r)),
+                [Standing::MustAsk; 5]
+            );
+            for resource in resources.iter().chain([&independent]) {
+                fixture
+                    .storage
+                    .remember_answer(
+                        RememberedAnswer {
+                            subject: QuestionSubject::for_resource(resource),
+                            remembered_for: remembered_for.clone(),
+                            leaves_out: Vec::new(),
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let id = first_handover(state, topic_id, how, turn.hand_on().await).await;
+            // A fresh schedule does not run in its maker's session.
+            let active = if matches!(remembered_for, RememberedFor::Session { .. }) {
+                Standing::MustAsk
+            } else {
+                Standing::Has
+            };
+            for expected in [active, Standing::MustAsk] {
+                let access = next_run_access(state, id).await;
+                let actual = resources.each_ref().map(|r| access.standing(r));
+                let problem = fixture.run(id).await.script.unwrap().problem;
+                let case = format!("{remembered_for:?} {how:?}");
+                assert_eq!(actual, [expected; 5], "{case}");
+                assert_eq!(
+                    problem.is_none(),
+                    expected == Standing::Has,
+                    "{case}: {problem:?}"
+                );
+                assert_eq!(access.standing(&independent), Standing::Has, "{case}");
+                for answer in fixture.storage.every_remembered_answer().await.unwrap() {
+                    fixture
+                        .storage
+                        .forget_answer(answer.id, "operator_http", None)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// An agent can have another agent make the schedule. The permission
+/// the first agent had by an answer stays subject to Forget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_making_a_schedule_cannot_keep_the_senders_forgotten_answer() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::Standing;
+    use swage_storage::ApprovalStore;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    crate::security_settings::record_install_settings_in_force(state)
+        .await
+        .unwrap();
+    let resources = reviewed_resources(&fixture).await;
+    let (sender, topic_id, session_id) = making_turn(&fixture, &resources).await;
+    let shell = &resources[0];
+    let answer = fixture
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::for_resource(shell),
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let kept = sender.hand_on().await.stored();
+    let worker =
+        crate::turn::TurnAccess::for_tests(state, session_id, PermissionPreset::TakesWhatItNeeds)
+            .under(Limits::from_stored(kept.as_ref()).unwrap());
+    let id = first_handover(
+        state,
+        topic_id,
+        FirstHandover::Create,
+        worker.hand_on().await,
+    )
+    .await;
+    assert!(fixture.run(id).await.script.unwrap().problem.is_none());
+    fixture
+        .storage
+        .forget_answer(answer.id, "operator_http", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_run_access(state, id).await.standing(shell),
+        Standing::MustAsk
+    );
+    assert!(fixture.run(id).await.script.unwrap().problem.is_some());
+}

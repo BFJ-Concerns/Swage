@@ -356,7 +356,7 @@ pub(crate) async fn keep_limits(
     limits: Limits,
 ) -> Result<Option<Value>, GatewayError> {
     if limits == Limits::NONE || schedule.limits_handed_on.is_none() {
-        return Ok(limits.stored());
+        return Ok(limits.stored_for_schedule());
     }
     let runs = runs_in(state, schedule).await?;
     let answers = super::SessionAnswers::load_at(state, &runs.place).await;
