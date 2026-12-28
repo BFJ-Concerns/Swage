@@ -30,6 +30,8 @@ use std::future::Future;
 pub use swage_protocol::hosting::ModelCallPurpose;
 use uuid::Uuid;
 
+use crate::live_work::LiveWork;
+
 /// The session a completion serves and, where one is known, its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompletionAttribution {
@@ -168,8 +170,9 @@ pub async fn during_attempt<F: Future>(attempt: AttemptId, future: F) -> F::Outp
 /// spawned to serve it, so the work a provider does on a task of its own
 /// still names the turn and the attempt it serves. Anything added to what
 /// a call is made for is carried here, so every spawn carries all of it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct CallPurpose {
+    work: Option<LiveWork>,
     attribution: Option<CompletionAttribution>,
     attempt: Option<AttemptId>,
     made_for: Option<MadeFor>,
@@ -179,6 +182,7 @@ impl CallPurpose {
     /// What the code running now is making its calls for.
     pub(crate) fn current() -> Self {
         Self {
+            work: LiveWork::current(),
             attribution: current_attribution(),
             attempt: current_attempt(),
             made_for: current_purpose(),
@@ -188,10 +192,17 @@ impl CallPurpose {
     /// Run `future` as made for what this holds.
     pub(crate) async fn carried<F: Future>(self, future: F) -> F::Output {
         let Self {
+            work,
             attribution,
             attempt,
             made_for: purpose,
         } = self;
+        let future = async move {
+            match work {
+                Some(work) => work.within(future).await,
+                None => future.await,
+            }
+        };
         let named = async move {
             match attempt {
                 Some(attempt) => during_attempt(attempt, future).await,
