@@ -1481,6 +1481,10 @@ Swage finds what neither a person nor a listing says by asking the model.
   the model or endpoint takes none (`image_refusal.rs`); any other is "could
   not tell". A turn's own Responses requests carry `parallel_tool_calls: false`;
   its Chat Completions requests do not carry the field.
+- **Key.** A check asks with the key in force as it starts, however long it was
+  queued, and keeps to that one until it is done. Findings of a key no longer in
+  force by then are not kept. A request held back because its key was refused earlier in the same turn
+  is not sent, counted or kept as a failure of the model's.
 - **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
   `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose

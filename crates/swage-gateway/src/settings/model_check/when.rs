@@ -601,6 +601,13 @@ async fn api_for_use(
             },
         ) => answered,
     };
+    // Held back for a refusal another request met, the model was asked
+    // nothing, so there is nothing of it to hold or keep.
+    if let Err(miss) = &answered
+        && let Some(refusal) = miss.held_back()
+    {
+        return Err(refusal);
+    }
     let attempt = ApiAttempt::new(&answered);
     checks.held(target, |held| held.api = Some(attempt.clone()));
     let failed_before = saved
@@ -718,26 +725,33 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork)
             };
             let _singly = queued.stop.run_until_cancelled(wait).await?;
             let sessions = queued.sessions().clone();
-            Some(
-                queued
-                    .work
-                    .shared
-                    .within(check(&state, &target, false, sessions))
-                    .await,
-            )
+            let checked = queued
+                .work
+                .shared
+                .within(check(&state, &target, false, sessions.clone()))
+                .await;
+            if let Ok(Outcome::KeyReplaced(now)) = checked {
+                // Another check of the model may already wait on the new
+                // key, so this one joins the queue there.
+                let (state, work) = (state.clone(), queued.work.shared.callers());
+                return Some(Ok(Some((state, *now, sessions, work))));
+            }
+            Some(checked.map(|_| None))
         };
         let outcome = tokio::select! {
             () = checks.stopping.cancelled() => None,
             outcome = checked => outcome,
         };
         drop(queued);
-        if let Some(Err(error)) = outcome {
-            tracing::warn!(
+        match outcome {
+            Some(Ok(Some((state, now, sessions, work)))) => queue(&state, now, sessions, &work),
+            Some(Err(error)) => tracing::warn!(
                 provider = target.model.provider_id,
                 model = target.model.model_id,
                 error = %error,
                 "could not keep what a check of a model found"
-            );
+            ),
+            Some(Ok(None)) | None => {}
         }
     });
 }
@@ -857,21 +871,48 @@ pub async fn check_model(
     let state = state.clone();
     let tracker = state.model_checks.under_way.clone();
     let work = LiveWork::current().unwrap_or_default();
-    let requested = state
-        .model_checks
-        .held(&target, |held| held.watch(&target, &work));
+    let watch = |state: &AppState, target: &Target, work: &LiveWork| {
+        state
+            .model_checks
+            .held(target, |held| held.watch(target, work))
+    };
+    let mut requested = watch(&state, &target, &work);
+    let mut target = target;
     tracker
         .spawn(async move {
             let stopping = state.model_checks.stopping.clone();
+            let checked = async {
+                loop {
+                    match requested
+                        .shared
+                        .within(check(&state, &target, true, sessions.clone()))
+                        .await?
+                    {
+                        Outcome::Answered(response) => return Ok(response),
+                        Outcome::KeyReplaced(now) => {
+                            target = *now;
+                            requested = watch(&state, &target, &work);
+                        }
+                    }
+                }
+            };
             tokio::select! {
                 () = stopping.cancelled() => {
                     Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
                 }
-                checked = requested.shared.within(check(&state, &target, true, sessions)) => checked,
+                checked = checked => checked,
             }
         })
         .await
         .map_err(|error| ApiError::internal(format!("the check ended early: {error}")))?
+}
+
+/// What became of a check whose turn to ask had come.
+enum Outcome {
+    Answered(ModelCheckResponse),
+    /// The key it was to ask with was replaced while it waited, so it asked
+    /// nothing. This is the same model with the key in force.
+    KeyReplaced(Box<Target>),
 }
 
 /// Ask what is open about `target`, or with `all` everything a request can
@@ -881,26 +922,49 @@ async fn check(
     target: &Target,
     all: bool,
     sessions: Vec<Uuid>,
-) -> Result<ModelCheckResponse, ApiError> {
+) -> Result<Outcome, ApiError> {
     let checks = &state.model_checks;
     let checking = checks.held(target, |held| Arc::clone(&held.checking));
     let _checking = checking.lock().await;
-    if !all && checks.cancelled(target) {
-        return Ok(ModelCheckResponse {
-            failed: None,
+    let unasked = |failed: Option<String>| {
+        Outcome::Answered(ModelCheckResponse {
+            failed,
             through: None,
             requests: 0,
             failures: Vec::new(),
-        });
+        })
+    };
+    if !all && checks.cancelled(target) {
+        return Ok(unasked(None));
     }
     let config = state.active_config();
+    // The check may have waited minutes, and a key is replaced or revoked
+    // so that it is not sent again. Once asking, it keeps to one key.
+    match Target::saved(
+        &config,
+        &target.model.provider_id,
+        &target.model.model_id,
+        ProviderKeys::for_call(state),
+    )
+    .await
+    {
+        Ok(Some(now))
+            if now.connection.account != target.connection.account
+                && now.connection.account.server == target.connection.account.server =>
+        {
+            return Ok(Outcome::KeyReplaced(Box::new(now)));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let mut words = error.to_string();
+            crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut words).await;
+            return Ok(unasked(Some(words)));
+        }
+    }
     let Some(target) = target.as_saved(&config) else {
-        return Ok(ModelCheckResponse {
-            failed: Some("the provider changed before its model was checked".to_owned()),
-            through: None,
-            requests: 0,
-            failures: Vec::new(),
-        });
+        return Ok(unasked(Some(
+            "the provider changed before its model was checked".to_owned(),
+        )));
     };
     let sent = Requests::default();
     let target = if all {
@@ -928,21 +992,26 @@ async fn check(
         ..
     } = examined;
     let kept = keep_for(state, &target, upstream.as_deref(), found).await?;
-    let failed = if kept == Kept::Superseded {
-        Some("the provider changed during the check. Check the model again".into())
-    } else if let Err(miss) = result {
-        let mut words = miss.words();
-        crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut words).await;
-        Some(words)
-    } else {
-        None
+    let mut failed = match (kept, result) {
+        (Kept::Superseded, _) => {
+            Some("the provider changed during the check. Check the model again".into())
+        }
+        (_, Err(miss)) => Some(miss.words()),
+        (Kept::KeyUnread(why), Ok(())) => Some(format!(
+            "the provider's API key could not be read when the check finished, so what it found \
+             was not kept. {why}"
+        )),
+        (Kept::Changed | Kept::Unchanged, Ok(())) => None,
     };
-    Ok(ModelCheckResponse {
+    if let Some(words) = &mut failed {
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), words).await;
+    }
+    Ok(Outcome::Answered(ModelCheckResponse {
         failed,
         through: upstream,
         requests: made.sent,
         failures: made.failures,
-    })
+    }))
 }
 
 /// Keep the answers beside the connection they came from even if the
@@ -1001,8 +1070,10 @@ async fn examine(
                 sent,
             )
             .await;
-            checks.held(target, |held| held.api = Some(ApiAttempt::new(&answered)));
-            keep(state, target, None, api_finding(&answered)).await;
+            if !matches!(&answered, Err(miss) if miss.held_back().is_some()) {
+                checks.held(target, |held| held.api = Some(ApiAttempt::new(&answered)));
+                keep(state, target, None, api_finding(&answered)).await;
+            }
             let answered = answered?;
             greeted = Some(answered.greeted);
             answered.api
