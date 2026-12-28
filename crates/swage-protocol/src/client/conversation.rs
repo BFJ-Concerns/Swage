@@ -736,6 +736,9 @@ pub struct ThreadQuery {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationMatch {
+    /// The session list's alternative label when there are no typed opening words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opening_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

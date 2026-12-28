@@ -75,6 +75,7 @@ pub(crate) fn mask_conversation_search(
         mask_record_text(&mut hit.agent_id, secrets);
         mask_optional_text(&mut hit.tool, secrets);
         mask_optional_text(&mut hit.opening_message, secrets);
+        mask_optional_text(&mut hit.message_preview, secrets);
         mask_optional_text(&mut hit.call_id, secrets);
     }
 }

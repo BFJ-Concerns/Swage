@@ -14,7 +14,7 @@ use swage_protocol::client::conversation::{
     ConversationMatch, ConversationSearchQuery, ConversationSearchResponse, MessageOrigin,
     MessagePart, ToolCallView,
 };
-use swage_storage::store::RecordedText;
+use swage_storage::{Session, SessionOrigin, store::RecordedText};
 use uuid::Uuid;
 
 use super::{ConversationService, MessageView};
@@ -28,6 +28,11 @@ const CONTEXT: usize = 90;
 // The final ordinal distinguishes the message and each attached result.
 type Created = (DateTime<Utc>, Uuid);
 type Cursor = ((Created, Created, i32), usize);
+
+enum SessionLabel {
+    Opening(String),
+    Preview(String),
+}
 
 impl ConversationService {
     pub(crate) async fn search_conversations(
@@ -45,6 +50,45 @@ impl ConversationService {
                 return Ok(page);
             }
         }
+    }
+
+    async fn session_label(
+        &self,
+        session: &Session,
+        secrets: &[String],
+    ) -> Result<SessionLabel, GatewayError> {
+        let preview = |mut text: String| {
+            mask_record_text(&mut text, secrets);
+            super::message_preview(&text)
+        };
+        if let Some(opening) = self
+            .storage
+            .session_opening(session.id)
+            .await?
+            .map(preview)
+            .filter(|text| !text.is_empty())
+        {
+            return Ok(SessionLabel::Opening(opening));
+        }
+        let latest = self
+            .storage
+            .session_preview(session.id)
+            .await?
+            .map(preview)
+            .filter(|text| !text.is_empty());
+        // A call may be the only visible part of a reply. Use the same
+        // fallback as the session list when there is no text to preview.
+        let label = latest.unwrap_or_else(|| {
+            match session.origin {
+                SessionOrigin::Direct => "New session",
+                SessionOrigin::ScheduleRun { .. } => "Scheduled run",
+                SessionOrigin::WorkflowWorker { .. } => "Workflow worker",
+                SessionOrigin::Delegation { .. } => "Delegated",
+                SessionOrigin::MemoryCuration { .. } => "Memory curation",
+            }
+            .to_owned()
+        });
+        Ok(SessionLabel::Preview(label))
     }
 
     async fn search_page(
@@ -91,7 +135,7 @@ impl ConversationService {
         }
         threads.sort_unstable_by_key(|(key, _)| Reverse(*key));
         let mut page = ConversationSearchResponse::default();
-        let mut openings = HashMap::new();
+        let mut labels = HashMap::new();
         for ((session_key, thread_key), session) in threads {
             tokio::task::yield_now().await;
             let thread_id = thread_key.1;
@@ -142,18 +186,19 @@ impl ConversationService {
                         );
                         return Ok(page);
                     }
-                    let opening = match openings.entry(session.id) {
+                    let label = match labels.entry(session.id) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let opening = self.storage.session_opening(session.id).await?;
-                            entry.insert(opening.map(|mut text| {
-                                mask_record_text(&mut text, &sought.secrets);
-                                super::message_preview(&text)
-                            }))
+                            entry.insert(self.session_label(&session, &sought.secrets).await?)
                         }
                     };
+                    let (opening_message, message_preview) = match label {
+                        SessionLabel::Opening(text) => (Some(text.clone()), None),
+                        SessionLabel::Preview(text) => (None, Some(text.clone())),
+                    };
                     page.matches.push(ConversationMatch {
-                        opening_message: opening.clone(),
+                        opening_message,
+                        message_preview,
                         call_id: call.map(|call| call.call_id.clone()),
                         session_id: session.id,
                         topic_id: (session.topic_id != general).then_some(session.topic_id),

@@ -279,6 +279,13 @@ pub trait SessionStore: Send + Sync {
             .await?
             .and_then(|activity| activity.opening_message))
     }
+    /// The latest visible message used as a session list preview.
+    async fn session_preview(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get_session_activity(id)
+            .await?
+            .and_then(|activity| activity.latest_message))
+    }
     /// Archive every live session whose latest user-or-assistant message (or
     /// creation, when it has none) is older than `inactive_before`, except
     /// the ids in `exempt` — the sessions with work executing right now.

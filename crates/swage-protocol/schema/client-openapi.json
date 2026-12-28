@@ -2832,6 +2832,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "message_preview": {
+            "description": "The session list's alternative label when there are no typed opening words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "opening_message": {
             "type": [
               "string",

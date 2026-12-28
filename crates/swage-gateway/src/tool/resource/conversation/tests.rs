@@ -524,6 +524,116 @@ async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn search_names_conversations_without_typed_openings_by_their_visible_preview() {
+    use swage_core::Role;
+    use swage_storage::{
+        MessageOrigin, NewSession, SessionOrigin,
+        fixtures::{append_message, new_session},
+    };
+    use uuid::Uuid;
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let cases = [
+        (
+            SessionOrigin::ScheduleRun {
+                schedule_id: Uuid::new_v4(),
+            },
+            MessageOrigin::Schedule,
+            "Morning check",
+        ),
+        (
+            SessionOrigin::WorkflowWorker {
+                run_id: Uuid::new_v4(),
+            },
+            MessageOrigin::Workflow,
+            "Stock report",
+        ),
+        (
+            SessionOrigin::Delegation {
+                parent_session_id: caller,
+            },
+            MessageOrigin::Delegation,
+            "Parts found",
+        ),
+        (
+            SessionOrigin::Direct,
+            MessageOrigin::User,
+            "Picture described",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (origin, author, label) in cases {
+        let session = store
+            .create_conversation_session(
+                NewSession {
+                    origin,
+                    ..new_session(general.id)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+        let mut opening = append_message(thread, Role::User, "Check the workshop");
+        opening.origin = author;
+        if author == MessageOrigin::User {
+            opening.content.clear();
+            opening
+                .attachments
+                .push(json!({"kind":"image_url","url":"https://example.org/workshop.png"}));
+        }
+        store.append_message(opening).await.unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                "Found the brass hinge",
+            ))
+            .await
+            .unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                format!("{label} {} workshop-secret", "x".repeat(70 - label.len())),
+            ))
+            .await
+            .unwrap();
+        let mut notice = append_message(thread, Role::User, "Background notice");
+        notice.origin = MessageOrigin::Platform;
+        store.append_message(notice).await.unwrap();
+        expected.push((session.id, label));
+    }
+    store
+        .registered_secret_values()
+        .replace(vec!["workshop-secret".into()]);
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("brass hinge"), &context).await.unwrap();
+    let hits = page["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), expected.len());
+    for (id, label) in expected {
+        let hit = hits
+            .iter()
+            .find(|hit| hit["session_id"] == json!(id))
+            .unwrap();
+        assert!(hit.get("opening_message").is_none());
+        let preview = hit["message_preview"].as_str().unwrap();
+        assert!(preview.starts_with(label), "{hit}");
+        assert!(!preview.contains("worksh"), "{preview}");
+    }
+    assert_eq!(
+        tool.execute(search("workshop-sec"), &context)
+            .await
+            .unwrap()["matches"],
+        json!([])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     use swage_core::Role;
     use swage_storage::{
