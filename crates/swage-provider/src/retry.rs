@@ -1415,6 +1415,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_key_errors_without_an_envelope_stop_every_adapter() {
+        for adapter in ["google", "openai", "responses", "anthropic"] {
+            for frame in [
+                "data: {\"type\":\"authentication_error\",\"message\":\"invalid login\"}\n\n",
+                "data: {\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}\n\n",
+            ] {
+                let endpoint = ErrorEndpoint::start(vec![200], frame).await;
+                let chunks = http_error_chunks(adapter, &endpoint).await;
+                assert!(
+                    matches!(
+                        chunks.last(),
+                        Some(StreamChunk::ProviderFailure(ProviderError::Auth { .. }))
+                    ),
+                    "{adapter}: {chunks:?}"
+                );
+                assert_eq!(endpoint.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn restricted_keys_are_refused_in_completions_and_streams() {
         let feature = r#"{"error":{"status":"INVALID_ARGUMENT","message":"This API key cannot use summaries"}}"#;
         assert!(!crate::http::key_refused(403, feature));

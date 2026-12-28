@@ -322,16 +322,7 @@ fn json_error_event(text: &str) -> Option<SseEvent> {
 
 impl SseEvent {
     fn normalise_error(self) -> Self {
-        if (self.data.trim_start().starts_with('[')
-            || self.event_type.as_deref() == Some("error")
-            || self.data.contains("\"status\"")
-            || self.data.contains("\"code\"")
-            || self.data.contains("\"error\""))
-            && let Some(event) = json_error_event(&self.data)
-        {
-            return event;
-        }
-        self
+        json_error_event(&self.data).unwrap_or(self)
     }
 
     /// Some servers omit the event line and send its type in the JSON alone.
