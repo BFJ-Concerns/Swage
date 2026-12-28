@@ -495,6 +495,10 @@ pub struct ProviderWrapperSettings {
     /// Why the file cannot be read as a list, so `saved` is empty and the
     /// gateway would not start; absent where it can.
     pub problem: Option<String>,
+    /// Opaque identifier for the bytes of a file that could be read but could not be
+    /// interpreted as a wrapper list. Without it an unreadable file cannot be replaced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable_revision: Option<String>,
     /// Whether the saved list differs from the one in force, which a
     /// restart settles.
     pub restart_required: bool,
@@ -515,6 +519,12 @@ pub struct SaveProviderWrappersRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub replaces: Option<Vec<ProviderWrapperChoice>>,
+    /// Only when the person chooses to overwrite the unreadable file, copy
+    /// unreadable_revision from that reading and send replaces: [] alongside the
+    /// complete wrappers list. A changed or repaired file invalidates the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub replace_unreadable: Option<String>,
 }
 
 /// A turn-graph placement a plugin's manifest declares (its `[graph]`

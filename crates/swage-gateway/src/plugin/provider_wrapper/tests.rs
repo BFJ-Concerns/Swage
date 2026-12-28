@@ -822,43 +822,77 @@ async fn a_save_does_not_write_unseen_over_a_list_that_cannot_be_read() {
     use crate::plugin::provider_wrapper_settings::{read, save};
     use swage_protocol::client::plugin::SaveProviderWrappersRequest;
 
-    let (state, _storage) = gateway(
+    let (state, storage) = gateway(
         "http://127.0.0.1:9/v1",
         &[ATTESTED, SEALED],
         vec![placed("attested-calls", "attested", 1)],
     )
     .await;
+    let empty = read(&state).await.unwrap();
+    assert!(empty.saved.is_empty() && empty.problem.is_none());
+    assert!(empty.unreadable_revision.is_none());
     let path = ProviderCallPlacement::path(&state.config_root);
     let by_hand = "[[wrappers]]\nplugin = \"attested-calls\"\nwrapper = ";
     std::fs::write(&path, by_hand).unwrap();
     let shown = read(&state).await.unwrap();
     assert!(shown.saved.is_empty() && shown.problem.is_some());
 
-    let refusal = save(
-        &state,
-        SaveProviderWrappersRequest {
-            wrappers: Vec::new(),
-            replaces: None,
-        },
-        RouteCaller::default().config_change(),
-    )
-    .await
-    .expect_err("the file holds something nobody was shown");
-    assert!(refusal.to_string().contains("cannot be read"), "{refusal}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+    let request = |replaces, replace_unreadable| SaveProviderWrappersRequest {
+        wrappers: Vec::new(),
+        replaces,
+        replace_unreadable,
+    };
+    let caller = RouteCaller::default();
+    let replace = |revision| request(Some(vec![]), revision);
+    let count = storage.list_audit_events().await.unwrap().len();
+    for edit in [
+        request(None, None),
+        replace(empty.unreadable_revision),
+        request(None, shown.unreadable_revision.clone()),
+    ] {
+        let refusal = save(&state, edit, caller.config_change())
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+    }
 
-    let replaced = save(
-        &state,
-        SaveProviderWrappersRequest {
-            wrappers: Vec::new(),
-            replaces: Some(Vec::new()),
-        },
-        RouteCaller::default().config_change(),
-    )
-    .await
-    .expect("made from what was read, which said the file cannot be read");
+    // Even a second broken file with the same parse error needs a new decision.
+    let revision = shown.unreadable_revision.unwrap();
+    for other in [
+        "# another edit\n".to_owned() + by_hand,
+        "wrappers = []".to_owned(),
+    ] {
+        std::fs::write(&path, &other).unwrap();
+        save(
+            &state,
+            replace(Some(revision.clone())),
+            caller.config_change(),
+        )
+        .await
+        .expect_err("the decision covered only the first file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+    }
+    assert_eq!(storage.list_audit_events().await.unwrap().len(), count);
+
+    std::fs::write(&path, by_hand).unwrap();
+    let replaced = save(&state, replace(Some(revision)), caller.config_change())
+        .await
+        .expect("the person chose to replace these bytes");
     assert!(replaced.saved.is_empty() && replaced.problem.is_none());
-    assert_ne!(std::fs::read_to_string(&path).unwrap(), by_hand);
+    assert!(replaced.unreadable_revision.is_none());
+    assert_eq!(
+        ProviderCallPlacement::load(&state.config_root).unwrap(),
+        ProviderCallPlacement::default()
+    );
+    save(&state, replace(None), caller.config_change())
+        .await
+        .unwrap();
+    assert_eq!(storage.list_audit_events().await.unwrap().len(), count + 1);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let inaccessible = read(&state).await.unwrap();
+    assert!(inaccessible.problem.is_some() && inaccessible.unreadable_revision.is_none());
 }
 
 /// A save changes the file and the record and not what calls pass now, says
@@ -886,6 +920,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
     let request = |wrappers: &[ProviderWrapperChoice]| SaveProviderWrappersRequest {
         wrappers: wrappers.to_vec(),
         replaces: None,
+        replace_unreadable: None,
     };
     let person = RouteCaller::default();
 
@@ -967,6 +1002,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
     let stale = SaveProviderWrappersRequest {
         wrappers: vec![],
         replaces: Some(vec![attested.clone()]),
+        replace_unreadable: None,
     };
     let refusal = save(&state, stale, agent.config_change())
         .await

@@ -4315,13 +4315,28 @@ acts on the placement it read until it restarts. A restart checks the
 entry again, and writes a missing one. Changing which file the path names takes effect at
 the next start. To add, move or remove a wrapper, change the saved list
 under **Settings → Providers** and save it, or edit the file at the machine.
-A save replaces the whole file, comments included, is recorded in the audit
-trail, and refuses to add a wrapper that would stop every call. The page then
-says that the saved list waits for a restart and offers **Restart Swage** (see
-[Restart from Settings](#restart-from-settings)). The page also shows where the
-file is and what is in force, in order, or that nothing is placed. For a
-wrapper that reads what a provider publishes, it lists each path read and how
-long the answer is kept.
+Changing the list replaces the whole file, comments included. Swage refuses
+to add a wrapper that would stop every call. **Next start** shows your draft
+while you edit. Undo your changes and it shows the latest saved list. If
+that differs from the active list, the page offers **Restart Swage** (see
+[Restart from Settings](#restart-from-settings)). The page also shows the
+file and the wrappers in force, with the paths each reads from the provider
+and how long it keeps the answers.
+
+If Swage cannot read the list, finish or repair the file and choose
+**Reload list**. To discard its contents instead, check the list on the
+page and choose **Replace unreadable file**. Even an empty list will replace
+the file. If someone edits or repairs it first, Swage refuses the replacement.
+Changing the list or replacing an unreadable file leaves an audit entry.
+Saving the same list again leaves the file and audit trail alone.
+
+An agent using `settings` reads the list with `get_provider_wrappers`.
+For `save_provider_wrappers`, `wrappers` is the complete desired list and
+`replaces` the list it read, in order. A top-level `problem` means the
+empty `saved` array cannot be trusted. Only if you choose to replace the
+file can the agent use `replaces: []` with `replace_unreadable` set to that
+reading's `unreadable_revision`. Without that identifier the file needs
+attention on the gateway. A stale save returns HTTP 409.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take
@@ -4513,8 +4528,11 @@ in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
 values and whether it overrides the default. **Save override** saves
 that model's whole section as its override. **Use default**, shown
-where the model has an override, clears it. A model
-switched off is not shown and its key cannot be set, but its override is
+where the model has an override, clears it. If a refresh brings in a change
+hidden by your draft, Swage keeps the override and your draft. Choose
+**Discard edits and reload** to see the saved values before trying again.
+Changing **Showing** to another topic keeps your unfinished plugin settings.
+A model switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is
 discarded when its key leaves the catalogue for good: its row is removed
 and no saved listing names the model, whether at a save or when the gateway
@@ -4523,19 +4541,27 @@ starts. Adding the key again starts it on the section default.
 `GET /api/plugins/{name}/settings/{section}` reads the section defaults and
 the plugin revision serving. Add `?key=<catalogue-key>` to read one entry's
 effective values and its `overridden` status. Use the exact catalogue key from
-Settings → Providers. The gateway refuses a key on a shared section. `PUT` at
-the same address takes `revision` and a `values` object with all declared
-fields. Send the answer you read as `baseline` too, and `values` need hold
-only the fields you changed: the others keep what they have by then. With a
-catalogue key, `"values": null` clears the override. The gateway refuses a
-stale plugin revision, or a `baseline` that somebody else's change has
-overtaken, with 409, and an invalid target or value with 422. It also refuses
-to read or save, with 422, a section whose value contains a secret stored in
-Swage. The `plugin_settings` tool lists the same keys and accepts the same
-selection in its optional `key` argument on `read` and `save`.
+Settings → Providers. The gateway refuses a key on a shared section. The
+`plugin_settings` tool lists the same keys and accepts the same optional
+`key` on `read` and `save`.
 
-Every save or reset that changes something records a `configuration_change`
-for `plugin_settings`. Its entity ID is `{name}/{section}` for the default and
+`PUT` at the same address and the tool's `save` take `revision` and
+`values`. Copy the complete read result into `baseline` and send only the
+edited fields in `values`. Fields omitted or unchanged from that reading
+keep their latest values. Without a baseline a values object replaces the
+section and must include every declared field. With a catalogue key, send
+`"values": null` and the original baseline to clear an override.
+
+A different plugin revision, an override removed since the baseline or a
+reset of values changed since that reading causes a conflict (HTTP 409).
+Read again and reapply the changes you still want. An invalid target or
+value returns 422. Swage also refuses to read or save a section containing
+a secret stored in Swage.
+
+A save or reset that changes stored settings records a `configuration_change`
+for `plugin_settings`. This includes saving newly inherited fields after a
+plugin upgrade, even when the displayed values stay the same. An identical
+repeat adds no entry. The entity ID is `{name}/{section}` for the default and
 `{name}/{section}/{dimension}/{key}` for an override. The audit event holds
 the plugin revision, the labels and values before and after, and their
 sources. A later plugin revision keeps saved field values that match its

@@ -9478,6 +9478,13 @@
             "$ref": "#/$defs/PlacedProviderWrapper"
           },
           "type": "array"
+        },
+        "unreadable_revision": {
+          "description": "Opaque identifier for the bytes of a file that could be read but could not be\ninterpreted as a wrapper list. Without it an unreadable file cannot be replaced.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -10958,6 +10965,13 @@
       "additionalProperties": false,
       "description": "Replaces the list of wrappers around the install's provider calls.",
       "properties": {
+        "replace_unreadable": {
+          "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "replaces": {
           "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
           "items": {

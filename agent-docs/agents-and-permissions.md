@@ -193,7 +193,7 @@ parameters and body schema and runs nothing.
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic. `set_default` and `clear_default` choose the starting agent, as `topic`'s `set_default_agent` does, and are reviewed as it is (`CallEffect::Admit`). Each action is asked about apart |
 | `model_provider` | `list`; `update`: see [Model settings](#model-settings) | The install's providers and models |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
-| `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's Settings document, and the saved [provider call wrappers](interfaces-and-tooling.md#plugin-provider-call-wrappers). See [Settings from an agent](#settings-from-an-agent) |
+| `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's [Settings document](#settings-from-an-agent) and [provider call wrappers](#editing-provider-call-wrappers) |
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
@@ -208,7 +208,7 @@ parameters and body schema and runs nothing.
 | `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | What a workflow run in any topic waits for. See [Answering a workflow run](#answering-a-workflow-run) |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
 | `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `local_sockets`, `egress_hosts`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. See [Editing security lists](#editing-security-lists) for the required `list_baseline` |
-| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+| `plugin_settings` (not in the bundle) | `list`, `read` with `plugin`, `section` and optional `key`, or `save` with those arguments plus `revision`, `values` and optional `baseline` | A plugin section's defaults or one catalogue key's values. See [Editing plugin settings](#editing-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable`, `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`, `revoke_secret` without `secret_id`; enablement changes with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins, their enablement and secret grants, through `plugin::installation` and `PluginService::{remove, set_secret_binding}`; recorded as `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked` audit events against the session, not as `configuration_change`. `list` gives each plugin's declared `secrets` with `granted_secret_id`. An agent's grant is refused unless the secret is managed and owned by `agent`, checked in the transaction that writes it (`PluginStore::set_plugin_secret_grant`): a plugin's isolate reads what it is granted, and the agent may have installed it. `remove` and `revoke_secret` are `Act`; `install`, `enable` and `grant_secret` are `Admit`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read`, and a route-made tool's `explain` and the operations that
@@ -338,6 +338,57 @@ an agent's address is at it, so the service stays reachable.
 
 No tool lists the models of a provider not yet saved, reads a provider's
 sign-in, or signs a provider in or out.
+
+### Editing plugin settings
+
+Use `plugin_settings` to `list` sections and catalogue keys. Read the
+section with a model's `key` for its effective values or omit the key for
+the defaults. To save, keep the same plugin, section and optional key.
+Copy the entire `read` result into `baseline`, including `overridden` for a
+model, and send its `revision` alongside it.
+
+Send only edited fields in `values`. Omitted fields and those unchanged
+from the reading keep their latest values. Without `baseline`, a values
+object replaces the whole section and requires every field. To clear a
+model override, send `values: null` with the original baseline.
+
+Swage refuses the save if the plugin revision changed, the override was
+removed or the settings being reset changed. Read again and apply only
+the requested change to the fresh reading. If edits conflict, ask the
+person which to keep.
+
+Saving a values object pins the complete resulting section. Stored changes
+leave a `configuration_change` against the calling session, even when
+pinning newly inherited fields leaves the effective values unchanged.
+Repeating the same save or reset leaves no such entry. See [Reply controls
+and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings).
+
+### Editing provider call wrappers
+
+Use `settings`' `get_provider_wrappers` before `save_provider_wrappers`.
+In `body`, send the original `saved` list in `replaces` and the complete
+desired list in `wrappers`, each in request order. Include only `plugin`,
+`wrapper` and `revision` per entry. Use `offered` for additions and updates.
+Keep a wrapper with its own `problem` unless the person chooses to update
+or remove it. It blocks provider calls while in force.
+
+For a valid empty list send `replaces: []` and omit `replace_unreadable`. A
+top-level `problem` means the file could not be read as a list, even though
+`saved` is also empty. Explain what went wrong and that saving would
+overwrite the file. Only if the person chooses to replace it, copy that
+reading's `unreadable_revision` into `replace_unreadable` alongside
+`replaces: []` and `wrappers`. Without that string replacement is refused.
+
+Swage refuses a save if the list changes or becomes unreadable, or if
+someone edits or repairs the unreadable file. Read again and rebuild the
+request, preserving other edits. Ask the person about conflicts and get a
+fresh decision before replacing a different unreadable revision.
+
+A save is `Admit`. Changing the list or replacing an unreadable file leaves
+a `configuration_change` against the calling session. An identical list
+leaves no such entry. Check `restart_required` and restart only with the
+person's agreement, since every running turn ends. See [Saving wrappers
+with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool).
 
 ### Model settings
 
