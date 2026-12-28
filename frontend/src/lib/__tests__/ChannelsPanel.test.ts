@@ -45,6 +45,7 @@ afterEach(() => {
   if (component) unmount(component);
   component = undefined;
   document.body.replaceChildren();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -116,6 +117,28 @@ describe("Channels settings", () => {
     expect(Array.from(document.querySelectorAll('[aria-label="Channel statuses"] dt'), (label) => [
       label.textContent, label.nextElementSibling?.textContent,
     ]).slice(0, 2)).toEqual([["Status", "degraded"], ["Problem", problem]]);
+  });
+
+  it("follows recovery and loss of contact while a link code stays on screen", async () => {
+    vi.useFakeTimers();
+    const status = { status: "degraded", problem: "Token refused" };
+    const requests = mockLists(undefined, undefined, status);
+    openChannels();
+    await vi.waitFor(() => expect(document.body).toHaveTextContent("Token refused"));
+    const command = document.querySelector("code");
+    Object.assign(status, { status: "polling", problem: null });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(document.body).toHaveTextContent("polling");
+    expect(document.body).not.toHaveTextContent("Token refused");
+    requests.mockRejectedValueOnce(new Error("offline"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(document.body).toHaveTextContent("Could not check the connection");
+    expect(document.body).not.toHaveTextContent("polling");
+    Object.assign(status, { status: "degraded", problem: "Contact lost" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(document.body).toHaveTextContent("Contact lost");
+    expect(document.body).not.toHaveTextContent("polling");
+    expect(document.querySelector("code")).toBe(command);
   });
 
   it("re-reads after reopening and removes a previously displayed code on refresh", async () => {

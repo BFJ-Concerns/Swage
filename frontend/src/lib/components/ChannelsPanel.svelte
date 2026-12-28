@@ -28,7 +28,29 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
 
-  onMount(() => { void load(); });
+  let statusUnavailable = $state(false);
+  let checkingStatus = $state(false);
+
+  onMount(() => {
+    void load();
+    const timer = window.setInterval(() => void refreshStatus(), 5_000);
+    return () => window.clearInterval(timer);
+  });
+
+  // Keep link codes and the person's choice of integration in place. A full
+  // reload and a status check must never overwrite each other's answers.
+  async function refreshStatus(): Promise<void> {
+    if (loading || checkingStatus || error) return;
+    checkingStatus = true;
+    try {
+      channels = await listChannelStatuses();
+      statusUnavailable = false;
+    } catch {
+      statusUnavailable = true;
+    } finally {
+      checkingStatus = false;
+    }
+  }
 
   async function issueCode(): Promise<void> {
     issuing = true;
@@ -44,6 +66,7 @@
   }
 
   async function load(): Promise<void> {
+    statusUnavailable = false;
     loading = true;
     error = null;
     try {
@@ -67,26 +90,30 @@
     <section class="settings-group" aria-label="Channel statuses">
       <div class="settings-group-head">
         <h2>Channels</h2>
-        <button type="button" class="btn small quiet" onclick={load} disabled={loading || issuing}>Refresh</button>
+        <button type="button" class="btn small quiet" onclick={load} disabled={loading || issuing || checkingStatus}>Refresh</button>
       </div>
-      <ul class="ruled-list">
-        {#each channels as channel (channel.integration)}
-          <li class="channel">
-            <article>
-              <h3>{channelName(channel.integration)}</h3>
-              <dl>
-                <div><dt>Status</dt><dd>{channel.status}</dd></div>
-                {#if channel.problem}<div><dt>Problem</dt><dd>{channel.problem}</dd></div>{/if}
-                <div><dt>Routes</dt><dd>{channel.route_count}</dd></div>
-                <div><dt>Deliveries</dt><dd>{channel.delivery_count}</dd></div>
-                <div><dt>Last delivery</dt><dd>{channel.last_delivery_at ? new Date(channel.last_delivery_at).toLocaleString() : "None"}</dd></div>
-              </dl>
-            </article>
-          </li>
-        {:else}
-          <li class="none">No channels configured.</li>
-        {/each}
-      </ul>
+      {#if statusUnavailable}
+        <p role="status">Could not check the connection. Trying again…</p>
+      {:else}
+        <ul class="ruled-list" aria-live="polite">
+          {#each channels as channel (channel.integration)}
+            <li class="channel">
+              <article>
+                <h3>{channelName(channel.integration)}</h3>
+                <dl>
+                  <div><dt>Status</dt><dd>{channel.status}</dd></div>
+                  {#if channel.problem}<div><dt>Problem</dt><dd>{channel.problem}</dd></div>{/if}
+                  <div><dt>Routes</dt><dd>{channel.route_count}</dd></div>
+                  <div><dt>Deliveries</dt><dd>{channel.delivery_count}</dd></div>
+                  <div><dt>Last delivery</dt><dd>{channel.last_delivery_at ? new Date(channel.last_delivery_at).toLocaleString() : "None"}</dd></div>
+                </dl>
+              </article>
+            </li>
+          {:else}
+            <li class="none">No channels configured.</li>
+          {/each}
+        </ul>
+      {/if}
     </section>
     <section class="settings-group" aria-label="Channel links">
       <div class="settings-group-head"><h2>Linked chats</h2></div>
