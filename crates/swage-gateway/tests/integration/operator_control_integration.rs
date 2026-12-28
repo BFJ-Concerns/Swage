@@ -354,14 +354,32 @@ async fn agent_definition_http_crud_records_every_mutation() {
         "output_max_retries": 2
     });
 
-    let (status, created) = post_json(&router, "/api/operator/agent-definitions", create).await;
+    let (status, created) =
+        post_json(&router, "/api/operator/agent-definitions", create.clone()).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["agent_id"], "researcher");
+
+    // Creating another under the same id leaves the first as it was; a topic
+    // may still have an agent of its own under it.
+    let mut another = create;
+    another["instructions"] = json!("Something else entirely.");
+    let (status, refused) =
+        post_json(&router, "/api/operator/agent-definitions", another.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (status, topic) = post_json(&router, "/api/topics", json!({"name": "Papers"})).await;
+    assert!(status.is_success(), "{topic}");
+    another["topic_id"] = topic["id"].clone();
+    let (status, own) = post_json(&router, "/api/operator/agent-definitions", another).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
 
     let (status, listed) = get_json(&router, "/api/operator/agent-definitions").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed["definitions"][0]["id"], "researcher");
     assert_eq!(listed["definitions"][0]["skills"][0], "source-checking");
+    assert_eq!(
+        listed["definitions"][0]["instructions"],
+        "Gather and cite evidence."
+    );
     assert_eq!(listed["definitions"][0]["output_max_retries"], 2);
 
     let update = json!({

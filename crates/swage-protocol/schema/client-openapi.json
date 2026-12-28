@@ -1441,6 +1441,11 @@
             "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
             "type": "string"
           },
+          "agent_pictures_withheld": {
+            "default": false,
+            "description": "Private input has ruled out pictures for the agent until this page closes.",
+            "type": "boolean"
+          },
           "dialog": {
             "anyOf": [
               {
@@ -2136,6 +2141,19 @@
         ],
         "type": "object"
       },
+      "CloseBrowserPageResponse": {
+        "description": "What the agent can see once the person has finished with the page.",
+        "properties": {
+          "agent_pictures_withheld": {
+            "description": "The page was handed back with pictures withheld until it closes.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_pictures_withheld"
+        ],
+        "type": "object"
+      },
       "CommunicationConfig": {
         "additionalProperties": false,
         "description": "Messaging between agents: what a delegation carries and how long a\nmessage waits. It has no Settings control; the file sets it and a\ngeneral save carries it unchanged.",
@@ -2819,12 +2837,31 @@
           "archived": {
             "type": "boolean"
           },
+          "call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "excerpt": {
             "type": "string"
           },
           "message_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "message_preview": {
+            "description": "The session list's alternative label when there are no typed opening words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "opening_message": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "session_id": {
             "format": "uuid",
@@ -4325,6 +4362,13 @@
               "$ref": "#/components/schemas/ToolWithoutEffect"
             },
             "type": "array"
+          },
+          "unmatched_denials": {
+            "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -4468,6 +4512,13 @@
               "array",
               "null"
             ]
+          },
+          "unmatched_denials": {
+            "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "without_effect": {
             "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
@@ -4920,6 +4971,25 @@
             "type": "string"
           }
         ]
+      },
+      "ExpectedDelivery": {
+        "description": "The destination and latest attempt shown before sending again.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "position": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "position",
+          "at"
+        ],
+        "type": "object"
       },
       "ExternalChannelIntegration": {
         "description": "An external channel integration that can receive delivered output.",
@@ -9435,6 +9505,13 @@
               "$ref": "#/components/schemas/PlacedProviderWrapper"
             },
             "type": "array"
+          },
+          "unreadable_revision": {
+            "description": "Opaque identifier for the bytes of a file that could be read but could not be\ninterpreted as a wrapper list. Without it an unreadable file cannot be replaced.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10506,7 +10583,7 @@
             "type": "string"
           },
           "next_to_send": {
-            "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+            "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
             "type": "boolean"
           },
           "partly_received": {
@@ -10915,6 +10992,13 @@
         "additionalProperties": false,
         "description": "Replaces the list of wrappers around the install's provider calls.",
         "properties": {
+          "replace_unreadable": {
+            "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "replaces": {
             "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
             "items": {
@@ -12301,6 +12385,17 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "expected": {
+            "default": null,
+            "description": "The deliveries the person saw selected, in run order. Where given,\nsend nothing if the selection or any of those attempts has changed.",
+            "items": {
+              "$ref": "#/components/schemas/ExpectedDelivery"
+            },
+            "type": [
+              "array",
               "null"
             ]
           }
@@ -15506,8 +15601,20 @@
       },
       "ThreadQuery": {
         "properties": {
+          "around_call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "around_message_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
             "type": [
               "string",
               "null"
@@ -21129,7 +21236,7 @@
   },
   "info": {
     "title": "Swage client surface",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -21352,8 +21459,15 @@
           "required": true
         },
         "responses": {
-          "204": {
-            "description": "Success, no body."
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloseBrowserPageResponse"
+                }
+              }
+            },
+            "description": "Success."
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -21576,7 +21690,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Each match shows a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the next page, pass `next_cursor` as `query.cursor`."
+        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Excludes copies inherited by branches and results of earlier conversation searches. Each match shows a masked excerpt, time and speaker. Identify the conversation by its opening words in `opening_message` when available. Open a match with `get_thread`. For the next page, repeat the search with `next_cursor` unchanged as `query.cursor`."
       }
     },
     "/api/conversations/{id}": {
@@ -24380,6 +24494,47 @@
         "summary": "Resolve a note while keeping it in the record."
       }
     },
+    "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore": {
+      "post": {
+        "operationId": "restore_surface_annotation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "surface_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "annotation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceAnnotationView"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put a removed note back on its module as it was. Refused where the module is no longer on the surface."
+      }
+    },
     "/api/surfaces/{surface_id}/modules": {
       "post": {
         "operationId": "write_surface_module",
@@ -24514,6 +24669,47 @@
         "summary": "Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order."
       }
     },
+    "/api/surfaces/{surface_id}/modules/{module_id}/restore": {
+      "post": {
+        "operationId": "restore_surface_module",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "surface_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "module_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands."
+      }
+    },
     "/api/surfaces/{surface_id}/save": {
       "post": {
         "operationId": "save_surface_to_library",
@@ -24577,6 +24773,22 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "around_call_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "text",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -24594,7 +24806,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. To read just a search match and nearby messages, also pass its `message_id` as `query.around_message_id`."
+        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. Add `message_id` as `query.around_message_id` to read just that message and its neighbours. For a match in a tool result, also pass the match's `call_id` as `query.around_call_id` and the original search text as `query.text` to open the matching passage."
       }
     },
     "/api/threads/{id}/abandon": {

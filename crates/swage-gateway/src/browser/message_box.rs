@@ -39,6 +39,9 @@ pub(super) struct MessageBox {
     /// one.
     pub(super) number: u32,
     pub(super) shown: BrowserPageDialog,
+    /// Only for explaining blocked calls. Reading or answering always
+    /// checks the site again, and a later box has its own decision.
+    pub(super) refusal: Mutex<Option<super::StoppedNavigation>>,
     /// Its own address, or the site it inherits for an inline document.
     pub(super) url: Option<String>,
     /// Only an actual web address is a destination for a stored login.
@@ -251,6 +254,7 @@ impl MessageBoxes {
         };
         let opened = Arc::new(MessageBox {
             number,
+            refusal: Mutex::default(),
             shown: shown(number, event, url.as_deref()),
             url,
             document_url: event.url.clone(),
@@ -280,6 +284,12 @@ impl MessageBoxes {
     /// The box to answer next: the newest.
     pub(super) fn now(&self) -> Option<Arc<MessageBox>> {
         self.open.borrow().last().cloned()
+    }
+
+    /// The state of the separate window that asked, after the answer
+    /// and the resulting page changes. A frame in the main page is not one.
+    pub(super) fn window_still_open(&self, answered: &MessageBox) -> Option<bool> {
+        (answered.window != self.page).then(|| self.seen().windows.contains_key(&answered.window))
     }
 
     /// Resolves with the box to answer next, once there is one that opened
@@ -641,6 +651,7 @@ mod tests {
     fn open(kind: BrowserPageDialogKind, message: &str) -> MessageBox {
         MessageBox {
             number: 3,
+            refusal: Mutex::default(),
             shown: BrowserPageDialog {
                 id: 3,
                 site: Some("https://example.test".into()),

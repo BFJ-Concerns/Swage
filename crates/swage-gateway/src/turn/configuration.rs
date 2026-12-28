@@ -319,9 +319,11 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     // Work in the topic with no session of its own yet takes what the person
     // allowed for the topic's sessions and for every session.
     let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
+    let withdrawable_paths = withdrawable_paths(&tool_root, &allowed_paths, &answers);
     append_remembered_write_locations(&mut allowed_paths, &answers, None);
     let mut agent_config =
         build_agent_config_with_workspace(agent_id, config, None, &tool_root, allowed_paths);
+    agent_config.withdrawable_paths = withdrawable_paths;
     agent_config.remembered_answers = answers.subjects();
     agent_config.tool_output_directory = Some(scratch);
     (agent_config, tool_root)
@@ -397,6 +399,22 @@ impl ResolvedToolRoot {
             source: ToolRootSource::WorkerPlacement,
         }
     }
+}
+
+/// Replace the topic's folders and location answers together. A worker's
+/// only grant is its placement, which can be withdrawn even when it names
+/// a subdirectory or a separate worktree.
+pub(super) fn place_worker(
+    mut config: AgentConfig,
+    path: PathBuf,
+) -> (AgentConfig, ResolvedToolRoot) {
+    let root = ResolvedToolRoot::worker_placement(path);
+    config = config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
+    config.withdrawable_paths.clone_from(&config.allowed_paths);
+    config.remembered_answers.retain(|subject| {
+        subject.kind() != swage_protocol::client::question::QuestionKind::Location
+    });
+    (config, root)
 }
 
 pub(super) fn resolve_turn_tool_root(
@@ -482,6 +500,36 @@ pub(super) fn agent_workspace_from_policy(
     let (tool_root, allowed_paths) =
         resolve_agent_tool_root_from_policy(config_root, policy, scope, session_id);
     (tool_root.path, allowed_paths)
+}
+
+/// Those of `attached`, the roots a turn starts with before the person's
+/// answers join them, that are the turn's only while their folder stays
+/// attached and trusted. Its scratch folder is Swage's own, and a folder the
+/// person also allowed for writing in answer to a question stays open
+/// whatever becomes of the attachment.
+pub(super) fn withdrawable_paths(
+    tool_root: &ResolvedToolRoot,
+    attached: &[PathBuf],
+    answers: &crate::question::SessionAnswers,
+) -> Vec<PathBuf> {
+    // Its directory is a placed worker's whole authority, and no answer is.
+    if tool_root.source == ToolRootSource::WorkerPlacement {
+        return attached.to_vec();
+    }
+    let answered: Vec<PathBuf> = answers
+        .locations()
+        .into_iter()
+        .filter(|(_, access)| *access == LocationAccess::Write)
+        .map(|(path, _)| path)
+        .collect();
+    let is_scratch = |path: &PathBuf| {
+        tool_root.source == ToolRootSource::ManagedScratch && *path == tool_root.path
+    };
+    attached
+        .iter()
+        .filter(|path| !is_scratch(path) && !answered.contains(path))
+        .cloned()
+        .collect()
 }
 
 /// Add the locations the person has allowed for this session to a turn's
@@ -1032,7 +1080,7 @@ pub(crate) fn effective_tool_permissions_record(
     permissions: &swage_tool::permission::PermissionConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
     sent: &swage_tool::registry::OfferedTools,
-    without_effect: &[ToolWithoutEffect],
+    sources: &ToolRuleSources,
     tools: &swage_tool::registry::ToolRegistry,
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
     let tools = tools.list().into_iter().map(str::to_owned).collect();
@@ -1064,7 +1112,12 @@ pub(crate) fn effective_tool_permissions_record(
         expanded_grants(permissions.allow.clone(), &bundles, &tools)
             .into_iter()
             .filter(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
-            .filter(|tool| !without_effect.iter().any(|without| without.name == *tool))
+            .filter(|tool| {
+                !sources
+                    .tools_without_effect
+                    .iter()
+                    .any(|without| without.name == *tool)
+            })
             .collect()
     };
     let approvals: Vec<_> = approvals
@@ -1082,10 +1135,86 @@ pub(crate) fn effective_tool_permissions_record(
         .collect();
     swage_protocol::client::context::EffectiveToolPermissions {
         sent: Some(sent.names.iter().cloned().collect()),
-        without_effect: without_effect.to_vec(),
+        without_effect: sources.tools_without_effect.clone(),
+        unmatched_denials: sources.unmatched_denials(&tools),
         allow,
         deny: permissions.deny.clone(),
         require_approval: approvals,
+    }
+}
+
+fn deny_entries(rules: &swage_config::ToolPermissionConfig) -> Vec<(String, Vec<String>)> {
+    rules
+        .deny
+        .iter()
+        .map(|entry| {
+            (
+                entry.clone(),
+                rules.bundles.get(entry).cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn original_denials(config: &swage_config::ResolvedConfig) -> Vec<(String, Vec<String>)> {
+    if config.narrowed_tool_bundles.is_some() {
+        config.original_denials.clone()
+    } else {
+        deny_entries(&config.runtime.tools.permissions)
+    }
+}
+
+/// The rules behind one dispatcher's grants, captured before the child
+/// session exists. A later plugin binding can change the available tools
+/// but must still check the same rules, including the installation's.
+pub(crate) struct ToolRuleSources {
+    tools_without_effect: Vec<ToolWithoutEffect>,
+    denials: Vec<(String, Vec<String>)>,
+}
+
+impl ToolRuleSources {
+    pub(crate) fn new(
+        config: &swage_config::ResolvedConfig,
+        install: &swage_config::ResolvedConfig,
+    ) -> Self {
+        let mut denials = original_denials(config);
+        denials.extend(original_denials(install));
+        Self {
+            tools_without_effect: config.tools_without_effect.clone(),
+            denials,
+        }
+    }
+
+    pub(crate) fn record(
+        &self,
+        dispatcher: &super::ToolDispatcher,
+    ) -> swage_protocol::client::context::EffectiveToolPermissions {
+        effective_tool_permissions_record(
+            dispatcher.permissions(),
+            &dispatcher.enforced_approvals(),
+            &dispatcher.offered(),
+            self,
+            dispatcher.registry(),
+        )
+    }
+
+    /// Test the names as written, before expanding a bundle loses the
+    /// distinction between its label and a tool it contains.
+    pub(crate) fn unmatched_denials(
+        &self,
+        tools: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        let mut missing = std::collections::BTreeSet::new();
+        for (entry, members) in &self.denials {
+            if !tools.iter().any(|tool| {
+                swage_tool::permission::denies_name(std::slice::from_ref(entry), tool, |_| {
+                    members.contains(tool)
+                })
+            }) {
+                missing.insert(entry.clone());
+            }
+        }
+        missing.into_iter().collect()
     }
 }
 
@@ -1109,7 +1238,12 @@ pub(crate) fn apply_dispatch_bound(
     bound: &swage_config::ResolvedConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> swage_config::ResolvedConfig {
-    apply_tool_permission_bound(config, &bound.runtime.tools.permissions, tools)
+    narrow_permissions(
+        config,
+        &bound.runtime.tools.permissions,
+        tools,
+        original_denials(bound),
+    )
 }
 
 /// Intersect a configuration's tool grants with `bound`'s and join their
@@ -1117,13 +1251,24 @@ pub(crate) fn apply_dispatch_bound(
 /// the list names is what stands, and the deny list holds only what somebody
 /// denied.
 fn apply_tool_permission_bound(
-    mut config: swage_config::ResolvedConfig,
+    config: swage_config::ResolvedConfig,
     bound: &swage_config::model::ToolPermissionConfig,
     tools: &std::collections::BTreeSet<String>,
 ) -> swage_config::ResolvedConfig {
+    narrow_permissions(config, bound, tools, deny_entries(bound))
+}
+
+fn narrow_permissions(
+    mut config: swage_config::ResolvedConfig,
+    bound: &swage_config::model::ToolPermissionConfig,
+    tools: &std::collections::BTreeSet<String>,
+    denials: Vec<(String, Vec<String>)>,
+) -> swage_config::ResolvedConfig {
     if config.narrowed_tool_bundles.is_none() {
+        config.original_denials = deny_entries(&config.runtime.tools.permissions);
         config.narrowed_tool_bundles = Some(config.runtime.tools.permissions.bundles.clone());
     }
+    config.original_denials.extend(denials);
     let worker = &mut config.runtime.tools.permissions;
     let denied = joined_denials(worker, bound);
     // A wildcard on one side grants none of these, so the other side's
@@ -2302,7 +2447,7 @@ mod tests {
                         &permissions,
                         &[],
                         &swage_tool::registry::OfferedTools::default(),
-                        &[],
+                        &ToolRuleSources::new(config, config),
                         &tools,
                     );
                     for tool in names {
@@ -2673,6 +2818,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_turn_names_unmatched_denials_without_mistaking_bundles_or_patterns_for_missing_tools() {
+        let mut config = allowing(&["*"]);
+        config.runtime.tools.permissions.deny =
+            vec!["missing".into(), "sh*".into(), "readers".into()];
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("readers".into(), vec!["file_read".into()]);
+        let tools: Vec<std::sync::Arc<dyn swage_tool::tool::Tool>> = vec![
+            std::sync::Arc::new(crate::test_support::NamedTool::new("shell")),
+            std::sync::Arc::new(crate::test_support::NamedTool::new("file_read")),
+        ];
+        let bound = serde_json::from_value(serde_json::json!({"allow":["*"],"deny":["writers","lost"],"bundles":{"writers":["shell"]}})).unwrap();
+        let config =
+            apply_tool_permission_bound(config, &bound, &tool_names(&["file_read", "shell"]));
+        assert_eq!(
+            record(&config, None, &tools)["unmatched_denials"],
+            serde_json::json!(["lost", "missing"])
+        );
+    }
+
     /// The record of a turn whose dispatcher runs under `config`'s grants
     /// and `policy`, with `tools` registered.
     fn record(
@@ -2699,7 +2868,7 @@ mod tests {
                 names: tools.iter().map(|tool| tool.name().to_owned()).collect(),
                 ..Default::default()
             },
-            &config.tools_without_effect,
+            &ToolRuleSources::new(config, config),
             &registry,
         ))
         .unwrap()
@@ -2712,7 +2881,14 @@ mod tests {
     #[test]
     fn effective_permission_record_names_the_install_denials_a_topic_list_replaced() {
         let mut install = swage_config::ResolvedConfig::default();
-        install.runtime.tools.permissions.deny = vec!["shell".into()];
+        install.runtime.tools.permissions.deny =
+            vec!["shell".into(), "review".into(), "held".into()];
+        install
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("held".into(), vec!["file_edit".into()]);
         let mut topic = swage_config::ResolvedConfig::default();
         topic.runtime.tools.permissions.deny = vec!["web_search".into()];
         topic.runtime.tools.permissions.allow = vec!["files".into(), "url_fetch".into()];
@@ -2722,22 +2898,27 @@ mod tests {
         )]
         .into();
 
+        let tools = registry(&["shell", "web_search", "file_edit"]);
         let permissions = super::super::build_permission_config(
             &topic,
             &install,
             &crate::question::SessionAnswers::default(),
-            &swage_tool::registry::ToolRegistry::new(),
-            &tool_names(&[]),
+            &tools,
+            &tool_names(&["shell", "web_search", "file_edit"]),
         );
         let record = effective_tool_permissions_record(
             &permissions,
             &[],
             &swage_tool::registry::OfferedTools::default(),
-            &[],
-            &swage_tool::registry::ToolRegistry::new(),
+            &ToolRuleSources::new(&topic, &install),
+            &tools,
         );
 
-        assert_eq!(record.deny, vec!["web_search", "shell"]);
+        assert_eq!(
+            record.deny,
+            vec!["web_search", "shell", "review", "held", "file_edit"]
+        );
+        assert_eq!(record.unmatched_denials, ["review"]);
         assert_eq!(record.allow, vec!["file_read", "file_write", "url_fetch"]);
     }
 
@@ -2807,16 +2988,11 @@ mod tests {
         bound.runtime.tools.permissions.require_approval = vec![];
 
         let confined = apply_dispatch_bound(worker, &bound, &tool_names(&[]));
-        assert_eq!(
-            record(&confined, None, &[]),
-            serde_json::json!({
-                "sent": [],
-                "allow": [],
-                "deny": ["file_read"],
-                "require_approval": [],
-            }),
-            "a tool the dispatcher denies its worker is recorded as denied and not as allowed"
-        );
+        let report = record(&confined, None, &[]);
+        assert_eq!(report["sent"], serde_json::json!([]));
+        assert_eq!(report["allow"], serde_json::json!([]));
+        assert_eq!(report["deny"], serde_json::json!(["file_read"]));
+        assert_eq!(report["require_approval"], serde_json::json!([]));
     }
 
     #[test]
@@ -2843,17 +3019,18 @@ mod tests {
                 },
             )];
 
+        let report = record(&confined, None, &[]);
+        assert_eq!(report["sent"], serde_json::json!([]));
         assert_eq!(
-            record(&confined, None, &[]),
-            serde_json::json!({
-                "sent": [],
-                "allow": ["file_read", "file_write", "knowledge_search"],
-                "deny": ["shell"],
-                "require_approval": [
-                    {"tool": "file_write", "timeout": 30, "timeout_policy": "interrupt"},
-                ],
-            }),
-            "bundle labels must not be required to interpret the record"
+            report["allow"],
+            serde_json::json!(["file_read", "file_write", "knowledge_search"])
+        );
+        assert_eq!(report["deny"], serde_json::json!(["shell"]));
+        assert_eq!(
+            report["require_approval"],
+            serde_json::json!([
+                {"tool": "file_write", "timeout": 30, "timeout_policy": "interrupt"}
+            ])
         );
     }
 

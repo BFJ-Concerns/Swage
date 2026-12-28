@@ -23,7 +23,7 @@ problem?: string | null,
 partly_received?: boolean,
 /**
  * Whether sending the run again, with no destination named, sends it
- * here. A destination that may have the message is left until every
- * other has it.
+ * here. Destinations that may have the message go together once no
+ * destination is known to lack it.
  */
 next_to_send?: boolean, at: string, };

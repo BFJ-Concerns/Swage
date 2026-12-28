@@ -200,6 +200,129 @@ describe("SurfacesPane module controls", () => {
     expect(store.deleteModule).toHaveBeenCalledWith(SURFACE_ID, "m-2");
   });
 
+  describe("what was removed", () => {
+    const note = {
+      id: "n-1", module_id: "m-2", author: "ada", body: "Check the tide", tags: [],
+      created_at: "2026-10-04T10:00:00Z", updated_at: "2026-10-04T10:00:00Z",
+    };
+    const first = module("m-1", "# First", 0);
+    const second = { ...module("m-2", "# Second", 1), annotations: [note] };
+    const third = module("m-3", "# Third", 2);
+
+    /** A store whose removals and undos change what the surface holds. */
+    function keeping(modules: SurfaceModuleView[]) {
+      const store = fakeStore(surface(modules));
+      const removed = new Set<string>();
+      const show = () => store.setActive(surface(modules.filter((entry) => !removed.has(entry.id)).map((entry) => ({
+        ...entry, annotations: entry.annotations.filter((held) => !removed.has(held.id)),
+      }))));
+      store.deleteModule.mockImplementation(async (_surface, id) => { removed.add(id); show(); });
+      store.removeAnnotation.mockImplementation(async (_surface, id) => { removed.add(id); show(); });
+      store.restoreModule.mockImplementation(async (_surface, id) => { removed.delete(id); show(); });
+      store.restoreAnnotation.mockImplementation(async (_surface, id) => { removed.delete(id); show(); });
+      return store;
+    }
+    function show(store: ReturnType<typeof fakeStore>): void {
+      component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
+      flushSync();
+    }
+    const articles = () => Array.from(document.querySelectorAll("article"));
+    const offers = () => Array.from(document.querySelectorAll('[role="status"]'));
+    /** The surface from top to bottom: each module's heading, each offer in full. */
+    const order = () => Array.from(document.querySelectorAll('article h1, [role="status"] > span')).map((entry) => entry.textContent);
+
+    it("offers a deleted module back in its place, and puts it back with its notes", async () => {
+      const store = keeping([first, second, third]);
+      show(store);
+      const bin = button("Delete module", articles()[1]);
+      bin.focus();
+      bin.click();
+      await settled();
+
+      expect(order()).toEqual(["First", "“Second” was deleted, with its note.", "Third"]);
+      // The keyboard, whose button has gone, is on the way back.
+      expect(document.activeElement).toBe(button("Undo"));
+
+      button("Undo").click();
+      await settled();
+      expect(store.restoreModule).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "m-2");
+      expect(order()).toEqual(["First", "Second", "Third"]);
+      expect(articles()[1].textContent).toContain("Check the tide");
+      expect(document.activeElement).toBe(articles()[1]);
+    });
+
+    it("keeps an offer for each of several deletions, and drops the one dismissed", async () => {
+      const store = keeping([first, second, third]);
+      show(store);
+      button("Delete module", articles()[0]).click();
+      await settled();
+      button("Delete module", articles()[1]).click();
+      await settled();
+      expect(order()).toEqual(["“First” was deleted.", "Second", "“Third” was deleted."]);
+
+      button("Dismiss", offers()[1]).click();
+      flushSync();
+      expect(order()).toEqual(["“First” was deleted.", "Second"]);
+      button("Undo").click();
+      await settled();
+      expect(order()).toEqual(["First", "Second"]);
+      expect(store.restoreModule).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "m-1");
+    });
+
+    it("still offers a deleted module back after the pane was closed", async () => {
+      const store = keeping([first]);
+      show(store);
+      button("Delete module").click();
+      await settled();
+      unmount(component!);
+      show(store);
+      button("Undo").click();
+      await settled();
+      expect(order()).toEqual(["First"]);
+    });
+
+    it("says why a module could not be put back, and still offers it", async () => {
+      const store = keeping([first]);
+      show(store);
+      button("Delete module").click();
+      await settled();
+      store.restoreModule.mockRejectedValueOnce(refusal("the surface is archived"));
+      button("Undo").click();
+      await settled();
+      expect(document.querySelector('[role="alert"]')!.textContent).toContain("the surface is archived");
+      button("Undo").click();
+      await settled();
+      expect(order()).toEqual(["First"]);
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it("asks once for a module whose bin is pressed twice", async () => {
+      const store = keeping([first]);
+      const pending = Promise.withResolvers<void>();
+      store.deleteModule.mockReturnValueOnce(pending.promise);
+      show(store);
+      const bin = button("Delete module");
+      bin.click();
+      bin.click();
+      pending.resolve();
+      await settled();
+      expect(store.deleteModule).toHaveBeenCalledOnce();
+    });
+
+    it("offers a removed note back on its module", async () => {
+      const store = keeping([first, second]);
+      show(store);
+      button("Remove", articles()[1]).click();
+      await settled();
+      expect(articles()[1].textContent).not.toContain("Check the tide");
+      button("Undo", articles()[1]).click();
+      await settled();
+      expect(store.restoreAnnotation).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "n-1");
+      expect(articles()[1].textContent).toContain("Check the tide");
+      expect(offers()).toEqual([]);
+    });
+  });
+
   it("links every module in order to its own article, including the seventh", () => {
     const modules = Array.from({ length: 7 }, (_, index) =>
       module(`m-${index + 1}`, `# Harbour ${index + 1}`, index),

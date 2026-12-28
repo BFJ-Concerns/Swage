@@ -752,11 +752,20 @@ pub struct ConversationSearchQuery {
 #[ts(optional_fields = nullable)]
 pub struct ThreadQuery {
     pub around_message_id: Option<Uuid>,
+    pub around_call_id: Option<String>,
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationMatch {
+    /// The session list's alternative label when there are no typed opening words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub session_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<Uuid>,

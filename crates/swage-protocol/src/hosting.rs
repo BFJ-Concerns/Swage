@@ -1014,6 +1014,10 @@ pub struct EffectiveAgentDefinitionResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub tools_without_effect: Vec<crate::client::context::ToolWithoutEffect>,
+    /// Deny entries that match no tool here, even through a bundle or pattern.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub unmatched_denials: Vec<String>,
     pub skills: Vec<String>,
     #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,

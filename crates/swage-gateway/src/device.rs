@@ -883,7 +883,7 @@ async fn next_device_frame(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use swage_storage::SqliteStorage;
     use swage_storage::store::{AuditStore, Storage};
@@ -917,6 +917,33 @@ mod tests {
         };
         runtime.links.insert(device_id.to_owned(), link.clone());
         (link, inbound)
+    }
+
+    /// Answer each operation on the in-memory link and report which calls
+    /// crossed the gateway boundary.
+    pub(crate) async fn operations_received(
+        state: &AppState,
+        device_id: &str,
+        calls: impl Future<Output = ()>,
+    ) -> Vec<String> {
+        let (link, mut inbound) = open_link(&mut *state.devices.lock().await, device_id);
+        let mut received = Vec::new();
+        tokio::pin!(calls);
+        loop {
+            tokio::select! {
+                () = &mut calls => break,
+                frame = inbound.recv() => {
+                    let Some(GatewayFrame::Operation { correlation_id, tool_name, .. }) = frame else {
+                        panic!("expected a device operation");
+                    };
+                    received.push(tool_name);
+                    assert!(link.settle(correlation_id, OperationOutcome::Result(serde_json::json!({}))));
+                }
+            }
+        }
+        assert!(inbound.is_empty());
+        state.devices.lock().await.links.remove(device_id);
+        received
     }
 
     #[tokio::test(flavor = "multi_thread")]

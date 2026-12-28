@@ -82,6 +82,10 @@ pub struct BrowserPageView {
     pub window: String,
     /// Whether this is a window the page opened, over the page itself.
     pub popup: bool,
+    /// Private input has ruled out pictures for the agent until this page closes.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_pictures_withheld: bool,
     /// The page as a picture. Absent while it cannot be drawn, as when it is
     /// waiting on a `dialog`.
     pub picture: Option<BrowserPagePicture>,
@@ -376,6 +380,13 @@ impl std::fmt::Debug for BrowserPageInput {
             .field(&self.kind())
             .finish()
     }
+}
+
+/// What the agent can see once the person has finished with the page.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
+pub struct CloseBrowserPageResponse {
+    /// The page was handed back with pictures withheld until it closes.
+    pub agent_pictures_withheld: bool,
 }
 
 /// The person is done with a page: `POST /api/browser-pages/{id}/close`.

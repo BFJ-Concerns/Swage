@@ -360,6 +360,7 @@ pub(crate) async fn record_closed(storage: &dyn Storage, page: &ClosedPage) {
                 Ending::HandedBack | Ending::Finished | Ending::NotReturned
             ),
             "handed_back": page.ending == Ending::HandedBack,
+            "agent_pictures_withheld": page.agent_pictures_withheld,
             "left_unused": page.ending == Ending::LeftUnused,
             "open_seconds": page.open_for.as_secs(),
         }),

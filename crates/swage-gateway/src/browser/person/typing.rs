@@ -158,6 +158,17 @@ struct Whole {
 const SHORTEST_SOUGHT: usize = 4;
 
 impl Typed {
+    pub(super) fn continuing(pictures_withheld: bool) -> Self {
+        Self {
+            unseen: pictures_withheld,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn pictures_withheld(&self) -> bool {
+        self.unseen
+    }
+
     /// `text` was typed in `field`.
     pub(super) fn add(&mut self, text: &str, field: &CursorField) {
         if field.kind == FieldKind::Open {

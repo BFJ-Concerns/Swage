@@ -163,11 +163,10 @@ default in its place.
 Attaching a folder trusts it: the file tools can work in it from the agent's
 next call, a running turn included, and its workspace guidance applies from
 the next turn. An untrusted attachment grants no file access and contributes
-no `AGENTS.md`. Revoking trust applies from the next turn: a turn already
-running keeps the folder for its file tools until it ends, while its sandboxed
-commands lose it at once. A read-only attachment still blocks writes where it
-governs the path: by the file tools under every preset, and by a command only
-while the turn is sandboxed (not under `unrestricted`, nor with
+no `AGENTS.md`. Revocation takes effect for file tools and sandboxed commands
+at their next call, including in a running turn. A read-only attachment still
+blocks writes where it governs the path: by the file tools under every
+preset, and by a command only while the turn is sandboxed (not under `unrestricted`, nor with
 `sandbox.enabled` false). A deeper trusted writable attachment can grant
 writes inside its own root. The nearest attachment decides for a delegated
 worker's `cwd` too, at every further hand-over
@@ -175,8 +174,8 @@ worker's `cwd` too, at every further hand-over
 the access mode and attachment. Detach clears active references to it. Later
 turns use the remaining default attachment if eligible, or session scratch if
 none is eligible. A running turn whose working attachment is revoked or
-detached has its next sandboxed command refused. Its file tools keep a
-detached folder, as they keep a revoked one, until the turn ends.
+detached has its next sandboxed command refused. File tools need fresh permission
+to reach the folder unless a separate grant still covers it.
 
 ## Start a conversation with a chosen agent
 

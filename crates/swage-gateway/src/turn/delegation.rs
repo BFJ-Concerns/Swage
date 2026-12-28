@@ -9,8 +9,8 @@ use super::{
     available_skills_for_agent, build_agent_config_for_topic_workspace, build_approval_registrar,
     build_assembly_elements, build_gateway_dispatcher_for_unattended_execution,
     build_session_environment, configuration_hierarchy, dispatch_bounds_for_turn,
-    effective_tool_permissions_record, load_active_skills_for_agent, load_agent_config,
-    load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
+    load_active_skills_for_agent, load_agent_config, load_session_config,
+    load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     reauthorise_session_worker_placement, resolve_authorised_worker_directory,
     resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
     shutdown_sandbox_guard, turn_reasoning_replay,
@@ -539,18 +539,13 @@ impl GatewayDelegatedContextAssembler {
         .await;
         // The child's own dispatcher holds every tool it is sent: a plugin's
         // tool that is a variant joins only once the session and turn exist.
-        let mut effective_tool_permissions = dispatcher.as_ref().map_or_else(
-            || self.effective_tool_permissions.clone(),
-            |dispatcher| {
-                effective_tool_permissions_record(
-                    dispatcher.permissions(),
-                    &dispatcher.enforced_approvals(),
-                    &dispatcher.offered(),
-                    &self.config.tools_without_effect,
-                    dispatcher.registry(),
-                )
-            },
-        );
+        let mut effective_tool_permissions = dispatcher
+            .as_ref()
+            .zip(self.delegated_tools.as_ref())
+            .map_or_else(
+                || self.effective_tool_permissions.clone(),
+                |(dispatcher, tools)| tools.rule_sources.record(dispatcher),
+            );
         // A child on a model that takes no tools is offered none, and its
         // context names none.
         let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
@@ -2089,16 +2084,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         if let Some(placement) = placement.as_ref() {
-            tool_root = ResolvedToolRoot::worker_placement(placement.path.clone());
-            target_agent_config = target_agent_config.with_tool_root(
-                &tool_root.path,
-                vec![tool_root.path.clone()],
-                tool_root.source,
-            );
-            // A placed worker's directory is its whole filesystem authority.
-            target_agent_config.remembered_answers.retain(|subject| {
-                subject.kind() != swage_protocol::client::question::QuestionKind::Location
-            });
+            (target_agent_config, tool_root) =
+                super::configuration::place_worker(target_agent_config, placement.path.clone());
         }
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved
@@ -2138,8 +2125,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                 conversation_position: None,
             },
             "delegated turn",
-            // The child executes without a session; its build's audit belongs
-            // to the sender's.
+            // The child's session binds after this build, so the build's
+            // audit belongs to the sender.
             BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await
@@ -2228,13 +2215,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_agent_id.to_string(),
                 tool_root,
                 child_events.clone(),
-                effective_tool_permissions_record(
-                    target_dispatcher.permissions(),
-                    &target_dispatcher.enforced_approvals(),
-                    &target_dispatcher.offered(),
-                    &target_resolved.tools_without_effect,
-                    target_dispatcher.registry(),
-                ),
+                target_dispatcher_build
+                    .rule_sources
+                    .record(&target_dispatcher),
                 composition.clone(),
                 target_dispatcher.offered(),
                 target_dispatcher_build.delegated_tools,

@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_protocol::client::plugin::{PluginSettingsEdit, SavePluginSettingsSection};
+use swage_protocol::client::plugin::{
+    PluginSettingsEdit, PluginSettingsSectionValues, SavePluginSettingsSection,
+};
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
     session_policy::CallEffect,
@@ -35,6 +37,7 @@ enum Request {
         key: Option<String>,
         revision: u32,
         values: PluginSettingsEdit,
+        baseline: Option<PluginSettingsSectionValues>,
     },
 }
 
@@ -87,6 +90,7 @@ impl super::Tool for PluginSettingsTool {
                 key,
                 revision,
                 values,
+                baseline,
             } => {
                 let caller = ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, context)?;
                 settings::save(
@@ -97,7 +101,7 @@ impl super::Tool for PluginSettingsTool {
                     SavePluginSettingsSection {
                         revision,
                         values,
-                        baseline: None,
+                        baseline,
                     },
                     caller,
                 )

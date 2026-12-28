@@ -145,9 +145,10 @@ afterwards. In **Activity**, choose **Record** and then **Setting changes**.
 Expand **Full state before and after** to see both.
 
 **Through the API.** `POST /api/operator/agent-definitions` and `PUT
-/api/operator/agent-definitions/{agent_id}` both save a whole definition: one
-that already has that id in that scope is replaced without a warning, and a
-field you leave out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}` both save a whole definition, and
+a field you leave out is cleared. `POST` creates an agent: where that scope
+already has one with that id, it answers 409 and leaves that agent as it was.
+`PUT` replaces the agent, or creates it where there is none. `DELETE
 /api/operator/agent-definitions/{agent_id}`, with `topic_id` in the query for
 a topic's own, deletes one. A complete request to `POST`:
 
@@ -304,9 +305,9 @@ the conversation it came from is deleted.
 `surface` lists and reads any conversation's surfaces and the surface library,
 and makes the changes the surface panel and the library make: create and
 rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, save a surface to the library, change a library entry's name,
-description or tags, and delete a library entry. A note
-it leaves or edits is recorded as that agent's.
+delete notes, put a removed module or note back, save a surface to the
+library, change a library entry's name, description or tags, and delete a
+library entry. A note it leaves or edits is recorded as that agent's.
 
 `workflow` lists a topic's saved workflows and reads one with its script, so
 that an agent asked to change a workflow can start from what is saved; it
@@ -1066,7 +1067,11 @@ started then. The folder the turn is working in is the exception: detach it,
 or revoke its trust, and the turn's next command is refused, since the turn
 keeps its working directory and that directory is no longer granted; the
 next turn works in the topic's remaining default folder, or in its scratch
-directory if there is none. Each such change of a running turn's sandbox is in the audit
+directory if there is none. The file tools follow the same change at their
+next call: one that reaches into a folder you took away asks you, as it would
+for any place the agent was not given. A place you allowed in answer to a
+question stays open. An agent delegated to work in a folder loses it in the
+same way. Each such change of a running turn's sandbox is in the audit
 trail as a `sandbox_policy_changed` event, with the policy it changed to.
 
 The child receives only named settings from the gateway's environment, listed

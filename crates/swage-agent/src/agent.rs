@@ -4590,7 +4590,7 @@ impl Agent {
         AgentToolContext {
             tool_call_record_id: record_id,
             admission: admission.clone(),
-            allowed_paths: self.config.allowed_paths.clone(),
+            allowed_paths: self.config.standing_paths(),
             tool_output_directory: self.config.tool_output_directory.clone(),
             ..ctx
         }

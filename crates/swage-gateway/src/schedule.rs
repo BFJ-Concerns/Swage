@@ -971,7 +971,7 @@ pub(crate) async fn stop_script(
 }
 
 /// Send again, for `caller`, what a run's destinations have not received: to
-/// the one at the position `destination`, or to each that
+/// the one at the position `request.destination`, or to each that
 /// [`delivery::goes_next`] picks. A run that failed for no other reason has
 /// done its work once all of it has arrived, and is recorded as completed.
 /// Answers with the run as it stands, and with why where a destination still
@@ -980,7 +980,7 @@ pub(crate) async fn send_run_again(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
-    destination: Option<u32>,
+    request: wire::SendRunAgainRequest,
     caller: RouteCaller,
 ) -> Result<wire::ScheduleRun, GatewayError> {
     // As with Run now, a disconnected caller must not abandon an
@@ -991,7 +991,7 @@ pub(crate) async fn send_run_again(
     let _stops_when_dropped = caller.agent().is_some().then(|| stop.clone().drop_guard());
     let state = state.clone();
     tokio::spawn(async move {
-        retry_deliveries(&state, schedule_id, run_id, destination, caller, &stop).await
+        retry_deliveries(&state, schedule_id, run_id, request, caller, &stop).await
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
@@ -1001,7 +1001,7 @@ async fn retry_deliveries(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
-    destination: Option<u32>,
+    request: wire::SendRunAgainRequest,
     caller: RouteCaller,
     stop: &CancellationToken,
 ) -> Result<wire::ScheduleRun, GatewayError> {
@@ -1024,6 +1024,7 @@ async fn retry_deliveries(
     let sending = SendingRun::begin(state, run_id)?;
     let deliveries =
         delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
+    let destination = request.destination;
     let again: Vec<_> = match destination {
         None => {
             let next = delivery::goes_next(&deliveries);
@@ -1047,6 +1048,18 @@ async fn retry_deliveries(
             vec![chosen]
         }
     };
+    // Compare under the sending claim. Even the same address could now
+    // have the message if another page retried it and got no answer.
+    if let Some(expected) = request.expected
+        && !expected
+            .iter()
+            .map(|one| (one.position, one.at))
+            .eq(again.iter().map(|one| (one.position, one.updated_at)))
+    {
+        return Err(GatewayError::ValidationError(
+            "Delivery has changed since you opened this run. Nothing was sent again. Check the destinations before trying again.".into(),
+        ));
+    }
     if again.is_empty() {
         return Err(GatewayError::ValidationError(
             "No failed delivery is on record to retry, so nothing was sent again.".into(),

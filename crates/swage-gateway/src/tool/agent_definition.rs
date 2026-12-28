@@ -636,6 +636,7 @@ impl Tool for AgentDefinitionTool {
                 let _write = gateway.agent_definition_writes.lock().await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
+                let guard = gateway.config_updates.lock().await;
                 let Some(current) = stored(gateway, &id, topic_id).await? else {
                     return Err(invalid(format!(
                         "no agent definition '{id}' exists {}; use action 'create' to add one",
@@ -677,10 +678,15 @@ impl Tool for AgentDefinitionTool {
                         current.output_max_retries,
                     ),
                 };
-                let change =
-                    service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
-                        .await
-                        .map_err(map)?;
+                let change = service::upsert_agent_definition_locked(
+                    gateway,
+                    guard,
+                    definition,
+                    NAME,
+                    session_id(ctx),
+                )
+                .await
+                .map_err(map)?;
                 changed(gateway, change).await
             }
             "delete" => {
@@ -805,6 +811,36 @@ mod tests {
         let ctx = GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
             .with_app_state(Some(state.clone()));
         (ctx, state, storage, topic.id)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partial_update_keeps_a_bundle_rename_already_under_way() {
+        let (ctx, state, _, _) = session_ctx().await;
+        let mut create = heron(None);
+        let denying = |name: &str| json!({"allow":["*"],"deny":[name],"bundles":{}});
+        create["tool_permissions"] = denying("review");
+        AgentDefinitionTool.execute(create, &ctx).await.unwrap();
+        let saving = state.config_updates.lock().await;
+        let current = stored(&state, "heron", None).await.unwrap().unwrap();
+        let mut edit = Box::pin(AgentDefinitionTool.execute(
+            json!({
+                "action":"update","id":"heron","display_name":"Changed"
+            }),
+            &ctx,
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut edit)
+                .await
+                .is_err()
+        );
+        service::replace_agent_tool_permissions(&state, &current, denying("checks"))
+            .await
+            .unwrap();
+        drop(saving);
+        edit.await.unwrap();
+        let saved = stored(&state, "heron", None).await.unwrap().unwrap();
+        assert_eq!(saved.display_name, "Changed");
+        assert_eq!(saved.tool_permissions, Some(denying("checks")));
     }
 
     fn heron(scope: Option<&str>) -> Value {

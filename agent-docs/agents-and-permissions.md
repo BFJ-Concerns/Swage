@@ -127,9 +127,10 @@ the whole prior and new state; expand **Full state before and after** to read
 them.
 
 **API.** `POST /api/operator/agent-definitions` and `PUT
-/api/operator/agent-definitions/{agent_id}` each save a whole definition,
-creating it or replacing the one with that id at that scope without a refusal;
-an optional field left out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}` each save a whole definition; an
+optional field left out is cleared. `POST` creates one, and answers 409 where
+the scope already has a definition of that id, changing nothing. `PUT`
+replaces the one with that id at that scope, or creates it. `DELETE
 /api/operator/agent-definitions/{agent_id}` (`topic_id` in the query for a
 topic's) deletes one and answers with `schedules_without_agent`. A complete
 `POST` body:
@@ -192,7 +193,7 @@ parameters and body schema and runs nothing.
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic. `set_default` and `clear_default` choose the starting agent, as `topic`'s `set_default_agent` does, and are reviewed as it is (`CallEffect::Admit`). Each action is asked about apart |
 | `model_provider` | `list`; `update`: see [Model settings](#model-settings) | The install's providers and models |
 | `session_effort` (in `session-authoring`, not in the `configuration` bundle) | `read`; `set`: see [The session's effort](#the-sessions-effort) | The calling session's chosen effort only |
-| `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's Settings document, and the saved [provider call wrappers](interfaces-and-tooling.md#plugin-provider-call-wrappers). See [Settings from an agent](#settings-from-an-agent) |
+| `settings` | Route-made (`tool/resource/settings.rs`): `get_settings`, `change_settings`, `discover_provider_models`, `check_provider_model`, `describe_provider_capabilities`, `get_provider_wrappers`, `save_provider_wrappers`, `get_restart_status`, `restart_gateway` | The install's [Settings document](#settings-from-an-agent) and [provider call wrappers](#editing-provider-call-wrappers) |
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
@@ -202,12 +203,12 @@ parameters and body schema and runs nothing.
 | `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | The questions in Activity's *Waiting on you*. See [Answering another conversation's question](#answering-another-conversations-question) |
-| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
+| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `restore_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `restore_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, the calling agent's id as `actor` and the calling session. Answering a run is `workflow_hold`'s and `run_event_post`'s in the agent's own topic, and `workflow_question`'s in any. |
 | `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | What a workflow run in any topic waits for. See [Answering a workflow run](#answering-a-workflow-run) |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
 | `security_settings` | `read` with `scope` (`install`, `topic` or `session`), `save` with `scope` (`install` or `topic`); `topic_id` for topic scope only | Session scope reads the running session's `permission_preset`; a `save` there is refused, the preset being the person's to switch. Installation and topic scope support `sandbox_enabled`, `sandbox_network`, `local_sockets`, `egress_hosts`, `require_approval`, `access_gate` (install only), and `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. See [Editing security lists](#editing-security-lists) for the required `list_baseline` |
-| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+| `plugin_settings` (not in the bundle) | `list`, `read` with `plugin`, `section` and optional `key`, or `save` with those arguments plus `revision`, `values` and optional `baseline` | A plugin section's defaults or one catalogue key's values. See [Editing plugin settings](#editing-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable`, `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`, `revoke_secret` without `secret_id`; enablement changes with `scope` (`topic`, `install`, `none` for install only) and `topic_id` (`topic_id` alone means `scope` `topic`), defaulting with neither to the session's topic or, in the general scope, the install | Installed plugins, their enablement and secret grants, through `plugin::installation` and `PluginService::{remove, set_secret_binding}`; recorded as `plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_removed`, `secret_granted` and `secret_revoked` audit events against the session, not as `configuration_change`. `list` gives each plugin's declared `secrets` with `granted_secret_id`. An agent's grant is refused unless the secret is managed and owned by `agent`, checked in the transaction that writes it (`PluginStore::set_plugin_secret_grant`): a plugin's isolate reads what it is granted, and the agent may have installed it. `remove` and `revoke_secret` are `Act`; `install`, `enable` and `grant_secret` are `Admit`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read`, and a route-made tool's `explain` and the operations that
@@ -337,6 +338,57 @@ an agent's address is at it, so the service stays reachable.
 
 No tool lists the models of a provider not yet saved, reads a provider's
 sign-in, or signs a provider in or out.
+
+### Editing plugin settings
+
+Use `plugin_settings` to `list` sections and catalogue keys. Read the
+section with a model's `key` for its effective values or omit the key for
+the defaults. To save, keep the same plugin, section and optional key.
+Copy the entire `read` result into `baseline`, including `overridden` for a
+model, and send its `revision` alongside it.
+
+Send only edited fields in `values`. Omitted fields and those unchanged
+from the reading keep their latest values. Without `baseline`, a values
+object replaces the whole section and requires every field. To clear a
+model override, send `values: null` with the original baseline.
+
+Swage refuses the save if the plugin revision changed, the override was
+removed or the settings being reset changed. Read again and apply only
+the requested change to the fresh reading. If edits conflict, ask the
+person which to keep.
+
+Saving a values object pins the complete resulting section. Stored changes
+leave a `configuration_change` against the calling session, even when
+pinning newly inherited fields leaves the effective values unchanged.
+Repeating the same save or reset leaves no such entry. See [Reply controls
+and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings).
+
+### Editing provider call wrappers
+
+Use `settings`' `get_provider_wrappers` before `save_provider_wrappers`.
+In `body`, send the original `saved` list in `replaces` and the complete
+desired list in `wrappers`, each in request order. Include only `plugin`,
+`wrapper` and `revision` per entry. Use `offered` for additions and updates.
+Keep a wrapper with its own `problem` unless the person chooses to update
+or remove it. It blocks provider calls while in force.
+
+For a valid empty list send `replaces: []` and omit `replace_unreadable`. A
+top-level `problem` means the file could not be read as a list, even though
+`saved` is also empty. Explain what went wrong and that saving would
+overwrite the file. Only if the person chooses to replace it, copy that
+reading's `unreadable_revision` into `replace_unreadable` alongside
+`replaces: []` and `wrappers`. Without that string replacement is refused.
+
+Swage refuses a save if the list changes or becomes unreadable, or if
+someone edits or repairs the unreadable file. Read again and rebuild the
+request, preserving other edits. Ask the person about conflicts and get a
+fresh decision before replacing a different unreadable revision.
+
+A save is `Admit`. Changing the list or replacing an unreadable file leaves
+a `configuration_change` against the calling session. An identical list
+leaves no such entry. Check `restart_required` and restart only with the
+person's agreement, since every running turn ends. See [Saving wrappers
+with the settings tool](interfaces-and-tooling.md#saving-wrappers-with-the-settings-tool).
 
 ### Model settings
 
@@ -1203,6 +1255,15 @@ the policy. Attaching or detaching a topic's folder, relinking it and
 changing its trust are such changes. A turn keeps the isolation it started
 at: a policy the sandbox cannot be started under again, or that cannot be
 recorded, fails the call.
+
+A file tool runs in the gateway, so it reads the session's folders at each
+call instead (`turn::session_folders`, kept on `GatewayToolContext::folders`):
+the attached and trusted ones, or a placed worker's directory where
+`reauthorise_session_worker_placement` still allows it. The turn's
+configuration names those of its `allowed_paths` that can be taken away
+(`AgentConfig::withdrawable_paths`), and a call's own context carries only the
+others, so a location the person allowed keeps its place among them when an
+attachment at the same path goes.
 
 #### Refusing what acts as the person
 

@@ -1826,11 +1826,17 @@ pub enum ModuleSourceReplacement {
     Stale(SurfaceModule),
 }
 
-/// A module removed from its surface, with the notes that hung on it.
-#[derive(Debug, Clone)]
+/// A module removed from its surface, with the notes that hung on it. The
+/// record of the removal holds it whole, which is what the module is put
+/// back from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemovedSurfaceModule {
+    #[serde(flatten)]
     pub module: SurfaceModule,
     pub annotations: Vec<SurfaceAnnotation>,
+    /// The modules that came after it, in order. It goes back before the
+    /// first of them still there, wherever that has moved since.
+    pub followed_by: Vec<Uuid>,
 }
 
 /// A note hung on one of a surface's modules — the shared reference a user and

@@ -99,9 +99,9 @@ pub async fn send_schedule_run_again(
     Path((id, run_id)): Path<(Uuid, Uuid)>,
     payload: Option<Json<schedule_wire::SendRunAgainRequest>>,
 ) -> Result<Json<schedule_wire::ScheduleRun>, ApiError> {
-    let destination = payload.and_then(|Json(request)| request.destination);
+    let request = payload.map(|Json(request)| request).unwrap_or_default();
     Ok(Json(
-        crate::schedule::send_run_again(&state, id, run_id, destination, caller).await?,
+        crate::schedule::send_run_again(&state, id, run_id, request, caller).await?,
     ))
 }
 

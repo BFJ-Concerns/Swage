@@ -114,6 +114,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export how far browser page input got");
     client::browser_page::CloseBrowserPageRequest::export_all(&cfg)
         .expect("export closing a browser page");
+    client::browser_page::CloseBrowserPageResponse::export_all(&cfg)
+        .expect("export the result of closing a browser page");
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");

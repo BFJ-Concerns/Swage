@@ -1428,6 +1428,11 @@
           "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
           "type": "string"
         },
+        "agent_pictures_withheld": {
+          "default": false,
+          "description": "Private input has ruled out pictures for the agent until this page closes.",
+          "type": "boolean"
+        },
         "dialog": {
           "anyOf": [
             {
@@ -2123,6 +2128,19 @@
       ],
       "type": "object"
     },
+    "CloseBrowserPageResponse": {
+      "description": "What the agent can see once the person has finished with the page.",
+      "properties": {
+        "agent_pictures_withheld": {
+          "description": "The page was handed back with pictures withheld until it closes.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent_pictures_withheld"
+      ],
+      "type": "object"
+    },
     "CommunicationConfig": {
       "additionalProperties": false,
       "description": "Messaging between agents: what a delegation carries and how long a\nmessage waits. It has no Settings control; the file sets it and a\ngeneral save carries it unchanged.",
@@ -2806,12 +2824,31 @@
         "archived": {
           "type": "boolean"
         },
+        "call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "excerpt": {
           "type": "string"
         },
         "message_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "message_preview": {
+          "description": "The session list's alternative label when there are no typed opening words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opening_message": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "session_id": {
           "format": "uuid",
@@ -4312,6 +4349,13 @@
             "$ref": "#/$defs/ToolWithoutEffect"
           },
           "type": "array"
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -4455,6 +4499,13 @@
             "array",
             "null"
           ]
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "without_effect": {
           "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
@@ -4907,6 +4958,25 @@
           "type": "string"
         }
       ]
+    },
+    "ExpectedDelivery": {
+      "description": "The destination and latest attempt shown before sending again.",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "position": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "position",
+        "at"
+      ],
+      "type": "object"
     },
     "ExternalChannelIntegration": {
       "description": "An external channel integration that can receive delivered output.",
@@ -9422,6 +9492,13 @@
             "$ref": "#/$defs/PlacedProviderWrapper"
           },
           "type": "array"
+        },
+        "unreadable_revision": {
+          "description": "Opaque identifier for the bytes of a file that could be read but could not be\ninterpreted as a wrapper list. Without it an unreadable file cannot be replaced.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -10493,7 +10570,7 @@
           "type": "string"
         },
         "next_to_send": {
-          "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+          "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
           "type": "boolean"
         },
         "partly_received": {
@@ -10902,6 +10979,13 @@
       "additionalProperties": false,
       "description": "Replaces the list of wrappers around the install's provider calls.",
       "properties": {
+        "replace_unreadable": {
+          "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "replaces": {
           "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
           "items": {
@@ -12288,6 +12372,17 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "expected": {
+          "default": null,
+          "description": "The deliveries the person saw selected, in run order. Where given,\nsend nothing if the selection or any of those attempts has changed.",
+          "items": {
+            "$ref": "#/$defs/ExpectedDelivery"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -15493,8 +15588,20 @@
     },
     "ThreadQuery": {
       "properties": {
+        "around_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "around_message_id": {
           "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
           "type": [
             "string",
             "null"
@@ -21176,6 +21283,9 @@
     "close_browser_page": {
       "$ref": "#/$defs/CloseBrowserPageRequest"
     },
+    "close_browser_page_response": {
+      "$ref": "#/$defs/CloseBrowserPageResponse"
+    },
     "conversation": {
       "$ref": "#/$defs/ConversationResponse"
     },
@@ -21812,6 +21922,7 @@
     "browser_page_input",
     "browser_page_input_response",
     "close_browser_page",
+    "close_browser_page_response",
     "pending_questions",
     "answer_pending_question",
     "pending_question_answer",

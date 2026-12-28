@@ -2749,3 +2749,218 @@ async fn successive_file_reads_grow_the_wire_request_by_one_result_each() {
         [1, 2, 4, 8, 16].map(|i| requests[i].len())
     );
 }
+
+/// Holds a turn between two of its calls, so that a test can act as the
+/// person does while the turn runs.
+struct HoldTool {
+    reached: Arc<tokio::sync::Notify>,
+    go_on: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl swage_tool::tool::Tool for HoldTool {
+    fn name(&self) -> &str {
+        "hold"
+    }
+
+    fn description(&self) -> &str {
+        "Waits to be told to go on."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    async fn execute(
+        &self,
+        _params: Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        self.reached.notify_one();
+        self.go_on.notified().await;
+        Ok(json!({ "output": "went on" }))
+    }
+}
+
+/// How a person comes to take a folder back from a running turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TakenAway {
+    Detached,
+    Untrusted,
+}
+
+/// A turn is given a folder, and the person takes it away between two of the
+/// turn's calls. The calls after that ask for the folder, and with the answer
+/// no they neither read nor write in it. Where the person has also allowed the
+/// place in answer to a question, it stays open and nothing is asked.
+async fn folder_taken_away_during_a_turn(
+    permissions: &[&str],
+    is_working_folder: bool,
+    taken: TakenAway,
+    also_allowed: bool,
+) {
+    use swage_protocol::client::question::{
+        LocationAccess, QuestionSubject, RememberedAnswer, RememberedFor,
+    };
+    let case = format!("{permissions:?}, working {is_working_folder}, {taken:?}");
+    let _guard = SwageHomeGuard::isolate();
+    let files = tempfile::TempDir::new().unwrap();
+    let folder = files.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("notes.txt"), "the person's notes").unwrap();
+    // A path from the working folder, where the folder is that.
+    let named = |file: &str| match is_working_folder {
+        true => file.to_owned(),
+        false => folder.join(file).to_string_lossy().into_owned(),
+    };
+    let provider = MockProvider::new(vec![
+        native_call("before", "file_read", json!({"path": named("notes.txt")})),
+        native_call("hold", "hold", json!({})),
+        native_call(
+            "write",
+            "file_write",
+            json!({"path": named("new.txt"), "content": "written after"}),
+        ),
+        native_call("read", "file_read", json!({"path": named("notes.txt")})),
+        native_call("list", "file_list", json!({"path": named(".")})),
+        native_done(),
+    ]);
+    let (reached, go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let mut tools = native_file_tools();
+    tools.push(Arc::new(HoldTool {
+        reached: Arc::clone(&reached),
+        go_on: Arc::clone(&go_on),
+    }));
+    let config = crate::support::unsandboxed_config_with_approvals(vec![]);
+    let (router, addr, storage) = start_test_server_with_tools(provider, config, tools).await;
+    allow_tools_everywhere(&storage, &["file_write", "hold"]).await;
+    let (_, conversation) = http(&router, "POST", "/api/conversations").await;
+    let id = conversation["id"].as_str().unwrap();
+    let session_id = id.parse().unwrap();
+    let topic = storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let attached = storage
+        .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+            topic_id: topic,
+            label: "Folder".into(),
+            path: folder.to_string_lossy().into_owned(),
+            permissions: permissions.iter().map(ToString::to_string).collect(),
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    if is_working_folder {
+        storage
+            .set_session_active_workspace(session_id, Some(attached.id))
+            .await
+            .unwrap();
+    }
+    if also_allowed {
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::Location {
+                        path: folder.to_string_lossy().into_owned(),
+                        access: LocationAccess::Write,
+                    },
+                    remembered_for: RememberedFor::Everywhere,
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let (mut sink, mut stream) = connect_ws(addr, id).await;
+    ws_send(&mut sink, json!({"type": "send_message", "content": "go"})).await;
+    tokio::time::timeout(Duration::from_secs(20), reached.notified())
+        .await
+        .expect("the turn reaches its hold");
+    let attachment = format!("/api/topics/{topic}/workspaces/{}", attached.id);
+    let (status, body) = match taken {
+        TakenAway::Detached => {
+            live_http_json(addr, reqwest::Method::DELETE, &attachment, None).await
+        }
+        TakenAway::Untrusted => {
+            live_http_json(
+                addr,
+                reqwest::Method::PUT,
+                &format!("{attachment}/trust"),
+                Some(json!({"is_trusted": false})),
+            )
+            .await
+        }
+    };
+    assert!(status.is_success(), "{case}: {status} {body}");
+    go_on.notify_one();
+
+    let mut asked = Vec::new();
+    let complete = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let event = ws_recv_lenient(&mut stream).await.unwrap();
+            if event["type"] == "approval_required" {
+                asked.push(event["subject"].clone());
+                ws_send(
+                    &mut sink,
+                    json!({"type": "approval_decision", "approval_id": event["approval_id"], "decision": "rejected"}),
+                )
+                .await;
+            }
+            if event["type"] == "turn_complete" {
+                break event;
+            }
+            assert_ne!(event["type"], "error", "{case}: {event}");
+        }
+    })
+    .await
+    .expect("the turn completes");
+
+    let before = native_result(&storage, &complete, "before").await;
+    assert_eq!(before.status.as_deref(), Some("success"), "{case}");
+    for call_id in ["write", "read", "list"] {
+        let call = native_result(&storage, &complete, call_id).await;
+        let expected = if also_allowed { "success" } else { "rejected" };
+        assert_eq!(
+            call.status.as_deref(),
+            Some(expected),
+            "{case}: {call_id} after the folder was taken away: {:?}",
+            call.result
+        );
+    }
+    assert_eq!(folder.join("new.txt").exists(), also_allowed, "{case}");
+    assert_eq!(
+        asked.len(),
+        if also_allowed { 0 } else { 3 },
+        "{case}: {asked:?}"
+    );
+    for subject in asked {
+        assert_eq!(subject["path"], folder.to_string_lossy().as_ref(), "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_folder_taken_away_during_a_turn_is_closed_to_its_file_tools() {
+    folder_taken_away_during_a_turn(&["read"], false, TakenAway::Detached, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_no_longer_trusted_during_a_turn_is_closed_to_its_file_tools() {
+    folder_taken_away_during_a_turn(&["read", "write"], false, TakenAway::Untrusted, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_working_folder_taken_away_during_a_turn_is_closed_to_its_file_tools() {
+    folder_taken_away_during_a_turn(&["read"], true, TakenAway::Detached, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_taken_away_stays_open_where_the_person_also_allowed_the_place() {
+    folder_taken_away_during_a_turn(&["read", "write"], false, TakenAway::Detached, true).await;
+}

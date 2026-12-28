@@ -616,6 +616,16 @@ pub(crate) async fn ensure_url_target_is_safe(
     parsed_url: &reqwest::Url,
     tool_name: &str,
 ) -> Result<(), ToolError> {
+    check_url_target(parsed_url, tool_name, std::convert::identity).await
+}
+
+/// Let a caller explain how to allow a local destination. A failed lookup
+/// or an unreadable interface list does not establish that it is local.
+pub(crate) async fn check_url_target(
+    parsed_url: &reqwest::Url,
+    tool_name: &str,
+    local: impl Fn(String) -> String + Copy,
+) -> Result<(), ToolError> {
     let host = parsed_url
         .host()
         .ok_or_else(|| ToolError::InvalidParameters {
@@ -632,15 +642,15 @@ pub(crate) async fn ensure_url_target_is_safe(
 
     // An address literal is checked as written; only a name is looked up.
     let host = match host {
-        url::Host::Ipv4(ip) => return ensure_public_ip(IpAddr::V4(ip), tool_name),
-        url::Host::Ipv6(ip) => return ensure_public_ip(IpAddr::V6(ip), tool_name),
+        url::Host::Ipv4(ip) => return ensure_public_ip(IpAddr::V4(ip), tool_name, local),
+        url::Host::Ipv6(ip) => return ensure_public_ip(IpAddr::V6(ip), tool_name, local),
         url::Host::Domain(host) => host,
     };
 
     if is_blocked_hostname(host) {
         return Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
-            message: format!("Blocked private or metadata destination: {host}"),
+            message: local(format!("Blocked private or metadata destination: {host}")),
         });
     }
 
@@ -654,7 +664,7 @@ pub(crate) async fn ensure_url_target_is_safe(
     let mut saw_address = false;
     for addr in resolved {
         saw_address = true;
-        ensure_public_ip(addr.ip(), tool_name)?;
+        ensure_public_ip(addr.ip(), tool_name, local)?;
     }
 
     if !saw_address {
@@ -673,16 +683,20 @@ fn is_blocked_hostname(host: &str) -> bool {
         .any(|blocked| host.eq_ignore_ascii_case(blocked))
 }
 
-fn ensure_public_ip(ip: IpAddr, tool_name: &str) -> Result<(), ToolError> {
+fn ensure_public_ip(
+    ip: IpAddr,
+    tool_name: &str,
+    local: impl FnOnce(String) -> String,
+) -> Result<(), ToolError> {
     if swage_provider::endpoint_reach::is_private_or_metadata_address(ip) {
         return Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
-            message: format!("Blocked private or metadata destination: {ip}"),
+            message: local(format!("Blocked private or metadata destination: {ip}")),
         });
     }
     let message = match swage_provider::own_addresses::leads_here(ip) {
         Ok(false) => return Ok(()),
-        Ok(true) => format!("Blocked destination on this machine: {ip}"),
+        Ok(true) => local(format!("Blocked destination on this machine: {ip}")),
         Err(error) => format!(
             "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
         ),
@@ -704,7 +718,7 @@ fn ensure_connected_peer_is_safe(
         });
     };
 
-    ensure_public_ip(remote_addr.ip(), tool_name)
+    ensure_public_ip(remote_addr.ip(), tool_name, std::convert::identity)
 }
 
 /// Convert HTML bytes to readable plain text using html2text.

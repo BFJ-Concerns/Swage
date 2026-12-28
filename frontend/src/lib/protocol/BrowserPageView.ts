@@ -25,6 +25,10 @@ window: string,
  */
 popup: boolean,
 /**
+ * Private input has ruled out pictures for the agent until this page closes.
+ */
+agent_pictures_withheld?: boolean,
+/**
  * The page as a picture. Absent while it cannot be drawn, as when it is
  * waiting on a `dialog`.
  */

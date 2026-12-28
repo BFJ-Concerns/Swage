@@ -1103,6 +1103,13 @@
             "$ref": "#/$defs/ToolWithoutEffect"
           },
           "type": "array"
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -3003,7 +3010,7 @@
           "type": "string"
         },
         "next_to_send": {
-          "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+          "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
           "type": "boolean"
         },
         "partly_received": {

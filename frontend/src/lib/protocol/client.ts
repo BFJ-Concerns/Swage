@@ -20,6 +20,7 @@ import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
 import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
+import type { CloseBrowserPageResponse } from "./CloseBrowserPageResponse";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDeletionResponse } from "./ConversationDeletionResponse";
@@ -296,7 +297,7 @@ export async function createConversation(body?: CreateConversationRequest): Prom
   return request<ConversationResponse>("POST", `/api/conversations`, body);
 }
 
-/** Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Each match shows a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the next page, pass `next_cursor` as `query.cursor`. */
+/** Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Excludes copies inherited by branches and results of earlier conversation searches. Each match shows a masked excerpt, time and speaker. Identify the conversation by its opening words in `opening_message` when available. Open a match with `get_thread`. For the next page, repeat the search with `next_cursor` unchanged as `query.cursor`. */
 export async function searchConversations(text: string, cursor?: string | null): Promise<ConversationSearchResponse> {
   const query = new URLSearchParams();
   query.set("text", text);
@@ -374,10 +375,12 @@ export async function createConversationBranch(id: string, body: CreateConversat
   return request<ConversationBranchResponse>("POST", `/api/conversations/${encodeURIComponent(id)}/branches`, body);
 }
 
-/** Read the whole thread and its branch lineage with `thread_id` as `path.id`. To read just a search match and nearby messages, also pass its `message_id` as `query.around_message_id`. */
-export async function getThread(id: string, aroundMessageId?: string | null): Promise<ConversationThreadDetail> {
+/** Read the whole thread and its branch lineage with `thread_id` as `path.id`. Add `message_id` as `query.around_message_id` to read just that message and its neighbours. For a match in a tool result, also pass the match's `call_id` as `query.around_call_id` and the original search text as `query.text` to open the matching passage. */
+export async function getThread(id: string, aroundMessageId?: string | null, aroundCallId?: string | null, text?: string | null): Promise<ConversationThreadDetail> {
   const query = new URLSearchParams();
   if (aroundMessageId != null) query.set("around_message_id", aroundMessageId);
+  if (aroundCallId != null) query.set("around_call_id", aroundCallId);
+  if (text != null) query.set("text", text);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ConversationThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${suffix}`);
 }
@@ -674,6 +677,16 @@ export async function deleteSurfaceModule(surfaceId: string, moduleId: string): 
   return request<DeleteSurfaceModuleResponse>("DELETE", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}`);
 }
 
+/** Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands. */
+export async function restoreSurfaceModule(surfaceId: string, moduleId: string): Promise<SurfaceResponse> {
+  return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/restore`);
+}
+
+/** Put a removed note back on its module as it was. Refused where the module is no longer on the surface. */
+export async function restoreSurfaceAnnotation(surfaceId: string, annotationId: string): Promise<SurfaceAnnotationView> {
+  return request<SurfaceAnnotationView>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/annotations/${encodeURIComponent(annotationId)}/restore`);
+}
+
 /** Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order. */
 export async function moveSurfaceModule(surfaceId: string, moduleId: string, body: MoveSurfaceModuleRequest): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/position`, body);
@@ -863,8 +876,8 @@ export async function useBrowserPage(id: string, body: BrowserPageInputRequest):
 }
 
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */
-export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<void> {
-  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
+export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<CloseBrowserPageResponse> {
+  return request<CloseBrowserPageResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */

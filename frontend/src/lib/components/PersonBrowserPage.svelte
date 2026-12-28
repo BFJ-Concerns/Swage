@@ -23,9 +23,11 @@
   interface Props {
     pageId: string;
     onNavigate?: (path: string) => void;
+    onPageOpened?: (sessionId: string) => void;
+    onPicturesWithheld?: (sessionId: string) => void;
   }
 
-  let { pageId, onNavigate }: Props = $props();
+  let { pageId, onNavigate, onPageOpened, onPicturesWithheld }: Props = $props();
 
   // One of these is for one page, whatever the address bar goes on to: what
   // is done here never reaches another. A new page is given a new one.
@@ -98,7 +100,9 @@
 
     async function learnSession(): Promise<void> {
       const { pages } = await generated.listBrowserPages();
-      if (followed) sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
+      if (!followed) return;
+      sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
+      if (sessionId) onPageOpened?.(sessionId);
     }
 
     async function follow(): Promise<void> {
@@ -169,8 +173,10 @@
       if (how === "finish") await queue.settled();
       if (refused || overtaken()) return;
       told = true;
-      await generated.closeBrowserPage(id, { finished: how === "finish" });
-      if (!overtaken()) onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
+      const closed = await generated.closeBrowserPage(id, { finished: how === "finish" });
+      if (overtaken()) return;
+      if (sessionId && closed.agent_pictures_withheld) onPicturesWithheld?.(sessionId);
+      onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
       if (overtaken()) return;
       if (error instanceof ApiError && error.is("not_found")) ended = error.message;
@@ -222,6 +228,9 @@
       <div class="way-out">
         {#if sessionId}
           <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
+          {#if view?.agent_pictures_withheld}
+            <p class="notice" role="status">To protect what you typed, the agent gets no pictures until this page closes. It can still read the text. A page opened afresh can be pictured.</p>
+          {/if}
           <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={ending !== null} onclick={() => void close("finish")}>Hand back to agent</button>
           <button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close without finishing</button>
         {:else}

@@ -82,6 +82,9 @@ pub(super) struct PolicySource {
     pub(super) topic_id: Option<Uuid>,
     pub(super) active_workspace_attachment_id: Option<Uuid>,
     pub(super) session_id: Option<Uuid>,
+    /// A delegation builds the sandbox before its child session exists.
+    /// The build and its audit still belong to the sender.
+    pub(super) delegated_session: std::sync::OnceLock<Uuid>,
     pub(super) turn_id: Option<Uuid>,
     /// The turn's git credential bridge, which every policy derived for the
     /// turn points git at.
@@ -110,11 +113,13 @@ impl PolicySource {
             attachments.unwrap_or_default(),
             self.active_workspace_attachment_id,
         );
-        apply_worker_placement_permission(
-            &mut policy,
-            &self.agent_config,
-            self.session_metadata.as_ref(),
-        );
+        if super::worker_placement_metadata_present(self.session_metadata.as_ref()) {
+            apply_worker_placement_permission(
+                &mut policy,
+                &self.agent_config,
+                self.placement_access().await,
+            );
+        }
         // The attachments were looked at as they were read; a placed worker's
         // directory is the one its session recorded.
         policy.active_workspace.take_if(|grant| {
@@ -134,6 +139,50 @@ impl PolicySource {
             attachments_known,
         );
         policy
+    }
+
+    /// A worktree can be outside the folder that authorised it. Its path
+    /// alone cannot tell whether the source still allows writes.
+    async fn placement_access(&self) -> Option<swage_protocol::client::question::LocationAccess> {
+        use swage_protocol::client::question::LocationAccess;
+        let access = |write| {
+            if write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            }
+        };
+        let Some(session_id) = self
+            .session_id
+            .or_else(|| self.delegated_session.get().copied())
+        else {
+            // Provisioning only. bind_placement checks the child session
+            // before the worker can make its first call.
+            let write = self
+                .session_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            return Some(access(write));
+        };
+        let session = match self.state.storage.get_session(session_id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "cannot read the session a worker's placement is recorded in");
+                return None;
+            }
+        };
+        match super::reauthorise_session_worker_placement(&self.state, &session).await {
+            Ok(placement) => placement
+                .filter(|place| place.path == self.agent_config.working_directory)
+                .map(|place| access(place.can_write)),
+            Err(error) => {
+                tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
+                None
+            }
+        }
     }
 
     /// What the turn's commands may reach as the record stands: the one
@@ -402,6 +451,29 @@ impl TurnSandbox {
             _ended_on_drop: ended.clone().drop_guard(),
             ended,
         })
+    }
+
+    /// Use the same placement record as the child's file tools. Check it
+    /// before the first call too, since the attachment may have changed
+    /// between choosing a directory and starting this sandbox.
+    pub(super) async fn bind_placement(
+        &self,
+        session_id: Uuid,
+    ) -> Result<(), swage_core::SandboxError> {
+        if !super::worker_placement_metadata_present(self.source.session_metadata.as_ref()) {
+            return Ok(());
+        }
+        let Some(live) = &self.live else {
+            return Ok(());
+        };
+        let mut current = live.write().await;
+        if *self.source.delegated_session.get_or_init(|| session_id) != session_id {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "the worker's folder belongs to another session".into(),
+            });
+        }
+        self.derive_again(&mut current, self.grants.revision())
+            .await
     }
 
     /// How the turn is isolated, settled when it started and the same for
@@ -729,6 +801,7 @@ mod tests {
         )
         .unwrap();
         let mut source = PolicySource {
+            delegated_session: Default::default(),
             state,
             config,
             credentials,
@@ -801,6 +874,7 @@ mod tests {
         let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
         attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
         let source = PolicySource {
+            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -869,6 +943,7 @@ mod tests {
             .await
             .unwrap();
         let source = PolicySource {
+            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -926,6 +1001,7 @@ mod tests {
         let worktree = state.config_root.join(&made);
         std::fs::create_dir_all(&worktree).unwrap();
         let source = PolicySource {
+            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -1101,6 +1177,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                delegated_session: Default::default(),
                 skill_files: Default::default(),
                 state: state.clone(),
                 config,
@@ -1204,6 +1281,7 @@ mod tests {
             .unwrap();
             let sandbox = TurnSandbox::start(
                 PolicySource {
+                    delegated_session: Default::default(),
                     skill_files: Default::default(),
                     state: state.clone(),
                     config,
@@ -1281,6 +1359,7 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
+                delegated_session: Default::default(),
                 skill_files: Default::default(),
                 state: state.clone(),
                 config,

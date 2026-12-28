@@ -1161,9 +1161,15 @@ async fn retrying_a_notice_counts_only_while_the_same_trouble_lasts() {
     let app = axum::Router::new().route("/", axum::routing::post(|| async { "received" }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for (id, run_id) in pending {
-        let sent = crate::schedule::send_run_again(state, id, run_id, None, RouteCaller::PERSON)
-            .await
-            .unwrap();
+        let sent = crate::schedule::send_run_again(
+            state,
+            id,
+            run_id,
+            Default::default(),
+            RouteCaller::PERSON,
+        )
+        .await
+        .unwrap();
         assert_eq!(sent.state, ScheduleRunState::Failed);
         assert_eq!(sent.deliveries[0].status, wire::RunDeliveryStatus::Sent);
         let next = fixture.run(id).await;
@@ -1205,8 +1211,14 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
             .unwrap()
     };
     let send_again = async |run| {
-        crate::schedule::send_run_again(&fixture.state, schedule, run, None, RouteCaller::PERSON)
-            .await
+        crate::schedule::send_run_again(
+            &fixture.state,
+            schedule,
+            run,
+            Default::default(),
+            RouteCaller::PERSON,
+        )
+        .await
     };
 
     let run = fixture.run(schedule).await;
@@ -1870,9 +1882,15 @@ async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() 
         assert_eq!(records[0].session_id, None);
         assert_eq!(records[0].turn_id, None);
     }
-    let resent = crate::schedule::send_run_again(state, id, first.id, None, RouteCaller::PERSON)
-        .await
-        .unwrap();
+    let resent = crate::schedule::send_run_again(
+        state,
+        id,
+        first.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
     assert_eq!(resent.state, ScheduleRunState::Completed);
     assert_eq!(resent.deliveries[0].status, wire::RunDeliveryStatus::Sent);
     server.abort();
@@ -1908,7 +1926,7 @@ async fn output_that_arrived_and_could_not_be_logged_is_not_sent_again() {
         assert_eq!(run.state, ScheduleRunState::Completed, "{run:?}");
         assert_eq!(run.deliveries[0].status, wire::RunDeliveryStatus::Sent);
         assert_eq!(calls.lock().unwrap().last().unwrap(), said);
-        crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+        crate::schedule::send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
             .await
             .unwrap_err();
     }
@@ -1976,9 +1994,15 @@ async fn the_opening_includes_a_retry_that_finished_during_the_script() {
     assert_eq!(first.state, ScheduleRunState::Failed);
     assert!(first.error_message.unwrap().contains("status 429"));
     let firing = fixture.begin(id).await;
-    let resent = crate::schedule::send_run_again(state, id, first.id, None, RouteCaller::PERSON)
-        .await
-        .unwrap();
+    let resent = crate::schedule::send_run_again(
+        state,
+        id,
+        first.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
     assert_eq!(resent.state, ScheduleRunState::Completed);
     assert_eq!(fixture.times_asked(), 1);
     tokio::fs::write(marker.with_extension("release"), b"")
@@ -2060,7 +2084,14 @@ async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leave
     let caller = tokio::spawn({
         let state = state.clone();
         async move {
-            crate::schedule::send_run_again(&state, id, run_id, None, RouteCaller::PERSON).await
+            crate::schedule::send_run_again(
+                &state,
+                id,
+                run_id,
+                Default::default(),
+                RouteCaller::PERSON,
+            )
+            .await
         }
     });
     tokio::time::timeout(Duration::from_secs(10), started.notified())
@@ -2094,9 +2125,10 @@ async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leave
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     check_partial().await;
-    let competing = crate::schedule::send_run_again(state, id, run_id, None, RouteCaller::PERSON)
-        .await
-        .unwrap_err();
+    let competing =
+        crate::schedule::send_run_again(state, id, run_id, Default::default(), RouteCaller::PERSON)
+            .await
+            .unwrap_err();
     assert!(competing.to_string().contains("already sending"));
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2141,7 +2173,8 @@ async fn each_retry_updates_the_history_and_the_next_brief_from_the_latest_attem
         "{original}"
     );
     let retry = async || {
-        crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON).await
+        crate::schedule::send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
+            .await
     };
     let error = retry().await.unwrap_err().to_string();
     let history = crate::schedule::list_schedule_runs(state, id)
@@ -2204,7 +2237,14 @@ async fn retry_keeps_unlogged_failures_and_resolves_only_destinations_that_recov
         let words = run.error_message.unwrap();
         assert!(words.contains("own log") && words.contains(&url), "{words}");
         let retry = async || {
-            crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON).await
+            crate::schedule::send_run_again(
+                state,
+                id,
+                run.id,
+                Default::default(),
+                RouteCaller::PERSON,
+            )
+            .await
         };
         if !recover_log {
             retry().await.unwrap_err();
@@ -2280,7 +2320,8 @@ async fn an_unlogged_webhook_failure_remains_retryable_beside_an_unlogged_accept
         .await
         .unwrap();
     let retry = async || {
-        crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON).await
+        crate::schedule::send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
+            .await
     };
     let error = retry().await.unwrap_err().to_string();
     assert!(
@@ -2359,6 +2400,16 @@ async fn a_retry_keeps_the_runs_web_address_numbers_when_the_first_address_is_re
         .id;
     let run = fixture.run(id).await;
     assert_eq!(run.deliveries.len(), 2);
+    let words = run.error_message.as_deref().unwrap();
+    let (first, second) = words.split_once("Web address 2").unwrap();
+    assert!(
+        first.contains("Web address 1") && first.contains("503"),
+        "{words}"
+    );
+    assert!(
+        second.contains("429") && !words.contains("private-"),
+        "{words}"
+    );
     crate::schedule::update_schedule(
         state,
         id,
@@ -2370,7 +2421,7 @@ async fn a_retry_keeps_the_runs_web_address_numbers_when_the_first_address_is_re
     .await
     .unwrap();
     ready.store(true, std::sync::atomic::Ordering::SeqCst);
-    crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+    crate::schedule::send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
         .await
         .unwrap_err();
     let history = crate::schedule::list_schedule_runs(state, id)
@@ -2449,7 +2500,7 @@ async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
     let first = fixture.run(id).await;
     let other = fixture.run(id).await;
     let retry = async |run_id, caller| {
-        crate::schedule::send_run_again(state, id, run_id, None, caller).await
+        crate::schedule::send_run_again(state, id, run_id, Default::default(), caller).await
     };
     let competing = async {
         started.notified().await;

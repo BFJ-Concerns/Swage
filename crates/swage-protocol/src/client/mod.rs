@@ -174,6 +174,7 @@ pub struct ClientSurface {
     browser_page_input: browser_page::BrowserPageInputRequest,
     browser_page_input_response: browser_page::BrowserPageInputResponse,
     close_browser_page: browser_page::CloseBrowserPageRequest,
+    close_browser_page_response: browser_page::CloseBrowserPageResponse,
     pending_questions: crate::hosting::ApprovalListResponse,
     answer_pending_question: crate::hosting::ApprovalDecisionRequest,
     pending_question_answer: crate::hosting::ApprovalDecisionResponse,
