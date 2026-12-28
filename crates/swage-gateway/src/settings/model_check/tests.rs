@@ -2109,9 +2109,6 @@ async fn a_topics_first_completion_uses_its_own_discovered_api() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_follows_a_listing_to_a_check_already_asking() {
-    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
-    const SOURCE: &str = "SWAGE_TEST_LISTING_CHECK_KEY";
-    env.set_var(SOURCE, "first");
     for (scheduled, forbidden, other_key) in [
         (false, false, false),
         (true, false, false),
@@ -2139,6 +2136,9 @@ async fn a_refusal_follows_a_listing_to_a_check_already_asking() {
         )
         .await;
         let gateway = Gateway::on(&endpoint, "google", json!({})).await;
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        const SOURCE: &str = "SWAGE_TEST_LISTING_CHECK_KEY";
+        env.set_var(SOURCE, "first");
         gateway.set_provider("api_key_env", SOURCE).await;
         let state = &gateway.state;
         state.model_checks.start();
