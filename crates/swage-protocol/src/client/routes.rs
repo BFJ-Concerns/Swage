@@ -374,9 +374,11 @@ fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter
 
 pub const SEARCH_CONVERSATIONS_SUMMARY: &str = "Find `query.text` (required, literal, \
     case-insensitive) in messages from people and agents and in tool results across all topics \
-    and general conversations, including archived conversations and branches. Each match shows \
-    a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the \
-    next page, pass `next_cursor` as `query.cursor`.";
+    and general conversations, including archived conversations and branches. Excludes copies \
+    inherited by branches and results of earlier conversation searches. Each match shows a \
+    masked excerpt, time and speaker. Identify the conversation by its opening words in \
+    `opening_message` when available. Open a match with `get_thread`. For the next page, repeat \
+    the search with `next_cursor` unchanged as `query.cursor`.";
 
 /// Every route on the client surface, in registration order.
 ///
@@ -965,8 +967,10 @@ pub fn routes() -> Vec<Route> {
             }],
             query_parameters: query_parameters::<ThreadQuery>(),
             summary: "Read the whole thread and its branch lineage with `thread_id` as `path.id`. \
-                      To read just a search match and nearby messages, also pass its `message_id` \
-                      as `query.around_message_id`.",
+                      Add `message_id` as `query.around_message_id` to read just that message and \
+                      its neighbours. For a match in a tool result, also pass the match's \
+                      `call_id` as `query.around_call_id` and the original search text as \
+                      `query.text` to open the matching passage.",
             request_optional: false,
 
             request: None,

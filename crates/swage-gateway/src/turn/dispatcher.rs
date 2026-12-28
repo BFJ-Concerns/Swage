@@ -73,6 +73,7 @@ pub(crate) async fn shutdown_sandbox_guard(guard: &Option<SandboxGuard>, context
 }
 
 pub(crate) struct GatewayDispatcherBuild {
+    pub(crate) rule_sources: Arc<super::ToolRuleSources>,
     pub(super) ssh: Option<SandboxedSsh>,
     pub(crate) dispatcher: ToolDispatcher,
     pub(crate) sandbox_guard: Option<SandboxGuard>,
@@ -1659,6 +1660,7 @@ pub(crate) async fn build_gateway_dispatcher(
     };
     // Built once the turn's tools are known: a tool asked about action by
     // action keeps its configured review whatever is remembered.
+    let rule_sources = Arc::new(super::ToolRuleSources::new(config, &install_config));
     let permissions = build_permission_config(
         config,
         &install_config,
@@ -1813,12 +1815,14 @@ pub(crate) async fn build_gateway_dispatcher(
     let dispatcher = environment.dispatcher(registry, environment.call_hook.clone(), admission)?;
     let environment_skill_files = environment.skill_files.clone();
     let delegated_tools = session_id.is_none().then(|| DelegatedTools {
+        rule_sources: Arc::clone(&rule_sources),
         ssh: ssh.clone(),
         environment,
         base_registry,
         experimentation: config.experimentation.clone(),
     });
     Ok(GatewayDispatcherBuild {
+        rule_sources,
         ssh,
         dispatcher,
         sandbox_guard,
@@ -1872,6 +1876,7 @@ impl SandboxedSsh {
 /// Sandboxes and their cleanup are provisioned by the caller. A delegated
 /// child binds its tool registry once its recorded session and turn exist.
 pub(crate) struct DelegatedTools {
+    pub(super) rule_sources: Arc<super::ToolRuleSources>,
     pub(super) ssh: Option<SandboxedSsh>,
     environment: Arc<DispatcherEnvironment>,
     base_registry: Arc<swage_tool::registry::ToolRegistry>,

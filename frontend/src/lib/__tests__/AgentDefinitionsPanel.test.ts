@@ -47,6 +47,7 @@ describe("AgentDefinitionsPanel", () => {
   it("says which tools a definition names that the agent does not get, and why", async () => {
     const definitions = [makeAgentDefinition("steward", "global", {
       display_name: "Steward",
+      unmatched_denials: ["former-group", "old-group"],
       tool_permissions: { allow: ["*", "settings", "shell", "topic", "scheduling"] },
       tools_without_effect: [
         { name: "scheduling", reason: "installation_bundle" },
@@ -62,6 +63,7 @@ describe("AgentDefinitionsPanel", () => {
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await vi.waitFor(() => expect(document.querySelector("article li")).not.toBeNull());
 
+    expect(document.querySelector("article")?.textContent).toMatch(/former-group, old-group.*withhold no tools/);
     const said = Array.from(document.querySelectorAll("article li"), (item) => item.textContent);
     expect(said).toEqual([
       "scheduling: one of the Tool bundles under Settings → Tools, which an agent cannot be allowed by bundle name — list its tools individually.",

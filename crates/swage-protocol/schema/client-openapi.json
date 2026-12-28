@@ -2837,12 +2837,31 @@
           "archived": {
             "type": "boolean"
           },
+          "call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "excerpt": {
             "type": "string"
           },
           "message_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "message_preview": {
+            "description": "The session list's alternative label when there are no typed opening words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "opening_message": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "session_id": {
             "format": "uuid",
@@ -4343,6 +4362,13 @@
               "$ref": "#/components/schemas/ToolWithoutEffect"
             },
             "type": "array"
+          },
+          "unmatched_denials": {
+            "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -4486,6 +4512,13 @@
               "array",
               "null"
             ]
+          },
+          "unmatched_denials": {
+            "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "without_effect": {
             "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
@@ -9472,6 +9505,13 @@
               "$ref": "#/components/schemas/PlacedProviderWrapper"
             },
             "type": "array"
+          },
+          "unreadable_revision": {
+            "description": "Opaque identifier for the bytes of a file that could be read but could not be\ninterpreted as a wrapper list. Without it an unreadable file cannot be replaced.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10952,6 +10992,13 @@
         "additionalProperties": false,
         "description": "Replaces the list of wrappers around the install's provider calls.",
         "properties": {
+          "replace_unreadable": {
+            "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "replaces": {
             "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
             "items": {
@@ -15554,8 +15601,20 @@
       },
       "ThreadQuery": {
         "properties": {
+          "around_call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "around_message_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
             "type": [
               "string",
               "null"
@@ -21631,7 +21690,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Each match shows a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the next page, pass `next_cursor` as `query.cursor`."
+        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Excludes copies inherited by branches and results of earlier conversation searches. Each match shows a masked excerpt, time and speaker. Identify the conversation by its opening words in `opening_message` when available. Open a match with `get_thread`. For the next page, repeat the search with `next_cursor` unchanged as `query.cursor`."
       }
     },
     "/api/conversations/{id}": {
@@ -24714,6 +24773,22 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "around_call_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "text",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -24731,7 +24806,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. To read just a search match and nearby messages, also pass its `message_id` as `query.around_message_id`."
+        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. Add `message_id` as `query.around_message_id` to read just that message and its neighbours. For a match in a tool result, also pass the match's `call_id` as `query.around_call_id` and the original search text as `query.text` to open the matching passage."
       }
     },
     "/api/threads/{id}/abandon": {

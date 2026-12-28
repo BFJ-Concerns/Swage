@@ -125,6 +125,10 @@ pub struct EffectiveToolPermissions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub without_effect: Vec<ToolWithoutEffect>,
+    /// Deny entries that match no tool here, even through a bundle or pattern.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub unmatched_denials: Vec<String>,
     /// What the rules allow: `*` for every tool a wildcard grants, or tools
     /// by name. A tool `deny` withholds is not listed, nor is `*` where
     /// `deny` withholds every tool it stands for.

@@ -134,6 +134,13 @@ async fn effective_agent_definitions_for_scope(
                 effective_agent_definition_response(
                     effective,
                     tools_without_effect,
+                    config
+                        .as_ref()
+                        .map(|cfg| {
+                            crate::turn::ToolRuleSources::new(cfg, &running)
+                                .unmatched_denials(&tools)
+                        })
+                        .unwrap_or_default(),
                     Some(conversation_model_catalogue(config)),
                 )
             })
@@ -169,6 +176,12 @@ async fn effective_agent_definitions_for_scope(
             model_id: None,
             tool_permissions: None,
             tools_without_effect: Vec::new(),
+            unmatched_denials: config
+                .as_ref()
+                .map(|cfg| {
+                    crate::turn::ToolRuleSources::new(cfg, &running).unmatched_denials(&tools)
+                })
+                .unwrap_or_default(),
             skills: Vec::new(),
             output_schema: None,
             output_max_retries: None,
@@ -193,6 +206,7 @@ async fn effective_agent_definitions_for_scope(
 fn effective_agent_definition_response(
     effective: crate::service::EffectiveAgentDefinition,
     tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
+    unmatched_denials: Vec<String>,
     model_catalogue: Option<ConversationModelCatalogue>,
 ) -> EffectiveAgentDefinitionResponse {
     let definition = effective.definition;
@@ -211,6 +225,7 @@ fn effective_agent_definition_response(
         model_id: definition.model_id,
         tool_permissions: definition.tool_permissions,
         tools_without_effect,
+        unmatched_denials,
         skills: definition.skills,
         output_schema: definition.output_schema,
         output_max_retries: definition.output_max_retries,

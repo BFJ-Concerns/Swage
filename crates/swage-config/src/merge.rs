@@ -182,6 +182,7 @@ impl From<ResolvedConfig> for PartialConfig {
             output,
             declared_skills: _,
             tools_without_effect: _,
+            original_denials: _,
             scoped_tool_lists: _,
             narrowed_tool_bundles: _,
             scheduling,
@@ -621,6 +622,7 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         },
         declared_skills: Vec::new(),
         tools_without_effect: Vec::new(),
+        original_denials: Vec::new(),
         scoped_tool_lists: Default::default(),
         narrowed_tool_bundles: None,
         scheduling: {

@@ -331,6 +331,14 @@ pub async fn get_thread_detail(
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
+    let focus = match (query.around_message_id, query.around_call_id, query.text) {
+        (_, None, None) => None,
+        (Some(_), Some(call), Some(text)) => Some((call, text)),
+        _ => return Err(ApiError::validation(
+            "Opening a tool result requires around_message_id, around_call_id and text together."
+                .into(),
+        )),
+    };
     let mut resp = svc.get_thread_detail(thread_id).await?;
     if let Some(id) = query.around_message_id {
         let index = resp
@@ -338,6 +346,9 @@ pub async fn get_thread_detail(
             .iter()
             .position(|message| message.id == id)
             .ok_or_else(|| ApiError::not_found("message", id))?;
+        if let Some((call, text)) = focus {
+            svc.focus_result(&mut resp.messages[index], &call, &text)?;
+        }
         const NEIGHBOURS: usize = 3;
         resp.messages.truncate(index + NEIGHBOURS + 1);
         resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
