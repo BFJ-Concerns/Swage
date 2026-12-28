@@ -281,6 +281,19 @@ pub(crate) fn stored_definition(
 /// Create or replace a durable agent definition, recorded.
 pub async fn upsert_agent_definition(
     state: &AppState,
+    definition: NewAgentDefinition,
+    source: &str,
+    session_id: Option<Uuid>,
+) -> Result<AgentDefinitionChange, GatewayError> {
+    let guard = state.config_updates.lock().await;
+    upsert_agent_definition_locked(state, guard, definition, source, session_id).await
+}
+
+/// A partial update holds the same lock as a bundle rename from the
+/// first read of the fields it will keep through recording the change.
+pub(crate) async fn upsert_agent_definition_locked(
+    state: &AppState,
+    _guard: tokio::sync::MutexGuard<'_, ()>,
     mut definition: NewAgentDefinition,
     source: &str,
     session_id: Option<Uuid>,
@@ -290,8 +303,6 @@ pub async fn upsert_agent_definition(
         *model_id = configured_model_key(state, model_id)?;
     }
 
-    // A save that renames a bundle takes the rules here with it.
-    let _config_update = state.config_updates.lock().await;
     let prior = snapshot_definition(state, &definition.id, definition.topic_id).await?;
     let action_word = if prior.is_some() {
         "updated"
