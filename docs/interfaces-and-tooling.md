@@ -3921,12 +3921,12 @@ swage.progress("Read 20 of 40 pages");
 The conversation shows the message against the running call, and each message
 takes the place of the last. Report as often as suits the tool: messages
 closer together than half a second are shown as the latest of them, and one
-longer than 300 characters is cut, after any stored secret in it is masked. The
-model is not told of them, unless the
-call is stopped before it returns: the call's record, and the model, are then
-told the last thing it said. Progress needs no grant, and only a tool's
-handler can report it. A process plugin reports it by sending a `call` named
-`progress`, with the message as its payload.
+longer than 300 characters is cut, after any stored secret in it is masked.
+The model is not told of them, unless the call is stopped, or a question it
+asked runs out of time, before it returns: the call's record, and the model,
+are then told the last thing it said. Progress needs no grant, and only a
+tool's handler can report it. A process plugin reports it by sending a `call`
+named `progress`, with the message as its payload.
 
 Install a package by its path on the gateway host under **Settings →
 Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
@@ -4269,6 +4269,7 @@ the gateway's functions, under the same grants as in a script:
 | `context` | What `swage.context` takes | `context` |
 | `model` | `null`, which has to be there: a `call` without `payload` ends the process | None needed |
 | `log` | A string | None needed |
+| `progress` | A string: how far the tool call has got | None needed |
 
 A process cannot read the plugin's declared secrets: only a script can. The
 messages are also published as the `plugin-process` schema under

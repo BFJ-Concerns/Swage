@@ -318,9 +318,13 @@ impl Agent {
                     .into(),
                 Some(error),
             ),
-            Err(error @ AgentError::ToolQuestionTimedOut) => {
-                let mut result: ToolDispatchResult =
-                    (error.to_string(), true, "expired".to_owned()).into();
+            Err(AgentError::ToolQuestionTimedOut { account }) => {
+                let error = AgentError::ToolQuestionTimedOut {
+                    account: account.clone(),
+                };
+                let settled =
+                    swage_storage::store::cut_short_result(&error.to_string(), account.as_deref());
+                let mut result: ToolDispatchResult = (settled, true, "expired".to_owned()).into();
                 result.execution =
                     swage_protocol::client::conversation::ToolExecution::cancelled(true);
                 (result, Some(error))

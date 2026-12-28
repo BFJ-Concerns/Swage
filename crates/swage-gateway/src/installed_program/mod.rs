@@ -437,7 +437,7 @@ pub(crate) async fn run_turn(
                 _ => TurnEnding::Cancelled,
             }
         }
-        AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut => {
+        AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut { .. } => {
             // The program has just been waited on to stop, and a Stop can
             // have been accepted meanwhile.
             match ownership

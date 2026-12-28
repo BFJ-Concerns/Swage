@@ -6948,7 +6948,9 @@ stands. While the call runs, `CallProgress::each_report` hands each to
 `race_tool_dispatch` (`swage-agent`) or `NestedToolRuntime`, at most one each
 500 ms (`REPORT_INTERVAL`), which mask and scan it and send a `tool_progress`
 frame. A replayed turn sends the latest for each running call. A call cut
-short is settled with it (`cut_short_result`). A plugin's message is trimmed,
+short, by a Stop, a shutdown or its own question timing out, is settled with it
+and with those of the calls it ran that had not finished (`cut_short_result`,
+`CallProgress::cut_short_account`). A plugin's message is trimmed,
 masked and scanned whole, and then cut at 300 characters
 (`MAX_PROGRESS_CHARS`); an empty one is ignored. Reports are not stored otherwise.
 
@@ -6986,6 +6988,7 @@ invocation that asked.
 | `context` | as `swage.context` | `context` |
 | `model` | `null`, present: a `call` without `payload` ends the process | none |
 | `log` | string | none |
+| `progress` | string: how far the tool call has got; the last one sent stands | none |
 
 Any other name, or one without its grant, answers `HostCapabilityError`. A
 `call` whose invocation has ended answers `HostUnavailableError`. `readSecret`

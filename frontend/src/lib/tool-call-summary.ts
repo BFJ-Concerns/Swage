@@ -139,7 +139,10 @@ export function toolRunWords(summary: ToolRunSummary): string {
   if (summary.ran.length > 0) {
     parts.push(`Ran ${summary.ran.map(({ tool, count }) => `${tool} ${timesWords(count)}`).join(", ")}`);
   }
-  if (summary.running) parts.unshift(`Running ${displayedTool(summary.running)}`);
+  if (summary.running) {
+    const { progress } = summary.running;
+    parts.unshift(`Running ${displayedTool(summary.running)}${progress ? `: ${progress}` : ""}`);
+  }
   if (summary.stoppedCalls.length > 0) parts.push(`Stopped ${stoppedTools(summary).join(", ")}`);
   if (summary.didNotRun.length) parts.push(didNotRunWords(summary));
   if (summary.stopped > 0) parts.push(stoppedWords(summary));
