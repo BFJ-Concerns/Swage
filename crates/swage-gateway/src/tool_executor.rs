@@ -1019,6 +1019,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 admission.hand_over(tool_name, &arguments).await;
             }
         };
+        self.storage
+            .registered_secret_values()
+            .with_current(|values| crate::tool::cut_edges::settle(&mut result, values));
         let logins_call = of_this_call.map(|logins| logins.id());
         if let Some(access) = runs_programs {
             if !unconfined {

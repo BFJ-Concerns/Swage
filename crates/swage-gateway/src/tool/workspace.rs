@@ -1121,11 +1121,13 @@ pub fn truncate_output(content: &str, max_bytes: usize) -> (String, bool, usize)
 pub fn truncated_output_value(content: &str, max_bytes: usize) -> Value {
     let (output, truncated, total_bytes) = truncate_output(content, max_bytes);
     if truncated {
-        json!({
+        let mut result = json!({
             "output": output,
             "truncated": true,
             "total_bytes": total_bytes,
-        })
+        });
+        super::cut_edges::note_cut(&mut result, super::cut_edges::TextCut::Leading {});
+        result
     } else {
         json!({ "output": output })
     }

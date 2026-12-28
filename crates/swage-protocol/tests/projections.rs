@@ -382,6 +382,7 @@ fn typescript_bindings_are_regenerated() {
     device::DeviceListResponse::export_all(&cfg).expect("export device list");
     device::DeviceFrame::export_all(&cfg).expect("export device frames");
     device::GatewayFrame::export_all(&cfg).expect("export gateway frames");
+    swage_protocol::text_cuts::TextAroundCuts::export_all(&cfg).expect("export text cuts");
     channel::DevDmInboundRequest::export_all(&cfg).expect("export direct-message inbound");
     channel::DevThreadInboundRequest::export_all(&cfg).expect("export thread inbound");
     channel::ChannelInboundResponse::export_all(&cfg).expect("export channel response");
