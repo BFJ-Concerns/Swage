@@ -477,13 +477,17 @@ the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
-Concurrent host calls (agent calls, workflow calls, gate evaluations, waits
-for an event and decision holds) can complete in any order. Replay hands the results of calls that succeeded to
-the script in the order they completed on the original run, so a script
-that branches on which call finished first takes the same branch on replay.
-A call recorded as failed is not held to that order: replay returns its
-error as soon as the script reaches it, so a script that branches on the
-moment a call failed can take a different branch on replay.
+Concurrent host calls can finish in any order. When a run is taken up again,
+its script hears what the journal holds one answer at a time, in the order the
+calls finished on the original run: results and errors, and timers that won
+their `wait()`. Nothing new reaches it before the last of them. So a script
+that branches on which call finished first, or on when one failed, takes the
+same branch again. An answer waiting its turn takes no place among the
+`max_concurrent_agent_calls`, so a run gets past any number of finished calls.
+
+A script that takes another way than it first did may never ask for something
+the journal holds. The run does not wait for that for ever: once the script has
+asked for nothing for 30 seconds, whatever else it is waiting for reaches it.
 
 ### Timer journal entries
 
@@ -872,8 +876,11 @@ host call, and halts the work it has in flight. A cancellation is accepted
 for as long as anything of the run is still working: one that arrives after
 the script has returned or thrown, while its workers are still finishing,
 halts them and leaves the run's ending the script's own; the audit trail
-records it as a Stop during the drain, not as a cancellation. Finalisation records
-the ending and settles open journal entries as cut short.
+records it as a Stop during the drain, not as a cancellation. A run that has
+come to no ending of its own, because it is still being launched, is parking or
+was halted by the gateway stopping, always ends as cancelled. Finalisation
+records the ending, settles open journal entries as cut short and closes their
+workers' open provider rounds, all in one write.
 
 A parked run, or one a gateway stop interrupted and that has not resumed yet,
 has no engine to signal. The gateway ends it in its record: it writes the
@@ -887,17 +894,19 @@ own, possibly after the parent: the parent's ending does not wait for it,
 and where the child's record of the Stop cannot be written, the child
 carries the parent's Stop until its ending can be written with it.
 
+A run whose start returned an error never runs: it ends as failed.
+
 A run whose ending fails to write keeps the outcome its script reached and
 writes it again until it succeeds; meanwhile the run stays `running`, with
-nothing of its ending visible, and open views are told it changed. The
-gateway also records that outcome on its own, so a gateway that stops
-before the ending is written writes that same ending the next time the run
-is taken up, and the script never runs again. Only if neither could be
-written is the run treated as after a crash: a cancelled run is still ended
-as cancelled, and any other is replayed from its journal. A composed child
-whose parent has been stopped, has ended, has reached an ending not yet
-written, or can never resume because its script is no longer there is ended
-rather than woken or resumed.
+nothing of its ending visible, and open views are told it changed. The gateway
+also records that outcome on its own, so a gateway that stops before the
+ending is written writes that same ending the next time the run is taken up,
+and the script never runs again. Only if neither could be written is the run
+treated as after a crash: one a cancellation was accepted for, even while its
+last work drained, is ended as cancelled, and any other is replayed from its
+journal. A composed child whose parent has been stopped, has ended, has
+reached an ending not yet written, or can never resume because its script is
+no longer there is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
 *Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page.

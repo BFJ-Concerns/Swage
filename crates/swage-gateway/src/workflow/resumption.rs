@@ -13,9 +13,11 @@ use uuid::Uuid;
 use super::cancellation::{
     cancel_without_engine, end_without_engine, recorded_cancellation, recorded_drain_stop,
 };
-use super::child_run::PARENT_CANCELLATION_SOURCE;
+use super::child_run::parent_stop;
 use super::ending::{account_for_interrupted_run, record_terminal_account};
-use super::engine_supervision::{announce_ending, relaunch_existing_run, return_unlaunched_run};
+use super::engine_supervision::{
+    announce_ending, claim_run, relaunch_claimed_run, return_unlaunched_run,
+};
 use super::internal;
 use super::reached_ending::{ReachedEnding, recorded_reached_ending};
 
@@ -58,7 +60,7 @@ pub(super) async fn resume_workflow_run_record(
 }
 
 /// Why a run was not resumed.
-enum ResumeFailure {
+pub(super) enum ResumeFailure {
     /// The run cannot be relaunched — its source or grant cannot be found —
     /// and keeps the state it was found in.
     NotResumable(ApiError),
@@ -68,14 +70,14 @@ enum ResumeFailure {
 }
 
 impl ResumeFailure {
-    fn into_error(self) -> ApiError {
+    pub(super) fn into_error(self) -> ApiError {
         match self {
             Self::NotResumable(error) | Self::TryAgain(error) => error,
         }
     }
 }
 
-async fn resume_record(
+pub(super) async fn resume_record(
     state: AppState,
     run: WorkflowRunRecord,
 ) -> Result<WorkflowRun, ResumeFailure> {
@@ -97,8 +99,9 @@ pub(super) enum OwedEnding {
 /// A run whose engine reached an ending the gateway could not write is owed
 /// that ending, so a replay never reaches another. A run a Stop was accepted
 /// for carries its request already: its ending was not written, a failed
-/// write or a stopping gateway having cut it off. A composed child whose
-/// parent has ended, has a Stop recorded, has reached an ending not yet
+/// write or a stopping gateway having cut it off. So does one stopped while
+/// its work drained, whose own ending is on record nowhere. A composed child
+/// whose parent has ended, has a Stop recorded, has reached an ending not yet
 /// written, or can never resume, is owed a cancellation in its parent's name,
 /// so it never wakes or resumes after its parent has stopped, even where
 /// stopping it failed to write.
@@ -118,6 +121,15 @@ pub(super) async fn owed_ending(
         .map_err(internal)?
     {
         return Ok(Some(OwedEnding::Cancellation(cancellation, false)));
+    }
+    // A Stop that came after the script's own ending would have left that
+    // ending alone, but nothing holds it now, and a replay would start again
+    // the work the Stop halted.
+    if let Some(stop) = recorded_drain_stop(storage, run.id)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(Some(OwedEnding::Cancellation(stop, false)));
     }
     let Some(parent_id) = run.parent_run_id else {
         return Ok(None);
@@ -142,12 +154,7 @@ pub(super) async fn owed_ending(
         None => return Ok(None),
     };
     Ok(Some(OwedEnding::Cancellation(
-        WorkflowRunCancellation {
-            source: PARENT_CANCELLATION_SOURCE.into(),
-            session_id: None,
-            actor: None,
-            requested_at,
-        },
+        parent_stop(requested_at),
         true,
     )))
 }
@@ -155,7 +162,7 @@ pub(super) async fn owed_ending(
 /// When `parent` stopped needing its children: when it ended, when a Stop
 /// was accepted for it — before or after its script returned — or when it
 /// reached an ending not yet written. `None` while it still runs unstopped.
-async fn parent_stopped_at(
+pub(super) async fn parent_stopped_at(
     storage: &dyn swage_storage::Storage,
     parent: &WorkflowRunRecord,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, swage_core::StorageError> {
@@ -276,32 +283,23 @@ async fn claim_and_relaunch(
     source: String,
     grant: Option<serde_json::Value>,
 ) -> Result<WorkflowRun, ApiError> {
-    // The transition is a compare-and-swap on the state this caller read:
-    // losing it means someone else moved the run first — a concurrent
-    // cancellation, or another wake pass — and relaunching would resurrect
-    // a run its owner already settled.
-    let claimed = state
-        .storage
-        .try_transition_workflow_run_state(run.id, &run.state, "running")
-        .await
-        .map_err(internal)?;
-    if !claimed {
+    let Some(generation) = claim_run(&state, &run).await.map_err(internal)? else {
         return Err(ApiError::conflict(format!(
             "workflow run {} is no longer {}; not resuming",
             run.id, run.state
         )));
-    }
+    };
     let running = match state.storage.get_workflow_run(run.id).await {
         Ok(Some(running)) => running,
         unread => {
-            return_unlaunched_run(&state, run.id).await;
+            return_unlaunched_run(&state, run.id, generation).await;
             return Err(match unread {
                 Err(error) => internal(error),
                 _ => ApiError::not_found("workflow run", run.id),
             });
         }
     };
-    relaunch_existing_run(state, running, source, grant).await
+    relaunch_claimed_run(state, running, source, grant, generation).await
 }
 
 const WORKFLOW_WAKE_TICK: std::time::Duration = std::time::Duration::from_secs(5);

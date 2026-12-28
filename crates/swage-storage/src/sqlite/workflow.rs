@@ -1049,6 +1049,14 @@ impl WorkflowStore for SqliteStorage {
                     )?;
                     entries.push(entry_id);
                 }
+                for turn_id in settlement.turns {
+                    super::provider_round::interrupt_open_rounds(
+                        &tx,
+                        turn_id,
+                        &now,
+                        &settlement.open_round_outcome.to_string(),
+                    )?;
+                }
             }
             for (closure, result) in finalisation.held_worker_closures {
                 let id = Uuid::new_v4();

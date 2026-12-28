@@ -513,3 +513,39 @@ async fn a_child_does_not_go_on_after_a_parent_that_cannot_resume() {
         );
     }
 }
+
+/// A run stopped while its work drained, whose own ending was never put on
+/// record, is ended by that Stop rather than run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stopped_while_its_work_drained_is_not_run_again() {
+    use swage_storage::AuditStore;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let run = interrupted_run(
+        &storage,
+        NewWorkflowRun {
+            source: Some("log('went on'); return null;".into()),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        },
+    )
+    .await;
+    let stop = swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: "API request".into(),
+        session_id: None,
+        actor: None,
+        requested_at: chrono::Utc::now(),
+    };
+    storage
+        .create_audit_event(swage_storage::NewAuditEvent {
+            event_kind: "drain_stop_requested".into(),
+            ..crate::workflow::cancellation::cancellation_request_event(run, None, &stop)
+        })
+        .await
+        .expect("the Stop's record");
+
+    assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+    wait_for_run_state(&storage, run, "cancelled").await;
+    let journal = storage.list_workflow_journal(run).await.expect("journal");
+    assert!(journal.iter().all(|entry| entry.kind != "log"));
+}

@@ -5,15 +5,19 @@
 //! return value is the parent's journalled result.
 
 use serde_json::Value;
-use swage_storage::{NewWorkflowRun, WorkflowRunModels};
+use swage_protocol::client::workflow::WorkflowRunCancellation;
+use swage_storage::{NewWorkflowRun, WorkflowRunModels, WorkflowRunRecord};
 use swage_workflow::{WorkflowCallRequest, engine_version};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::engine_supervision::launch_existing_run;
+use super::engine_supervision::{ActiveWorkflowRun, launch_existing_run};
+use super::internal;
 use super::resolution::{EffectiveWorkflow, discover_skills_for_topic, resolve_workflow_by_name};
+use super::resumption::ResumeFailure;
 use super::start::{check_workflow_arguments, source_hash};
 
+use crate::error::ApiError;
 use crate::state::AppState;
 
 /// Who a child run's cancellation names when its parent was cancelled.
@@ -46,67 +50,34 @@ pub(super) async fn complete_workflow_call_entry(
     let child = match existing_child {
         Some(child) => match child.state.as_str() {
             "completed" => child,
-            // A child owed an ending — one it reached, or a Stop's — is
-            // ended with it, never replayed; the wait below then reads it.
-            "interrupted" | "parked"
+            // A parked child owed an ending, one it reached or a Stop's, is
+            // ended with it. The wait below then reads it.
+            "parked" => {
                 if let Some(owed) = super::resumption::owed_ending(state, &child)
                     .await
-                    .map_err(|error| error.message().to_owned())? =>
-            {
-                if let Err(error) = super::resumption::end_owed_ending(state, &child, owed).await {
+                    .map_err(|error| error.message().to_owned())?
+                    && let Err(error) =
+                        super::resumption::end_owed_ending(state, &child, owed).await
+                {
                     tracing::warn!(child_run_id = %child.id, error = error.message(), "could not end a stopped child run");
                 }
                 child
             }
+            // An interrupted child is taken up as any run is: ended where it
+            // is owed an ending, and otherwise resumed from its own recorded
+            // version, not the script's current one. Where another has moved
+            // it first, or this could not be written, the wait below sees
+            // what became of it, the wake pass trying again.
             "interrupted" => {
-                // Resume with the child's own recorded version, not the
-                // script's current head: the record's script_version_id and
-                // source_hash identify what ran, and a script update between
-                // crash and resume must not swap the source underneath them.
-                let (source, grant) = match child.script_version_id {
-                    Some(recorded_version_id) => {
-                        let version = state
-                            .storage
-                            .get_workflow_script_version(recorded_version_id)
-                            .await
-                            .map_err(|error| error.to_string())?
-                            .ok_or_else(|| {
-                                "child workflow script version is missing".to_string()
-                            })?;
-                        let script = state
-                            .storage
-                            .get_workflow_script(version.script_id)
-                            .await
-                            .map_err(|error| error.to_string())?
-                            .ok_or_else(|| "child workflow script is missing".to_string())?;
-                        (version.source, script.effective_delivery_grant())
+                match super::resumption::resume_record(state.clone(), child.clone()).await {
+                    Ok(_) => {}
+                    Err(ResumeFailure::TryAgain(error)) => {
+                        tracing::warn!(child_run_id = %child.id, error = error.message(), "could not take a child run up again; waiting for it");
                     }
-                    None => (
-                        child.source.clone().ok_or_else(|| {
-                            "child workflow run has no recorded source".to_string()
-                        })?,
-                        None,
-                    ),
-                };
-                state
-                    .storage
-                    .update_workflow_run_state(child.id, "running", None, None, None)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let running = state
-                    .storage
-                    .get_workflow_run(child.id)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "child workflow run disappeared".to_string())?;
-                super::engine_supervision::relaunch_existing_run(
-                    state.clone(),
-                    running,
-                    source,
-                    grant,
-                )
-                .await
-                .map_err(|error| error.message().to_owned())?;
+                    Err(ResumeFailure::NotResumable(error)) => {
+                        return refuse(state, entry_id, error.message().to_owned()).await;
+                    }
+                }
                 child
             }
             _ => child,
@@ -133,14 +104,7 @@ pub(super) async fn complete_workflow_call_entry(
                         };
                     match admission {
                         Ok(admitted) => admitted,
-                        Err(refusal) => {
-                            state
-                                .storage
-                                .fail_workflow_journal_entry(entry_id, &refusal)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            return Err(refusal);
-                        }
+                        Err(refusal) => return refuse(state, entry_id, refusal).await,
                     }
                 }
             };
@@ -196,14 +160,16 @@ pub(super) async fn complete_workflow_call_entry(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            launch_existing_run(
+            if let Err(error) = launch_existing_run(
                 state.clone(),
                 record.clone(),
                 script.source.clone(),
                 script.delivery_grant.clone(),
             )
             .await
-            .map_err(|error| error.message().to_owned())?;
+            {
+                return refuse(state, entry_id, error.message().to_owned()).await;
+            }
             record
         }
     };
@@ -215,8 +181,14 @@ pub(super) async fn complete_workflow_call_entry(
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "child workflow run disappeared".to_string())?;
         // A parked child, or one interrupted and owed a resume, has not
-        // ended: the parent waits for it as for a running one.
-        if !matches!(record.state.as_str(), "running" | "parked" | "interrupted") {
+        // ended: the parent waits for it as for a running one. An interrupted
+        // child with an account of its ending can never resume.
+        let goes_on = match record.state.as_str() {
+            "running" | "parked" => true,
+            "interrupted" => record.terminal_account.is_none(),
+            _ => false,
+        };
+        if !goes_on {
             break record;
         }
         tokio::select! {
@@ -242,13 +214,107 @@ pub(super) async fn complete_workflow_call_entry(
                 .map_err(|error| error.to_string())?;
             Ok(output)
         }
-        other => Err(format!(
-            "WorkflowCompositionError: child workflow run {} {}: {}",
-            record.id,
-            other,
-            record.error_message.unwrap_or_default()
-        )),
+        other => {
+            let failure = format!(
+                "WorkflowCompositionError: child workflow run {} {}: {}",
+                record.id,
+                other,
+                record.error_message.unwrap_or_default()
+            );
+            refuse(state, entry_id, failure).await
+        }
     }
+}
+
+/// Journal what the parent's script is told in place of a result. It may
+/// catch this and go on, so a replay must tell it the same at the same point.
+async fn refuse(state: &AppState, entry_id: Uuid, refusal: String) -> Result<Value, String> {
+    state
+        .fail_workflow_journal_entry(entry_id, &refusal)
+        .await
+        .map_err(|error| error.to_string())?;
+    Err(refusal)
+}
+
+/// The Stop that ends `child` in its parent's name, where its parent has
+/// been stopped or has ended. Nothing for a run no script composed.
+pub(super) async fn stop_of_its_parent(
+    state: &AppState,
+    child: &WorkflowRunRecord,
+) -> Result<Option<WorkflowRunCancellation>, ApiError> {
+    let Some(parent_id) = child.parent_run_id else {
+        return Ok(None);
+    };
+    let halted = state
+        .active_workflow_runs
+        .lock()
+        .await
+        .get(&parent_id)
+        .is_some_and(ActiveWorkflowRun::is_stopped);
+    let stopped_at = match state
+        .storage
+        .get_workflow_run(parent_id)
+        .await
+        .map_err(internal)?
+    {
+        Some(parent) => super::resumption::parent_stopped_at(state.storage.as_ref(), &parent)
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
+    Ok(stopped_at
+        .or_else(|| halted.then(chrono::Utc::now))
+        .map(parent_stop))
+}
+
+/// A Stop of a composed child in its parent's name.
+pub(super) fn parent_stop(requested_at: chrono::DateTime<chrono::Utc>) -> WorkflowRunCancellation {
+    WorkflowRunCancellation {
+        source: PARENT_CANCELLATION_SOURCE.into(),
+        session_id: None,
+        actor: None,
+        requested_at,
+    }
+}
+
+/// Stop the children of a run that was stopped with no engine of its own to
+/// stop them: the wake pass may have taken one up before its parent. Boxed,
+/// since stopping a child comes back here for the child's own.
+pub(super) fn stop_children(
+    state: &AppState,
+    run_id: Uuid,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    Box::pin(async move {
+        match unfinished_children(state, run_id).await {
+            Ok(children) => {
+                for child_id in children {
+                    stop_child_of_stopped_parent(state, child_id).await;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%run_id, %error, "could not read a stopped run's children; the wake pass ends those with no engine");
+            }
+        }
+    })
+}
+
+async fn unfinished_children(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<Vec<Uuid>, swage_core::StorageError> {
+    let mut children = Vec::new();
+    for call in state.storage.list_workflow_journal(run_id).await? {
+        if call.kind == "workflow_call"
+            && let Some(child) = state
+                .storage
+                .find_child_workflow_run(run_id, call.seq)
+                .await?
+            && !crate::tool::workflow_run_status::is_terminal_run_state(&child.state)
+        {
+            children.push(child.id);
+        }
+    }
+    Ok(children)
 }
 
 pub(super) struct AdmittedChildWorkflow {
@@ -337,12 +403,7 @@ const CHILD_STOP_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_
 /// a later start ends the child through the wake pass, which never resumes
 /// a child whose parent has ended or been stopped.
 async fn stop_child_of_stopped_parent(state: &AppState, child_id: Uuid) {
-    let request = swage_protocol::client::workflow::WorkflowRunCancellation {
-        source: PARENT_CANCELLATION_SOURCE.into(),
-        session_id: None,
-        actor: None,
-        requested_at: chrono::Utc::now(),
-    };
+    let request = parent_stop(chrono::Utc::now());
     let mut pause = CHILD_STOP_RETRY_FIRST;
     loop {
         let error = match super::cancellation::cancel_workflow_run(state, child_id, request.clone())
