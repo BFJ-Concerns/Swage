@@ -211,7 +211,11 @@ describe("TopicSettingsPage", () => {
       .find((section) => section.querySelector("h2")?.textContent === "Delete this topic")!;
     const lead = group.querySelector(".settings-group-lead")!.textContent;
     expect(lead).toContain("stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders");
-    expect(lead).toContain("Attached folders and surfaces saved to the library are kept.");
+    expect(lead).toContain("Attached folders are kept.");
+    buttonNamed("Delete topic…").click();
+    await flushUi();
+    expect(group.textContent).toContain("Library entries saved from this topic");
+    expect(group.textContent).toContain("New copies will have empty modules");
   });
 
   it("deletes the topic the way its owner gives, then leaves for another place", async () => {
