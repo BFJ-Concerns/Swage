@@ -881,9 +881,10 @@ impl BrowserHost {
             return;
         };
         for session in expired {
-            let page = session.page.target_id().clone();
-            if let Err(error) = process.close_page(page).await {
-                debug!(%error, "failed to close an expired browser page");
+            for target in process.listened_pages.targets(&session.boxes) {
+                if let Err(error) = process.close_page(target).await {
+                    debug!(%error, "failed to close an expired browser page or window");
+                }
             }
         }
     }

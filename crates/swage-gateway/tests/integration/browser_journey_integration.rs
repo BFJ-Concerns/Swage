@@ -2295,6 +2295,32 @@ async fn an_unused_page_that_asks_about_being_left_closes_all_the_same() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_page_closes_the_window_it_opened() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut settings = browser_config(&binary, temp.path(), fixture.host());
+    settings.page_idle_secs = 1;
+    let host = FixtureBrowser::new(settings);
+    let turn = host.turn("expires");
+    let page = turn.navigate(&fixture.url("/opens-unsent")).await.unwrap();
+    click_on(&turn, &page.output, "Open form").await;
+    let calls = || STILL_OPEN.load(Ordering::SeqCst);
+    let before = calls();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(calls() > before);
+    host.sweep_idle().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let closed = calls();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(calls(), closed, "the separate window is still open");
+    host.shutdown().await;
+}
+
 /// A box that opens between two calls turns away whatever does not answer
 /// it, and reading the page shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8170,6 +8196,12 @@ impl FixtureServer {
             .route("/single-action", get(single_action_page))
             .route("/boxes", get(boxes_page))
             .route("/box-on-load", get(box_on_load_page))
+            .route(
+                "/opens-unsent",
+                get(|| async {
+                    Html(r#"<button onclick="open('/unsent','_blank','width=400,height=300')">Open form</button>"#)
+                }),
+            )
             .route("/unsent", get(unsent_page))
             .route(
                 "/still-open",

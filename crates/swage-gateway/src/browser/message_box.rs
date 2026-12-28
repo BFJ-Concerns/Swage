@@ -409,6 +409,17 @@ impl ListenedPages {
         pages.insert(page.clone(), Arc::downgrade(boxes));
     }
 
+    /// Include windows still starting up, before their listeners are ready.
+    pub(super) fn targets(&self, boxes: &Arc<MessageBoxes>) -> Vec<TargetId> {
+        let owner = Arc::downgrade(boxes);
+        let pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pages
+            .iter()
+            .filter(|(_, page)| page.ptr_eq(&owner))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub(super) fn opened(&self, opener: &TargetId, window: &TargetId) {
         if let Some(boxes) = self.of(opener) {
             self.keep(window, &boxes);

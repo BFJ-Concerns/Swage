@@ -1,0 +1,1 @@
+- When an agent’s browser page expires, the windows it opened close too.
