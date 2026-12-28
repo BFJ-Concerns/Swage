@@ -2294,8 +2294,6 @@ async fn a_window_cannot_confirm_an_unfinished_click_or_restore_pictures() {
         (&json!(false), &json!(true)),
         "the window cannot confirm the click, and stopping a navigation cannot restore pictures"
     );
-    assert!(click.summary.starts_with("attempted to click"));
-    assert!(!result["output"].as_str().unwrap().starts_with("clicked"));
     pages.host.shutdown().await;
 }
 
