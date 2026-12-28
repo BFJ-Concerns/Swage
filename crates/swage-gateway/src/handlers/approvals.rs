@@ -5,6 +5,7 @@ use axum::extract::{Query, State};
 use uuid::Uuid;
 
 use swage_agent::approval::ApprovalDecisionValue;
+use swage_protocol::client::question::QuestionSubject;
 use swage_storage::model::ApprovalRequest;
 
 use crate::{
@@ -85,9 +86,41 @@ pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
     }
 }
 
-const ONLY_THE_PERSON_ALLOWS: &str = "Only the person can allow this, and it has not been \
-     allowed. Tell them what it asks, and that they allow it with its buttons, or with \"allow\" \
-     as a message of its own in the conversation that asked.";
+/// What an agent is told when it tries to allow a waiting question, matched to
+/// how the person actually answers that kind of question.
+fn only_the_person_allows(subject: &QuestionSubject) -> &'static str {
+    match subject {
+        QuestionSubject::SignIn { .. } => {
+            "Only the person can take this step themselves, and nothing has changed. Tell them \
+             what it asks, and to open the page from the question in the conversation that asked \
+             or in Activity in Swage, or say \"not now\" — saying \"allow\" changes nothing."
+        }
+        QuestionSubject::Unrestricted => {
+            "Only the person can confirm switching to No limits, and nothing has changed. Tell \
+             them to confirm it in that conversation's Permissions control in Swage — this one \
+             cannot be answered in words."
+        }
+        QuestionSubject::KeepChange { .. } => {
+            "Only the person can choose to keep this change, and it has not been settled. Tell \
+             them what it asks, and that they answer with its buttons in Swage, or with \"keep \
+             it\" or \"put it back\" as a message of its own in the conversation that asked or \
+             in a linked chat that received it."
+        }
+        QuestionSubject::ToolCall { .. }
+        | QuestionSubject::Skill { .. }
+        | QuestionSubject::Location { .. }
+        | QuestionSubject::Site { .. }
+        | QuestionSubject::Secret { .. }
+        | QuestionSubject::Resource { .. }
+        | QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::Unsandboxed => {
+            "Only the person can allow this, and it has not been allowed. Tell them what it \
+             asks, and that they allow it with its buttons in Swage, or with \"allow\" as a \
+             message of its own in the conversation that asked or in a linked chat that \
+             received it."
+        }
+    }
+}
 
 /// `POST /api/approvals/:id` — decide on a pending approval.
 ///
@@ -113,7 +146,9 @@ pub async fn decide_approval(
         .ok_or_else(|| ApiError::not_found("approval", approval_id))?;
     let allows = req.decision == ApprovalDecisionValue::Approved;
     if allows && caller.agent().is_some() {
-        return Err(ApiError::conflict(ONLY_THE_PERSON_ALLOWS.into()));
+        return Err(ApiError::conflict(
+            only_the_person_allows(&approval.subject).into(),
+        ));
     }
     let decision = ApprovalDecision {
         decision: req.decision,

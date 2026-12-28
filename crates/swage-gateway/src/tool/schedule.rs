@@ -463,11 +463,13 @@ impl Tool for ScheduleTool {
                     "description": "Optional. Shell text, read by `sh`, that each run starts with, \
                                     before any gate or model. It runs as a shell command of the \
                                     run's own agent, in that agent's working folder and under its \
-                                    permissions. A folder, a website or a local service that the \
-                                    script uses and that agent was not given has to be named in \
-                                    `script_needs`. Nobody is there to approve anything: whatever \
-                                    that agent would have to ask for, and the person has not \
-                                    allowed this schedule, fails the run.\n\n\
+                                    permissions. A folder, a website, a local service or a stored \
+                                    login (fetched with `swage-login`) that the script uses and \
+                                    that agent was not given has to be named in `script_needs`. \
+                                    Nobody is there to approve anything: whatever that agent would \
+                                    have to ask for, and the person has not allowed this schedule, \
+                                    fails the run, so also name anything that waits for the \
+                                    person's yes in `runs_need`.\n\n\
                                     Exit status 0 says the check worked, whether or not it found \
                                     anything, and `script_then` says what follows. Any other \
                                     status, running out of time or being refused fails the run: no \
@@ -532,15 +534,21 @@ impl Tool for ScheduleTool {
                                     - `site:<host>`: a website, by its host name alone.\n\
                                     - `service:<path>`: a local service, by the path of its socket or \
                                     of a folder of sockets.\n\
+                                    - `login:<name>`: a stored login that the script fetches with \
+                                    `swage-login`, by the name the person gave it (matching \
+                                    `runs_need`).\n\
                                     - `unconfined`: run the script outside Swage's sandbox, where it \
                                     cannot work inside it.\n\
                                     The names stay with the schedule, and each run settles them \
                                     before the script starts, as that agent's own call would. Nobody \
-                                    is there to say yes. So where one waits for the person's yes, as \
-                                    `unconfined` and private folders such as those holding keys \
-                                    usually do, or cannot be had at all, none of the script runs, \
-                                    and the run fails and says which. Name only what the script \
-                                    uses: the folder it is in, and not a wider one.\n\n\
+                                    is there to say yes: anything named here that waits for the \
+                                    person's yes — such as `unconfined`, a private folder holding \
+                                    keys, or a login that asks before use — still needs their \
+                                    approval for the schedule (for instance by also naming it in \
+                                    `runs_need`). Where something still waits for a yes, or cannot \
+                                    be had at all, none of the script runs, and the run fails and \
+                                    says which. Name only what the script uses: the folder it is in, \
+                                    and not a wider one.\n\n\
                                     On update, a list replaces the names the schedule has, an empty \
                                     list removes them, and leaving this out keeps them."
                 },
