@@ -457,6 +457,45 @@ describe("ActivityPage", () => {
     }
   });
 
+  it("keeps the agent and the parent run beside a run inside another that is stopped on a question", async () => {
+    const overview = makeOverview({ approvals: [] });
+    const run = { name: "research-sweep", state: "running", activity: "Executing", questions: [], started_at: "2026-04-07T12:00:05Z" };
+    overview.workflow_runs = [
+      { ...run, id: "run-1", agent_id: "researcher", agent_display_name: "Researcher", parent_session_id: "conv-1" },
+      {
+        ...run, id: "run-2", name: "fact-check", state: "parked", activity: "Waiting", parent_run_id: "run-1",
+        agent_id: "researcher", agent_display_name: "Researcher",
+        questions: [{ stage: null, asks: "Publish the findings?" }],
+      },
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const [row] = sectionHeaded("Waiting on you").querySelectorAll("li");
+    expect(row.textContent).toContain("Publish the findings?");
+    expect(row.textContent).toContain("Researcher");
+    expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent).toBe("Parent run");
+  });
+
+  it("links a question that a turn waits on to the conversation that asked", async () => {
+    const overview = makeOverview();
+    overview.sessions[0] = {
+      ...overview.sessions[0], agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+      workflow_worker: { run_id: "run-1", run_name: "research-sweep", run_given: "Bridges" },
+    };
+    // The question is the turn's: it names the conversation beside its owner.
+    overview.approvals[0] = {
+      ...overview.approvals[0], agent_id: "__workflow_ephemeral__", conversation_id: "conv-1",
+    } as OperatorOverview["approvals"][number];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const waiting = sectionHeaded("Waiting on you");
+    expect(waiting.querySelector('a[href="/conversations/conv-1"]')?.textContent).toBe("Open session");
+    expect(waiting.textContent).toContain("asked by Workflow worker");
+    expect(waiting.textContent).toContain("Part of research-sweep: Bridges");
+  });
+
   it("names a workflow's worker, and its run, beside what the worker asks", async () => {
     const overview = makeOverview();
     overview.sessions[0] = {

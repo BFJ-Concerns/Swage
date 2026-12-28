@@ -1056,6 +1056,58 @@ describe("what a run's workers found", () => {
   });
 });
 
+describe("a run that is still going", () => {
+  let page: MountedComponent | undefined;
+  afterEach(() => { if (page) unmount(page); page = undefined; document.body.replaceChildren(); });
+
+  type Entry = WorkflowRunDetailResponse["journal"][number];
+  const worker = (id: string, label: string | null, more: Record<string, unknown>) => ({
+    id, seq: 1n, kind: "agent_call", label, request: {}, started_at: "2026-09-02T10:00:00Z",
+    agent_call: { session_id: `session-${id}` }, ...more,
+  }) as unknown as Entry;
+
+  function waitingOnADecision(): WorkflowRunDetailResponse {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [
+      worker("entry-1", "reviewer", {
+        status: "completed",
+        result: { kind: "agent_call", output: "## Findings\n\n- the **first** one", served_model: "sonnet" },
+      }),
+      worker("entry-2", "fixer", { status: "started" }),
+      worker("entry-3", null, { status: "failed", error_message: "The model refused." }),
+    ];
+    // The question names the work and leaves out what the worker wrote.
+    parked.holds = [{
+      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship what the reviewer found?",
+      verdicts: ["approve", "postpone"], state: "open", raised_at: "2026-09-02T10:01:00Z", rejections: [],
+    }];
+    return parked;
+  }
+
+  it("shows what a finished worker returned while the person decides", () => {
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: waitingOnADecision(), loadState: "loaded", errorMessage: "" } });
+    const workers = document.querySelector(".workers")!;
+    const [done, working, failed] = workers.querySelectorAll(":scope > ul > li");
+    expect(done.querySelector(".worker a")?.textContent).toBe("reviewer");
+    expect(done.querySelector(".worker a")?.getAttribute("href")).toBe("/conversations/session-entry-1");
+    expect(done.querySelector(".output h2")?.textContent).toBe("Findings");
+    expect(done.querySelector(".output strong")?.textContent).toBe("first");
+    expect(done.textContent).toContain("sonnet");
+    // One still at work has returned nothing, and says so.
+    expect(working.textContent).toContain("fixer");
+    expect(working.querySelector(".output")).toBeNull();
+    expect(working.textContent).toContain("still working");
+    expect(failed.textContent).toContain("The model refused.");
+    // The decision stays above the work it is about.
+    expect(document.querySelector(".decisions")!.compareDocumentPosition(workers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("lists no workers where the run has dispatched none", () => {
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: detail(run(null)), loadState: "loaded", errorMessage: "" } });
+    expect(document.querySelector(".workers")).toBeNull();
+  });
+});
+
 describe("a run the gateway stopped under", () => {
   let page: MountedComponent | undefined;
   afterEach(() => {

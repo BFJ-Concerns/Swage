@@ -648,6 +648,12 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
     assert_eq!(body["sessions"][0]["has_active_connection"], true);
     assert_eq!(body["sessions"][0]["has_running_turn"], true);
     assert_eq!(body["approvals"][0]["tool_name"], "shell");
+    // The question waits on a turn, and still says which conversation asked.
+    assert_eq!(body["approvals"][0]["turn_id"], turn.id.to_string());
+    assert_eq!(
+        body["approvals"][0]["conversation_id"],
+        session_id.to_string()
+    );
     assert_eq!(
         body["schedules"]["schedules"][0]["message"],
         "Nightly sweep"

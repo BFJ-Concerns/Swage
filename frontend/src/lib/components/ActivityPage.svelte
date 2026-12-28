@@ -221,8 +221,10 @@
     return session.source ?? null;
   }
 
+  // The conversation whose work asks, whether the question waits on the
+  // conversation itself or on one turn of it.
   function approvalSessionId(approval: ApprovalSummary): string | null {
-    return "session_id" in approval ? approval.session_id : null;
+    return approval.conversation_id ?? ("session_id" in approval ? approval.session_id : null);
   }
 
   // What is not working, each with where to mend it.
@@ -330,6 +332,10 @@
   <a href={conversationPath(sessionId)} onclick={follow}>{words} {parentTitle(sessionsById.get(sessionId), sessionId)}</a>
 {/snippet}
 
+{#snippet parentRun(runId: string)}
+  <a href={runPath(runId)} onclick={follow}>Parent run</a>
+{/snippet}
+
 {#snippet partOf(worker: SessionWorkflowWorker)}
   <a href={runPath(worker.run_id)} onclick={follow}>Part of {workedRun(worker)}</a>
 {/snippet}
@@ -368,7 +374,9 @@
       <p class="row-meta">
         <span>Workflow run</span>
         <span>Started <time datetime={run.started_at}>{startWords(run.started_at)}</time></span>
+        {#if run.agent_display_name}<span>{run.agent_display_name}</span>{/if}
         {#if run.parent_session_id}{@render parentSession(run.parent_session_id, "From")}{/if}
+        {#if run.parent_run_id}{@render parentRun(run.parent_run_id)}{/if}
       </p>
     </div>
     {#each run.questions as question, index (index)}
@@ -396,9 +404,7 @@
           <span>Started <time datetime={run.started_at}>{startWords(run.started_at)}</time></span>
           {#if run.agent_display_name}<span>{run.agent_display_name}</span>{/if}
           {#if run.parent_session_id}{@render parentSession(run.parent_session_id, "From")}{/if}
-          {#if run.parent_run_id && !held}
-            <a href={runPath(run.parent_run_id)} onclick={follow}>Parent run</a>
-          {/if}
+          {#if run.parent_run_id && !held}{@render parentRun(run.parent_run_id)}{/if}
         </p>
       </div>
       <StatusBadge

@@ -235,13 +235,27 @@ pub async fn list(
         })
         .flatten();
     let mut names = crate::workflow::ListedNames::new(state);
+    let secrets = state.storage.registered_secret_values().current();
     let mut owners = Vec::with_capacity(sessions.len());
     for session in sessions {
+        // A worker is told from the others of its run by the work it does,
+        // which its turns say and the session does not.
+        let mut workflow_worker = match session.origin {
+            swage_storage::SessionOrigin::WorkflowWorker { run_id } => {
+                match state.storage.get_session_activity(session.id).await? {
+                    Some(activity) => names.worker_of(&activity).await?,
+                    None => names.worker(run_id, None).await?,
+                }
+            }
+            _ => None,
+        };
+        crate::answer_masking::mask_worker(&mut workflow_worker, &secrets);
         owners.push(ModelCallSession {
             id: session.id,
             agent_display_name: names.agent(&session.agent_id, session.topic_id).await?,
             agent_id: session.agent_id,
             origin: crate::recent_sessions::wire_origin(&session.origin),
+            workflow_worker,
         });
     }
     let pricing = state.active_config().runtime.pricing;

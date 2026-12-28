@@ -6,8 +6,9 @@
   A failed run also shows its handover: the call it failed in, with a link to
   the worker's own conversation, and the events that were waiting.
 
-  A run still going says so; the account appears only once the run has ended,
-  because it is the record of an ending rather than a progress reading.
+  A run still going says so, and lists its workers with what each has
+  returned so far; the account appears only once the run has ended, because
+  it is the record of an ending rather than a progress reading.
 
   A decision the run asks for is answered here: a control for each verdict
   it takes and a place for a note, with what was answered shown afterwards.
@@ -330,6 +331,9 @@
   const placements = $derived(
     [...new Set(partitions.flatMap(([, workers]) => workers.map((worker) => worker.placement ?? null)))],
   );
+  // The run's calls to its workers, in the order it made them. Once the run
+  // has ended its account sorts them by how each stood.
+  const workersSoFar = $derived((detail?.journal ?? []).filter((entry) => entry.kind === "agent_call"));
   const waits = $derived((detail?.journal ?? []).filter((entry) =>
     entry.status === "started" && entry.kind === "await_event",
   ));
@@ -515,6 +519,39 @@
       {/if}
     {:else}
       {#if run.handover}{@render handoverRecord(run.handover)}{/if}
+      {#if workersSoFar.length > 0}
+        <!-- A question often names a worker's work and leaves out what it
+             wrote, so what has come back is here to read before answering. -->
+        <section class="workers" aria-label="Workers so far">
+          <h3>Workers so far</h3>
+          <ul>
+            {#each workersSoFar as entry (entry.id)}
+              {@const sessionId = workerSession(entry.id)}
+              {@const name = entry.label ?? `worker ${entry.seq}`}
+              <li>
+                <span class="worker">
+                  {#if sessionId}
+                    <a href={conversationPath(sessionId)} onclick={(event) => navigate(event, conversationPath(sessionId))}>{name}</a>
+                  {:else}
+                    {name}
+                  {/if}
+                </span>
+                {#if entry.result?.kind === "agent_call" && entry.result.served_model}
+                  <span class="detail">Model: {entry.result.served_model}</span>
+                {/if}
+                {#if entry.result?.kind === "agent_call"}
+                  <span class="detail">finished</span>
+                  {@render workerOutput(entry.result.output)}
+                {:else if entry.status === "failed"}
+                  <span class="detail">{entry.error_message ?? "failed"}</span>
+                {:else}
+                  <span class="detail">still working</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
       {#if timerWake || shownWaits.length > 0}
         <section class="awaited" aria-label="Awaited work">
           <h3>Waiting for</h3>

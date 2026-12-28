@@ -5,6 +5,7 @@ use axum::extract::{Query, State};
 use uuid::Uuid;
 
 use swage_agent::approval::ApprovalDecisionValue;
+use swage_storage::model::ApprovalRequest;
 
 use crate::{
     config_change::RouteCaller,
@@ -36,22 +37,28 @@ pub async fn list_approvals(
     let summaries = crate::question::deadline::pending_questions(&state, approvals)
         .await?
         .into_iter()
-        .map(|a| ApprovalSummary {
-            id: a.id,
-            owner: a.owner,
-            agent_id: a.agent_id,
-            subject: a.subject,
-            offered: a.offered,
-            tool_name: a.tool_name,
-            tool_arguments: a.tool_arguments,
-            prompt: a.prompt,
-            timeout_at: a.timeout_at.map(|at| at.to_rfc3339()),
-        })
+        .map(summary)
         .collect();
 
     Ok(Json(ApprovalListResponse {
         approvals: summaries,
     }))
+}
+
+/// A stored question as the lists of questions give it.
+pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
+    ApprovalSummary {
+        id: question.id,
+        owner: question.owner,
+        conversation_id: question.session_id,
+        agent_id: question.agent_id,
+        subject: question.subject,
+        offered: question.offered,
+        tool_name: question.tool_name,
+        tool_arguments: question.tool_arguments,
+        prompt: question.prompt,
+        timeout_at: question.timeout_at.map(|at| at.to_rfc3339()),
+    }
 }
 
 /// `POST /api/approvals/:id` — decide on a pending approval.

@@ -129,6 +129,9 @@ describe("runTakesAnswers", () => {
 describe("describeAnswerer", () => {
   it("names the agent, or says a person answered", () => {
     expect(describeAnswerer({ surface: "agent", agent_id: "decider" })).toBe("agent decider");
+    // By what the person knows the agent as, where the gateway says.
+    expect(describeAnswerer({ surface: "agent", agent_id: "decider", agent_display_name: "Release lead" }))
+      .toBe("agent Release lead");
     expect(describeAnswerer({ surface: "agent" })).toBe("an agent");
     expect(describeAnswerer({ surface: "operator" })).toBe("a person");
     expect(describeAnswerer(null)).toBe("");

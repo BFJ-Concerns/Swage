@@ -399,6 +399,7 @@ fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
             approval: ApprovalSummary {
                 id: approval_id,
                 owner,
+                conversation_id: None,
                 agent_id,
                 subject,
                 offered,

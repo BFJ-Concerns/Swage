@@ -251,6 +251,14 @@
         "agent_id": {
           "type": "string"
         },
+        "conversation_id": {
+          "description": "The conversation whose work asks, whichever part of it waits for the\nanswer. Absent where that conversation is no longer stored, and in a\nturn's own stream, which is read from its conversation.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -3167,6 +3175,17 @@
             "string",
             "null"
           ]
+        },
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [
@@ -10508,8 +10527,14 @@
           "type": "object"
         },
         {
-          "description": "A workflow run started outside any conversation (the operator API);\n`label` is its script name or task when it has one.",
+          "description": "A workflow run started outside any conversation (the operator API);\n`label` is its script name or task when it has one, and `given` what\nit was started with, in a line, which tells two runs of one script\napart.",
           "properties": {
+            "given": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "id": {
               "format": "uuid",
               "type": "string"
@@ -20826,6 +20851,13 @@
     "WorkflowRunEventSource": {
       "description": "Attribution is derived by the gateway, never accepted from a poster.",
       "properties": {
+        "agent_display_name": {
+          "description": "What that agent is called where it acted. A run's detail gives it;\nabsent elsewhere, and for a source that is no agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "agent_id": {
           "type": [
             "string",

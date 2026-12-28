@@ -279,6 +279,25 @@ describe("TopicSettingsPage", () => {
     expect(recovered.textContent).not.toContain("Interrupted");
   });
 
+  it("tells the workers of two runs of one workflow apart in a topic's sessions", async () => {
+    const worker = (id: string, given: string, label: string | null) => ({
+      id, agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+      created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z",
+      message_preview: "Inspect the evidence.", has_interrupted_turn: false, latest_turn_state: "completed" as const,
+      workflow_worker: { run_id: `run-${id}`, run_name: "survey", run_given: given, label },
+    });
+    vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
+      worker("a", "Bath", "Read the sources"), worker("b", "Wells", null),
+    ]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "sessions" } });
+    await flushUi();
+    const [first, second] = [...document.querySelectorAll(".ruled-list > li.record")].map((row) => row.textContent ?? "");
+    expect(first).toContain("Read the sources");
+    expect(first).toContain("Part of survey: Bath");
+    expect(second).toContain("Inspect the evidence.");
+    expect(second).toContain("Part of survey: Wells");
+  });
+
   it("says that a topic session was stopped without marking it as trouble", async () => {
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
       { id: "stopped", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Stopped reply", has_interrupted_turn: false, latest_turn_state: "cancelled" },

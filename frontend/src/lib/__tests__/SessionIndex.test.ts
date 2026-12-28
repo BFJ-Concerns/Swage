@@ -356,6 +356,26 @@ describe("SessionIndex", () => {
     expect(document.body.textContent).not.toContain("__workflow_ephemeral__");
   });
 
+  it("tells apart two runs of one workflow that no conversation started, by what each was given", async () => {
+    const group = (id: string, given: string | null) => ({
+      source: { kind: "workflow_run" as const, id, label: "survey", given },
+      last_activity: "2026-09-15T08:00:00Z",
+      automated: [makeSession({
+        id: `worker-${id}`, origin: { kind: "workflow_worker", run_id: id }, message_preview: "Inspect the evidence.",
+        workflow_worker: { run_id: id, run_name: "survey", run_given: given, label: null },
+      })],
+    });
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([group("run-a", "Bath"), group("run-b", "Wells"), group("run-c", null)]);
+    component = mount(SessionIndex, { target: document.body });
+    await settle();
+    const heads = [...document.querySelectorAll(".entries > li > .row")].map((row) => row.textContent);
+    expect(heads[0]).toContain("survey");
+    expect(heads[0]).toContain("Bath");
+    expect(heads[1]).toContain("Wells");
+    expect(heads[0]).not.toBe(heads[1]);
+    expect(heads[2]).toContain("survey");
+  });
+
   it("names a worker's run where the conversation that started it is gone", async () => {
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
       conversationEntry(makeSession({
