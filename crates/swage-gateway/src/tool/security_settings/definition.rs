@@ -33,6 +33,24 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      `effective` also holds `environment_passthrough`, the names of the gateway's environment \
      variables that commands are given too, which is set in the installation's `config.toml` \
      and cannot be saved here.\n\n\
+     `tools_asked_about`, beside `effective`, lists the tools that wait for the person's \
+     approval in an attended `workspace` session: `effective.require_approval` with each \
+     bundle expanded into its tools, plus the tools that always ask, less any that a session \
+     in the scope cannot use. Answer from this list when asked which tools wait, since a rule \
+     may give only a bundle's name. `unrestricted` passes over the list, and its sessions run \
+     without the sandbox even where `effective.sandbox_enabled` is true.\n\n\
+     `effective` and the `tools_asked_about` beside it are what is in force now. \
+     `after_restart` is returned only for the installation, and only while a hand edit to \
+     `config.toml` that alters these checks waits for the gateway to restart. It gives the \
+     same fields as `effective`, and a `tools_asked_about` of its own, as they will be once \
+     the gateway next starts. Tell the person about each difference as a change that waits \
+     for the restart. Compare the two \
+     `tools_asked_about` lists even where `require_approval` reads the same in both, because \
+     the edit may have changed which tools a bundle holds. The installation's `overrides` are \
+     read from the file, so they can show a waiting edit too. A topic's reading does not \
+     mention a waiting edit that the topic will inherit: read the installation to find out. \
+     A `save` puts what it changes in force without a restart, and the rest of the hand edit \
+     goes on waiting. This tool cannot restart the gateway.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation, \
      which includes letting commands use a service on this machine through its local socket. \
@@ -131,7 +149,7 @@ pub(super) fn parameters() -> Value {
             "permission_preset": {
                 "type": ["string", "null"],
                 "enum": ["workspace", "read_only", "unrestricted", null],
-                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
+                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting or asking; `unrestricted` asks nothing and runs without the sandbox. Sessions already open keep the preset they have."
             },
             "local_sockets": {
                 "type": ["array", "null"],
