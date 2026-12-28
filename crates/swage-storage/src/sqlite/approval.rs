@@ -988,13 +988,16 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn followed_up(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn followed_up(&self, id: Uuid, decision: ApprovalState) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
+            // The only change to a settled decision is from refused or
+            // expired to approved. No decision can come round again.
             conn.execute(
-                "UPDATE approval_requests SET follow_up_due = 0 WHERE id = ?1",
-                params![id.to_string()],
+                "UPDATE approval_requests SET follow_up_due = 0
+                 WHERE id = ?1 AND state = ?2 AND follow_up_due = 1",
+                params![id.to_string(), decision.to_string()],
             )
-            .map(drop)
+            .map(|rows| rows != 0)
         })
         .await
     }
@@ -2323,8 +2326,53 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(due().await, ids[..2], "nothing follows a withdrawn one");
-        storage.followed_up(ids[0]).await.unwrap();
+        assert!(
+            storage
+                .followed_up(ids[0], ApprovalState::Expired)
+                .await
+                .unwrap()
+        );
         assert_eq!(due().await, ids[1..2]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn acknowledging_a_refusal_leaves_a_later_approval_due() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let (_, session) = make_session(&storage, "reconsidered").await;
+        let id = storage
+            .create_approval(left_in(session, read_of("/srv/a")))
+            .await
+            .unwrap()
+            .id;
+        storage
+            .decide_session_question(
+                session,
+                id,
+                crate::model::SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+        let [refusal] = storage
+            .questions_to_follow_up()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(
+            storage
+                .allow_after_all(id, session, AnswerScope::Once, Vec::new())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .followed_up(refusal.id, refusal.state)
+                .await
+                .unwrap()
+        );
+        let due = storage.questions_to_follow_up().await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].state, ApprovalState::Approved);
     }
 
     #[tokio::test(flavor = "multi_thread")]

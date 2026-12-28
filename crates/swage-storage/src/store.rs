@@ -2041,9 +2041,10 @@ pub trait ApprovalStore: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Note that what follows from the question's answer has been done.
-    async fn followed_up(&self, _id: Uuid) -> Result<(), StorageError> {
-        Ok(())
+    /// Clear only the decision that was followed. False means it was
+    /// no longer due, for example because the person allowed it after all.
+    async fn followed_up(&self, _id: Uuid, _decision: ApprovalState) -> Result<bool, StorageError> {
+        Ok(true)
     }
 
     /// Put `question` in the place of `replaced`, open questions named with

@@ -415,3 +415,65 @@ async fn a_call_tried_again_while_its_question_is_open_asks_nothing_more() {
     let waiting: Vec<_> = gateway.waiting().await.iter().map(|one| one.id).collect();
     assert_eq!(waiting, [id]);
 }
+
+/// The person changes their mind between reading the old decision and
+/// acknowledging it. Even if the second request ends just after its write,
+/// the conversation must receive the approval exactly once.
+#[tokio::test(flavor = "multi_thread")]
+async fn allowing_after_all_while_the_old_answer_is_being_followed_resumes_once() {
+    for expired in [false, true] {
+        let gateway = started().await;
+        let state = &gateway.state;
+        let session = gateway.session_id;
+        let storage = &state.storage;
+        let busy = state
+            .turn_ownership
+            .session(session)
+            .claim()
+            .await
+            .unwrap()
+            .start(Uuid::new_v4(), tokio_util::sync::CancellationToken::new());
+        ask(&gateway).await;
+        let [asked] = gateway.waiting().await.try_into().unwrap();
+        if expired {
+            gateway
+                .runs_out_at(asked.id, chrono::Utc::now() - chrono::Duration::seconds(1))
+                .await;
+            storage
+                .refresh_session_question(session, asked.id)
+                .await
+                .unwrap();
+        } else {
+            storage
+                .decide_session_question(
+                    session,
+                    asked.id,
+                    SessionQuestionDecision::Reject { reason: None },
+                )
+                .await
+                .unwrap();
+        }
+        let [earlier] = storage
+            .questions_to_follow_up()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(
+            storage
+                .allow_after_all(asked.id, session, AnswerScope::Once, vec![])
+                .await
+                .unwrap()
+        );
+
+        follow_from(state, earlier).await.unwrap();
+        let waiting = async || storage.list_queued_turn_inputs(session).await.unwrap();
+        assert_eq!(waiting().await.len(), 1, "expired={expired}");
+        assert!(storage.questions_to_follow_up().await.unwrap().is_empty());
+        follow_up(state, asked.id).await;
+        assert_eq!(waiting().await.len(), 1);
+        assert!(uses_a_yes(&gateway).await);
+        busy.release(swage_storage::TurnState::Cancelled).await;
+        assert!(!uses_a_yes(&gateway).await);
+    }
+}

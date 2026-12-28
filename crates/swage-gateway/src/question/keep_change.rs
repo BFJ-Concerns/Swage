@@ -433,8 +433,12 @@ pub(crate) async fn could_not_undo(
     let Some(question) = state.storage.get_approval(id).await? else {
         return Ok(());
     };
-    if let Some(changed) = changed_by(&question) {
-        state.storage.followed_up(id).await?;
+    if let Some(changed) = changed_by(&question)
+        && state
+            .storage
+            .followed_up(id, question.state.clone())
+            .await?
+    {
         tell(
             state,
             &question,

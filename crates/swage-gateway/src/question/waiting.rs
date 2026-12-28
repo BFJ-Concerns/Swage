@@ -475,13 +475,47 @@ impl Drop for Following<'_> {
 }
 
 async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
-    let Some(_following) = Following::start(state, id) else {
-        return Ok(());
-    };
+    while let Some(following) = Following::start(state, id) {
+        if let Some(question) = due(state, id).await? {
+            let final_answer = !allowable_after_all(&question);
+            follow_from(state, question).await?;
+            if final_answer {
+                break;
+            }
+        }
+        // A yes may have arrived after the last read or acknowledgement,
+        // while a second caller still saw us following this question. Once
+        // we let go, a later caller can take it up itself.
+        drop(following);
+        if due(state, id).await?.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn due(state: &AppState, id: Uuid) -> Result<Option<ApprovalRequest>, GatewayError> {
     let due = state.storage.questions_to_follow_up().await?;
-    let Some(question) = due.into_iter().find(|question| question.id == id) else {
-        return Ok(());
-    };
+    Ok(due.into_iter().find(|question| question.id == id))
+}
+
+/// Allow after all can replace a refusal or expiry during its follow-up.
+/// The new approval must reach the work even if its own caller has gone.
+async fn follow_from(state: &AppState, mut question: ApprovalRequest) -> Result<(), GatewayError> {
+    let id = question.id;
+    loop {
+        follow_decision(state, &question).await?;
+        if state.storage.followed_up(id, question.state).await? {
+            return Ok(());
+        }
+        let Some(next) = due(state, id).await? else {
+            return Ok(());
+        };
+        question = next;
+    }
+}
+
+async fn follow_decision(state: &AppState, question: &ApprovalRequest) -> Result<(), GatewayError> {
     if let Some(asked_in) = question.session_id {
         let conversation = conversation_of(state, asked_in).await?;
         match (&question.subject, question.state.clone()) {
@@ -490,15 +524,14 @@ async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
             | (QuestionSubject::ScheduleNeeds { .. }, ApprovalState::Approved)
             | (QuestionSubject::Unrestricted, _) => {}
             (QuestionSubject::KeepChange { .. }, _) => {
-                super::keep_change::undo(state, &question).await?;
+                super::keep_change::undo(state, question).await?;
             }
-            (_, ApprovalState::Approved) => take_up_again(state, conversation, &question).await?,
-            (_, ApprovalState::Rejected) => tell_refused(state, conversation, &question).await?,
+            (_, ApprovalState::Approved) => take_up_again(state, conversation, question).await?,
+            (_, ApprovalState::Rejected) => tell_refused(state, conversation, question).await?,
             // Nobody has decided anything, and the work went on without it.
             (_, ApprovalState::Expired | ApprovalState::Pending) => {}
         }
     }
-    state.storage.followed_up(id).await?;
     Ok(())
 }
 
