@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use swage_core::ToolError;
 
-use super::cut_edges::{AROUND, Cut};
+use super::cut_edges::{AROUND, TextCut, note_cut};
 
 pub(super) fn optional_offset_bytes(params: &Value, tool_name: &str) -> Result<usize, ToolError> {
     match params.get("offset_bytes") {
@@ -152,12 +152,14 @@ impl OutputWindow {
         let mut result = json!({"output": self.output});
         if !self.before.is_empty() || !self.after.is_empty() {
             let goes_on = self.after.len() + 3 >= AROUND;
-            Cut::Page {
-                before: self.before,
-                after: self.after,
-                goes_on,
-            }
-            .note_in(&mut result);
+            note_cut(
+                &mut result,
+                TextCut::Page {
+                    before: self.before,
+                    after: self.after,
+                    goes_on,
+                },
+            );
         }
         if self.offset > 0 || next < self.total_bytes {
             result["offset_bytes"] = json!(self.offset);

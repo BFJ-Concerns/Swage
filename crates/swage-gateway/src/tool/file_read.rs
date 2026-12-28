@@ -4,11 +4,12 @@
 //! rejects binary files, and truncates output that exceeds the configured limit.
 
 use super::call_limits;
-use super::cut_edges::{AROUND, Cut};
+use super::cut_edges::{AROUND, TextCut, note_cut};
 use super::output_window::optional_offset_bytes;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_core::secret_masking::whole_characters;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
 
@@ -301,14 +302,17 @@ fn read_window(
     let next = offset + consumed;
     let has_more = remaining_lines != Some(0) && bytes.len() > consumed;
     let mut result = json!({"output": output});
-    let after = &bytes[consumed..];
-    if !before.is_empty() || !after.is_empty() {
-        Cut::Page {
-            before: String::from_utf8_lossy(before).into_owned(),
-            after: String::from_utf8_lossy(after).into_owned(),
-            goes_on: around.len() == wanted,
-        }
-        .note_in(&mut result);
+    let left = &bytes[consumed..];
+    let after = whole_characters(&left[..left.len().min(AROUND)]);
+    if !before.is_empty() || !left.is_empty() {
+        note_cut(
+            &mut result,
+            TextCut::Page {
+                before: String::from_utf8_lossy(before).into_owned(),
+                after: String::from_utf8_lossy(after).into_owned(),
+                goes_on: around.len() == wanted || after.len() < left.len(),
+            },
+        );
     }
     if offset > 0 || has_more {
         result["offset_bytes"] = json!(offset);
@@ -632,6 +636,25 @@ mod regression_tests {
         assert_eq!(result["output"], "x".repeat(16));
         assert_eq!(result["next_offset_bytes"], 900_016);
         assert_eq!(result["total_bytes"], 1_000_000);
+    }
+    /// The rest of what was read does not travel with a short selection.
+    #[test]
+    fn a_line_of_a_large_file_makes_a_small_result() {
+        let mut file = b"first\n".to_vec();
+        file.resize(1_000_000, b'x');
+        let result = read_window(
+            std::io::Cursor::new(file),
+            1_000_000,
+            "notes",
+            ReadSelection {
+                line_count: Some(1),
+                ..Default::default()
+            },
+            500_000,
+        )
+        .unwrap();
+        assert_eq!(result["output"], "first\n");
+        assert!(result.to_string().len() < 3 * AROUND);
     }
     #[test]
     fn regression_binary_never_reads_past_sample() {

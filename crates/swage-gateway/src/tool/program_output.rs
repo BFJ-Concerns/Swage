@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use swage_tool::context::ToolContext;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::cut_edges::{AROUND, Cut, LeftOut, StreamCut, left_out_note};
+use swage_core::secret_masking::whole_characters;
+
+use super::cut_edges::{AROUND, LeftOutMiddle, TextCut, left_out_note, note_cut};
 use super::workspace::{
     OutputSample, PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
 };
@@ -232,13 +234,15 @@ impl Capture {
         ctx: &dyn ToolContext,
         stream: &str,
         kept: usize,
+        broken_off: bool,
         result: &mut Value,
-    ) -> (String, Option<LeftOut>) {
+    ) -> (String, Option<LeftOutMiddle>) {
         self.settle();
         if self.total_bytes <= kept {
             self.report_exact_bytes(ctx, stream, result).await;
             self.head.extend(self.tail);
-            return (String::from_utf8_lossy(&self.head).into_owned(), None);
+            let said = shown_to_the_end(&self.head, broken_off);
+            return (String::from_utf8_lossy(said).into_owned(), None);
         }
 
         result[format!("{stream}_truncated")] = json!(true);
@@ -266,14 +270,15 @@ impl Capture {
             // Nothing was let go between them.
             end = [self.head.as_slice(), &end].concat();
         }
-        let head_ends = leading_cut(&self.head, kept.div_ceil(2));
+        let head = whole_characters(&self.head[..leading_cut(&self.head, kept.div_ceil(2))]);
         let rest_from = trailing_cut(&end, kept / 2);
+        let rest = shown_to_the_end(&end[rest_from..], broken_off);
         let before_rest = &end[rest_from.saturating_sub(AROUND)..rest_from];
-        let head = String::from_utf8_lossy(&self.head[..head_ends]);
-        let rest = String::from_utf8_lossy(&end[rest_from..]);
-        let bytes = self.total_bytes - head_ends - (end.len() - rest_from);
+        let bytes = self.total_bytes - head.len() - rest.len();
+        let head = String::from_utf8_lossy(head);
+        let rest = String::from_utf8_lossy(rest);
         let note = left_out_note(stream, bytes, self.total_bytes);
-        let left_out = LeftOut {
+        let left_out = LeftOutMiddle {
             stream: stream.to_owned(),
             note: head.len()..head.len() + note.len(),
             before_rest: String::from_utf8_lossy(before_rest).into_owned(),
@@ -300,17 +305,19 @@ impl Capture {
         let broken_off = result["partial"] == true;
         if self.total_bytes <= limit {
             if broken_off {
-                Cut::Leading.note_in(result);
+                note_cut(result, TextCut::Leading {});
             }
-            result["output"] = json!(String::from_utf8_lossy(&self.head));
+            let said = shown_to_the_end(&self.head, broken_off);
+            result["output"] = json!(String::from_utf8_lossy(said));
             self.report_exact_bytes(ctx, "stdout", result).await;
             return;
         }
         let end = leading_cut(&self.head, limit);
         if end < self.total_bytes || broken_off {
-            Cut::Leading.note_in(result);
+            note_cut(result, TextCut::Leading {});
         }
-        result["output"] = json!(String::from_utf8_lossy(&self.head[..end]));
+        let said = shown_to_the_end(&self.head[..end], broken_off);
+        result["output"] = json!(String::from_utf8_lossy(said));
         result["truncated"] = json!(end < self.total_bytes);
         result["total_bytes"] = json!(self.total_bytes);
         if end == self.total_bytes {
@@ -363,6 +370,16 @@ fn leading_cut(bytes: &[u8], limit: usize) -> usize {
     end
 }
 
+/// What is shown of `bytes`, the last a program said. One that was `broken_off`
+/// can have been so inside a character.
+fn shown_to_the_end(bytes: &[u8], broken_off: bool) -> &[u8] {
+    if broken_off {
+        whole_characters(bytes)
+    } else {
+        bytes
+    }
+}
+
 /// Where to cut `bytes` to return at most the last `limit` of them, behind the
 /// character the limit splits.
 fn trailing_cut(bytes: &[u8], limit: usize) -> usize {
@@ -408,8 +425,8 @@ pub(super) async fn report_streams(
         result["total_bytes"] = json!(total);
     }
     let (out, err) = share_output_limit(stdout.total_bytes, stderr.total_bytes, cap);
-    let (mut output, out_left) = stdout.report(ctx, "stdout", out, result).await;
-    let (errors, err_left) = stderr.report(ctx, "stderr", err, result).await;
+    let (mut output, out_left) = stdout.report(ctx, "stdout", out, broken_off, result).await;
+    let (errors, err_left) = stderr.report(ctx, "stderr", err, broken_off, result).await;
     note_stream(result, 0, output.len(), broken_off, out_left);
     let mislabelled = labelled_lines(&output);
     if mislabelled > 0 {
@@ -433,7 +450,7 @@ fn note_stream(
     from: usize,
     to: usize,
     broken_off: bool,
-    mut middle: Option<LeftOut>,
+    mut middle: Option<LeftOutMiddle>,
 ) {
     if let Some(middle) = &mut middle {
         middle.note.start += from;
@@ -441,12 +458,14 @@ fn note_stream(
     }
     if broken_off || middle.is_some() {
         let shown = from..to;
-        Cut::Stream(StreamCut {
-            shown,
-            broken_off,
-            middle,
-        })
-        .note_in(result);
+        note_cut(
+            result,
+            TextCut::Stream {
+                shown,
+                broken_off,
+                middle,
+            },
+        );
     }
 }
 
@@ -466,6 +485,22 @@ fn labelled_line_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
 
 fn labelled_lines(text: &str) -> usize {
     labelled_line_starts(text).count()
+}
+
+/// Keep a command's streams told apart ([`split_streams`]) in the `output` of
+/// `result`, whose ordinary output was changed and now ends at `stdout_ends`.
+pub(super) fn label_streams(result: &mut Value, output: &mut String, stdout_ends: usize) {
+    let (stdout, errors) = output.split_at(stdout_ends);
+    let labelled = labelled_lines(stdout);
+    let joined = errors.starts_with(STDERR_LABEL) && !stdout.is_empty() && !stdout.ends_with('\n');
+    if joined {
+        output.insert(stdout_ends, '\n');
+    }
+    if labelled > 0 {
+        result[STDOUT_LINES_LABELLED] = json!(labelled);
+    } else if let Some(fields) = result.as_object_mut() {
+        fields.remove(STDOUT_LINES_LABELLED);
+    }
 }
 
 /// What a command wrote to each stream, from the result [`report_streams`]
@@ -543,7 +578,7 @@ mod tests {
                 .is_err()
         );
         let mut result = json!({});
-        let (text, _) = stream.report(&ctx, "stdout", 8, &mut result).await;
+        let (text, _) = stream.report(&ctx, "stdout", 8, false, &mut result).await;
         assert!(text.starts_with("unfi"));
         let path = result["stdout_follow_up"]["arguments"]["path"]
             .as_str()
@@ -586,7 +621,7 @@ mod tests {
             if leading {
                 stream.report_leading(&ctx, 4, &mut result).await;
             } else {
-                stream.report(&ctx, "stdout", 8, &mut result).await;
+                stream.report(&ctx, "stdout", 8, false, &mut result).await;
             }
             assert_eq!(result.get("partial"), None, "{result}");
             let path = result["stdout_artifact_path"].as_str().unwrap();
@@ -619,7 +654,7 @@ mod tests {
             if leading {
                 stream.report_leading(&ctx, 100, &mut result).await;
             } else {
-                stream.report(&ctx, "stdout", 100, &mut result).await;
+                stream.report(&ctx, "stdout", 100, false, &mut result).await;
             }
             assert_eq!(result["stdout_not_utf8"], true, "{result}");
             let path = result["stdout_artifact_path"].as_str().unwrap();
@@ -675,7 +710,7 @@ mod tests {
         let read_bytes = stream.total_bytes;
         assert!(read_bytes > 0 && read_bytes < input.len());
         let mut result = json!({});
-        stream.report(&ctx, "stdout", 8, &mut result).await;
+        stream.report(&ctx, "stdout", 8, false, &mut result).await;
         let path = result["stdout_artifact_path"].as_str().unwrap();
         assert_eq!(
             std::fs::read(dir.path().join(path)).unwrap(),
@@ -692,7 +727,9 @@ mod tests {
         let mut stream = Capture::sharing(32_000, "stdout.txt");
         stream.read(&ctx, input.as_bytes()).await.unwrap();
         let mut result = json!({});
-        let (text, _) = stream.report(&ctx, "stdout", 32_000, &mut result).await;
+        let (text, _) = stream
+            .report(&ctx, "stdout", 32_000, false, &mut result)
+            .await;
         assert!(text.starts_with(&input[..16_000]));
         assert!(text.ends_with(&input[input.len() - 16_000..]));
         let path = result["stdout_artifact_path"].as_str().unwrap();

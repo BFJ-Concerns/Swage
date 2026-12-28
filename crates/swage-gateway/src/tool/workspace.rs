@@ -981,7 +981,7 @@ pub fn truncated_output_value(content: &str, max_bytes: usize) -> Value {
             "truncated": true,
             "total_bytes": total_bytes,
         });
-        super::cut_edges::Cut::Leading.note_in(&mut result);
+        super::cut_edges::note_cut(&mut result, super::cut_edges::TextCut::Leading {});
         result
     } else {
         json!({ "output": output })

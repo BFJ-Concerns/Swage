@@ -21,6 +21,7 @@ const ONLY_IN_VALUES: &[char] = &['J', 'K', 'Q', 'V', 'W', 'X', 'Y', 'Z'];
 
 const WORD: &str = "QZJKVWXYJQKZWVYX";
 const LINES: &str = "QZJKVWXY\nJQKZWVYX\nXYWVKJZQ";
+const ACCENTED: &str = "QZéJK€VW😀XY";
 
 /// Calls made as a turn makes them, with what the model is given of each.
 struct Machine {
@@ -142,10 +143,10 @@ impl Tool for Prints {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_across_either_edge_of_what_a_long_output_leaves_out_is_not_shown() {
-    let machine = Machine::holding(&[WORD, LINES]);
+    let machine = Machine::holding(&[WORD, LINES, ACCENTED]);
     let encoded: String = WORD.bytes().map(|b| format!("%{b:02X}")).collect();
     let quoted = serde_json::to_string(LINES).unwrap();
-    for value in [WORD, LINES, &encoded, quoted.trim_matches('"')] {
+    for value in [WORD, LINES, ACCENTED, &encoded, quoted.trim_matches('"')] {
         for into in 1..value.len() {
             // `into` bytes of it before the first cut, and after the second.
             let mut text = "a ".repeat(150);
@@ -240,16 +241,17 @@ impl Tool for StoppedCommand {
 /// one of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_output_stopped_in_a_value_shows_none_of_it() {
-    let machine = Machine::holding(&[WORD, LINES]);
-    for value in [WORD, LINES] {
+    let machine = Machine::holding(&[WORD, LINES, ACCENTED]);
+    for value in [WORD, LINES, ACCENTED] {
         for said in 1..value.len() {
             for before in ["", value, "b b b "] {
-                let text = format!("{}{before}{}", "a ".repeat(40), &value[..said]);
+                let mut text = format!("{}{before}", "a ".repeat(40)).into_bytes();
+                text.extend(&value.as_bytes()[..said]);
                 for limit in (8..100).step_by(4) {
                     let result = machine
                         .call(
                             &StoppedCommand {
-                                text: text.clone().into_bytes(),
+                                text: text.clone(),
                                 limit,
                             },
                             json!({}),
@@ -258,9 +260,62 @@ async fn a_long_output_stopped_in_a_value_shows_none_of_it() {
                     let output = result["output"].as_str().unwrap();
                     nothing_of_a_value(output);
                     assert!(output.starts_with('a'), "{output}");
-                    assert_eq!(output.matches(" cut here: ").count(), 2, "{output}");
+                    let (out, errors) = crate::tool::program_output::split_streams(&result);
+                    for (stream, is_stdout) in [(out, true), (errors, false)] {
+                        let (head, rest) = stream.split_once("\n[std").unwrap();
+                        let (note, tail) = rest.split_once(" bytes left out]\n").unwrap();
+                        let (_, counts) = note.split_once(": ").unwrap();
+                        let (left_out, total) = counts.split_once(" of ").unwrap();
+                        assert_eq!(total, text.len().to_string());
+                        // A whole value that is shown is shown as the marker.
+                        if !stream.contains(MARKER) {
+                            let left_out = left_out.parse::<usize>().unwrap();
+                            let counted = head.len() + tail.len() + left_out;
+                            // The errors begin on a line of their own.
+                            let line_end = usize::from(is_stdout && tail.ends_with('\n'));
+                            assert!(
+                                [counted, counted - line_end].contains(&text.len()),
+                                "{output}"
+                            );
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/// The errors begin at the first line that begins as they do and is not one of
+/// the ordinary output's own, which taking a value out can change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commands_streams_are_told_apart_after_a_value_is_taken_out() {
+    let machine = Machine::holding(&["QZJKVWXY\nQZ", "QZJK\nstderr: VWXY"]);
+    let stopped = StoppedCommand {
+        text: b"said QZJKVWXY\n".to_vec(),
+        limit: 1_000,
+    };
+    let result = machine.call(&stopped, json!({})).await;
+    assert_eq!(
+        crate::tool::program_output::split_streams(&result),
+        ("said \n", "said ")
+    );
+
+    let text = format!("{}QZJK\nstderr: VWXY{}", "a ".repeat(100), " b".repeat(15));
+    // Never enough for the end to show the whole value.
+    for limit in 60..180 {
+        let command = StoppedCommand {
+            text: text.clone().into_bytes(),
+            limit,
+        };
+        let result = machine.call(&command, json!({})).await;
+        let (out, errors) = crate::tool::program_output::split_streams(&result);
+        for (stream, name) in [(out, "stdout"), (errors, "stderr")] {
+            nothing_of_a_value(stream);
+            assert!(stream.starts_with("a a "), "{limit}: {result}");
+            assert!(
+                stream.contains(&format!("[{name} cut here")),
+                "{limit}: {result}"
+            );
         }
     }
 }

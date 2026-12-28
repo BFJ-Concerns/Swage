@@ -20,7 +20,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use uuid::Uuid;
 
-pub use cut::{mask_passage, value_across};
+pub use cut::{mask_passage, value_across, whole_characters};
 pub use recognise::unfinished_document;
 use recognise::{Candidate, literal_forms};
 pub use stream::StreamMasking;

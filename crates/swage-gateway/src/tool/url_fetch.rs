@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use super::call_limits;
-use super::cut_edges::Cut;
+use super::cut_edges::{TextCut, note_cut};
 use super::output_window::{OutputWindow, optional_offset_bytes};
 use async_trait::async_trait;
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
@@ -448,7 +448,7 @@ fn fetch_html_output_value(
     let mut value = truncated_output_value(text, max_output_bytes);
     describe_retained_body(&mut value, retained);
     if body_cut {
-        Cut::Leading.note_in(&mut value);
+        note_cut(&mut value, TextCut::Leading {});
         value["truncated"] = json!(true);
         value["total_bytes"] = json!(total_body_bytes);
         value["raw_body_follow_up"] = file_read_follow_up(retained.artifact_path);

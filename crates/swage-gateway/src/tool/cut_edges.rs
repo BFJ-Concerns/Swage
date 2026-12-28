@@ -4,91 +4,51 @@
 //! falls inside has to be dealt with at the cut. The tool that cuts cannot do
 //! it: it may run in a sandbox or on a paired machine, neither of which is
 //! ever given the values. So it says in the result what stood around each cut
-//! ([`Cut::note_in`]), and the gateway, which has the values, moves the cuts
+//! ([`note_cut`]), and the gateway, which has the values, moves the cuts
 //! clear of them and takes the note out ([`settle`]) before anything else
 //! reads the result.
 
 use std::ops::Range;
 
-use serde::{Deserialize, Serialize};
+use super::program_output::label_streams;
 use serde_json::{Value, json};
 use swage_core::secret_masking::{REDACTED_SECRET, value_across};
-
-/// The field of a result that says what stood around its cuts. No result
-/// leaves the gateway's tool execution with it.
-const FIELD: &str = "text_around_cuts";
+use swage_protocol::text_cuts::TEXT_AROUND_CUTS;
+pub(super) use swage_protocol::text_cuts::{LeftOutMiddle, TextCut};
 
 /// How many bytes to each side of a cut are kept to find a value in. A value
 /// written out longer than this is not found from where its text breaks off
 /// behind a cut.
 pub(crate) const AROUND: usize = 16 * 1024;
 
-/// One text cut from a longer one. Places are byte offsets in the result's
-/// `output`.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Cut {
-    /// The beginning of a text, or all of one that was broken off. A
-    /// `follow_up` that carries on from its end does so from the start of a
-    /// value the end was inside.
-    Leading,
-    /// A page from anywhere in a text. A value its edges are inside is part
-    /// of it as the marker, and the next page begins behind that value.
-    Page {
-        before: String,
-        after: String,
-        /// Whether the text goes on behind `after`.
-        goes_on: bool,
-    },
-    /// One of a command's streams.
-    Stream(StreamCut),
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct StreamCut {
-    pub(super) shown: Range<usize>,
-    /// Whether the stream was broken off where it ends here.
-    pub(super) broken_off: bool,
-    pub(super) middle: Option<LeftOut>,
-}
-
-/// The middle of a stream, with [`left_out_note`] in its place.
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct LeftOut {
-    pub(super) stream: String,
-    pub(super) note: Range<usize>,
-    /// The end of what was left out.
-    pub(super) before_rest: String,
-    pub(super) bytes: usize,
-    pub(super) of: usize,
-}
-
 /// What stands where the middle of a stream was left out.
 pub(super) fn left_out_note(stream: &str, bytes: usize, of: usize) -> String {
     format!("\n[{stream} cut here: {bytes} of {of} bytes left out]\n")
 }
 
-impl Cut {
-    /// Say in `result` that its `output` was cut so.
-    pub(super) fn note_in(self, result: &mut Value) {
-        match &mut result[FIELD] {
-            Value::Array(cuts) => cuts.push(json!(self)),
-            none => *none = json!([self]),
-        }
+/// Say in `result` that its `output` was cut so. No result leaves the
+/// gateway's tool execution with this in it.
+pub(super) fn note_cut(result: &mut Value, cut: TextCut) {
+    match &mut result[TEXT_AROUND_CUTS] {
+        Value::Array(cuts) => cuts.push(json!(cut)),
+        none => *none = json!([cut]),
     }
 }
 
 /// Move the cuts a tool made in `result` clear of `values`, and take out what
 /// it said of them.
 pub(crate) fn settle(result: &mut Value, values: &[String]) {
-    let Some(cuts) = result.as_object_mut().and_then(|it| it.remove(FIELD)) else {
+    let Some(cuts) = result
+        .as_object_mut()
+        .and_then(|it| it.remove(TEXT_AROUND_CUTS))
+    else {
         return;
     };
     if values.is_empty() {
         return;
     }
     // Written by this program, if by another process of it.
-    let Ok(cuts) = serde_json::from_value::<Vec<Cut>>(cuts) else {
+    let Ok(cuts) = serde_json::from_value::<Vec<TextCut>>(cuts) else {
         return withhold(result);
     };
     let Some(mut output) = result["output"].as_str().map(str::to_owned) else {
@@ -97,13 +57,13 @@ pub(crate) fn settle(result: &mut Value, values: &[String]) {
     // The last first, which leaves the places of those before it.
     for cut in cuts.into_iter().rev() {
         let settled = match cut {
-            Cut::Leading => {
+            TextCut::Leading {} => {
                 let end = clear_end(&output, values);
                 move_follow_up(result, &output[end..], "");
                 output.truncate(end);
                 Some(())
             }
-            Cut::Page {
+            TextCut::Page {
                 before,
                 after,
                 goes_on,
@@ -111,7 +71,18 @@ pub(crate) fn settle(result: &mut Value, values: &[String]) {
                 output = settled_page(result, &before, &output, &after, goes_on, values);
                 Some(())
             }
-            Cut::Stream(stream) => settle_stream(&mut output, stream, values),
+            TextCut::Stream {
+                shown,
+                broken_off,
+                middle,
+            } => {
+                let is_stdout = shown.start == 0;
+                settle_stream(&mut output, shown, broken_off, middle, values).map(|ends| {
+                    if is_stdout {
+                        label_streams(result, &mut output, ends);
+                    }
+                })
+            }
         };
         if settled.is_none() {
             return withhold(result);
@@ -199,33 +170,39 @@ fn move_follow_up(result: &mut Value, earlier: &str, later: &str) {
     }
 }
 
-fn settle_stream(output: &mut String, cut: StreamCut, values: &[String]) -> Option<()> {
-    let Range { start, end } = cut.shown;
+/// Answers where the stream now ends.
+fn settle_stream(
+    output: &mut String,
+    shown: Range<usize>,
+    broken_off: bool,
+    middle: Option<LeftOutMiddle>,
+    values: &[String],
+) -> Option<usize> {
+    let Range { start, end } = shown;
     let mut from = start;
-    if let Some(middle) = &cut.middle {
+    if let Some(middle) = &middle {
         // With what was left out before it, since a value that began there
         // can go on to the end, whole or broken off.
         let rest = output.get(middle.note.end..end)?;
         let text = [&middle.before_rest, rest].concat();
         let at = middle.before_rest.len();
-        let inside = value_across(&text, at, cut.broken_off, values);
+        let inside = value_across(&text, at, broken_off, values);
         from = middle.note.end + inside.map_or(0, |value| value.end - at);
     }
-    if cut.broken_off {
-        let kept = clear_end(output.get(from..end)?, values);
-        output.replace_range(from + kept..end, "");
+    let mut ends = end;
+    if broken_off {
+        ends = from + clear_end(output.get(from..end)?, values);
+        output.replace_range(ends..end, "");
     }
-    let Some(middle) = cut.middle else {
-        return Some(());
+    let Some(middle) = middle else {
+        return Some(ends);
     };
     let head = output.get(start..middle.note.start)?;
     let kept = clear_end(head, values);
-    let dropped = head.len() - kept + from - middle.note.end;
-    output.replace_range(
-        start + kept..from,
-        &left_out_note(&middle.stream, middle.bytes + dropped, middle.of),
-    );
-    Some(())
+    let dropped = head.len() - kept + (from - middle.note.end) + (end - ends);
+    let note = left_out_note(&middle.stream, middle.bytes + dropped, middle.of);
+    output.replace_range(start + kept..from, &note);
+    Some(start + kept + note.len() + (ends - from))
 }
 
 #[cfg(test)]

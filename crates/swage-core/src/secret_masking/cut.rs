@@ -49,6 +49,31 @@ pub fn value_across(
     })
 }
 
+/// `bytes` without the beginning of a character that their end splits. Decoded
+/// with it, the end is no longer the beginning of any value.
+pub fn whole_characters(bytes: &[u8]) -> &[u8] {
+    let Some(followed_by) = bytes
+        .iter()
+        .rev()
+        .take(3)
+        .position(|byte| byte & 0b1100_0000 != 0b1000_0000)
+    else {
+        return bytes;
+    };
+    let begins = bytes.len() - 1 - followed_by;
+    let width = match bytes[begins] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    &bytes[..if width > followed_by + 1 {
+        begins
+    } else {
+        bytes.len()
+    }]
+}
+
 /// Mask every value in `text`, a passage for a reader, leaving all that
 /// stands around each. A field of a record is withheld whole where a value in
 /// it is URL-encoded ([`super::mask_record_text`]); here that value alone is.
@@ -111,6 +136,19 @@ mod tests {
         // A whole value can be the beginning of a longer one.
         let longer = &["pass/word", "pass/words"][..];
         assert_eq!(across("a pass/word", 11, true, longer), Some(2..11));
+    }
+
+    #[test]
+    fn only_a_character_the_end_splits_is_left_out() {
+        for text in ["", "a", "aé", "a€", "a😀"] {
+            assert_eq!(whole_characters(text.as_bytes()), text.as_bytes());
+        }
+        for character in ["é", "€", "😀"] {
+            for width in 1..character.len() {
+                let split = [b"a", &character.as_bytes()[..width]].concat();
+                assert_eq!(whole_characters(&split), b"a", "{character} {width}");
+            }
+        }
     }
 
     #[test]

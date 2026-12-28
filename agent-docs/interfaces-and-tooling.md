@@ -1917,10 +1917,10 @@ ordinary text.
 A value is found where the whole of it is, so text is masked before it is cut
 short, or cut clear of the values with `value_across`. A tool that cuts has no
 values, since it can run in a sandbox or on a device. It puts what stood around
-each cut in its result (`tool/cut_edges.rs`), and `GatewayExecutionStrategy`
-moves the cuts and takes that out before anything else reads the result. Text
-returned in part by a new tool needs the same: `Cut::note_in`, or `text_page`,
-which calls it.
+each cut in its result (`TextAroundCuts` in `swage-protocol`), and
+`GatewayExecutionStrategy` moves the cuts and takes that out before anything
+else reads the result (`tool/cut_edges.rs`). Text returned in part by a new
+tool needs the same: `note_cut`, or `text_page`, which calls it.
 
 `GET /api/secrets` answers with `problems` beside `secrets`: each active
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
