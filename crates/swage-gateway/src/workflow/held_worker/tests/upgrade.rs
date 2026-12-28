@@ -126,11 +126,21 @@ async fn wake(state: &AppState, id: Uuid, kind: &str) {
 }
 
 async fn check_replay(name: &str, source: &str, expected: Value) {
+    check_release_replay(name, source, &expected, &expected).await;
+}
+
+async fn check_release_replay(name: &str, source: &str, v03: &Value, v04: &Value) {
     let journals: Value =
         serde_json::from_str(include_str!("parked.json")).expect("release journals");
-    for schema in [
-        include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.4.0.sql"),
-        include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.3.0.sql"),
+    for (schema, expected) in [
+        (
+            include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.3.0.sql"),
+            v03,
+        ),
+        (
+            include_str!("../../../../../swage-storage/src/sqlite/release_steps/0.4.0.sql"),
+            v04,
+        ),
     ] {
         let (_directory, storage, id) =
             parked_run(schema, source, journals[name].as_array().expect("journal"));
@@ -160,9 +170,34 @@ async fn check_replay(name: &str, source: &str, expected: Value) {
         assert!(fresh.request["label"].is_null());
         wake(&state, id, "operator.finish").await;
         let run = wait_for_run_state(&storage, id, "completed").await;
-        assert_eq!(run.final_output.as_ref(), Some(&expected));
+        assert_eq!(run.final_output.as_ref(), Some(expected));
         assert_eq!(provider.requests.lock().expect("requests").len(), 1);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_keeps_each_releases_worker_fields_and_role_refusal_until_the_wait() {
+    let source = r#"
+        export const defaults = {label: "default"};
+        const w = await session({label: null});
+        let reason;
+        try { await send(w, "try", {role: null}); }
+        catch (e) { reason = e.message; }
+        await send(w, "first");
+        const before = [Object.hasOwn(w, "answeredBy"), reason];
+        await awaitEvent({kinds: ["operator.continue"]});
+        const h = agentStart("fresh", {session: w.session, role: null, identity: true});
+        const answer = await h.result;
+        await awaitEvent({kinds: ["operator.finish"]});
+        return [...before, answer.output, !!answer.answeredBy, !!h.answeredBy, !!w.answeredBy];
+    "#;
+    check_release_replay(
+        "label",
+        source,
+        &json!([false, "unknown send() option 'role'", "new work", true, true, true]),
+        &json!([true, "'role' is fixed when a worker is created; open a new worker instead of changing it mid-session", "new work", true, true, true]),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

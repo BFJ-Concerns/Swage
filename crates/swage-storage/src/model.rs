@@ -3456,6 +3456,10 @@ pub struct WorkflowRunWorkerPlacement {
 /// with the turn-graph step a run serves.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
+    /// While replaying the release journal, use the role options and
+    /// answer fields available when the run began.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub predates_role_work: bool,
     /// The model each of the script's applicable roles was given, by
     /// catalogue key, or `None` for a role that names none: its work runs
     /// where the run's other unnamed work does.

@@ -430,6 +430,7 @@ impl WorkflowEngine {
         program.set_global_json(
             "__workerModels",
             &serde_json::to_string(&serde_json::json!({
+                "predatesRoleWork": hosted && models.predates_role_work,
                 "keys": models.keys,
                 "families": models.families,
                 "familyNames": models.family_names,
@@ -522,7 +523,7 @@ impl WorkflowEngine {
 /// takes and deletes before the script's own source is evaluated.
 const ROLE_PRELUDE: &str = r#"
 (() => {
-                const { keys, families, familyNames } = globalThis.__workerModels;
+                const { keys, families, familyNames, predatesRoleWork } = globalThis.__workerModels;
                 const hasOwn = Object.hasOwn;
                 delete globalThis.__workerModels;
                 const known = (name) => {
@@ -564,6 +565,7 @@ const ROLE_PRELUDE: &str = r#"
                 Object.defineProperty(globalThis, "__swageRoleWork", {
                     configurable: true,
                     value: {
+                        predatesRoleWork,
                         model: (role) => keys[known(role)],
                         // Counts one call as the role's work and returns the
                         // function its reply is reported through. A call that
@@ -634,6 +636,13 @@ const ROLE_PRELUDE: &str = r#"
                     }
                     return true;
                 };
+                // A script can check for the helpers before calling them.
+                // Keep the same globals until the recorded work ends.
+                if (predatesRoleWork) {
+                    const helpers = { roleWork, familiesDiffer, isModelFamily };
+                    for (const name of Object.keys(helpers)) delete globalThis[name];
+                    globalThis.__swageRoleWork.helpers = helpers;
+                }
 })();
 "#;
 
@@ -687,6 +696,16 @@ const HOST_SHIM: &str = r#"
                         let legacyOptions = true;
                         const replayingLegacyOptions = () =>
                             legacyOptions &&= __callSync("legacyWorkerOptions");
+                        const beforeRoleWork = legacy => legacy && __roles.predatesRoleWork;
+                        const readReply = json => {
+                            if (__roles.helpers && !replayingLegacyOptions()) {
+                                for (const [name, helper] of Object.entries(__roles.helpers)) {
+                                    if (!Object.hasOwn(globalThis, name)) Reflect.set(globalThis, name, helper);
+                                }
+                                delete __roles.helpers;
+                            }
+                            return JSON.parse(json);
+                        };
                         const __budgetSpent = () => __callSync("budgetSpent");
                         const __budgetRemaining = () => {
                             const remaining = __callSync("budgetRemaining");
@@ -704,7 +723,7 @@ const HOST_SHIM: &str = r#"
                         }
                         delete globalThis.__capabilities;
                         const unwrapHostResponse = (json) => {
-                            const response = JSON.parse(json);
+                            const response = readReply(json);
                             if (!response.ok) {
                                 const error = new Error(response.error.message);
                                 error.name = response.error.name;
@@ -716,16 +735,19 @@ const HOST_SHIM: &str = r#"
                             return response.value;
                         };
                         const identifiedAgentEnvelopes = new WeakSet();
-                        const markIdentifiedAgentEnvelope = (value) => {
+                        const markIdentifiedAgentEnvelope = (value, beforeRoles) => {
                             if (value !== null && typeof value === "object") {
+                                // Only the envelope is Swage's. The answer itself
+                                // may have a field of its own by the same name.
+                                if (beforeRoles) delete value.answeredBy;
                                 identifiedAgentEnvelopes.add(value);
                             }
                             return value;
                         };
                         // Agent responses carry a continuation token beside the
                         // value; only agentStart handles surface it.
-                        const unwrapAgentResponse = (json, request) => {
-                            const response = JSON.parse(json);
+                        const unwrapAgentResponse = (json, request, beforeRoles) => {
+                            const response = readReply(json);
                             if (!response.ok) {
                                 const error = new Error(response.error.message);
                                 error.name = response.error.name;
@@ -742,6 +764,7 @@ const HOST_SHIM: &str = r#"
                                         value: {
                                             label: request.label ?? null,
                                             phase: request.phase ?? null,
+                                            beforeRoles,
                                         },
                                     });
                                 }
@@ -749,7 +772,7 @@ const HOST_SHIM: &str = r#"
                             }
                             return {
                                 value: request.identity === true
-                                    ? markIdentifiedAgentEnvelope(response.value)
+                                    ? markIdentifiedAgentEnvelope(response.value, beforeRoles)
                                     : response.value,
                                 session: response.session ?? null,
                                 workingDirectory: response.working_directory ?? null,
@@ -818,13 +841,17 @@ const HOST_SHIM: &str = r#"
                         // Everything about a worker that is settled as it
                         // opens: what `session()` takes, and what the header
                         // gives a worker once and never again.
-                        const releaseCreationOptions = new Set([
+                        const creationBeforeRoles = new Set([
                             "agent", "task", "tools", "skills", "model", "fallbackModel",
-                            "effort", "cwd", "isolation", "label", "role",
+                            "effort", "cwd", "isolation", "label",
                         ]);
+                        const releaseCreationOptions = new Set([...creationBeforeRoles, "role"]);
                         const briefingOptions = ["elements", "variables", "assembly"];
                         const workerCreationOptions = new Set([...releaseCreationOptions, ...briefingOptions]);
-                        const creationOptionsFor = legacy => legacy ? releaseCreationOptions : workerCreationOptions;
+                        const creationOptionsFor = legacy => {
+                            if (beforeRoleWork(legacy)) return creationBeforeRoles;
+                            return legacy ? releaseCreationOptions : workerCreationOptions;
+                        };
                         // What the header still gives a turn of a held worker.
                         const heldTurnHeader = () => {
                             const header = { ...__defaults };
@@ -883,12 +910,14 @@ const HOST_SHIM: &str = r#"
                         };
                         // Returns the request the host is sent and the role
                         // the call is counted under, if it named one.
-                        const buildAgentRequest = (options, turnHeader) => {
+                        const buildAgentRequest = (options, turnHeader, legacy) => {
                             const session = options.session ?? null;
                             const opened = byUuid(openedWorkers, session?.session_id);
                             const header = turnHeader ?? (session === null ? __defaults : continuedHeader(opened));
                             const merged = mergeDefaults(options, header);
-                            let role = settleRole(merged, options, header);
+                            // Leave role in the ordinary option checks for a
+                            // release that refused it, in its original order.
+                            let role = beforeRoleWork(legacy) ? null : settleRole(merged, options, header);
                             // Work the header gives a role is that role's in every
                             // turn: the one the worker was opened for.
                             if (turnHeader === undefined && session !== null
@@ -1007,7 +1036,7 @@ const HOST_SHIM: &str = r#"
                             }
                         };
                         globalThis.workerPlacements = async () => {
-                            const response = JSON.parse(await __workerPlacements());
+                            const response = readReply(await __workerPlacements());
                             if (!response.ok) {
                                 const error = new Error(response.error);
                                 error.name = "WorkerPlacementError";
@@ -1075,7 +1104,7 @@ const HOST_SHIM: &str = r#"
                             // A worker opened as a role's work runs on that
                             // role's model, and every turn sent to it counts
                             // as that role's.
-                            const role = settleRole(merged, options);
+                            const role = beforeRoleWork(legacy) ? null : settleRole(merged, options);
                             const open = {
                                 ...(merged.agent === undefined || merged.agent === null
                                     ? {} : { agent: String(merged.agent) }),
@@ -1136,6 +1165,7 @@ const HOST_SHIM: &str = r#"
                                 workerId: opened.worker_id,
                                 label: creation.label ?? null,
                             };
+                            const answer = {enumerable: true, get: () => workerView(state).answeredBy};
                             Object.defineProperties(worker, {
                                 creation: {enumerable: true, get: () => workerView(state) === state
                                     ? JSON.parse(JSON.stringify(state.creation)) : state.release.creation},
@@ -1145,10 +1175,19 @@ const HOST_SHIM: &str = r#"
                                 // Who answered the latest turn: its model and
                                 // family, and null where that turn did not
                                 // answer or none has been sent.
-                                answeredBy: {enumerable: true, get: () => workerView(state).answeredBy},
+                                ...(beforeRoleWork(legacy) ? {} : {answeredBy: answer}),
                                 closed: {enumerable: true, get: () => state.closed},
                                 busy: {enumerable: true, get: () => workerView(state).busy},
                             });
+                            if (beforeRoleWork(legacy)) {
+                                // An old handle gains attribution on its first
+                                // fresh turn, if the script still allows it.
+                                state.showAnswer = () => {
+                                    if (!Object.hasOwn(worker, "answeredBy")) {
+                                        Reflect.defineProperty(worker, "answeredBy", answer);
+                                    }
+                                };
+                            }
                             return worker;
                         };
                         const validateSendOptions = (options, legacy) => {
@@ -1189,7 +1228,8 @@ const HOST_SHIM: &str = r#"
                             // Inherit even when the script named just the worker id.
                             // The gateway checks explicit changes against the opening.
                             const header = legacy ? {...__defaults} : heldTurnHeader();
-                            Object.assign(header, creation, {worker: state.id, session: view.session, role: null});
+                            Object.assign(header, creation, {worker: state.id, session: view.session});
+                            if (!beforeRoleWork(legacy)) header.role = null;
                             if (fallback_model != null) header.fallbackModel = fallback_model;
                             if (view.session !== null) {
                                 delete header.model;
@@ -1197,7 +1237,7 @@ const HOST_SHIM: &str = r#"
                                 delete header.isolation;
                                 delete header.fallbackModel;
                             }
-                            const { request } = buildAgentRequest(options, header);
+                            const { request } = buildAgentRequest(options, header, legacy);
                             return { request, role: state.role };
                         };
                         // Every route takes the worker before dispatch and gives
@@ -1222,18 +1262,23 @@ const HOST_SHIM: &str = r#"
                             }
                             const { request, role } = state
                                 ? heldTurn(state, options, legacy)
-                                : buildAgentRequest(options, legacy ? __defaults : undefined);
+                                : buildAgentRequest(options, legacy ? __defaults : undefined, legacy);
                             // A direct call in a release built an ordinary
                             // request. Bind the result without rewriting it.
                             if (legacy && !releaseSend) state = workerForCall(request);
                             const requestJson = releaseSend ? JSON.stringify(request) : agentRequestJson(request, caller);
+                            const beforeRoles = beforeRoleWork(legacy);
                             const handle = {
                                 label: request.label,
                                 done: false,
                                 session: legacy ? request.session : request.session && {...request.session},
                                 workingDirectory: null,
-                                answeredBy: null,
+                                ...(beforeRoles ? {} : {answeredBy: null}),
                             };
+                            if (!legacy && state?.showAnswer) {
+                                state.showAnswer();
+                                delete state.showAnswer;
+                            }
                             const answered = beginRoleCall(role);
                             const turns = state ? [state] : [];
                             if (releaseSend) turns.push(state.release);
@@ -1245,10 +1290,10 @@ const HOST_SHIM: &str = r#"
                                 let json, response;
                                 try {
                                     json = await __agent(prompt, requestJson);
-                                    response = unwrapAgentResponse(json, request);
+                                    response = unwrapAgentResponse(json, request, beforeRoles);
                                     handle.session = response.session ?? handle.session;
                                     handle.workingDirectory = response.workingDirectory;
-                                    handle.answeredBy = response.answeredBy;
+                                    if (!beforeRoles) handle.answeredBy = response.answeredBy;
                                     for (const turn of turns) {
                                         if (response.session) turn.session = {...response.session};
                                         turn.turns += 1;
@@ -1429,7 +1474,7 @@ const HOST_SHIM: &str = r#"
                                             output: null,
                                             failure: { message: error.message },
                                             answeredBy: null,
-                                        });
+                                        }, identity.beforeRoles);
                                     }
                                     return null;
                                 }
@@ -1457,7 +1502,7 @@ const HOST_SHIM: &str = r#"
                                                 output: null,
                                                 failure: { message: error.message },
                                                 answeredBy: null,
-                                            });
+                                            }, identity.beforeRoles);
                                         }
                                         return null;
                                     }
@@ -1638,6 +1683,7 @@ mod tests {
     /// composition) is observable from the host side.
     fn role_models(keys: &[(&str, Option<&str>)]) -> RoleModels {
         RoleModels {
+            predates_role_work: false,
             keys: keys
                 .iter()
                 .map(|(role, key)| ((*role).to_owned(), key.map(str::to_owned)))
@@ -2594,6 +2640,121 @@ mod tests {
             .expect("script replays and continues");
         let requests = std::mem::take(&mut *host.agent_requests.lock().unwrap());
         (serde_json::from_str(&output).unwrap(), requests)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_before_role_work_replays_the_original_refusals_on_all_routes() {
+        let host = Arc::new(SurfaceHost {
+            legacy_until_event: true,
+            ..SurfaceHost::new()
+        });
+        let models = RoleModels {
+            predates_role_work: true,
+            ..role_models(&[("reader", Some("strong"))])
+        };
+        let result = run_with_roles(
+            &host,
+            &models,
+            r#"
+            const w = await session({role: undefined});
+            const helpers = () => [typeof roleWork, typeof familiesDiffer, typeof isModelFamily];
+            const before = helpers();
+            const refusals = [];
+            for (const role of [null, "reader"]) {
+                const options = {role};
+                for (const call of [
+                    () => session(options),
+                    () => send(w, "try", options),
+                    () => agent("try", options),
+                    () => agentStart("try", options).result
+                ]) {
+                    try { await call(); }
+                    catch (e) { refusals.push(e.name + ": " + e.message); }
+                }
+            }
+            await agent(refusals.join("|"));
+            await awaitEvent({kinds: ["operator.continue"]});
+            const next = await session({role: "reader"});
+            await send(next, "fresh");
+            return [before, helpers(), roleWork("reader").calls];
+            "#,
+        )
+        .await
+        .unwrap();
+        let refusals = [
+            "HeldWorkerError: unknown session() option 'role'",
+            "HeldWorkerError: unknown send() option 'role'",
+            "UnknownAgentOptionError: unknown agent() option 'role'",
+            "UnknownAgentOptionError: unknown agent() option 'role'",
+        ];
+        let requests = host.agent_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].prompt, refusals.repeat(2).join("|"));
+        assert_eq!(host.opened_workers.lock().unwrap().len(), 2);
+        assert_eq!(requests[1].model.as_deref(), Some("strong"));
+        assert_eq!(
+            result,
+            json!([vec!["undefined"; 3], vec!["function"; 3], 1])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_preserves_the_worker_handle_and_identified_answer_fields_of_each_release() {
+        for predates_role_work in [true, false] {
+            let host = Arc::new(SurfaceHost {
+                legacy_until_event: true,
+                ..SurfaceHost::new()
+            });
+            host.agent_outputs.lock().unwrap().extend([
+                Ok(json!({"answeredBy": "user data"})),
+                Err(WorkflowHostError::SchemaExhausted {
+                    host_reference: None,
+                    message: "no valid object".into(),
+                }),
+                Err("unavailable".into()),
+                Ok(json!("")),
+            ]);
+            let models = RoleModels {
+                predates_role_work,
+                ..Default::default()
+            };
+            let result = run_with_roles(
+                &host,
+                &models,
+                r#"
+                const w = await session();
+                const h = agentStart("read", {identity: true});
+                const pending = JSON.stringify(h);
+                const answer = await h.result;
+                const empty = await agent("empty", {identity: true, schema: {type: "object"}});
+                const [failed] = await parallel([() => agent("failed", {identity: true})]);
+                const [blank] = await pipeline([0], () => agent("blank", {identity: true}));
+                await agent(JSON.stringify([w, JSON.parse(pending), h, answer, empty, failed, blank]));
+                await awaitEvent({kinds: ["operator.continue"]});
+                const fresh = agentStart("fresh", {identity: true});
+                const value = await fresh.result;
+                return [fresh, value, await session()];
+                "#,
+            )
+            .await
+            .unwrap();
+            let requests = host.agent_requests.lock().unwrap();
+            let saved: Vec<Value> = serde_json::from_str(&requests[4].prompt).unwrap();
+            for item in &saved {
+                assert_eq!(
+                    item.get("answeredBy").is_none(),
+                    predates_role_work,
+                    "{item}"
+                );
+            }
+            assert_eq!(saved[3]["output"]["answeredBy"], "user data");
+            for item in &saved[4..] {
+                assert!(item["failure"]["message"].is_string());
+            }
+            for item in result.as_array().unwrap() {
+                assert!(item.get("answeredBy").is_some(), "{item}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -547,6 +547,8 @@ async fn start_generation(
         live_budget,
     });
     let models = swage_workflow::RoleModels {
+        predates_role_work: record.legacy_worker_options_through.is_some()
+            && record.models.predates_role_work,
         keys: record.models.roles.clone(),
         families: record.models.role_families.clone(),
         family_names: swage_context::working_norms::ModelFamily::names()
