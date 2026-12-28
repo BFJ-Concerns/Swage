@@ -302,11 +302,15 @@ impl PluginService {
                     }
                 }
             }
-            let prior_origin = match current.overridden {
-                Some(true) => "override",
-                Some(false) => "defaults",
-                None if plugin.saved_settings.defaults.contains_key(section_name) => "saved",
-                None => "defaults",
+            let saved = match target {
+                Some((dimension, key)) => plugin.saved_settings.overrides_for(dimension, key),
+                None => Some(&plugin.saved_settings.defaults),
+            }
+            .and_then(|sections| sections.get(section_name));
+            let prior_origin = match (target, saved) {
+                (_, None) => "defaults",
+                (Some(_), Some(_)) => "override",
+                (None, Some(_)) => "saved",
             };
             let (effective, origin) = if let Some(values) = &values {
                 validate_settings(declared, values, &current, offered)
@@ -333,7 +337,7 @@ impl PluginService {
             };
             // Pinning inherited values is a change even when the values
             // match. Repeating an existing save or reset is not.
-            let unchanged = origin == prior_origin && result == current;
+            let unchanged = saved == values.as_ref();
             let before = settings_state(declared, &current, target, prior_origin);
             let after = settings_state(declared, &result, target, origin);
             (

@@ -21,15 +21,20 @@ pub(super) const DESCRIPTION: &str = "Lists, reads or changes installed plugins'
 pub(super) const IGNORED: &[IgnoredArguments] = &[
     IgnoredArguments {
         action: "list",
-        arguments: &["plugin", "section", "key", "revision", "values"],
+        arguments: &["plugin", "section", "key", "revision", "values", "baseline"],
     },
     IgnoredArguments {
         action: "read",
-        arguments: &["revision", "values"],
+        arguments: &["revision", "values", "baseline"],
     },
 ];
 
 pub(super) fn parameters() -> Value {
+    let field = json!({
+        "type": ["string", "boolean", "integer"],
+        "minimum": i32::MIN,
+        "maximum": i32::MAX
+    });
     json!({
         "type": "object",
         "properties": {
@@ -57,13 +62,20 @@ pub(super) fn parameters() -> Value {
                 "maximum": u32::MAX,
                 "description": "For save, copy the plugin revision from the original read, even when you also send it in baseline."
             },
+            "baseline": {
+                "type": "object",
+                "description": "Copy the complete read result for this plugin, section and optional key, including revision, values and overridden when present. Use the original reading for edits and resets.",
+                "properties": {
+                    "revision": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
+                    "values": { "type": "object", "additionalProperties": field },
+                    "overridden": { "type": "boolean" }
+                },
+                "required": ["revision", "values"],
+                "additionalProperties": false
+            },
             "values": {
                 "type": ["object", "null"],
-                "additionalProperties": {
-                    "type": ["string", "boolean", "integer"],
-                    "minimum": i32::MIN,
-                    "maximum": i32::MAX
-                },
+                "additionalProperties": field,
                 "description": "Use field names and keep their types. Without baseline, an object replaces the whole section and must include every declared field. Preserve unedited choices even if no longer offered. When changing a field in selectors, use a key from list for that selector or an empty string for no selection. For completion_model, an empty string uses the conversation's model."
             }
         },
