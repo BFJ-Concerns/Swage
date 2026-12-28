@@ -269,7 +269,21 @@ fn read_window(
         .take(wanted as u64)
         .read_to_end(&mut around)
         .map_err(|e| failure(e.to_string()))?;
-    let (before, bytes) = around.split_at(before.min(around.len()));
+    let mut begins = before.min(around.len());
+    // A place inside a character is read from the start of it: neither half
+    // is part of any text, and so of no stored value.
+    let into = (1..=begins.min(3)).find(|back| {
+        let ahead = &around[begins - back..];
+        let first = ahead[..ahead.len().min(4)].utf8_chunks().next();
+        first
+            .and_then(|chunk| chunk.valid().chars().next())
+            .is_some_and(|character| character.len_utf8() > *back)
+    });
+    if let Some(into) = into {
+        begins -= into;
+        offset -= into;
+    }
+    let (before, bytes) = around.split_at(begins);
 
     // Keep page offsets in source bytes even when decoding malformed text.
     let mut output = String::new();
@@ -721,7 +735,7 @@ mod regression_tests {
             .execute(json!({"path":"notes", "offset_bytes":2}), &ctx)
             .await
             .unwrap();
-        assert_eq!(result["output"], "�");
+        assert_eq!(result["output"], "é");
         assert_eq!(result["next_offset_bytes"], 3);
     }
 }

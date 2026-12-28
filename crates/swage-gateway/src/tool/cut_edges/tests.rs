@@ -393,6 +393,28 @@ async fn a_file_read_page_by_page_says_all_but_the_value() {
     }
 }
 
+/// A caller can ask for any byte, one inside a character included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_from_any_byte_of_a_value_shows_none_of_it() {
+    let machine = Machine::holding(&[ACCENTED]);
+    machine.write("key.txt", format!("é{ACCENTED} after"));
+    let tool = FileReadTool {
+        max_output_bytes: 1_000,
+    };
+    for into in 1..ACCENTED.len() {
+        let params = json!({"path": "key.txt", "offset_bytes": "é".len() + into});
+        let result = machine.call(&tool, params).await;
+        assert_eq!(result["output"], format!("{MARKER} after"), "{into}");
+    }
+    // Malformed text is still read from the byte asked for.
+    machine.write("bytes", b"text \xE2\x82 text");
+    let result = machine
+        .call(&tool, json!({"path": "bytes", "offset_bytes": 6}))
+        .await;
+    assert_eq!(result["output"], "\u{fffd} text");
+    assert_eq!(result["offset_bytes"], 6);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_passage_of_a_file_that_begins_or_ends_inside_a_value_shows_none_of_it() {
     let machine = Machine::holding(&[LINES]);
