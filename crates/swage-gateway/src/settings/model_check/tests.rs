@@ -2102,3 +2102,114 @@ async fn a_topics_first_completion_uses_its_own_discovered_api() {
         gateway.state.model_checks.drained().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_an_account_to_a_check_already_asking_under_an_alias() {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        only: None,
+        wait: Some(wait.clone()),
+        refuse_key_at: Some(1),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
+    let provider = json!({"protocol":"openai-responses", "base_url":endpoint.base_url});
+    gateway
+        .save(json!({
+            "default_provider": "local",
+            "providers": {"local":provider, "alias":provider},
+            "default_model": KEY,
+            "models": {
+                KEY: {"provider_id":"local","model_id":"chat","aliases":[]},
+                "alias:second": {"provider_id":"alias","model_id":"second","aliases":[]}
+            },
+            "generation_presets": {}
+        }))
+        .await;
+    let state = &gateway.state;
+    state.model_checks.start();
+    before_use(state, &state.active_config(), "alias:second", None)
+        .await
+        .unwrap();
+    crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+        .await
+        .expect("the first question reached the server");
+    let failure = state
+        .active_provider()
+        .complete(swage_core::CompletionRequest {
+            model: Some("chat".into()),
+            messages: vec![],
+            max_tokens: None,
+            effort: None,
+            temperature: None,
+            metadata: None,
+            tool_definitions: vec![],
+            stop_sequences: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(failure.is_key_failure(), "{failure}");
+    wait.notify_one();
+    state.model_checks.drained().await;
+    assert_eq!(
+        endpoint.asked(),
+        2,
+        "no later question may follow the refusal"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_the_key_that_was_told_the_output_limit() {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|| async {
+        (StatusCode::BAD_REQUEST, axum::Json(json!({"error": {
+            "type":"invalid_request_error",
+            "message":"max_tokens: 128000 > 2048, which is the maximum allowed number of output tokens for chat"
+        }})))
+    });
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "anthropic", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const SOURCE: &str = "SWAGE_TEST_OUTPUT_LIMIT_KEY";
+    env.set_var(SOURCE, "first");
+    gateway.set_provider("base_url", &url).await;
+    gateway.set_provider("api_key_env", SOURCE).await;
+    let state = &gateway.state;
+    let config = state.active_config();
+    let adapter = async || {
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(KEY))
+                .unwrap();
+        crate::startup::unretried_provider_with_keys(
+            state,
+            &config,
+            route,
+            &crate::provider_keys::ProviderKeys::for_call(state),
+            std::convert::identity,
+        )
+        .await
+        .unwrap()
+    };
+    let first = adapter().await;
+    let previous = first.output_limit("chat");
+    let _ = first
+        .complete(swage_core::CompletionRequest {
+            model: Some("chat".into()),
+            messages: vec![],
+            max_tokens: None,
+            effort: None,
+            temperature: None,
+            metadata: None,
+            tool_definitions: vec![],
+            stop_sequences: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(adapter().await.output_limit("chat"), Some(2048));
+    env.set_var(SOURCE, "second");
+    assert_eq!(adapter().await.output_limit("chat"), previous);
+    server.abort();
+}

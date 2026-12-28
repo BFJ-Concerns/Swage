@@ -45,27 +45,9 @@ pub(crate) struct RestartRequester {
     pub(crate) agent_id: String,
 }
 
-/// Endpoint limits shared by turn-specific adapters until the live provider
-/// is replaced. In-flight adapters retain the old connection's generation.
-#[derive(Default)]
-pub(crate) struct RouteOutputLimits(
-    Mutex<HashMap<(String, String), Arc<swage_provider::anthropic::StatedOutputLimits>>>,
-);
-
-impl RouteOutputLimits {
-    pub(crate) fn for_endpoint(
-        &self,
-        provider: &str,
-        endpoint: &str,
-    ) -> Arc<swage_provider::anthropic::StatedOutputLimits> {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry((provider.to_owned(), endpoint.to_owned()))
-            .or_default()
-            .clone()
-    }
-}
+/// Endpoint limits shared by adapters using the same model, API and account.
+pub(crate) type RouteOutputLimits =
+    crate::model_connection::HeldByConnection<Arc<swage_provider::anthropic::StatedOutputLimits>>;
 
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {

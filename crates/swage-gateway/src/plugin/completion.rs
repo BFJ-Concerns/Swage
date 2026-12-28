@@ -19,9 +19,15 @@ use uuid::Uuid;
 use super::invocation::{EffectError, InvocationCall, InvocationEffect, InvocationLifetime};
 use crate::state::AppState;
 
+#[derive(Default)]
+pub(super) struct SummaryAttempt {
+    pub exchange: SummaryCapture,
+    pub refusal: std::sync::OnceLock<swage_core::ProviderError>,
+}
+
 tokio::task_local! {
     /// The succession slot records the provider exchange for each host call.
-    pub(super) static SUMMARY_CAPTURE: Arc<SummaryCapture>;
+    pub(super) static SUMMARY_CAPTURE: Arc<SummaryAttempt>;
 }
 
 /// The function served by the host, with a backlink to the turn's tool call
@@ -65,7 +71,7 @@ struct ModelCompletion {
     conversation_provider: Option<Arc<dyn LlmProvider>>,
     route: Option<(String, String)>,
     request: Value,
-    summary_capture: Option<Arc<SummaryCapture>>,
+    summary_capture: Option<Arc<SummaryAttempt>>,
 }
 
 #[async_trait::async_trait]
@@ -106,7 +112,7 @@ impl InvocationEffect for ModelCompletion {
                 let provider =
                     crate::startup::pinned_completion_provider(&self.state, &self.config, route)
                         .await
-                        .map_err(provider_error)?;
+                        .map_err(|error| provider_error(error, self.summary_capture.as_deref()))?;
                 (provider, Some(route.model.model_id.clone()))
             } else {
                 let provider = match &self.conversation_provider {
@@ -258,7 +264,15 @@ fn named_route<'a>(
     })
 }
 
-fn provider_error(error: swage_core::ProviderError) -> HostCallFailure {
+fn provider_error(
+    error: swage_core::ProviderError,
+    capture: Option<&SummaryAttempt>,
+) -> HostCallFailure {
+    if error.is_key_failure()
+        && let Some(capture) = capture
+    {
+        let _ = capture.refusal.set(error.clone());
+    }
     HostCallFailure {
         name: "ProviderError".into(),
         message: error.to_string(),
@@ -270,7 +284,7 @@ async fn request_completion(
     provider: &dyn LlmProvider,
     input: PluginCompletionRequest,
     model: Option<String>,
-    summary_capture: Option<&SummaryCapture>,
+    summary_capture: Option<&SummaryAttempt>,
 ) -> Result<PluginCompletionReply, HostCallFailure> {
     let completion = CompletionRequest {
         messages: input
@@ -289,14 +303,16 @@ async fn request_completion(
     let response = super::provider::completion_for_plugin(&call.plugin, async {
         if let Some(capture) = summary_capture {
             provider
-                .complete_reporting(completion, &|observation| capture.observe(observation))
+                .complete_reporting(completion, &|observation| {
+                    capture.exchange.observe(observation)
+                })
                 .await
         } else {
             provider.complete(completion).await
         }
     })
     .await
-    .map_err(provider_error)?;
+    .map_err(|error| provider_error(error, summary_capture))?;
     Ok(PluginCompletionReply {
         content: response.content,
         model: response

@@ -495,3 +495,73 @@ async fn a_wrapper_is_handed_the_name_of_the_attempt_its_request_is_sent_for() {
 
     assert_eq!(heard.recv().await, Some(Told::Asked(Some(attempt))));
 }
+
+#[tokio::test]
+async fn a_refusal_while_a_wrapper_prepares_a_shared_request_prevents_dispatch() {
+    use crate::live_work::{LiveWork, SharedCall};
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Default)]
+    struct Preparing {
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl CallWrapper for Preparing {
+        async fn before_send(&self, _: OutgoingCall) -> Result<Admitted, CallStopped> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(Admitted {
+                headers: HeaderMap::new(),
+                body: None,
+                reply: None,
+                watch: None,
+                credentials: Vec::new(),
+            })
+        }
+    }
+
+    let endpoint = Unanswering::start();
+    let account = swage_config::ModelConnection::of(
+        &swage_config::ProviderEndpointConfig {
+            base_url: Some(endpoint.base_url()),
+            ..Default::default()
+        },
+        &swage_config::ModelEndpointConfig::default(),
+        None,
+    )
+    .account;
+    let first = LiveWork::default().for_account(account.clone());
+    let second = LiveWork::default().for_account(account.clone());
+    let shared = SharedCall::new(&first);
+    let preparing = Arc::new(Preparing::default());
+    let wrapper: Arc<dyn CallWrapper> = preparing.clone();
+    let sending = shared.within(async {
+        LiveWork::current()
+            .unwrap()
+            .for_account(account)
+            .within(send(
+                ProviderCallPurpose::Round,
+                Some(&wrapper),
+                "hosted",
+                "",
+                request(&endpoint.base_url(), "/"),
+            ))
+            .await
+    });
+    let (outcome, ()) = tokio::join!(sending, async {
+        preparing.started.notified().await;
+        shared.include(&second);
+        second.refused(&ProviderError::Auth {
+            provider: "another name".into(),
+        });
+        preparing.release.notify_one();
+    });
+    assert!(matches!(outcome, Err(SendError::Stopped(_))));
+    assert_eq!(endpoint.received(1).await, b"");
+    assert!(
+        first.refusal().is_none(),
+        "the first caller remains independent"
+    );
+}

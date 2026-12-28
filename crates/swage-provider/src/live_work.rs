@@ -17,19 +17,27 @@
 //! request belongs to each participant. One caller's earlier result stays
 //! its own, even if that result prevents the shared request from leaving.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use swage_config::ProviderAccount;
+use swage_core::ProviderError;
 
 /// One root's state. Give each concern its own synchronised field here.
 /// Account-specific facts within a root are keyed by
 /// [`ProviderAccount`](swage_config::ProviderAccount).
 #[derive(Default)]
-pub struct WorkState {}
+pub struct WorkState {
+    refused: Mutex<HashMap<ProviderAccount, ProviderError>>,
+}
 
 /// Clones carry the same live state across tasks.
 #[derive(Clone)]
 pub struct LiveWork {
     roots: Arc<Mutex<Vec<Arc<WorkState>>>>,
+    // Only the adapter knows which account it will actually use. Carry
+    // that choice to the last check after a wrapper has prepared the call.
+    account: Option<Arc<ProviderAccount>>,
 }
 
 tokio::task_local! {
@@ -40,6 +48,7 @@ impl Default for LiveWork {
     /// A new, independent piece of work.
     fn default() -> Self {
         Self {
+            account: None,
             roots: Arc::new(Mutex::new(vec![Arc::default()])),
         }
     }
@@ -50,6 +59,42 @@ impl LiveWork {
     /// independent work should use `unwrap_or_default()` here.
     pub fn current() -> Option<Self> {
         CURRENT.try_with(Clone::clone).ok()
+    }
+
+    pub fn for_account(mut self, account: ProviderAccount) -> Self {
+        self.account = Some(Arc::new(account));
+        self
+    }
+
+    pub fn refusal(&self) -> Option<ProviderError> {
+        let account = self.account.as_ref()?;
+        self.participants().iter().find_map(|root| {
+            root.refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(account.as_ref())
+                .cloned()
+        })
+    }
+
+    /// Only a refusal from the server belongs to every caller. A local
+    /// refusal to resend must never spread to another participant.
+    pub fn refused(&self, error: &ProviderError) {
+        if let Some(account) = &self.account
+            && matches!(error, ProviderError::Auth { .. })
+        {
+            for root in self.participants() {
+                root.refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(account.as_ref().clone())
+                    .or_insert_with(|| error.clone());
+            }
+        }
+    }
+
+    pub fn opening<T>(&self, make: impl FnOnce() -> T) -> T {
+        CURRENT.sync_scope(self.clone(), make)
     }
 
     pub fn within<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
@@ -75,6 +120,7 @@ pub struct SharedCall(LiveWork);
 impl SharedCall {
     pub fn new(first: &LiveWork) -> Self {
         Self(LiveWork {
+            account: None,
             roots: Arc::new(Mutex::new(first.participants())),
         })
     }

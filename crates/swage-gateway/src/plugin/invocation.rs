@@ -104,6 +104,7 @@ impl PluginInvocations {
             return Err(interrupted(CONVERSATION_DELETED));
         }
         Ok(InvocationLifetime {
+            work: swage_provider::live_work::LiveWork::current().unwrap_or_default(),
             id: Uuid::new_v4(),
             owner_stop,
             plugin: plugin.to_owned(),
@@ -174,6 +175,7 @@ impl TurnStop {
 }
 
 pub(crate) struct InvocationLifetime {
+    work: swage_provider::live_work::LiveWork,
     pub id: Uuid,
     pub plugin: String,
     pub revision: u32,
@@ -274,7 +276,7 @@ impl InvocationLifetime {
         // Settlement still belongs to the gateway drain if the execution
         // holding the lifetime disappears before it can call finish().
         let admission = self.admission.clone();
-        tokio::spawn(async move {
+        tokio::spawn(self.work.clone().within(async move {
             let _tickets = (pending, admission);
             let result = tokio::select! {
                 biased;
@@ -303,7 +305,7 @@ impl InvocationLifetime {
                 EffectError::Interrupted => interrupted("the plugin call was interrupted"),
                 EffectError::Failed(error) => error,
             })
-        })
+        }))
         .await
         .map_err(|error| HostCallFailure {
             name: "HostUnavailableError".into(),

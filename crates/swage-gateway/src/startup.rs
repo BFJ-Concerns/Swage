@@ -2221,9 +2221,19 @@ pub(crate) fn adapter_output_limit(state: &crate::state::AppState, key: &str) ->
     } else {
         let stated = (endpoint.protocol == swage_config::Protocol::Anthropic)
             .then(|| {
+                let built = state.keys_built();
+                let crate::provider_keys::BuiltKey::Sent(key) =
+                    built.chat.get(&model.provider_id)?
+                else {
+                    return None;
+                };
                 state
                     .route_output_limits()
-                    .for_endpoint(&model.provider_id, endpoint.request_base_url())
+                    .of(swage_config::ModelConnection::of(
+                        endpoint,
+                        model,
+                        key.clone(),
+                    ))
                     .get(&model.model_id)
             })
             .flatten();
@@ -2576,7 +2586,7 @@ async fn recorded_completion_adapter(
                 endpoint,
                 &serving.protocol,
                 provider_config
-                    .with_corrections(watch.corrections.of(connection))
+                    .with_corrections(watch.corrections.of(connection.clone()))
                     .with_provider_id(provider_id)
                     .with_reasoning_replay(serving.reasoning_replay)
                     .with_instruction_layout(serving.instruction_layout)
@@ -2587,7 +2597,7 @@ async fn recorded_completion_adapter(
                 config,
                 limits
                     .filter(|_| endpoint.protocol == swage_config::Protocol::Anthropic)
-                    .map(|limits| limits.for_endpoint(provider_id, endpoint.request_base_url())),
+                    .map(|limits| limits.of(connection)),
             )
         }
         Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::unavailable(

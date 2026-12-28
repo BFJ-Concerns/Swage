@@ -407,6 +407,43 @@ mod tests {
         server.task.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_follows_the_work_across_adapters_but_not_a_replacement_key() {
+        use swage_provider::live_work::LiveWork;
+        let server = Server::start().await;
+        let provider = |key: &str| json!({"protocol": "openai", "api": "chat_completions", "base_url": server.base_url, "api_key": key});
+        let gateway = Gateway::with(provider("revoked")).await;
+        let work = LiveWork::default();
+        server.completion.store(401, Ordering::SeqCst);
+        assert!(
+            work.clone()
+                .within(gateway.ask())
+                .await
+                .unwrap_err()
+                .is_key_failure()
+        );
+        server.completion.store(200, Ordering::SeqCst);
+        gateway.ask().await.unwrap();
+        let other = crate::startup::conversation_completion_provider(
+            &gateway.state,
+            &gateway.state.active_config(),
+        )
+        .await;
+        assert!(
+            work.clone()
+                .within(ask(&*other))
+                .await
+                .unwrap_err()
+                .is_key_failure()
+        );
+        let mut replaced = provider("fresh");
+        replaced["api_key_secret_ref"] =
+            json!(gateway.state.active_config().providers.entries["local"].api_key_secret_ref);
+        gateway.save(replaced).await;
+        work.within(gateway.ask()).await.unwrap();
+        server.task.abort();
+    }
+
     /// Many servers list their models to anyone, so a listing that is read
     /// must not call the key good again.
     #[tokio::test(flavor = "multi_thread")]

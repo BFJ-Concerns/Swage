@@ -73,6 +73,7 @@ use swage_core::{
 use swage_provider::attribution::{
     CompletionAttribution, MadeFor, current_attribution, current_purpose,
 };
+use swage_provider::live_work::LiveWork;
 use swage_provider::{CallObservation, CallReport, LlmProvider};
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::Storage;
@@ -109,6 +110,18 @@ struct LeftOutReasoning {
 }
 
 impl RecordingProvider {
+    fn work(&self) -> Result<LiveWork, ProviderError> {
+        let work = self
+            .checks
+            .as_ref()
+            .map(PendingChecks::work)
+            .unwrap_or_else(|| LiveWork::current().unwrap_or_default());
+        match work.refusal() {
+            Some(error) => Err(error),
+            None => Ok(work),
+        }
+    }
+
     pub fn new(
         inner: Arc<dyn LlmProvider>,
         storage: Arc<dyn Storage>,
@@ -140,7 +153,8 @@ impl RecordingProvider {
         self
     }
 
-    fn failed(&self, error: &ProviderError) {
+    fn failed(&self, work: &LiveWork, error: &ProviderError) {
+        work.refused(error);
         if let Some(checks) = &self.checks {
             checks.failed(error);
         }
@@ -928,6 +942,7 @@ fn shows_a_reply(chunk: &StreamChunk) -> bool {
 
 /// A provider stream that records its completion when it ends.
 struct RecordingStream {
+    work: LiveWork,
     checks: Option<PendingChecks>,
     /// Taken once the stream has said whether the provider answers.
     standing: Option<ProviderStanding>,
@@ -993,6 +1008,7 @@ impl Stream for RecordingStream {
                 if let StreamChunk::ProviderFailure(error) = chunk
                     && let Some(checks) = &this.checks
                 {
+                    this.work.refused(error);
                     checks.failed(error);
                 }
                 match chunk {
@@ -1072,10 +1088,11 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
-        self.inner
-            .count_tokens(request)
+        let work = self.work()?;
+        work.clone()
+            .within(self.inner.count_tokens(request))
             .await
-            .inspect_err(|error| self.failed(error))
+            .inspect_err(|error| self.failed(&work, error))
     }
 
     async fn complete(
@@ -1090,6 +1107,7 @@ impl LlmProvider for RecordingProvider {
         request: CompletionRequest,
         observe: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
+        let work = self.work()?;
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
         let mut account = CompletionAccount::new(
@@ -1107,12 +1125,12 @@ impl LlmProvider for RecordingProvider {
                 .observe(&observation);
             observe(observation);
         };
-        let mut result = self
-            .inner
-            .complete_reporting(request, &report)
+        let mut result = work
+            .clone()
+            .within(self.inner.complete_reporting(request, &report))
             .await
             .inspect(|_| self.answered())
-            .inspect_err(|error| self.failed(error));
+            .inspect_err(|error| self.failed(&work, error));
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -1155,6 +1173,7 @@ impl LlmProvider for RecordingProvider {
         request: ToolCompletionRequest,
         observe: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
+        let work = self.work()?;
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
         let account = CompletionAccount::new(
@@ -1171,12 +1190,12 @@ impl LlmProvider for RecordingProvider {
                 .observe(&observation);
             observe(observation);
         };
-        let mut result = self
-            .inner
-            .complete_with_tools_reporting(request, &report)
+        let mut result = work
+            .clone()
+            .within(self.inner.complete_with_tools_reporting(request, &report))
             .await
             .inspect(|_| self.answered())
-            .inspect_err(|error| self.failed(error));
+            .inspect_err(|error| self.failed(&work, error));
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -1211,6 +1230,15 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        let work = match self.work() {
+            Ok(work) => work,
+            Err(error) => {
+                return Box::pin(futures::stream::iter([
+                    StreamChunk::ProviderRequestNotSent,
+                    StreamChunk::ProviderFailure(error),
+                ]));
+            }
+        };
         let mut account = CompletionAccount::new(
             self.inner.as_ref(),
             request.model.as_deref(),
@@ -1234,9 +1262,12 @@ impl LlmProvider for RecordingProvider {
         let pending = self.pending(account, &request.messages);
         let withdrawal = swage_provider::withdrawal::child_of_current();
         let inner = swage_provider::withdrawal::withdrawn_with(&withdrawal, || {
-            swage_provider::departure::departing_through(&departure, || self.inner.stream(request))
+            swage_provider::departure::departing_through(&departure, || {
+                work.opening(|| self.inner.stream(request))
+            })
         });
         Box::pin(RecordingStream {
+            work,
             checks: self.checks.clone(),
             standing: self.standing.clone(),
             inner,

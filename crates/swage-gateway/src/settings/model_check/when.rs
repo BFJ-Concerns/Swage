@@ -94,6 +94,9 @@ struct HeldModel {
 struct Queued {
     stop: CancellationToken,
     work: SharedCall,
+    // An unrelated call may have met a refusal while this check was
+    // preparing its next question. Stop only this check in that case.
+    own: LiveWork,
     sessions: Mutex<Vec<Uuid>>,
 }
 
@@ -150,6 +153,12 @@ impl PendingChecks {
         }
     }
 
+    pub(crate) fn work(&self) -> LiveWork {
+        LiveWork::current()
+            .unwrap_or_default()
+            .for_account(self.account.clone())
+    }
+
     pub(crate) fn failed(&self, error: &ProviderError) {
         if error.is_key_failure() {
             for entries in self.checks.models.on_account(&self.account) {
@@ -159,6 +168,7 @@ impl PendingChecks {
                     .values()
                 {
                     if let Some(queued) = model.queued.upgrade() {
+                        queued.own.refused(error);
                         queued.stop.cancel();
                     }
                 }
@@ -660,9 +670,13 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork)
             waiting.ask_for(sessions);
             return None;
         }
+        let own = LiveWork::default().for_account(target.connection.account.clone());
+        let shared = SharedCall::new(&own);
+        shared.include(work);
         let queued = Arc::new(Queued {
+            own,
             stop: CancellationToken::new(),
-            work: SharedCall::new(work),
+            work: shared,
             sessions: Mutex::default(),
         });
         queued.ask_for(sessions);

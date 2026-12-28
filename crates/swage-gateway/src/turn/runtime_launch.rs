@@ -444,6 +444,7 @@ pub(super) async fn launch_turn_runtime(
         )
         .await;
     }
+    let work = swage_provider::live_work::LiveWork::current().unwrap_or_default();
     let handle = if is_codex_turn {
         let codex_request = crate::codex::CodexTurnRequest {
             turn: swage_agent::HostedTurn::new(
@@ -466,10 +467,10 @@ pub(super) async fn launch_turn_runtime(
             failure_wording: failure_wording.clone(),
         };
         let codex_state = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(work.within(async move {
             let _admission = admission;
             Box::pin(crate::codex::run_turn(codex_state, codex_request)).await
-        })
+        }))
     } else if let Some((provider_id, provider, program)) = installed_program(config) {
         let program_turn = crate::installed_program::ProgramTurn {
             turn: swage_agent::HostedTurn::new(
@@ -492,14 +493,14 @@ pub(super) async fn launch_turn_runtime(
             failure_wording: failure_wording.clone(),
         };
         let program_state = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(work.within(async move {
             let _admission = admission;
             Box::pin(crate::installed_program::run_turn(
                 program_state,
                 program_turn,
             ))
             .await
-        })
+        }))
     } else {
         let turn_request = TurnRequest {
             execution,
@@ -512,10 +513,10 @@ pub(super) async fn launch_turn_runtime(
             cancellation_token: cancel_token,
             provider_withdrawal: Some(provider_withdrawal),
         };
-        tokio::spawn(async move {
+        tokio::spawn(work.within(async move {
             let _admission = admission;
             agent.process_turn_streaming(turn_request, event_tx).await
-        })
+        }))
     };
     Ok(handle)
 }

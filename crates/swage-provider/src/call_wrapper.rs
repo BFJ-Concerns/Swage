@@ -290,6 +290,17 @@ pub async fn send_observed(
         provider: provider.to_owned(),
         sent: false,
     };
+    let prior_refusal = || {
+        crate::live_work::LiveWork::current()?
+            .refusal()
+            .map(|error| CallStopped {
+                provider: provider.to_owned(),
+                reason: error.to_string(),
+            })
+    };
+    if let Some(stop) = prior_refusal() {
+        return Err(SendError::Stopped(stop));
+    }
     let Some(wrapper) = wrapper else {
         if is_withdrawn() {
             return Err(withdrawal());
@@ -405,6 +416,10 @@ pub async fn send_observed(
     if is_withdrawn() {
         watched.over(EndCause::Released).await;
         return Err(withdrawal());
+    }
+    if let Some(stop) = prior_refusal() {
+        watched.over(EndCause::Stopped(stop.reason.clone())).await;
+        return Err(SendError::Stopped(stop));
     }
     let departure = Departure::new(replacement, sent);
     watched.dispatching(Arc::clone(&departure.connecting));
