@@ -481,6 +481,20 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error pre")?.textContent).toBe(message);
   });
 
+  it("keeps a page a provider failed with behind Full error", () => {
+    const page = "<!DOCTYPE html>\n<html><head><title>502 Bad Gateway</title></head><body><h1>Bad Gateway</h1></body></html>";
+    const cause = `network error communicating with provider upstream: HTTP 502: ${page}`;
+    const store = makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z",
+      turn_state: "failed", failure_message: cause, provider_failure: { provider_id: "office", model: "large", cause } }]);
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore: makeStreamingStore() } });
+    flushSync();
+    const said = document.querySelector(".turn-error p")?.textContent;
+    expect(said).toContain("provider office using model large failed");
+    expect(said).toContain("HTTP 502");
+    expect(said).not.toMatch(/<|Bad Gateway/);
+    expect(document.querySelector(".turn-error pre")?.textContent).toBe(cause);
+  });
+
   it("shows an unassociated failure without offering to resend an earlier message", () => {
     const streaming = makeStreamingStore();
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "opaque diagnostic" }) });

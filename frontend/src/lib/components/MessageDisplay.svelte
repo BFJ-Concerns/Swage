@@ -402,6 +402,10 @@
         else if (body?.error) reportedCause = undefined;
       } catch { /* A cause can contain braces in ordinary text. */ }
     }
+    // A server can fail with a whole web page. What came before it says how
+    // the request failed; the page itself is for Full error.
+    const page = reportedCause?.search(/<(?:!doctype|html|head|body)\b/i) ?? -1;
+    if (page >= 0) reportedCause = reportedCause?.slice(0, page).replace(/[:\s]+$/, "");
     const route = provider ? ` to provider ${provider}` : "";
     const effectiveModel = recordedModel ?? model;
     const selection = effectiveModel ? ` using model ${effectiveModel}` : "";
