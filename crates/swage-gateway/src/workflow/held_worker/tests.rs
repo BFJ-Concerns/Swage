@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use serde_json::Value;
-use swage_protocol::client::workflow::StartInlineWorkflowRunRequest;
+use swage_protocol::client::workflow::{
+    PostWorkflowRunEventRequest, StartInlineWorkflowRunRequest,
+};
 use swage_storage::{
     NewWorkflowRun, SessionStore, SqliteStorage, Storage, TopicStore, WorkflowJournalRecord,
     WorkflowRunRecord, WorkflowStore,
@@ -19,9 +21,11 @@ use crate::workflow::budget::TERMINAL_BUDGET_SEQUENCE;
 use crate::workflow::engine_supervision::launch_existing_run;
 use crate::workflow::journal::is_positional_journal_entry;
 use crate::workflow::resumption::resume_run;
+use crate::workflow::run_event::post_run_event;
 use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
-    ScriptedRecordingProvider, fallback_test_state, scripted_text_output, wait_for_terminal,
+    ScriptedRecordingProvider, fallback_test_state, scripted_text_output, wait_for_run_state,
+    wait_for_terminal,
 };
 
 /// A run whose script is `source`, with a bounded lead and a provider
@@ -681,6 +685,14 @@ async fn a_direct_call_on_a_worker_session_cannot_change_what_the_worker_was_ope
                 tools: [],
             });
         } catch (error) { refusals.tools = error.message; }
+        try {
+            await agent("otherwise briefed", {
+                agent: "worker",
+                session: worker.session,
+                tools: ["knowledge_search"],
+                elements: ["aside"],
+            });
+        } catch (error) { refusals.elements = `${error.name}: ${error.message}`; }
         await close(worker);
         return refusals;
     "#;
@@ -692,7 +704,7 @@ async fn a_direct_call_on_a_worker_session_cannot_change_what_the_worker_was_ope
     .await;
     assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
     let refusals = run.final_output.as_ref().expect("refusals");
-    for field in ["effort", "tools"] {
+    for field in ["effort", "tools", "elements"] {
         let refusal = refusals[field].as_str().unwrap_or_default();
         assert!(
             refusal.contains("HeldWorkerError") && refusal.contains(field),
@@ -1083,6 +1095,62 @@ async fn the_context_a_header_names_reaches_every_turn_of_a_held_worker() {
     assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
     assert_eq!(run.final_output, Some(Value::from("second done")));
     assert_eq!(briefings(&provider), [(true, false), (true, false)]);
+}
+
+/// A run 0.3.0 left with a worker open and nothing yet sent to it goes on:
+/// its opening is recorded as that release recorded one, whatever the header
+/// names besides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_the_release_opened_is_sent_its_turns_after_an_upgrade() {
+    let (state, storage, _provider, topic_id) =
+        fallback_test_state(vec![scripted_text_output("first done")]).await;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                export const defaults = { variables: { owner: "Ada" } };
+                const worker = await session({ label: "reader" });
+                await awaitEvent({ kinds: ["operator.continue"] });
+                return await send(worker, "first");
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_run_state(&storage, started.id, "parked").await;
+    let journal = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal");
+    let opening = &journal[0].request;
+    assert_eq!(opening["action"], "open");
+    assert!(
+        opening["open"].get("variables").is_none(),
+        "0.3.0 recorded nothing of what a worker is briefed with: {opening}"
+    );
+    let _ = Box::pin(post_run_event(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+        Json(PostWorkflowRunEventRequest {
+            kind: "operator.continue".into(),
+            payload: Value::Null,
+        }),
+    ))
+    .await
+    .expect("wake the run");
+    wait_for_terminal(&state, started.id).await;
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(run.final_output, Some(Value::from("first done")));
 }
 
 /// `null` at the opening makes a worker without what the header gives, and

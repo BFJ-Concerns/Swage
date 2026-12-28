@@ -80,12 +80,6 @@ pub struct HeldWorkerOpen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<WorkerIsolation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub elements: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub variables: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assembly: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 

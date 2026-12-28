@@ -818,6 +818,7 @@ const HOST_SHIM: &str = r#"
                             "effort", "cwd", "isolation", "elements", "variables",
                             "assembly", "label", "role",
                         ]);
+                        const briefingOptions = ["elements", "variables", "assembly"];
                         // What the header still gives a turn of a held worker.
                         const heldTurnHeader = () => {
                             const header = { ...__defaults };
@@ -860,6 +861,23 @@ const HOST_SHIM: &str = r#"
                             }
                             return header;
                         };
+                        // A call that names a held worker, or its session, takes
+                        // the briefing the worker was opened with or is refused.
+                        const keepBriefing = ({ worker, session }, merged) => {
+                            const held = heldWorkerStates.get(worker) ??
+                                [...heldWorkerStates.values()].find((state) => state.session !== null
+                                    && state.session.session_id === session?.session_id);
+                            if (held === undefined) return;
+                            for (const key of briefingOptions) {
+                                const [opened, received] = [held.creation[key], merged[key]]
+                                    .map((value) => JSON.stringify(value ?? null));
+                                if (opened !== received) {
+                                    throw heldWorkerError(
+                                        `the worker fixes ${key} at creation (${opened}); received ${received}`
+                                    );
+                                }
+                            }
+                        };
                         // Returns the request the host is sent and the role
                         // the call is counted under, if it named one.
                         const buildAgentRequest = (options, turnHeader) => {
@@ -875,6 +893,7 @@ const HOST_SHIM: &str = r#"
                                 && options.role === undefined && options.model === undefined) {
                                 role = opened?.role ?? null;
                             }
+                            if (turnHeader === undefined) keepBriefing(options, merged);
                             const knownOptions = new Set([
                                 "agent", "task", "tools", "skills", "model", "fallbackModel", "effort", "minEffort",
                                 "timeoutMs", "cwd", "isolation", "schema", "maxAttempts", "label", "phase", "identity",
@@ -1123,17 +1142,18 @@ const HOST_SHIM: &str = r#"
                                     ? {} : { cwd: String(merged.cwd) }),
                                 ...(merged.isolation === undefined || merged.isolation === null
                                     ? {} : { isolation: String(merged.isolation) }),
-                                ...(merged.elements === undefined || merged.elements === null
-                                    ? {} : { elements: merged.elements }),
-                                ...(merged.variables === undefined || merged.variables === null
-                                    ? {} : { variables: merged.variables }),
-                                ...(merged.assembly === undefined || merged.assembly === null
-                                    ? {} : { assembly: merged.assembly }),
                                 ...(merged.label === undefined || merged.label === null
                                     ? {} : { label: String(merged.label) }),
                             };
                             const opened = unwrapHostResponse(await __workerOpen(JSON.stringify(open)));
-                            const creation = opened.creation ?? open;
+                            // What its briefing is made of goes with each turn
+                            // and is kept here: the opening's record is matched
+                            // again when a run goes on after an upgrade, so it
+                            // stays in the form it has had.
+                            const creation = { ...(opened.creation ?? open) };
+                            for (const key of briefingOptions) {
+                                if (merged[key] != null) creation[key] = merged[key];
+                            }
                             const state = {
                                 creation,
                                 role,

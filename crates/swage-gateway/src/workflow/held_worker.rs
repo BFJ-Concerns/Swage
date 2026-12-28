@@ -42,6 +42,10 @@ pub(super) struct HeldWorkerTurnState {
 /// effort partway through is a fresh dispatch — a new worker with its own
 /// context — never a switch under a conversation the provider has already
 /// seen.
+///
+/// What the briefing is made of is the engine's to hold to: the script's side
+/// sends each turn the `elements`, `variables` and `assembly` the worker was
+/// opened with, and the opening's record does not name them.
 pub(super) fn check_held_worker_turn(
     worker: &HeldWorker,
     worker_id: Uuid,
@@ -72,21 +76,6 @@ pub(super) fn check_held_worker_turn(
             "effort",
             serde_json::json!(request.effort),
             serde_json::json!(worker.open.effort),
-        ),
-        (
-            "elements",
-            serde_json::json!(request.elements),
-            serde_json::json!(worker.open.elements),
-        ),
-        (
-            "variables",
-            serde_json::json!(request.variables),
-            serde_json::json!(worker.open.variables),
-        ),
-        (
-            "assembly",
-            serde_json::json!(request.assembly),
-            serde_json::json!(worker.open.assembly),
         ),
     ];
     if let Some((field, requested, opened)) = fixed
@@ -308,9 +297,6 @@ pub(super) fn held_worker_replay_matches(
         && requested.skills == recorded.skills
         && requested.cwd == recorded.cwd
         && requested.isolation == recorded.isolation
-        && requested.elements == recorded.elements
-        && requested.variables == recorded.variables
-        && requested.assembly == recorded.assembly
         && requested.label == recorded.label
         && requested.fallback_model.is_none() == recorded.fallback_model.is_none()
         && requested_fallback == recorded.fallback_model
