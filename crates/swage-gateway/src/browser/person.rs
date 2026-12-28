@@ -198,6 +198,17 @@ impl BrowserHost {
         pages
     }
 
+    /// Reserve the underlying page before the close can release its slot.
+    pub(crate) async fn settling_page(
+        &self,
+        id: Uuid,
+        runtime: &super::lifecycle::BrowserRuntime,
+    ) -> Result<Arc<Uuid>, PersonPageError> {
+        let pages = self.with_person.lock().await;
+        let page = pages.get(&id).ok_or(PersonPageError::Closed)?;
+        Ok(runtime.settling_page(page.page_id))
+    }
+
     /// The person is done with a page. `finished` hands a conversation's page
     /// back to its agent, which may then read the site it is on: they gave it
     /// that page. One that cannot be handed back as it stands stays theirs.

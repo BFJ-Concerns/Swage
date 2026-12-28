@@ -108,7 +108,7 @@ impl Size {
 /// the page.
 pub(crate) struct PersonPage {
     pub(super) id: Uuid,
-    page_id: Uuid,
+    pub(super) page_id: Uuid,
     pub(super) session_id: Option<Uuid>,
     opened_at: chrono::DateTime<chrono::Utc>,
     opened: Instant,

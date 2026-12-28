@@ -130,10 +130,9 @@ pub async fn close_browser_page(
     Json(request): Json<CloseBrowserPageRequest>,
 ) -> Result<Json<CloseBrowserPageResponse>, ApiError> {
     to_its_end(async move {
-        let closed = browser(&state)
-            .await?
-            .close_person_page(id, request.finished)
-            .await?;
+        let browser = browser(&state).await?;
+        let _settling = browser.settling_page(id, &state.browser_runtime).await?;
+        let closed = browser.close_person_page(id, request.finished).await?;
         settle_closed(&state, &closed).await;
         if closed.ending == Ending::NotReturned {
             return Err(ApiError::new(ErrorCode::NotFound, NOT_RETURNED));
@@ -177,7 +176,11 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
     };
     for (session_id, question) in pending {
         let present = match sign_in_page(&question) {
-            Some(id) => browser.has_sign_in_page(session_id, id).await,
+            // Check for a concurrent close after observing the empty slot.
+            Some(id) => {
+                browser.has_sign_in_page(session_id, id).await
+                    || state.browser_runtime.is_settling(id)
+            }
             None => false,
         };
         if !present

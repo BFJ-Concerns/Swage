@@ -2,7 +2,7 @@
 //! owns its process keeper, session pages and their navigation watches.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use swage_config::model::ExperimentationConfig;
@@ -10,6 +10,7 @@ use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ResolvedConfig};
 use swage_core::ToolError;
 use swage_protocol::plugin::PluginProcessStopReason;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use super::{BrowserHost, OwnPort, render::SnapshotPriority};
 
@@ -41,6 +42,9 @@ impl BrowserConfig {
 /// this slot. Rebuilding a tool dispatcher does not replace it.
 pub(crate) struct BrowserRuntime {
     current: Mutex<Option<Arc<BrowserHost>>>,
+    // A close may outlive the browser it began on, including across a
+    // settings change. Only the handler settling the answer holds it open.
+    closing: std::sync::Mutex<Vec<Weak<Uuid>>>,
     storage: Arc<dyn swage_storage::Storage>,
     own_port: OwnPort,
 }
@@ -49,6 +53,7 @@ impl BrowserRuntime {
     pub fn new(launch: BrowserConfig, storage: Arc<dyn swage_storage::Storage>) -> Self {
         let own_port = OwnPort::default();
         Self {
+            closing: Default::default(),
             current: Mutex::new(Some(BrowserHost::for_gateway(
                 launch,
                 storage.registered_secret_values(),
@@ -57,6 +62,25 @@ impl BrowserRuntime {
             storage,
             own_port,
         }
+    }
+
+    /// Keep this page out of missing-page expiry until its answer is settled.
+    #[must_use]
+    pub(crate) fn settling_page(&self, id: Uuid) -> Arc<Uuid> {
+        let page = Arc::new(id);
+        let mut closing = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        closing.retain(|entry| entry.strong_count() > 0);
+        closing.push(Arc::downgrade(&page));
+        page
+    }
+
+    pub(crate) fn is_settling(&self, id: Uuid) -> bool {
+        self.closing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|page| *page == id)
     }
 
     /// The gateway serves `port`: every browser this slot publishes refuses
