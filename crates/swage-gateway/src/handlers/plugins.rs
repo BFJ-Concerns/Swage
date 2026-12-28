@@ -51,14 +51,9 @@ pub async fn save_provider_wrappers(
     caller: RouteCaller,
     Json(request): Json<SaveProviderWrappersRequest>,
 ) -> Result<Json<ProviderWrapperSettings>, ApiError> {
-    // Finish the save and its record even if the request disconnects once
-    // the file is written.
-    tokio::spawn(async move {
-        provider_wrapper_settings::save(&state, request, caller.config_change()).await
-    })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))?
-    .map(Json)
+    provider_wrapper_settings::save(&state, request, caller.config_change())
+        .await
+        .map(Json)
 }
 
 /// Read only the package on disk. No code runs and no selection is made.

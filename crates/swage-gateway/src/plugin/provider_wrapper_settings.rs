@@ -61,7 +61,7 @@ pub async fn save(
                 .into(),
         ));
     }
-    let _config_update = state.config_updates.lock().await;
+    let config_update = state.config_updates.clone().lock_owned().await;
     let placement = ProviderCallPlacement {
         wrappers: placed(request.wrappers),
     };
@@ -107,29 +107,49 @@ pub async fn save(
         )));
     }
 
-    if prior.as_ref() != Ok(&placement) {
-        let expected = reading.bytes.ok_or_else(changed)?;
-        write(state, placement.clone(), expected).await?;
-        let (source, session_id) = caller.audit_fields();
-        record_config_change(
-            state,
-            ConfigChange {
-                entity_kind: PLACEMENT_ENTITY,
-                entity_id: swage_config::PROVIDER_CALLS_FILE,
-                action: "save_provider_wrappers",
-                source,
-                session_id,
-                summary: "What stands around provider calls changed, from the next start",
-                prior_state: prior.as_ref().ok().map(snapshot),
-                new_state: Some(snapshot(&placement)),
-            },
-        )
-        .await?;
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+    if prior.as_ref() == Ok(&placement) {
+        return Ok(settings(state, Ok(placement), None));
     }
-    Ok(settings(state, Ok(placement), None))
+
+    // A stopped call can abandon the lock wait or the read. From the
+    // write onwards, shutdown waits for publication and the audit entry.
+    let expected = reading.bytes.ok_or_else(changed)?;
+    let prior_state = prior.as_ref().ok().map(snapshot);
+    let (source, session_id) = caller.audit_fields();
+    let source = source.to_owned();
+    let changes = state.committed_changes.clone();
+    let state = state.clone();
+    changes
+        .spawn(async move {
+            let _config_update = config_update;
+            let state = &state;
+            write(state, placement.clone(), expected).await?;
+            #[cfg(test)]
+            crate::settings::config_write_pause::wait(&ProviderCallPlacement::path(
+                &state.config_root,
+            ))
+            .await;
+            record_config_change(
+                state,
+                ConfigChange {
+                    entity_kind: PLACEMENT_ENTITY,
+                    entity_id: swage_config::PROVIDER_CALLS_FILE,
+                    action: "save_provider_wrappers",
+                    source: &source,
+                    session_id,
+                    summary: "What stands around provider calls changed, from the next start",
+                    prior_state,
+                    new_state: Some(snapshot(&placement)),
+                },
+            )
+            .await?;
+            let _ = state
+                .broadcast
+                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+            Ok(settings(state, Ok(placement), None))
+        })
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
 }
 
 fn placed(chosen: Vec<ProviderWrapperChoice>) -> Vec<PlacedWrapper> {

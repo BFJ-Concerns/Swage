@@ -1537,13 +1537,18 @@ async fn shutdown_waits_for_a_disconnected_bundle_save() {
         let state = state.clone();
         async move { save_settings(&state, request).await }
     });
+    // Let the checks finish. Disconnect at the config write, once the
+    // agent's rule already names both bundles.
     reached.await.unwrap();
+    let (writing, finish) = config_write_pause::before_write(global_config_path(home.path()));
+    resume.send(()).unwrap();
+    writing.await.unwrap();
     save.abort();
     let mut drain = Box::pin(state.drain_committed_changes());
     let waited = tokio::time::timeout(std::time::Duration::from_millis(50), &mut drain)
         .await
         .is_err();
-    resume.send(()).unwrap();
+    finish.send(()).unwrap();
     assert!(waited, "shutdown finished before the save");
     drain.await;
     assert!(
