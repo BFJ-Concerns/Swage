@@ -4503,6 +4503,54 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["keep", "try again"])("leaves a bundle on the page when its removal is refused, then %s", async (choice) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Name its tools in the topic's rule first."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle reading"]')!.click();
+    flushSync();
+    const row = () => document.querySelector('[role="group"][aria-label="Bundle reading"]');
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("Name its tools in the topic's rule first.");
+    expect(row()?.textContent).toContain("file_read");
+    if (choice === "keep") {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Keep the bundle reading"]')!.click();
+      await flushUi();
+      expect(document.querySelector('input[aria-label="Name of the bundle reading"]')).not.toBeNull();
+      expect(document.body.textContent).toContain("All changes saved");
+      expect(save).toHaveBeenCalledTimes(1);
+      return;
+    }
+    save.mockClear();
+    buttonNamed("Try again").click();
+    await waitForSaveCall();
+    await flushUi();
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ writing: ["file_edit"] });
+    expect(row()).toBeNull();
+  });
+
+  it("says which rules took a bundle's new name", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const renamed = structuredClone(initial);
+    renamed.tools.bundles = { looking: ["file_read"] };
+    renamed.rules_renamed = ["topics/orchard/config.toml", "agent Joiner"];
+    renamed.rules_taking_hold = ["topics/meadow/config.toml"];
+    vi.mocked(settingsApi.saveSettings).mockResolvedValueOnce(renamed);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("topics/orchard/config.toml, agent Joiner");
+    expect(document.body.textContent).toMatch(/now withholds its tools: topics\/meadow\/config.toml/);
+  });
+
   it("releases a bundle name only after the rename saves", async () => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };

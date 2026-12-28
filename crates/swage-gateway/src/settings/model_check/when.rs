@@ -82,8 +82,31 @@ struct HeldModel {
     /// Held while the model is checked.
     checking: Arc<tokio::sync::Mutex<()>>,
     /// A check waiting for a quiet gateway. A failed key cancels it.
-    queued: Option<CancellationToken>,
+    queued: Option<Queued>,
     api: Option<ApiAttempt>,
+}
+
+/// A check waiting for a quiet gateway, and the sessions whose work asks for
+/// it, which each asker adds to until it begins.
+#[derive(Clone, Default)]
+struct Queued {
+    stop: CancellationToken,
+    sessions: Arc<Mutex<Vec<Uuid>>>,
+}
+
+impl Queued {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, Vec<Uuid>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ask_for(&self, sessions: Vec<Uuid>) {
+        let mut asking = self.sessions();
+        for session in sessions {
+            if !asking.contains(&session) {
+                asking.push(session);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -133,7 +156,7 @@ impl PendingChecks {
                     .values()
                 {
                     if let Some(queued) = &model.queued {
-                        queued.cancel();
+                        queued.stop.cancel();
                     }
                 }
             }
@@ -181,7 +204,7 @@ impl ModelChecks {
         self.held(target, |held| {
             held.queued
                 .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
+                .is_some_and(|queued| queued.stop.is_cancelled())
         })
     }
 
@@ -624,10 +647,12 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
         return;
     }
     let Some(queued) = checks.held(&target, |held| {
-        if held.queued.is_some() {
+        if let Some(waiting) = &held.queued {
+            waiting.ask_for(sessions);
             return None;
         }
-        let queued = CancellationToken::new();
+        let queued = Queued::default();
+        queued.ask_for(sessions);
         held.queued = Some(queued.clone());
         Some(queued)
     }) else {
@@ -643,7 +668,8 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
                 when_quiet(&state).await;
                 guard
             };
-            let _singly = queued.run_until_cancelled(wait).await?;
+            let _singly = queued.stop.run_until_cancelled(wait).await?;
+            let sessions = queued.sessions().clone();
             Some(check(&state, &target, false, sessions).await)
         };
         let outcome = tokio::select! {
@@ -675,12 +701,14 @@ async fn when_quiet(state: &AppState) {
     }
 }
 
-/// Have checked each model a save switched on, added, or made the default
-/// or the model for light work, where it is a few of them.
+/// Have checked, for the work of `sessions` where an agent saved, each model
+/// the save switched on, added, or made the default or the model for light
+/// work, where it is a few of them.
 pub(crate) async fn queue_newly_chosen(
     state: &AppState,
     before: &ResolvedConfig,
     after: &ResolvedConfig,
+    sessions: &[Uuid],
 ) {
     let was_offered = |key: &str| {
         before
@@ -715,7 +743,7 @@ pub(crate) async fn queue_newly_chosen(
     }
     for key in chosen {
         match Target::of(after, key, ProviderKeys::for_call(state)).await {
-            Ok(Some(target)) => queue(state, target, Vec::new()),
+            Ok(Some(target)) => queue(state, target, sessions.to_vec()),
             Ok(None) => {}
             Err(error) => tracing::warn!(%key,%error,"could not read the key for a model check"),
         }

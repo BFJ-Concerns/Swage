@@ -320,13 +320,16 @@ impl Work<'_> {
         let since = |now: Option<u32>, before: Option<u32>| {
             now.map(|now| now.saturating_sub(before.unwrap_or_default()))
         };
-        self.task.hear(Heard::ModelCall(CallUsage {
-            input: now.input.saturating_sub(before.input),
-            output: now.output.saturating_sub(before.output),
-            cache_read: since(now.cache_read, before.cache_read),
-            cache_write: since(now.cache_write, before.cache_write),
-            cache_write_long: None,
-        }));
+        self.task.hear(Heard::ModelCall {
+            usage: CallUsage {
+                input: now.input.saturating_sub(before.input),
+                output: now.output.saturating_sub(before.output),
+                cache_read: since(now.cache_read, before.cache_read),
+                cache_write: since(now.cache_write, before.cache_write),
+                cache_write_long: None,
+            },
+            finished: true,
+        });
     }
 
     /// Answer a request for leave once the turn has.

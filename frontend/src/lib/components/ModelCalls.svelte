@@ -11,7 +11,7 @@
   import { conversationPath, modelCallsPath } from "../router";
   import { momentWords } from "../schedule-words";
   import { originLabel } from "../session-origin-label";
-  import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount, tokensWords } from "../model-call-words";
+  import { cachedInputWords, cacheVerdictWords, callCostWords, programTurnsWords, purposeWords, tokenCount, tokensWords } from "../model-call-words";
   import { fetchAuditEvents, fetchModelCalls } from "../api/operator";
   import { ApiError } from "../api/error";
   import type { ModelCallCursor } from "../protocol/ModelCallCursor";
@@ -236,6 +236,7 @@
               {@const session = call.session_id ? sessionsById.get(call.session_id) : undefined}
               {@const tokens = tokensWords(call.input_tokens, call.output_tokens)}
               {@const cached = cachedInputWords(call.cache_read_tokens, call.cache_write_tokens)}
+              {@const cost = callCostWords(call)}
               {@const opened = recorded[call.id]}
               <tr class="call">
                 <td><time datetime={call.ended_at}>{momentWords(call.ended_at)}</time></td>
@@ -269,8 +270,8 @@
                 <td>
                   {#if !call.sent}
                     <span class="unsaid">Not sent</span>
-                  {:else if call.cost_microcents != null}
-                    {costWords(call.cost_microcents)}
+                  {:else if cost}
+                    {cost}
                   {:else}
                     <span class="unsaid">No price</span>
                   {/if}

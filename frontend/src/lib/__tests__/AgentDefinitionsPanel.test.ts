@@ -64,7 +64,7 @@ describe("AgentDefinitionsPanel", () => {
 
     const said = Array.from(document.querySelectorAll("article li"), (item) => item.textContent);
     expect(said).toEqual([
-      "scheduling: one of the Tool bundles under Settings → Tools, which an agent cannot reference by bundle name — list its tools individually.",
+      "scheduling: one of the Tool bundles under Settings → Tools, which an agent cannot be allowed by bundle name — list its tools individually.",
       "settings: not allowed on this installation. Add it to Tool allow rules under Settings → Tools. Also denied by Tool deny rules under Settings → Tools.",
       "shell: denied by Tool deny rules under Settings → Tools.",
       "topic: blocked by the tool rules in this topic or agent's configuration file.",

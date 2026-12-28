@@ -227,11 +227,19 @@ list by its own route, so the entry would keep the old name, which
 bundles, and the bundle's tools would run without their gate. A bundle's new
 name is taken when its field is left, and counts as unsaved until then.
 
-The gateway holds every client to this. A save whose bundle change would make
-an `allow`, `deny` or `require_approval` rule cover different tools, in the
-installation's file or in a topic's or agent's, is refused with "The
-tools.{field} rule in {location} would cover different tools (…). Change the
-rule first or choose another bundle name. Nothing was saved."
+A save of the settings carries every `allow` and `deny` rule that names a
+renamed bundle along with it (`settings/tool_rules.rs`). Only the resulting
+`tools.bundles` is sent, so a rename is read from it: one name gone and one
+new name with exactly its tools. The rules of the topics' and agents'
+`config.toml` and the `deny` of agent and task definitions name both bundles
+before the settings are written and the new one alone afterwards, so a save
+that stops at any point leaves every tool allowed or withheld as it was. Each
+changed file or definition is recorded as its own `configuration_change`, and
+`rules_renamed` in the `SettingsResponse` lists them. A `deny` rule that
+already held the new name, while it stood for nothing, takes hold with the
+save, and `rules_taking_hold` lists where. A save under which any other rule
+would cover other tools is refused with 422 and changes nothing; the message
+names every such rule and what to write in each.
 
 ## Settings memory view
 
@@ -332,7 +340,8 @@ beside the event, in the same transaction, as a row of `model_calls`
 (`AuditStore::record_model_call`), so a page and its totals cost the same
 whatever the calls were sent. A turn run in an installed program (`codex/`,
 `installed_program/`) writes no `completion` event, so its calls are not
-listed; `turn/runtime_launch.rs` records each such turn as an
+listed (what it tells of each one is kept by
+`model_calls::record_program_call`); `turn/runtime_launch.rs` records each such turn as an
 `installed_program_turn` event, and the response's `program_turns` gives, by
 program, how many turns the list covers and what the program reported of their
 calls (`AuditStore::list_program_turn_calls`: the calls, their input and their
@@ -517,8 +526,9 @@ A `completion` event's `prompt_cache` metadata holds `verdict`,
 `read_tokens`, `written_tokens`, `written_for_longer_tokens`, `changed_at`,
 `wait_ms`, `expected_tokens` and `stated_lifetime_seconds`; it is null for a
 call that failed having reported no usage, and the report below leaves such a
-call out of every count. Any other call's account is also kept in
-`prompt_cache_observations`, which `GET /api/operator/prompt-cache?days=`
+call out of every count. Any other call's account is also kept, in the same
+transaction, in `prompt_cache_observations`, which
+`GET /api/operator/prompt-cache?days=`
 (`days` a whole number, default 30) sums into `PromptCacheRecordResponse`
 `{since, models}`. Each of `models` is one provider and model: `calls`,
 `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
@@ -4520,9 +4530,9 @@ bytes, in base64 and across reply parts too.
 - Where all declared evidence was gathered they also hold `evidence`: each
   source's `read_event`, `read_at`, `sha384` and `kept`.
 - **Whether the request was sent.** An attempt's outcome is `not_sent` where the
-  request never reached the transport: vetoed, withdrawn first, or refused a
-  connection. A Stop after the transport has it records `interrupted`, whether or
-  not it reached the endpoint; `stopped_at` says how far the call got.
+  request never left: vetoed, withdrawn first, refused a connection, or stopped
+  while one was being made. A Stop once it may have left records `interrupted`,
+  whether or not it reached the endpoint; `stopped_at` says how far the call got.
 
 ### Plugin conversation position
 

@@ -63,7 +63,9 @@ The definition is overlaid on the resolved configuration field by field:
    `browser_navigate` keeps `browser_navigate`. A wildcard list defers to
    the other list, except for a tool in `EXPLICIT_GRANT_TOOLS`, which each
    list must grant by name or through a bundle (see [Tools a wildcard leaves
-   out](#tools-a-wildcard-leaves-out)). `deny` lists are unioned.
+   out](#tools-a-wildcard-leaves-out)). `deny` lists are unioned, a
+   definition's bundle names standing for its own bundles, else the
+   configuration's.
    A malformed overlay is logged and ignored (the config's own grants
    stand).
 3. `declared_skills` is replaced by the definition's skills; `output.schema`
@@ -149,8 +151,12 @@ topic's) deletes one and answers with `schedules_without_agent`. A complete
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
 `allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in either
-`allow` or `deny` stands for: the configuration's bundles are not read here, so
-with `"bundles": {}` name each tool.
+`allow` or `deny` stands for. A `deny` name that `bundles` does not define
+stands for the bundle of that name in the configuration the definition runs
+under, and withholds its tools (`definition_permissions` in
+`turn/configuration.rs`). `allow` never reads the configuration's bundles, so
+with `"bundles": {}` name each tool there. The same holds of a task
+definition's `tool_permissions`.
 
 Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`,
@@ -1034,7 +1040,7 @@ change before the agent has the tool:
 | `not_allowed` | The installation's `allow` | Settings → Tools, **Tool allow rules** |
 | `denied` | The installation's `deny`, by name, bundle or pattern | Settings → Tools, **Tool deny rules** |
 | `withheld_by_file` | `[tools]` in the topic's or the agent's `config.toml` | That file |
-| `installation_bundle` | Nothing: the name is an installation bundle, which a definition does not read | The definition, naming the tools one by one |
+| `installation_bundle` | Nothing: the name is an installation bundle, which a definition's `allow` does not read | The definition, naming the tools one by one |
 
 `*` is listed where it gives none of its tools. A name the definition itself
 denies is not listed, nor is anything for a definition without
@@ -1084,7 +1090,9 @@ preventing a shared bundle label from smuggling a wider definition):
    `EXPLICIT_GRANT_TOOLS`, which leaves the result unless each side grants it
    by name or through a bundle (see [Tools a wildcard leaves
    out](#tools-a-wildcard-leaves-out)).
-2. **Deny union.** The bound's denies are appended.
+2. **Deny union.** The bound's denies are appended. A name in a task
+   definition's `deny` that its own bundles lack stands for the
+   configuration's bundle.
 3. **Worker approval pruning.** A restricted bound keeps only the worker's
    `require_approval` entries for tools in the resulting allow set. A wildcard
    bound leaves the worker's existing entries in place.

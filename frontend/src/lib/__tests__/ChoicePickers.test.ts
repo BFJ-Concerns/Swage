@@ -453,7 +453,7 @@ describe("the named sets of tools", () => {
     expect(remove).toBeDisabled();
     for (const control of [name, remove]) {
       expect(control).toHaveAccessibleDescription(
-        "Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.",
+        "An approval rule in Settings → Security names this bundle. To go on being asked about its tools, first name each of them in that rule in place of the bundle. You can then rename or remove it here.",
       );
     }
     // A new name that reaches the field some other way is not taken either.

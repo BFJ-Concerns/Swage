@@ -12,10 +12,11 @@
 //! ended it, with the request it sent: the one its adapter built, or the
 //! one an adapter that prepares its body as it sends, or a wrapper that
 //! replaced the body, stated. A call whose request never left records
-//! none. A request the endpoint refused and the adapter corrected and sent
-//! again is two calls, each with its own request, usage and ending.
-//! Recorded text is masked of every
-//! registered secret value before it is written. A completion that does not
+//! none, and says so: one whose endpoint was not reached, or that its
+//! caller gave up while it was held or its connection opened. A request the
+//! endpoint refused and the adapter corrected and sent again is two calls,
+//! each with its own request, usage and ending. Recorded text is masked of
+//! every registered secret value before it is written. A completion that does not
 //! stream comes back naming the model that served it, so a caller behind a
 //! chain of several providers can tell which one answered.
 //!
@@ -37,8 +38,8 @@
 //! Each call's record also says how much of its input the provider's prompt
 //! cache served and wrote, and how the call fared with the cache it could
 //! expect from the earlier requests of its conversation
-//! ([`crate::prompt_cache`]); the same account is kept beside the event in
-//! the record of prompt-cache use by provider and model.
+//! ([`crate::prompt_cache`]); the same account is kept beside the event, in
+//! the same write, in the record of prompt-cache use by provider and model.
 //!
 //! A request carrying reasoning a step supplied, sent to a model that does
 //! not accept supplied reasoning, also leaves a `supplied_reasoning_left_out`
@@ -49,6 +50,8 @@
 
 #[cfg(test)]
 mod corrected_request_tests;
+#[cfg(test)]
+mod departure_tests;
 pub(crate) mod turn_cost;
 
 use std::pin::Pin;
@@ -234,11 +237,11 @@ struct CompletionAccount {
     /// The request the call sent: the one its adapter built for a stream,
     /// or the one an adapter or a wrapper stated it sent.
     sent_request: Option<Value>,
-    /// Whether a stream's request may have left, where its adapter says.
-    departure: Option<swage_core::RequestDeparture>,
-    /// The call is known to have sent nothing, or, where it replaces a
-    /// request that was refused, to have sent nothing yet.
-    unsent: bool,
+    /// Whether the call's request may have left: settled by its transport
+    /// for a stream, and marked here once anything shows that it did.
+    departure: swage_core::RequestDeparture,
+    /// Whether the provider sends anything for the call at all.
+    sends: bool,
     /// Supplied reasoning the request carried that the model does not take.
     left_out_reasoning: Option<LeftOutReasoning>,
     /// The provider the call went to, where it is a configured one.
@@ -280,8 +283,8 @@ impl CompletionAccount {
             withdrawn: swage_provider::withdrawal::current(),
             provider_witness: None,
             sent_request: None,
-            departure: None,
-            unsent: false,
+            departure: swage_core::RequestDeparture::default(),
+            sends: true,
             left_out_reasoning: None,
             provider_id: None,
             sent_at: Utc::now(),
@@ -290,9 +293,9 @@ impl CompletionAccount {
     }
 
     /// The account of the request that corrects this one, which the endpoint
-    /// refused. It serves the same purpose and shares nothing else: nothing
-    /// of it has left yet.
-    fn replacement(&self) -> Self {
+    /// refused, whose own `departure` says whether it has left. It serves the
+    /// same purpose and shares nothing else.
+    fn replacement(&self, departure: swage_core::RequestDeparture) -> Self {
         Self {
             charge: None,
             attribution: self.attribution,
@@ -314,10 +317,8 @@ impl CompletionAccount {
             withdrawn: self.withdrawn.clone(),
             provider_witness: None,
             sent_request: None,
-            // A stream is told of its next request before that request is
-            // held; a whole reply hears of it only as it leaves.
-            departure: self.streamed.then(swage_core::RequestDeparture::default),
-            unsent: !self.streamed,
+            departure,
+            sends: self.sends,
             left_out_reasoning: self.left_out_reasoning.clone(),
             provider_id: self.provider_id.clone(),
             requested_model: self.requested_model.clone(),
@@ -329,11 +330,13 @@ impl CompletionAccount {
     /// Whether the call's request may have reached its endpoint, and so may
     /// be charged for.
     fn may_have_been_sent(&self) -> bool {
-        !self.unsent
-            && self
-                .departure
-                .as_ref()
-                .is_none_or(swage_core::RequestDeparture::may_have_left)
+        self.sends && self.departure.may_have_left()
+    }
+
+    /// The call is known to have sent nothing.
+    fn never_left(&mut self) {
+        self.sent_request = None;
+        self.departure = swage_core::RequestDeparture::default();
     }
 
     fn is_withdrawn(&self) -> bool {
@@ -446,20 +449,16 @@ impl CompletionAccount {
 
     fn take_chunk(&mut self, chunk: &StreamChunk) {
         self.held_text.follow(chunk);
+        self.take_facts(chunk);
         match chunk {
             StreamChunk::Delta { content } => self.content.push_str(content),
             // Followed above, and counted only if the stream is cut short.
             StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
-            StreamChunk::Usage(usage) => self.usage.add_increment(usage),
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
-            StreamChunk::ProviderCallStopped { message, sent } => {
-                if !sent {
-                    self.sent_request = None;
-                    self.unsent = true;
-                }
+            StreamChunk::ProviderCallStopped { message, .. } => {
                 if self.is_withdrawn() {
                     self.interrupted = true;
                 } else {
@@ -467,19 +466,13 @@ impl CompletionAccount {
                 }
             }
             StreamChunk::ProviderFailure(error) => self.error = Some(error.to_string()),
-            StreamChunk::ProviderClientUnavailable { message } => {
-                self.unsent = true;
-                self.error = Some(message.clone());
-            }
-            StreamChunk::Error { message } | StreamChunk::ProviderRedirected { message } => {
+            StreamChunk::Error { message }
+            | StreamChunk::ProviderClientUnavailable { message }
+            | StreamChunk::ProviderRedirected { message } => {
                 self.error = Some(message.clone());
             }
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
-            }
-            // Its own refusal, ahead of the one the stream ends on.
-            StreamChunk::ProviderRequestRefused { message, .. } => {
-                self.error = Some(message.clone());
             }
             StreamChunk::ToolUse {
                 call_id,
@@ -490,6 +483,33 @@ impl CompletionAccount {
                 "name": name,
                 "arguments": arguments,
             })),
+            // Taken above.
+            StreamChunk::Usage(_)
+            | StreamChunk::ProviderRequestRefused { .. }
+            | StreamChunk::ProviderResponseWitness(_)
+            | StreamChunk::ProviderRequestSent { .. }
+            | StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestHeld(_) => {}
+            // A one-off completion has no later request to send it back on.
+            StreamChunk::NativeReasoning(_)
+            | StreamChunk::Upstream(_)
+            | StreamChunk::ProviderAttempt(_)
+            | StreamChunk::ProviderRetryStarted { .. }
+            | StreamChunk::ProviderRetrySettled { .. } => {}
+        }
+    }
+
+    /// Take what `chunk` says of the request itself and of its use, which
+    /// stands whether or not the stream's reader got as far as reading it.
+    fn take_facts(&mut self, chunk: &StreamChunk) {
+        match chunk {
+            StreamChunk::Usage(usage) => self.usage.add_increment(usage),
+            StreamChunk::ProviderCallStopped { sent: false, .. }
+            | StreamChunk::ProviderClientUnavailable { .. } => self.never_left(),
+            // Its own refusal, ahead of the one the stream ends on.
+            StreamChunk::ProviderRequestRefused { message, .. } => {
+                self.error = Some(message.clone());
+            }
             StreamChunk::ProviderResponseWitness(witness) => {
                 if let Some(model) = witness.model.as_deref().filter(|model| !model.is_empty()) {
                     self.model = model.to_owned();
@@ -506,21 +526,15 @@ impl CompletionAccount {
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
-            // The failure that follows it is what the record keeps, and no
-            // request was sent.
-            StreamChunk::ProviderRequestNotSent => {
-                self.sent_request = None;
-                self.unsent = true;
-            }
+            // The failure that follows it is what the record keeps.
+            StreamChunk::ProviderRequestNotSent => self.never_left(),
             StreamChunk::ProviderRequestHeld(departure) => {
-                self.departure = Some(departure.clone());
+                self.departure = departure.clone();
             }
-            // A one-off completion has no later request to send it back on.
-            StreamChunk::NativeReasoning(_)
-            | StreamChunk::Upstream(_)
-            | StreamChunk::ProviderAttempt(_)
-            | StreamChunk::ProviderRetryStarted { .. }
-            | StreamChunk::ProviderRetrySettled { .. } => {}
+            _ => {}
+        }
+        if shows_a_reply(chunk) {
+            self.departure.mark();
         }
     }
 
@@ -532,16 +546,21 @@ impl CompletionAccount {
                     .to_owned();
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
-                self.unsent = false;
             }
             CallObservation::Refused { message, .. } => self.error = Some(message.clone()),
             CallObservation::ResponseModel(model) => self.model.clone_from(model),
             CallObservation::Usage(usage) => self.usage.report_totals(usage),
             CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
+        // A refusal is also how a call tells why the request correcting it
+        // failed, which can be that it could not be sent.
+        if !matches!(observation, CallObservation::Refused { .. }) {
+            self.departure.mark();
+        }
     }
 
     fn take_response(&mut self, response: &CompletionResponse) {
+        self.departure.mark();
         if let Some(model) = &response.model {
             self.model.clone_from(model);
         }
@@ -555,6 +574,7 @@ impl CompletionAccount {
     }
 
     fn take_tool_response(&mut self, response: &ToolCompletionResponse) {
+        self.departure.mark();
         if let Some(model) = &response.model {
             self.model.clone_from(model);
         }
@@ -624,8 +644,7 @@ impl CompletionAccount {
             duration_ms: Some(duration_ms),
             sent,
         };
-        // A stream stopped before its transport was handed the request sent
-        // none.
+        // A stream stopped before its request left sent none.
         let request = self.sent_request.as_ref().filter(|_| sent);
         let mut returned = json!({
             "request": request,
@@ -726,6 +745,7 @@ impl PromptCacheAccount {
             cache_read_tokens: self.usage.cache_read_input_tokens,
             cache_write_tokens: self.usage.cache_write_input_tokens,
             cache_write_long_tokens: self.usage.cache_write_long_input_tokens,
+            output_tokens: self.usage.output_tokens,
             verdict: self.judgement.verdict,
             changed_at: self.judgement.changed_at.clone(),
             wait_ms: self.judgement.wait_ms,
@@ -738,10 +758,13 @@ impl PromptCacheAccount {
 impl CompletionRecorder {
     async fn record(
         &self,
-        account: CompletionAccount,
+        mut account: CompletionAccount,
         duration_ms: u64,
         prompt_cache: Option<PromptCacheAccount>,
     ) {
+        // Held until the call is on record, so that no turn's cost settles
+        // ahead of the calls it is the sum of.
+        let _charge = account.charge.take();
         let secret_values = crate::turn::registered_secret_values(&self.secret_manager)
             .await
             .inspect_err(|error| {
@@ -771,19 +794,10 @@ impl CompletionRecorder {
         );
         if let Err(error) = self
             .storage
-            .record_model_call(completion, call, beside)
+            .record_model_call(completion, call, observation, beside)
             .await
         {
             tracing::warn!(%error, "failed to record a completion in the audit record");
-            return;
-        }
-        if let Some(observation) = observation
-            && let Err(error) = self
-                .storage
-                .record_prompt_cache_observation(observation)
-                .await
-        {
-            tracing::warn!(%error, "failed to record a completion's use of its prompt cache");
         }
     }
 
@@ -854,16 +868,17 @@ impl PendingCompletion {
             resending: true, ..
         } = observation
         {
-            self.go_on_to_replacement();
+            self.go_on_to_replacement(swage_core::RequestDeparture::default());
         }
     }
 
     /// The endpoint refused the request last sent and the call goes on to
     /// send another in its place: each is a call of its own on the record.
-    fn go_on_to_replacement(&mut self) {
-        let Some(mut next) = self.account.as_ref().map(CompletionAccount::replacement) else {
+    fn go_on_to_replacement(&mut self, departure: swage_core::RequestDeparture) {
+        let Some(account) = &self.account else {
             return;
         };
+        let mut next = account.replacement(departure);
         self.finish();
         next.charge = turn_cost::started(&next);
         self.account = Some(next);
@@ -893,13 +908,77 @@ impl Drop for PendingCompletion {
     }
 }
 
+/// Whether an endpoint has been heard from, so that the request it answers
+/// had left.
+fn shows_a_reply(chunk: &StreamChunk) -> bool {
+    matches!(
+        chunk,
+        StreamChunk::Delta { .. }
+            | StreamChunk::HeldReplyText { .. }
+            | StreamChunk::Reasoning { .. }
+            | StreamChunk::NativeReasoning(_)
+            | StreamChunk::ToolPreparing { .. }
+            | StreamChunk::ToolUse { .. }
+            | StreamChunk::Usage(_)
+            | StreamChunk::Upstream(_)
+            | StreamChunk::ProviderResponseWitness(_)
+            | StreamChunk::Done { .. }
+    )
+}
+
 /// A provider stream that records its completion when it ends.
 struct RecordingStream {
     checks: Option<PendingChecks>,
     /// Taken once the stream has said whether the provider answers.
     standing: Option<ProviderStanding>,
     inner: Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
+    /// Withdraws what the stream has yet to send.
+    withdrawal: tokio_util::sync::CancellationToken,
+    /// The stream has been read, and so may have begun.
+    read: bool,
     pending: PendingCompletion,
+}
+
+/// How many of the chunks its reader left unread a stream's record takes.
+/// What is told of its requests comes ahead of any reply.
+const UNREAD_TAKEN: usize = 256;
+
+impl RecordingStream {
+    /// Settle what a stream given up part way did. Nothing it has yet to
+    /// send leaves from here on, and what it had already told, though its
+    /// reader stopped first, says what left and what that used.
+    fn give_up(&mut self) {
+        self.withdrawal.cancel();
+        for _ in 0..UNREAD_TAKEN {
+            if !self.read {
+                break;
+            }
+            use futures::{FutureExt, StreamExt};
+            let unread = tokio::task::unconstrained(self.inner.next()).now_or_never();
+            let (Some(Some(chunk)), Some(account)) = (unread, self.pending.account()) else {
+                break;
+            };
+            account.take_facts(&chunk);
+            if let StreamChunk::ProviderRequestRefused {
+                resending: Some(departure),
+                ..
+            } = chunk
+            {
+                self.pending.go_on_to_replacement(departure);
+            }
+        }
+        if let Some(account) = self.pending.account() {
+            account.departure.stop();
+        }
+    }
+}
+
+impl Drop for RecordingStream {
+    fn drop(&mut self) {
+        if self.pending.account().is_some() && !std::thread::panicking() {
+            self.give_up();
+        }
+    }
 }
 
 impl Stream for RecordingStream {
@@ -907,6 +986,7 @@ impl Stream for RecordingStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamChunk>> {
         let this = &mut *self;
+        this.read = true;
         let polled = this.inner.as_mut().poll_next(cx);
         match &polled {
             Poll::Ready(Some(chunk)) => {
@@ -935,8 +1015,9 @@ impl Stream for RecordingStream {
                     account.take_chunk(chunk);
                     match chunk {
                         StreamChunk::ProviderRequestRefused {
-                            resending: true, ..
-                        } => this.pending.go_on_to_replacement(),
+                            resending: Some(departure),
+                            ..
+                        } => this.pending.go_on_to_replacement(departure.clone()),
                         _ if account.error.is_some() || account.interrupted => {
                             this.pending.finish();
                         }
@@ -1017,7 +1098,7 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             false,
         );
-        account.unsent = !self.inner.sends_requests(&request);
+        account.sends = self.inner.sends_requests(&request);
         let pending = std::sync::Mutex::new(self.pending(account, &request.messages));
         let report = |observation| {
             pending
@@ -1045,8 +1126,7 @@ impl LlmProvider for RecordingProvider {
                         ProviderError::CallStopped { sent: false, .. }
                             | ProviderError::ClientUnavailable { .. }
                     ) {
-                        account.sent_request = None;
-                        account.unsent = true;
+                        account.never_left();
                     }
                     if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
                     {
@@ -1110,8 +1190,7 @@ impl LlmProvider for RecordingProvider {
                         ProviderError::CallStopped { sent: false, .. }
                             | ProviderError::ClientUnavailable { .. }
                     ) {
-                        account.sent_request = None;
-                        account.unsent = true;
+                        account.never_left();
                     }
                     if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
                     {
@@ -1138,6 +1217,7 @@ impl LlmProvider for RecordingProvider {
             request.max_tokens,
             true,
         );
+        account.sends = self.inner.sends_requests(&request);
         // A stream states the request it sent only where a wrapper replaced
         // the body or its adapter prepares it as it sends. Otherwise the one
         // its adapter builds is the one sent: the call's record keeps it, and
@@ -1150,12 +1230,18 @@ impl LlmProvider for RecordingProvider {
             account.opening = RequestOpening::of(&built["body"]);
         }
         account.sent_request = (!built["body"].is_null()).then_some(built);
-        account.unsent = !self.inner.sends_requests(&request);
+        let departure = account.departure.clone();
         let pending = self.pending(account, &request.messages);
+        let withdrawal = swage_provider::withdrawal::child_of_current();
+        let inner = swage_provider::withdrawal::withdrawn_with(&withdrawal, || {
+            swage_provider::departure::departing_through(&departure, || self.inner.stream(request))
+        });
         Box::pin(RecordingStream {
             checks: self.checks.clone(),
             standing: self.standing.clone(),
-            inner: self.inner.stream(request),
+            inner,
+            withdrawal,
+            read: false,
             pending,
         })
     }
@@ -1468,7 +1554,10 @@ mod tests {
                         provider.stream(request(None))
                     })
                     .await;
-                    assert_eq!(turn_cost::completed(turn, &prices, None, Some(12)), None);
+                    assert_eq!(
+                        turn_cost::completed(turn, &prices, None, Some(12)).await,
+                        None
+                    );
                     while stream.next().await.is_some() {}
                 },
             )
@@ -1476,19 +1565,66 @@ mod tests {
         // Four 40 + 8 calls. The streamed reply is counted once, whether
         // its price came from attempts or from the completion itself.
         assert_eq!(
-            turn_cost::completed(turn, &prices, Some(16), None),
+            turn_cost::completed(turn, &prices, Some(16), None).await,
             Some(208)
         );
-        assert_eq!(turn_cost::completed(turn, &prices, None, None), Some(208));
         assert_eq!(
-            turn_cost::completed(Uuid::new_v4(), &prices, Some(16), None),
+            turn_cost::completed(turn, &prices, None, None).await,
+            Some(208)
+        );
+        assert_eq!(
+            turn_cost::completed(Uuid::new_v4(), &prices, Some(16), None).await,
             Some(16)
         );
         assert_eq!(
-            turn_cost::completed(turn, &Default::default(), Some(16), None),
+            turn_cost::completed(turn, &Default::default(), Some(16), None).await,
             None
         );
         completions(&storage, 5).await;
+    }
+
+    /// Once a turn's total is told, the calls it is the sum of can be read:
+    /// the figure never runs ahead of the record it is checked against.
+    #[tokio::test]
+    async fn a_turns_total_is_told_only_once_its_calls_are_on_record() {
+        // On one thread, the call's record is written only as this test
+        // waits for something.
+        let storage: Arc<dyn Storage> = Arc::new(crate::test_support::MockStorage::new());
+        let provider = RecordingProvider::new(
+            Arc::new(CutOffProvider::default()),
+            Arc::clone(&storage),
+            SecretManager::new(Arc::clone(&storage)),
+        );
+        let turn = Uuid::new_v4();
+        let mut prices = swage_config::PricingConfig::default();
+        prices.models.insert(
+            "fixture-model".into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+        let _costs = turn_cost::TurnCosts::open(storage.clone(), prices.clone(), turn);
+        let attribution = CompletionAttribution {
+            session_id: Uuid::new_v4(),
+            turn_id: Some(turn),
+        };
+        COMPLETION_ATTRIBUTION
+            .scope(attribution, provider.complete(request(None)))
+            .await
+            .unwrap();
+
+        let total = turn_cost::completed(turn, &prices, Some(16), None).await;
+        let on_record = storage
+            .list_audit_events_filtered(AuditEventFilter {
+                event_kind: Some("completion".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, Some(40 + 8 + 16));
+        assert_eq!(on_record.len(), 1);
     }
 
     /// A streamed call names the purpose set around the code that asked
