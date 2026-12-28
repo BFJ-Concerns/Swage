@@ -1901,11 +1901,16 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(kept.content));
       expect(button("Send again")).toBeUndefined();
       read.mockResolvedValue({ ...detail("conv-1"), view: "sender" });
-      shelf.changeElsewhere("sent:late", { ...kept, state: "returned", reason: "A plugin refused it." });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("a plugin refused it"));
+      // The page with the connection heard why, and saved it with the message.
+      const reason = "A plugin refused your message, so it did not reach the agent. The conversation says why.";
+      shelf.changeElsewhere("sent:late", { ...kept, state: "returned", reason });
+      // This page finds the message gone from the record, and gives it back
+      // for the reason Swage gave, not one of its own guessing.
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe(kept.content));
+      expect(document.body.textContent).toContain(reason);
       expect(document.querySelector('[aria-label="Queued message"]')).toBeNull();
-      expect(button("Send again")).toBeDefined();
-      expect(document.querySelector('[aria-label="Waiting message"] img')?.getAttribute("src")).toBe(kept.attachments[0].url);
+      expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
+      expect(shelf.kept.get("draft-pictures:conv-1")).toHaveLength(1);
     });
 
     it("checks a storage change that overtakes a read begun on takeover", async () => {
