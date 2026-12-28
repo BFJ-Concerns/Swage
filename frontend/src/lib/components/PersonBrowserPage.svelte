@@ -23,10 +23,11 @@
   interface Props {
     pageId: string;
     onNavigate?: (path: string) => void;
+    onPageOpened?: (sessionId: string) => void;
     onPicturesWithheld?: (sessionId: string) => void;
   }
 
-  let { pageId, onNavigate, onPicturesWithheld }: Props = $props();
+  let { pageId, onNavigate, onPageOpened, onPicturesWithheld }: Props = $props();
 
   // One of these is for one page, whatever the address bar goes on to: what
   // is done here never reaches another. A new page is given a new one.
@@ -99,7 +100,9 @@
 
     async function learnSession(): Promise<void> {
       const { pages } = await generated.listBrowserPages();
-      if (followed) sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
+      if (!followed) return;
+      sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
+      if (sessionId) onPageOpened?.(sessionId);
     }
 
     async function follow(): Promise<void> {
