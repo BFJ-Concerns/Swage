@@ -17,6 +17,8 @@
     /** A failed or pending save still owns the names in the last reading. */
     savedName: (name: string) => string | undefined;
     savedBundles: Record<string, string[]>;
+    /** Whether the last save was refused, so that what it removed is still there. */
+    saveFailed?: boolean;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
     toolNames: ReadonlySet<string>;
@@ -34,7 +36,7 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, savedName, savedBundles, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedName, savedBundles, saveFailed = false, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const edits = getContext<RowEdits | undefined>(ROW_EDITS);
   const names = $derived(Object.keys(bundles).sort());
@@ -59,6 +61,8 @@
   function canRestore(name: string): boolean {
     return stillSaved(name) && !names.some(key => savedName(key) === name);
   }
+
+  const notRemoved = $derived(saveFailed ? Object.keys(savedBundles).filter(canRestore).sort() : []);
 
   function restore(name: string): void {
     if (!canRestore(name)) return;
@@ -86,15 +90,23 @@
         if (toolNames.has(name) && entries.includes(renaming) && !entries.includes(name)) {
           return `Choose another name. Moving the ${rule} rule for ${renaming} to ${name} would change access to the tool called ${name}.`;
         }
-        if (entries.includes(name) && !entries.includes(renaming)) {
-          return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
+        if (!entries.includes(name) || entries.includes(renaming)) continue;
+        if (toolNames.has(name)) return `The ${rule} rule for the tool ${name} would also cover this bundle. Choose another name.`;
+        // A denial written ahead of the name only withholds more, so it may
+        // take hold. A grant has to be meant for this bundle.
+        if (rule === "allow") {
+          return `The allow rule for ${name} would also cover this bundle. If it is meant to, put ${renaming} in Tool allow rules in place of ${name}, and the rename will change it. If not, take ${name} out. Then rename the bundle.`;
         }
       }
     }
     // An approval arriving during a rename already protects the saved
     // bundle. The exact undo checked above returns it to that rule.
     if (waitingForYes.includes(name) && !stillSaved(name)) {
-      return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
+      if (toolNames.has(name)) return `An approval rule already names ${name}, which is a tool. Choose another name.`;
+      const held = renaming ? bundles[renaming].join(", ") : "";
+      return held
+        ? `An approval rule already names ${name}, which is no bundle yet, so it asks about none of these tools. In Settings → Security, name each of them in that rule in place of ${name}: ${held}. If you don't want to be asked, take ${name} out of it. Then rename the bundle.`
+        : `An approval rule already names ${name}. Take it out of that rule in Settings → Security, or choose another name.`;
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
@@ -188,7 +200,7 @@
           <button type="button" class="btn small" onclick={() => saveAs(name, typed.trim())}>Save as {typed.trim()}</button>
         {/if}
       {/if}
-      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.</small>{/if}
+      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>An approval rule in Settings → Security names this bundle. To go on being asked about its tools, first name each of them in that rule in place of the bundle. You can then rename or remove it here.</small>{/if}
       {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
       <ChoiceList
         id={`${id}-tools-${index}`}
@@ -203,7 +215,16 @@
       />
     </div>
   {:else}
-    <p class="setting-note">No bundles yet.</p>
+    {#if notRemoved.length === 0}<p class="setting-note">No bundles yet.</p>{/if}
+  {/each}
+  {#each notRemoved as name (name)}
+    <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
+      <div class="head">
+        <span class="kept mono">{name}</span>
+        <button type="button" class="btn small" aria-label={`Keep the bundle ${name}`} onclick={() => restore(name)}>Keep bundle</button>
+      </div>
+      <small class="setting-note">Not removed, because the change could not be saved. {savedBundles[name].length ? `It still holds ${savedBundles[name].join(", ")}.` : "It holds no tools."}</small>
+    </div>
   {/each}
   <form class="head" onsubmit={(event) => { event.preventDefault(); add(); }}>
     <input
@@ -254,5 +275,11 @@
 
   .head .btn {
     flex: none;
+  }
+
+  .kept {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 </style>

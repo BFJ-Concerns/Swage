@@ -227,11 +227,19 @@ list by its own route, so the entry would keep the old name, which
 bundles, and the bundle's tools would run without their gate. A bundle's new
 name is taken when its field is left, and counts as unsaved until then.
 
-The gateway holds every client to this. A save whose bundle change would make
-an `allow`, `deny` or `require_approval` rule cover different tools, in the
-installation's file or in a topic's or agent's, is refused with "The
-tools.{field} rule in {location} would cover different tools (…). Change the
-rule first or choose another bundle name. Nothing was saved."
+A save of the settings carries every `allow` and `deny` rule that names a
+renamed bundle along with it (`settings/tool_rules.rs`). Only the resulting
+`tools.bundles` is sent, so a rename is read from it: one name gone and one
+new name with exactly its tools. The rules of the topics' and agents'
+`config.toml` and the `deny` of agent and task definitions name both bundles
+before the settings are written and the new one alone afterwards, so a save
+that stops at any point leaves every tool allowed or withheld as it was. Each
+changed file or definition is recorded as its own `configuration_change`, and
+`rules_renamed` in the `SettingsResponse` lists them. A `deny` rule that
+already held the new name, while it stood for nothing, takes hold with the
+save, and `rules_taking_hold` lists where. A save under which any other rule
+would cover other tools is refused with 422 and changes nothing; the message
+names every such rule and what to write in each.
 
 ## Settings memory view
 

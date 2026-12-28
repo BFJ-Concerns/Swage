@@ -168,8 +168,11 @@ a topic's own, deletes one. A complete request to `POST`:
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
 `deny`, and `bundles`. `bundles` says which tools a bundle name in either
-`allow` or `deny` stands for. The bundles in **Settings → Tools** are not read
-here, so with `"bundles": {}` name each tool. An explicit `require_approval`
+`allow` or `deny` stands for. `deny` can also name a bundle in **Settings →
+Tools**, and withholds all its tools. If the definition has a bundle of the
+same name, its own is the one withheld. `allow` reads no bundles from
+**Settings → Tools**, so with `"bundles": {}` name each tool you allow. An
+explicit `require_approval`
 field is refused before saving, including an empty list. Set approval
 requirements in the config files. Optional fields not shown above are
 `model_id`, `skills`, `output_schema`, `output_max_retries` and `light_work`.
@@ -845,21 +848,32 @@ Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
-When you rename a bundle, the allow and deny rules on this page follow
-the new name. A tool that shared the original name stays on the list under
-its own name, even if it is switched off. Swage checks both names against
-the rules for each topic and agent. If the rename would change which tools
-a rule covers, Swage leaves the settings alone and tells you which rule
-needs attention.
+When you rename a bundle, the allow and deny rules that name it take the
+new name: the ones on this page, in the `config.toml` of each topic and
+agent, and in agent and task definitions. Once the rename is saved, the page
+lists the topics, agents and tasks whose rules changed. A tool that shared
+the original name stays on the list under its own name, even if it is
+switched off. A deny rule that already has the new name starts to withhold
+the bundle's tools, and the page tells you where. An allow rule that already
+has it stops the rename, since it would allow tools it does not allow now.
+Where a rule cannot follow, Swage saves nothing and tells you which rule it is
+and what to write. Give a bundle its new name and save before you change
+its tools: with both in one save, Swage can't tell that it's the same bundle.
+
+Removing a bundle that a topic's, agent's or task's rule names is refused
+until that rule lists its tools instead, or no longer names it. The bundle
+stays on the page: choose **Keep bundle**, or change the rule and choose
+**Try again**.
 
 Wait for **All changes saved** before reusing a name. If a rename fails,
 you can put the original name back on the bundle with its original tools.
 If you removed a bundle by mistake and the removal has yet to save, type
 its name under **Tool bundles** and choose **Restore saved bundle**.
 
-A bundle named in **Settings → Security** keeps its name until you change
-the approval rule there. To keep asking about the same tools while you
-rename the bundle, list them individually in the approval rule first.
+Approval rules do not follow a rename. A bundle that one names, in
+**Settings → Security** or in a `config.toml`, keeps its name until you change
+that rule. To go on being asked about its tools, list each of them in the rule
+in place of the bundle, then rename it.
 
 The other settings that name something the installation holds work the same
 way: the judge's model, the context assembly, the voice provider and its two
@@ -880,7 +894,7 @@ that withholds it and what to change:
 | The tool is not allowed on this installation | Name it in **Tool allow rules** under **Settings → Tools** |
 | **Tool deny rules** withhold it | Change the rule under **Settings → Tools**, which may be a pattern that matches the name |
 | The topic's or the agent's own `config.toml` withholds it | Change the rules under `[tools]` in that file |
-| The name is one of the **Tool bundles** in **Settings → Tools** | Name the tools you want from it one by one in the definition |
+| The definition allows one of the **Tool bundles** in **Settings → Tools** by its name | Name the tools you want from it one by one in the definition |
 
 A name under two rules needs both changed. `*` is listed only where it gives
 none of the tools it stands for. A tool the definition itself denies is left
