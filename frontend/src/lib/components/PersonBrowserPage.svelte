@@ -23,8 +23,8 @@
   interface Props {
     pageId: string;
     onNavigate?: (path: string) => void;
-    onPageOpened?: (sessionId: string) => void;
-    onPicturesWithheld?: (sessionId: string) => void;
+    onPageOpened?: (sessionId: string | null, pageId: string) => void;
+    onPicturesWithheld?: (sessionId: string, pageId: string) => void;
   }
 
   let { pageId, onNavigate, onPageOpened, onPicturesWithheld }: Props = $props();
@@ -102,7 +102,7 @@
       const { pages } = await generated.listBrowserPages();
       if (!followed) return;
       sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
-      if (sessionId) onPageOpened?.(sessionId);
+      onPageOpened?.(sessionId, id);
     }
 
     async function follow(): Promise<void> {
@@ -175,7 +175,7 @@
       told = true;
       const closed = await generated.closeBrowserPage(id, { finished: how === "finish" });
       if (overtaken()) return;
-      if (sessionId && closed.agent_pictures_withheld) onPicturesWithheld?.(sessionId);
+      if (sessionId && closed.agent_pictures_withheld) onPicturesWithheld?.(sessionId, id);
       onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
       if (overtaken()) return;
