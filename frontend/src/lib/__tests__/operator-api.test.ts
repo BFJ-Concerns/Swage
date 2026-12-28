@@ -186,11 +186,11 @@ describe("operator actions", () => {
   it("sends again what a run could not send", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
 
-    await sendScheduleRunAgain("schedule-1", "run-1");
+    await sendScheduleRunAgain("schedule-1", "run-1", { expected: [{ position: 1, at: "2026-01-01T00:00:00Z" }] });
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
-    await sendScheduleRunAgain("schedule-1", "run-1", 0);
+    await sendScheduleRunAgain("schedule-1", "run-1", { destination: 0 });
 
-    for (const [call, body] of [[1, "{}"], [2, '{"destination":0}']] as const) {
+    for (const [call, body] of [[1, '{"expected":[{"position":1,"at":"2026-01-01T00:00:00Z"}]}'], [2, '{"destination":0}']] as const) {
       expect(fetch).toHaveBeenNthCalledWith(
         call,
         "/api/schedules/schedule-1/runs/run-1/send",
