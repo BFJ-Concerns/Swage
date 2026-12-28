@@ -129,4 +129,27 @@ mod tests {
             assert!(!text.trim().is_empty());
         }
     }
+
+    /// A failure's text is cut at a set length before a model reads it, and
+    /// what to do next stands last in these.
+    #[test]
+    fn a_model_reads_each_failure_to_its_end() {
+        for text in [
+            NO_PAGE,
+            SECRET_ADDRESS,
+            NOBODY_THERE,
+            NOT_DONE,
+            UNANSWERED,
+            PAGE_GONE,
+            PAGE_WITH_PERSON,
+        ] {
+            let read = swage_agent::agent::format_tool_error_for_model(
+                &swage_core::ToolError::ExecutionFailed {
+                    name: NAME.into(),
+                    message: text.into(),
+                },
+            );
+            assert!(read.contains(text), "{read}");
+        }
+    }
 }
