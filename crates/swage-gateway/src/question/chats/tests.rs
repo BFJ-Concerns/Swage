@@ -170,6 +170,24 @@ async fn a_chat_does_not_favour_its_conversation_over_a_schedule() {
     assert_eq!(waiting, [local.id]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_confirmation_masks_a_secret_stored_since_the_question() {
+    let gateway = started().await;
+    linked(&gateway, "own", Some(gateway.session_id)).await;
+    put(&gateway).await;
+    gateway
+        .state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["administrator rights".into()]);
+    let confirmation = reply(&gateway, "allow").await;
+    assert!(confirmation.starts_with("Allowed"), "{confirmation}");
+    assert!(
+        !confirmation.contains("administrator rights"),
+        "{confirmation}"
+    );
+}
+
 /// The poll that brings a message in and the regular look at the inbox can
 /// both find it there.
 #[tokio::test(flavor = "multi_thread")]

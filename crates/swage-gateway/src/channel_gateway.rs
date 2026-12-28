@@ -574,7 +574,7 @@ async fn answer_question(
             .discard_channel_messages(vec![message_id], "answered_question")
             .await?;
     }
-    let taken = match answer.give(state).await {
+    let mut taken = match answer.give(state).await {
         Ok(text) => text,
         Err(error) if kept.is_some() => {
             tracing::warn!(%session_id, %error, "an answer from a chat could not be taken");
@@ -584,6 +584,8 @@ async fn answer_question(
         }
         Err(error) => return Err(error),
     };
+    // Direct inbound callers receive this text too, even if delivery fails.
+    state.storage.registered_secret_values().mask(&mut taken);
     // The answer stands whether or not the chat hears that it does.
     if let Err(error) = deliver_to_targets(
         state,
@@ -1174,8 +1176,12 @@ pub(crate) async fn deliver_to_target(
                     "Telegram is not set up on this gateway, which has no bot token".into(),
                 )
             })?;
+            // A question or notice can predate a value being registered.
+            // Mask the whole message before Telegram splits it into parts.
+            let mut text = content.to_owned();
+            state.storage.registered_secret_values().mask(&mut text);
             telegram
-                .send_message_for_bot(account, conversation, content)
+                .send_message_for_bot(account, conversation, &text)
                 .await
                 .map_err(|error| DeliveryFailure {
                     unanswered: error.unanswered,
