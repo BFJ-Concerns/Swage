@@ -4921,6 +4921,25 @@
           }
         ]
       },
+      "ExpectedDelivery": {
+        "description": "The destination and latest attempt shown before sending again.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "position": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "position",
+          "at"
+        ],
+        "type": "object"
+      },
       "ExternalChannelIntegration": {
         "description": "An external channel integration that can receive delivered output.",
         "enum": [
@@ -10506,7 +10525,7 @@
             "type": "string"
           },
           "next_to_send": {
-            "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+            "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
             "type": "boolean"
           },
           "partly_received": {
@@ -12301,6 +12320,17 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "expected": {
+            "default": null,
+            "description": "The deliveries the person saw selected, in run order. Where given,\nsend nothing if the selection or any of those attempts has changed.",
+            "items": {
+              "$ref": "#/components/schemas/ExpectedDelivery"
+            },
+            "type": [
+              "array",
               "null"
             ]
           }

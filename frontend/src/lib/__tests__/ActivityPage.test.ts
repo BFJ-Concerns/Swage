@@ -784,11 +784,15 @@ describe("ActivityPage", () => {
         makeSchedule({ id: "gone", message: "Read the news.", agent_missing: true, status: "completed", spec: { kind: "one_shot", at: "2026-01-01T00:00:00Z" } }),
         makeSchedule({
           id: "unsent", message: "Report the disk.",
-          undelivered: { run_id: "run-1", deliveries: [{ position: 0, target, status: "failed", at: "2026-01-01T00:00:00Z" }] },
+          undelivered: { run_id: "run-1", deliveries: [{ position: 0, target, status: "failed", partly_received: true, problem: "Telegram refused the rest", at: "2026-01-01T00:00:00Z" }] },
         }),
         makeSchedule({
           id: "unknown", message: "Report the load.",
-          undelivered: { run_id: "run-2", deliveries: [{ position: 0, target, status: "uncertain", at: "2026-01-01T00:00:00Z" }] },
+          routing: { store_local_output: false, deliver_to_origin: false, explicit_targets: [
+            { kind: "webhook", url: "https://example.org/one" },
+            { kind: "webhook", url: "https://example.org/private" },
+          ] },
+          undelivered: { run_id: "run-2", deliveries: [{ position: 1, target: { kind: "webhook", url: "https://example.org/private" }, status: "uncertain", problem: "No answer", at: "2026-01-01T00:00:00Z" }] },
         }),
       ] } }),
     );
@@ -799,11 +803,18 @@ describe("ActivityPage", () => {
     for (const words of [
       "The script for the schedule “Move the files.” is failing.",
       "The schedule “Read the news.” does not run, because its agent has been deleted.",
-      "What the schedule “Report the disk.” last sent did not arrive.",
-      "What the schedule “Report the load.” last sent may not have arrived.",
+      "Report the disk.",
+      "Report the load.",
     ]) {
       expect(notices.some((notice) => notice?.includes(words))).toBe(true);
     }
+    const partial = notices.find((text) => text?.includes("Report the disk."));
+    expect(partial).toMatch(/first part.*Telegram · 42 via bot/i);
+    expect(partial).toContain("Telegram refused the rest");
+    const uncertain = notices.find((text) => text?.includes("Report the load."));
+    expect(uncertain).toContain("may not have reached example.org (web address 2)");
+    expect(uncertain).toContain("No answer");
+    expect(uncertain).not.toContain("private");
   });
 
   it("lists a schedule's running script, counts it and stops it", async () => {
