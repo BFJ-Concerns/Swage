@@ -35,9 +35,15 @@ pub(crate) const WINDOW_STILL_OPEN: &str = "The separate window where you answer
 pub(crate) const WHEN_OPEN: &str =
     "The window being open does not tell you what the website did with your answer.";
 
+/// Prefix an observation error after answering a box in a separate window.
+pub(crate) const ERROR_WINDOW_CLOSED: &str =
+    "Box answered. Separate window closed. Site response unknown.";
+
+pub(crate) const ERROR_WINDOW_STILL_OPEN: &str =
+    "Box answered. Separate window open. Site response unknown.";
+
 /// Follow with the reason the site was refused or could not be identified.
-pub(crate) const CANNOT_ANSWER: &str = "You cannot answer this message box. It still blocks the page. Use `browser_hand_over` \
-     to ask the person to answer it.";
+pub(crate) const CANNOT_ANSWER: &str = "A box blocks the page. Use `browser_hand_over`.";
 
 /// Tool error when another browser call arrives while a website's message box
 /// is open. Kept on one short line so the whole message reaches the model after
