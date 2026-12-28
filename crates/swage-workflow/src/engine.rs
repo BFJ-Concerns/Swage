@@ -1039,6 +1039,9 @@ const HOST_SHIM: &str = r#"
                             }
                             return state;
                         };
+                        const workerForCall = options => heldWorkerStates.get(options.worker) ??
+                            openedWorkers.get(options.session?.session_id)?.held;
+                        const workerView = state => state.release && replayingLegacyOptions() ? state.release : state;
                         globalThis.session = async (options = {}) => {
                             // Script-wide defaults may also contain per-turn
                             // controls such as maxAttempts. Opening a worker
@@ -1098,7 +1101,8 @@ const HOST_SHIM: &str = r#"
                             // and is kept here: the opening's record is matched
                             // again when a run goes on after an upgrade, so it
                             // stays in the form it has had.
-                            const creation = { ...(opened.creation ?? open), ...snapshot };
+                            const original = opened.creation ?? open;
+                            const creation = { ...original, ...snapshot };
                             const state = {
                                 id: opened.worker_id,
                                 creation,
@@ -1110,21 +1114,32 @@ const HOST_SHIM: &str = r#"
                                 closed: false,
                                 busy: false,
                             };
+                            // Release scripts saw the opening alone and only
+                            // send() advanced their handle. Keep that view for
+                            // replay, apart from the worker all routes resume.
+                            if (legacy) {
+                                state.release = {
+                                    creation: JSON.parse(JSON.stringify(original)),
+                                    session: null, turns: 0, answeredBy: null, busy: false,
+                                };
+                            }
                             heldWorkerStates.set(opened.worker_id, state);
                             const worker = {
                                 workerId: opened.worker_id,
                                 label: creation.label ?? null,
                             };
                             Object.defineProperties(worker, {
-                                creation: {enumerable: true, get: () => JSON.parse(JSON.stringify(state.creation))},
-                                session: {enumerable: true, get: () => state.session && {...state.session}},
-                                turns: {enumerable: true, get: () => state.turns},
+                                creation: {enumerable: true, get: () => workerView(state) === state
+                                    ? JSON.parse(JSON.stringify(state.creation)) : state.release.creation},
+                                session: {enumerable: true, get: () => workerView(state) === state
+                                    ? state.session && {...state.session} : state.release.session},
+                                turns: {enumerable: true, get: () => workerView(state).turns},
                                 // Who answered the latest turn: its model and
                                 // family, and null where that turn did not
                                 // answer or none has been sent.
-                                answeredBy: {enumerable: true, get: () => state.answeredBy},
+                                answeredBy: {enumerable: true, get: () => workerView(state).answeredBy},
                                 closed: {enumerable: true, get: () => state.closed},
-                                busy: {enumerable: true, get: () => state.busy},
+                                busy: {enumerable: true, get: () => workerView(state).busy},
                             });
                             return worker;
                         };
@@ -1145,17 +1160,15 @@ const HOST_SHIM: &str = r#"
                             }
                         };
                         const heldTurn = (state, options, legacy) => {
-                            if (state.closed || state.closing) {
+                            const view = legacy ? state.release : state;
+                            if (state.closed || (!legacy && state.closing)) {
                                 throw heldWorkerError("this worker is closed; open a new one to keep working");
                             }
-                            if (state.busy) {
+                            if (view.busy) {
                                 throw heldWorkerError("this worker is already taking a turn; a worker's turns are sequential");
                             }
-                            const { fallback_model, ...creation } = state.creation;
-                            if (legacy) {
-                                // A release send took its briefing from the header.
-                                for (const key of briefingOptions) delete creation[key];
-                            } else {
+                            const { fallback_model, ...creation } = view.creation;
+                            if (!legacy) {
                                 for (const key of briefingOptions) {
                                     if (options[key] !== undefined && !sameBriefing(key, creation[key], options[key])) {
                                         throw heldWorkerError(`the worker fixes ${key} at creation`);
@@ -1168,9 +1181,9 @@ const HOST_SHIM: &str = r#"
                             // Inherit even when the script named just the worker id.
                             // The gateway checks explicit changes against the opening.
                             const header = legacy ? {...__defaults} : heldTurnHeader();
-                            Object.assign(header, creation, {worker: state.id, session: state.session, role: null});
+                            Object.assign(header, creation, {worker: state.id, session: view.session, role: null});
                             if (fallback_model != null) header.fallbackModel = fallback_model;
-                            if (state.session !== null) {
+                            if (view.session !== null) {
                                 delete header.model;
                                 delete header.cwd;
                                 delete header.isolation;
@@ -1194,44 +1207,53 @@ const HOST_SHIM: &str = r#"
                             if (caller === "send") {
                                 state ??= requireWorker(worker, "send()");
                                 validateSendOptions(options, legacy);
-                                options = {...options, label: options.label ?? state.creation.label};
+                                const creation = legacy ? state.release.creation : state.creation;
+                                options = {...options, label: options.label ?? creation.label};
                             } else if (!legacy) {
-                                state = heldWorkerStates.get(options.worker) ??
-                                    openedWorkers.get(options.session?.session_id)?.held;
+                                state = workerForCall(options);
                             }
                             const { request, role } = state
                                 ? heldTurn(state, options, legacy)
                                 : buildAgentRequest(options, legacy ? __defaults : undefined);
-                            const requestJson = agentRequestJson(request, caller);
+                            // A direct call in a release built an ordinary
+                            // request. Bind the result without rewriting it.
+                            if (legacy && !releaseSend) state = workerForCall(request);
+                            const requestJson = releaseSend ? JSON.stringify(request) : agentRequestJson(request, caller);
                             const handle = {
                                 label: request.label,
                                 done: false,
-                                session: request.session && {...request.session},
+                                session: legacy ? request.session : request.session && {...request.session},
                                 workingDirectory: null,
                                 answeredBy: null,
                             };
                             const answered = beginRoleCall(role);
-                            if (state) {
-                                state.busy = true;
-                                state.answeredBy = null;
+                            const turns = state ? [state] : [];
+                            if (releaseSend) turns.push(state.release);
+                            for (const turn of turns) {
+                                turn.busy = true;
+                                turn.answeredBy = null;
                             }
                             handle.result = (async () => {
+                                let json, response;
                                 try {
-                                    const response = unwrapAgentResponse(await __agent(prompt, requestJson), request);
+                                    json = await __agent(prompt, requestJson);
+                                    response = unwrapAgentResponse(json, request);
                                     handle.session = response.session ?? handle.session;
                                     handle.workingDirectory = response.workingDirectory;
                                     handle.answeredBy = response.answeredBy;
-                                    if (state) {
-                                        if (response.session) state.session = {...response.session};
-                                        state.turns += 1;
-                                        state.answeredBy = response.answeredBy;
+                                    for (const turn of turns) {
+                                        if (response.session) turn.session = {...response.session};
+                                        turn.turns += 1;
+                                        turn.answeredBy = response.answeredBy;
                                     }
                                     rememberWorker(response.session, {held: state, options: request, role});
                                     answered(response.answeredBy);
                                     return response.value;
                                 } finally {
-                                    handle.done = true;
-                                    if (state) state.busy = false;
+                                    // A release handle stayed unfinished if
+                                    // the reply itself reported an error.
+                                    handle.done = !legacy || json === undefined || response !== undefined;
+                                    for (const turn of turns) turn.busy = false;
                                 }
                             })();
                             return handle;
@@ -1251,7 +1273,7 @@ const HOST_SHIM: &str = r#"
                         globalThis.close = async (worker) => {
                             const state = requireWorker(worker, "close()");
                             if (state.closed) return;
-                            if (state.busy) {
+                            if (workerView(state).busy) {
                                 throw heldWorkerError("this worker is already taking a turn; close it after the turn settles");
                             }
                             if (state.closing) return state.closing;
@@ -2601,6 +2623,86 @@ mod tests {
             ]
         );
         assert!(result.as_str().unwrap().contains("fixed"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_keeps_the_released_creation_view_and_the_private_briefing() {
+        let (result, requests) = replay_until_event(
+            r#"
+            export const defaults = {
+                variables: {owner: "Ada"}, elements: ["owner"], assembly: "focused"
+            };
+            const w = await session({model: "pinned"});
+            const saved = w.creation;
+            await agent(JSON.stringify(w.creation), {variables: null, elements: null, assembly: null});
+            const same = saved === w.creation;
+            await awaitEvent({kinds: ["operator.continue"]});
+            saved.model = "other";
+            w.creation.variables.owner = "Ben";
+            await send(w, "fresh");
+            return same;
+            "#,
+        )
+        .await;
+        assert_eq!(requests[0].prompt, r#"{"model":"pinned"}"#);
+        assert_eq!(result, json!(true));
+        let fresh = &requests[1];
+        assert_eq!(fresh.model.as_deref(), Some("pinned"));
+        assert_eq!(fresh.variables.as_ref().unwrap()["owner"], "Ada");
+        assert_eq!(fresh.elements.as_ref().unwrap(), &["owner"]);
+        assert_eq!(fresh.assembly.as_deref(), Some("focused"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_rebuilds_direct_turns_without_changing_the_recorded_worker_view() {
+        let (result, requests) = replay_until_event(
+            r#"
+            const w = await session({model: "pinned"});
+            const first = agentStart("first", {worker: w.workerId, model: w.creation.model});
+            const busy = w.busy;
+            await first.result;
+            await agent("second", {session: first.session});
+            const before = [busy, w.turns, w.session, w.answeredBy];
+            await awaitEvent({kinds: ["operator.continue"]});
+            await send(w, "third");
+            const next = agentStart("fourth", {session: first.session});
+            const during = w.busy;
+            let refused = false;
+            try { await close(w); } catch (e) { refused = true; }
+            await next.result;
+            await close(w);
+            let closed = false;
+            try { await agent("after close", {session: first.session}); }
+            catch (e) { closed = true; }
+            return [before, during, refused, closed, w.turns];
+            "#,
+        )
+        .await;
+        assert_eq!(result, json!([[false, 0, null, null], true, true, true, 4]));
+        assert_eq!(requests.len(), 4);
+        let saved = requests[1].session.as_ref().expect("saved session");
+        for request in &requests[2..] {
+            assert_eq!(request.worker, Some(uuid::Uuid::from_u128(1)));
+            assert_eq!(request.session.as_ref(), Some(saved));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_closed_before_the_wait_stays_closed_by_its_saved_session() {
+        let (result, requests) = replay_until_event(
+            r#"
+            const w = await session();
+            const h = agentStart("first", {worker: w.workerId});
+            await h.result;
+            await close(w);
+            await awaitEvent({kinds: ["operator.continue"]});
+            try { await agentStart("again", {session: h.session}).result; }
+            catch (e) { return e.name; }
+            "#,
+        )
+        .await;
+        assert_eq!(result, json!("HeldWorkerError"));
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

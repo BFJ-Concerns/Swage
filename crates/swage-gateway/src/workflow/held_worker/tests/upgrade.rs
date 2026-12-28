@@ -73,6 +73,12 @@ fn parked_run(
                 rusqlite::params![id, topic, now, run.to_string()],
             )
             .expect("worker session");
+            conn.execute(
+                "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                 VALUES (?1, ?2, '__workflow_ephemeral__', ?3, ?3)",
+                rusqlite::params![entry["result"]["thread_id"].as_str(), id, now],
+            )
+            .expect("worker thread");
         }
         let status = entry["status"].as_str().expect("status");
         conn.execute(
@@ -172,6 +178,33 @@ async fn a_cleared_label_stays_clear_on_fresh_work() {
         return outcome;
     "#;
     check_replay("label", source, json!(["already paid", "new work"])).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_first_turn_keeps_its_worker_across_both_wakes() {
+    // With the pinned model explicit, the release made the same request
+    // as the first send in the cleared-label journal.
+    let source = r#"
+        export const defaults = {label: "default"};
+        const w = await session({label: null});
+        const first = await agent("first", {worker: w.workerId, model: w.creation.model});
+        const before = [w.session, w.turns];
+        await awaitEvent({kinds: ["operator.continue"]});
+        const saved = w.session;
+        const fresh = await send(w, "fresh");
+        await close(w);
+        await awaitEvent({kinds: ["operator.finish"]});
+        let refused;
+        try { await agent("after close", {session: saved}); }
+        catch (e) { refused = e.name; }
+        return [first, before, fresh, w.turns, refused];
+    "#;
+    check_replay(
+        "label",
+        source,
+        json!(["already paid", [null, 0], "new work", 2, "HeldWorkerError"]),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
