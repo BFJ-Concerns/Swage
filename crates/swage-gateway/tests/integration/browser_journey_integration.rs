@@ -313,6 +313,14 @@ impl CrossSiteFixture {
                     Redirect::temporary(&format!("http://localhost:{port}/landing"))
                 }),
             )
+            .route("/to-late-question", get(move || async move {
+                Redirect::temporary(&format!("http://93.184.216.34:{port}/late-question"))
+            }))
+            .route("/late-question", get(|| async {
+                // Let the approved navigation enter its document load wait.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                Html("<script>alert('Continue reading?')</script><main>Article</main>")
+            }))
             .route("/public-redirect", get(|| async {
                 Redirect::temporary("https://1.1.1.1/landing")
             }))
@@ -387,6 +395,28 @@ impl CrossSiteFixture {
             }))
             .route("/inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
+            }))
+            .route("/embed-question", get(move || async move {
+                Html(format!(r#"<iframe src="http://localhost:{port}/question"></iframe>"#))
+            }))
+            .route("/delayed-click", get(move || async move {
+                Html(format!(r#"<button onclick="open('http://localhost:{port}/interrupt', '_blank', 'width=400,height=300')">Open window</button>
+                    <button onclick="const req=new XMLHttpRequest(); req.open('POST','/wait-click',false); req.send()">Wait</button>"#))
+            }))
+            .route("/wait-click", axum::routing::post({
+                let release = release_input.clone();
+                move || async move {
+                    release.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                    "done"
+                }
+            }))
+            .route("/two-boxes", get(move || async move {
+                Html(format!(r#"<button onclick="open('http://localhost:{port}/interrupt', '_blank', 'width=400,height=300')">Open window</button>
+                    <button onclick="document.body.textContent='Answer: '+prompt('Name?', 'Ada')">Name</button>"#))
+            }))
+            .route("/interrupt", get(|| async {
+                Html(r#"<script>fetch('/hold-input').then(() => alert('Interrupt'))</script>"#)
             }))
             .route("/asks-again", get(move || async move {
                 Html(format!(r#"<button onclick="open('http://localhost:{port}/ask-first', '_blank', 'width=400,height=300')">Stay</button>
@@ -1383,6 +1413,90 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
     host.shutdown().await;
 }
 
+/// Keep the site question open past the browser's navigation deadline.
+/// The fixture acts as Chromium's HTTP proxy so even the public address
+/// used for the approval is served locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_site_approval_can_lead_to_a_message_box() {
+    use std::time::Duration;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.binary_path = Some(isolated_browser_binary(
+        &binary,
+        temp.path(),
+        &[&format!("--proxy-server=http://127.0.0.1:{}", fixture.port)],
+    ));
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("approved");
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = host.hold_sites("approved", asker, true, unrestricted());
+    let url = fixture.url("/to-late-question");
+    let navigation = turn.navigate(&url);
+    tokio::pin!(navigation);
+    let request = tokio::select! {
+        result = &mut navigation => panic!("opened without asking: {result:?}"),
+        request = requests.recv() => request.unwrap(),
+    };
+    assert_eq!(request.host, "93.184.216.34");
+    tokio::select! {
+        result = &mut navigation => panic!("gave up before approval: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(32)) => request.answer(Ok(())),
+    }
+    let page = soon("the question after approval", navigation)
+        .await
+        .unwrap();
+    assert!(page.output.contains("Continue reading?"), "{}", page.output);
+    let article = click_on(&turn, &page.output, "OK").await;
+    assert!(article.contains("Article"), "{article}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_interrupting_a_refusal_leaves_the_next_navigation_free() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("refused");
+    let page = turn.navigate(&fixture.url("/delayed-click")).await.unwrap();
+    click_on(&turn, &page.output, "Open window").await;
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let hold = host.hold_sites("refused", asker, true, unrestricted());
+    let url = fixture.url("/public-redirect");
+    let navigation = turn.navigate(&url);
+    tokio::pin!(navigation);
+    let request = tokio::select! {
+        result = &mut navigation => panic!("opened without asking: {result:?}"),
+        request = requests.recv() => request.unwrap(),
+    };
+    // Resume the caller only after the refusal and the window's
+    // interruption have both had time to reach the page.
+    request.answer(Err("declined".into()));
+    fixture.release_input.notify_one();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let error = soon("the refusal", navigation).await.unwrap_err();
+    assert!(error.to_string().contains("declined"), "{error}");
+    drop(hold);
+    let page = turn.snapshot().await.unwrap();
+    click_on(&turn, &page.output, "OK").await;
+    let form = fixture.url("/form");
+    let next = soon("the next navigation", turn.navigate(&form))
+        .await
+        .unwrap();
+    assert_eq!(next.url, form);
+    host.shutdown().await;
+}
+
 /// No screenshot is written while a registered secret the browser
 /// entered is anywhere in the page: on the form, on the form restored by
 /// going back to it, on a page whose scripts undo any styling of the
@@ -2012,6 +2126,231 @@ async fn an_answered_window_is_reported_when_the_next_box_is_private() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_interrupting_a_prompt_leaves_its_draft_intact() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("draft");
+    let page = turn.navigate(&fixture.url("/two-boxes")).await.unwrap();
+    let page = click_on(&turn, &page.output, "Open window").await;
+    let asked = click_on(&turn, &page, "Name").await;
+    turn.type_text(&box_field(&asked), " Lovelace", false, false)
+        .await
+        .unwrap();
+    fixture.release_input.notify_one();
+    let interrupt = soon("the second window", async {
+        loop {
+            let view = turn.snapshot().await.unwrap();
+            if view.output.contains("Interrupt") {
+                break view.output;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let original = click_on(&turn, &interrupt, "OK").await;
+    let page = click_on(&turn, &original, "OK").await;
+    assert!(page.contains("Answer: Ada Lovelace"), "{page}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_in_an_embedded_site_only_blocks_its_own_conversation() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let first = host.turn("first");
+    soon("the embedded question", async {
+        let mut asked = first
+            .navigate(&fixture.url("/embed-question"))
+            .await
+            .unwrap();
+        while !asked.output.contains("We use cookies.") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            asked = first.snapshot().await.unwrap();
+        }
+    })
+    .await;
+    let other = host.turn("other");
+    let loaded = soon(
+        "a second conversation embedding the same site",
+        other.navigate(&fixture.url("/embed")),
+    )
+    .await
+    .unwrap();
+    assert!(
+        loaded.output.contains("The article itself."),
+        "{}",
+        loaded.output
+    );
+    assert_eq!(fixture.landed(), 2);
+    let still = first.snapshot().await.unwrap();
+    click_on(&first, &still.output, "OK").await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_cannot_confirm_an_unfinished_click_or_restore_pictures() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().unwrap();
+    let agent = Arc::new(BrowserTurn::new(
+        pages.host.clone(),
+        session.into(),
+        &pages.browser,
+    ));
+    agent
+        .navigate(&pages.site.url("/digits?advance"))
+        .await
+        .unwrap();
+    let (_, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id":session}),
+    )
+    .await;
+    let id = taken["id"].as_str().unwrap();
+    let view = view_until(&pages.router, id, |v| part(v, "field", "Digit 1").is_some()).await;
+    act(&pages.router, id, fill("Digit 1", SITE_CODE)(&view)).await;
+    let (_, closed) = close_page(&pages.router, id, true).await;
+    assert_eq!(closed["agent_pictures_withheld"], true);
+
+    let tools = swage_gateway::tool::browser::browser_tools(Some(agent.clone()));
+    let act = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_act")
+        .unwrap();
+    let base = swage_agent::context::AgentToolContext::new("agent", session, pages._root.path());
+    let (ws, _) = tokio::sync::mpsc::unbounded_channel();
+    let ctx =
+        swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, pages.storage.clone());
+    let navigate = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_navigate")
+        .unwrap();
+    let held = fixture.url("/hold-input");
+    {
+        let call = navigate.execute(json!({"url": held}), &ctx);
+        tokio::select! {
+            result = call => panic!("held navigation ended early: {result:?}"),
+            () = soon("request reached server", async {
+                while fixture.landed() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }) => {}
+        }
+    }
+    fixture.release_input.notify_one();
+    let stopped =
+        wait_for_navigation_audit(&pages.storage, session.parse().unwrap(), "stopped", &held).await;
+    let page = agent
+        .navigate(&fixture.url("/delayed-click"))
+        .await
+        .unwrap();
+    let page = click_on(&agent, &page.output, "Open window").await;
+    let wait = extract_ref_for_name(&page, "Wait").unwrap();
+    let result = soon(
+        "the interrupting window",
+        act.execute(json!({"action":"click","ref":wait}), &ctx),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result["output"].as_str().unwrap().contains("Interrupt"),
+        "{result}"
+    );
+    let events = pages
+        .storage
+        .list_audit_events_by_session(session.parse().unwrap())
+        .await
+        .unwrap();
+    let click = events
+        .iter()
+        .find(|e| e.event_kind == "browser_click")
+        .unwrap();
+    assert_eq!(
+        (
+            &click.metadata["acknowledged"],
+            &stopped.metadata["pictures_withheld"]
+        ),
+        (&json!(false), &json!(true)),
+        "the window cannot confirm the click, and stopping a navigation cannot restore pictures"
+    );
+    pages.host.shutdown().await;
+}
+
+/// Stop at successive yields of the tool, including between changing
+/// the field and reading the page back. No changed field may go unreported.
+#[tokio::test]
+async fn stopping_a_draft_change_keeps_a_record_if_the_answer_changed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = Arc::new(host.turn("draft"));
+    let page = turn.navigate(&fixture.url("/boxes")).await.unwrap();
+    let mut asked = click_on(&turn, &page.output, "Name").await;
+    let tools = swage_gateway::tool::browser::browser_tools(Some(turn.clone()));
+    let act = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_act")
+        .unwrap();
+    for stop in 1.. {
+        let ctx = swage_agent::context::AgentToolContext::new("agent", "draft", temp.path());
+        let name = format!("answer-{stop}-end");
+        let completed = {
+            let mut call = act.execute(
+                json!({"action":"type", "ref":box_field(&asked), "text":name,"replace":true}),
+                &ctx,
+            );
+            let mut polls = 0;
+            std::future::poll_fn(|cx| {
+                polls += 1;
+                match call.as_mut().poll(cx) {
+                    std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                    std::task::Poll::Pending if polls == stop => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await
+        };
+        asked = turn.snapshot().await.unwrap().output;
+        if let Some(result) = completed {
+            result.unwrap();
+            assert!(asked.contains(&name), "{asked}");
+            break;
+        }
+        if asked.contains(&name) {
+            assert!(
+                ctx.progress.account().is_some(),
+                "draft changed without a record at yield {stop}"
+            );
+        }
+    }
+    host.shutdown().await;
+}
+
 /// A second message in the opener says nothing about the window that
 /// asked the first. Its answer still belongs to that window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2292,6 +2631,108 @@ async fn an_unused_page_that_asks_about_being_left_closes_all_the_same() {
     let closed = calls();
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(calls(), closed, "the page is still open");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_page_closes_the_window_it_opened() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut settings = browser_config(&binary, temp.path(), fixture.host());
+    settings.page_idle_secs = 1;
+    let host = FixtureBrowser::new(settings);
+    let turn = host.turn("expires");
+    let page = turn.navigate(&fixture.url("/opens-unsent")).await.unwrap();
+    click_on(&turn, &page.output, "Open form").await;
+    let calls = || STILL_OPEN.load(Ordering::SeqCst);
+    let before = calls();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(calls() > before);
+    host.sweep_idle().await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let closed = calls();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(calls(), closed, "the separate window is still open");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_taken_without_a_view_closes_its_window_when_discarded() {
+    use std::time::{Duration, Instant};
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let browser = browser_config(&binary, temp.path(), fixture.host());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser.clone();
+    let state = browser_tool_state(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        config,
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    );
+    let (router, _, host) = serve_browser_tools(state.clone()).await;
+    #[derive(Debug)]
+    enum End {
+        Expire,
+        Discard,
+        Replace,
+    }
+    for end in [End::Expire, End::Discard, End::Replace] {
+        let (_, body) = http(&router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap();
+        let turn = BrowserTurn::new(host.clone(), session.into(), &browser);
+        let page = turn.navigate(&fixture.url("/opens-unsent")).await.unwrap();
+        click_on(&turn, &page.output, "Open form").await;
+        let (status, taken) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{taken}");
+        let calls = || STILL_OPEN.load(Ordering::SeqCst);
+        let before = calls();
+        soon("the inherited window", async {
+            while calls() == before {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let id = taken["id"].as_str().unwrap();
+        match end {
+            End::Expire => {
+                swage_gateway::handlers::browser_pages::close_unseen_pages(
+                    &state,
+                    Instant::now() + Duration::from_secs(1800),
+                )
+                .await;
+            }
+            End::Discard => {
+                let (status, body) = close_page(&router, id, false).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            End::Replace => {
+                let address = fixture.url("/help");
+                act(&router, id, json!([{"kind":"open","address":address}])).await;
+                view_until(&router, id, |view| {
+                    view["address"] == address && view["popup"] == false
+                })
+                .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let closed = calls();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(calls(), closed, "window survived {end:?}");
+    }
     host.shutdown().await;
 }
 
@@ -3608,6 +4049,11 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
         assert_eq!(status, StatusCode::OK, "{page}");
         let page = page["id"].as_str().expect("page id").to_owned();
 
+        swage_gateway::handlers::browser_pages::close_unseen_pages(
+            &state,
+            std::time::Instant::now(),
+        )
+        .await;
         tokio::time::sleep(TIME_TO_ANSWER * 2).await;
         // Nor does a yes from elsewhere say that they have finished.
         let question = asked["approval_id"].as_str().expect("the question's id");
@@ -3652,6 +4098,103 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
                 "{answered}"
             );
         }
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_browser_releases_the_pending_sign_in() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    for replace in [false, true] {
+        let site = SignInSite::spawn().await;
+        let temp = TempDir::new().unwrap();
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+        let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let state = browser_tool_state(
+            temp.path(),
+            ChannelProvider::new(
+                "browser-channel-model",
+                vec![navigate_round, hand_over_round, finish_round],
+            ),
+            config,
+            Arc::new(SqliteStorage::in_memory().unwrap()),
+        );
+        let (router, addr, host) = serve_browser_tools(state.clone()).await;
+        let (conversation, _kept_up, mut ws_read) =
+            agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over)
+                .await;
+        let asked = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id":conversation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        if replace {
+            let pid = host.browser_pid_for_tests().await.expect("a browser");
+            unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let (status, replacement) = send_json(
+                &router,
+                "/api/browser-pages",
+                json!({"session_id": conversation, "address": site.url("/fields")}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{replacement}");
+            let (status, body) = send_json(
+                &router,
+                &format!(
+                    "/api/browser-pages/{}/close",
+                    replacement["id"].as_str().unwrap()
+                ),
+                json!({"finished": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+            assert!(
+                waiting
+                    .to_string()
+                    .contains(asked["approval_id"].as_str().unwrap()),
+                "{waiting}"
+            );
+        } else {
+            host.shutdown().await;
+            let (status, _) = http(
+                &router,
+                "GET",
+                &format!("/api/browser-pages/{}/view", page["id"].as_str().unwrap()),
+            )
+            .await;
+            assert_ne!(status, StatusCode::OK);
+        }
+        swage_gateway::handlers::browser_pages::close_unseen_pages(
+            &state,
+            std::time::Instant::now(),
+        )
+        .await;
+        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+        assert!(
+            !waiting
+                .to_string()
+                .contains(asked["approval_id"].as_str().unwrap()),
+            "{waiting}"
+        );
+        let result = soon(
+            "the sign-in call",
+            ws_recv_until(&mut ws_read, |event| {
+                event["type"] == "tool_end" && event["call_id"] == "ask-person"
+            }),
+        )
+        .await;
+        assert_ne!(result["status"], "success");
         host.shutdown().await;
     }
 }
@@ -3725,6 +4268,7 @@ async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
 
 /// A gateway over a [`SignInSite`] whose agents' pages the person takes.
 struct TakenPages {
+    storage: Arc<SqliteStorage>,
     site: SignInSite,
     router: Router,
     host: Arc<BrowserHost>,
@@ -3750,14 +4294,16 @@ impl TakenPages {
             BrowserScreenshotPolicy::default(),
         );
         browser.allow_hosts.push("localhost".into());
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
         let (router, _addr, host) = start_browser_tool_server(
             root.path(),
             ChannelProvider::new("browser-channel-model", vec![]),
             browser.clone(),
-            Arc::new(SqliteStorage::in_memory().expect("storage")),
+            storage.clone(),
         )
         .await;
         Self {
+            storage,
             site: SignInSite::spawn().await,
             router,
             host,
@@ -8114,6 +8660,12 @@ impl FixtureServer {
             .route("/single-action", get(single_action_page))
             .route("/boxes", get(boxes_page))
             .route("/box-on-load", get(box_on_load_page))
+            .route(
+                "/opens-unsent",
+                get(|| async {
+                    Html(r#"<button onclick="open('/unsent','_blank','width=400,height=300')">Open form</button>"#)
+                }),
+            )
             .route("/unsent", get(unsent_page))
             .route(
                 "/still-open",

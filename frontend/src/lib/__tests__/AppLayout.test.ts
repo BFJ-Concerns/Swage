@@ -517,10 +517,10 @@ describe("AppLayout shell navigation", () => {
       });
       flushSync();
     }
-    async function open(id: string, session = 1) {
+    async function open(id: string, session: number | null = 1) {
       vi.mocked(generated.viewBrowserPage).mockClear();
       vi.mocked(generated.listBrowserPages).mockResolvedValueOnce({
-        pages: [{ id, session_id: `conv-${session}`, site: "https://example.org", opened_at: "2026-12-24T10:00:00Z" }],
+        pages: session === null ? [] : [{ id, session_id: `conv-${session}`, site: "https://example.org", opened_at: "2026-12-24T10:00:00Z" }],
       });
       layout.$set({ route: parseRoute(`/browser/${id}`) });
       flushSync();
@@ -573,6 +573,18 @@ describe("AppLayout shell navigation", () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain("This page has ended."));
       browser.conversation();
       expect(document.body.textContent).not.toContain(notice);
+    });
+
+    it("retires only the notice for a handed-back page missing from the open list", async () => {
+      await browser.open("other", 2);
+      await browser.close("Hand back to agent", true, 2);
+      vi.mocked(generated.viewBrowserPage).mockRejectedValueOnce(new ApiError(404, "not_found", "This page has ended."));
+      await browser.open("first", null);
+      await vi.waitFor(() => expect(document.body.textContent).toContain("This page has ended."));
+      browser.conversation(1);
+      expect(document.body.textContent).not.toContain(notice);
+      browser.conversation(2);
+      expect(document.body.textContent).toContain(notice);
     });
 
     it("retires the notice on leaving the conversation for another session", () => {

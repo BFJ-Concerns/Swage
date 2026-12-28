@@ -281,6 +281,10 @@ impl MessageBoxes {
         });
     }
 
+    pub(super) fn is_open(&self, number: u32) -> bool {
+        self.open.borrow().iter().any(|open| open.number == number)
+    }
+
     /// The box to answer next: the newest.
     pub(super) fn now(&self) -> Option<Arc<MessageBox>> {
         self.open.borrow().last().cloned()
@@ -407,6 +411,17 @@ impl ListenedPages {
         let mut pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
         pages.retain(|_, boxes| boxes.strong_count() > 0);
         pages.insert(page.clone(), Arc::downgrade(boxes));
+    }
+
+    /// Include windows still starting up, before their listeners are ready.
+    pub(super) fn targets(&self, boxes: &Arc<MessageBoxes>) -> Vec<TargetId> {
+        let owner = Arc::downgrade(boxes);
+        let pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pages
+            .iter()
+            .filter(|(_, page)| page.ptr_eq(&owner))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub(super) fn opened(&self, opener: &TargetId, window: &TargetId) {

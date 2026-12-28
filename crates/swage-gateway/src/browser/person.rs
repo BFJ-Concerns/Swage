@@ -198,6 +198,17 @@ impl BrowserHost {
         pages
     }
 
+    /// Reserve the underlying page before the close can release its slot.
+    pub(crate) async fn settling_page(
+        &self,
+        id: Uuid,
+        runtime: &super::lifecycle::BrowserRuntime,
+    ) -> Result<Arc<Uuid>, PersonPageError> {
+        let pages = self.with_person.lock().await;
+        let page = pages.get(&id).ok_or(PersonPageError::Closed)?;
+        Ok(runtime.settling_page(page.page_id))
+    }
+
     /// The person is done with a page. `finished` hands a conversation's page
     /// back to its agent, which may then read the site it is on: they gave it
     /// that page. One that cannot be handed back as it stands stays theirs.
@@ -233,6 +244,21 @@ impl BrowserHost {
         Ok(page.close(leaving, still, KEPT_FOR_AGENT, given).await)
     }
 
+    /// A pending sign-in keeps its page reserved, even before the person
+    /// opens it. The slot goes away with that browser.
+    pub(crate) async fn has_sign_in_page(&self, session: Uuid, id: Uuid) -> bool {
+        let slot = self
+            .lifecycle
+            .lock()
+            .await
+            .sessions
+            .running(&session.to_string());
+        match slot {
+            Some(slot) => slot.holds(id).await,
+            None => false,
+        }
+    }
+
     /// Close the pages the person left open and has not looked at for
     /// [`KEPT_UNSEEN`]. None goes back to an agent: nobody said it was done.
     pub(crate) async fn close_unseen_pages(&self, now: Instant) -> Vec<ClosedPage> {
@@ -266,6 +292,7 @@ pub(crate) enum Taken {
 /// The page a call has asked the person to use, kept open while they are
 /// asked.
 pub(crate) struct AskedPage {
+    pub(crate) id: Uuid,
     /// The origin of the page.
     pub(crate) site: String,
     /// The site above is the page's alone when the message has none.
@@ -290,7 +317,7 @@ impl BrowserTurn {
             .sessions
             .existing(&self.session_id)?
             .ok_or_else(|| refused(hand_over_definition::NO_PAGE).before_execution())?;
-        let (site, unknown_message_site) = page
+        let (id, site, unknown_message_site) = page
             .clone()
             .run(self.page_idle, async |slot| {
                 let page = slot
@@ -307,11 +334,12 @@ impl BrowserTurn {
                 if mask_record_text(&mut site, &self.page_secrets(page)) {
                     return Err(refused(hand_over_definition::SECRET_ADDRESS));
                 }
-                Ok((site, unknown))
+                Ok((page.id, site, unknown))
             })
             .await
             .map_err(ToolError::before_execution)?;
         Ok(AskedPage {
+            id,
             site,
             unknown_message_site,
             with_person: page.with_person(),

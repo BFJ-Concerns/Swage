@@ -229,9 +229,15 @@
   });
 
   const browser = $derived(route?.browser ?? null);
-  const picturesWithheldFor = $state<Partial<Record<string, true>>>({});
+  const picturesWithheldFor = $state<Partial<Record<string, string>>>({});
   function clearPictureNotice(id: string): void {
     delete picturesWithheldFor[id];
+  }
+
+  function openedPage(sessionId: string | null, pageId: string): void {
+    // A page closed elsewhere may already be missing from the open list.
+    const session = sessionId ?? Object.keys(picturesWithheldFor).find((id) => picturesWithheldFor[id] === pageId);
+    if (session) clearPictureNotice(session);
   }
 
   // The browser can lead to a different session's page. Wait until the
@@ -478,8 +484,8 @@
         <main class="scroll-page reading-band" use:fieldClearing>
           {#if browser.pageId}
             {#key browser.pageId}<PersonBrowserPage pageId={browser.pageId} {onNavigate}
-              onPageOpened={clearPictureNotice}
-              onPicturesWithheld={(id) => { picturesWithheldFor[id] = true; }} />{/key}
+              onPageOpened={openedPage}
+              onPicturesWithheld={(id, pageId) => { picturesWithheldFor[id] = pageId; }} />{/key}
           {:else}
             {#key route}
               <BrowserPages sessionId={browser.sessionId} website={browser.website} {onNavigate} />

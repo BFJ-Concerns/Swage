@@ -637,7 +637,7 @@ impl Tool for BrowserHandOverTool {
                 page.site,
                 hand_over_definition::BEFORE_HANDING_BACK
             ),
-            context: None,
+            context: Some(json!({"browser_page_id": page.id})),
             timeout_secs: None,
             timeout_policy: None,
             under_way: Some(page.with_person.clone()),
