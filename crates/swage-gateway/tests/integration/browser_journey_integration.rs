@@ -313,6 +313,14 @@ impl CrossSiteFixture {
                     Redirect::temporary(&format!("http://localhost:{port}/landing"))
                 }),
             )
+            .route("/to-late-question", get(|| async {
+                Redirect::temporary("http://1.1.1.1/late-question")
+            }))
+            .route("/late-question", get(|| async {
+                // Let the approved navigation enter its document load wait.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                Html("<script>alert('Continue reading?')</script><main>Article</main>")
+            }))
             .route("/public-redirect", get(|| async {
                 Redirect::temporary("https://1.1.1.1/landing")
             }))
@@ -1402,6 +1410,90 @@ async fn a_navigation_given_up_with_its_turn_lets_the_next_start_at_once() {
         );
     }
     assert_eq!(fixture.landed(), 0);
+    host.shutdown().await;
+}
+
+/// Keep the site question open past the browser's navigation deadline.
+/// The fixture acts as Chromium's HTTP proxy so even the public address
+/// used for the approval is served locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_site_approval_can_lead_to_a_message_box() {
+    use std::time::Duration;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.binary_path = Some(isolated_browser_binary(
+        &binary,
+        temp.path(),
+        &[&format!("--proxy-server=http://127.0.0.1:{}", fixture.port)],
+    ));
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("approved");
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = host.hold_sites("approved", asker, true, unrestricted());
+    let url = fixture.url("/to-late-question");
+    let navigation = turn.navigate(&url);
+    tokio::pin!(navigation);
+    let request = tokio::select! {
+        result = &mut navigation => panic!("opened without asking: {result:?}"),
+        request = requests.recv() => request.unwrap(),
+    };
+    assert_eq!(request.host, "1.1.1.1");
+    tokio::select! {
+        result = &mut navigation => panic!("gave up before approval: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(32)) => request.answer(Ok(())),
+    }
+    let page = soon("the question after approval", navigation)
+        .await
+        .unwrap();
+    assert!(page.output.contains("Continue reading?"), "{}", page.output);
+    let article = click_on(&turn, &page.output, "OK").await;
+    assert!(article.contains("Article"), "{article}");
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_box_interrupting_a_refusal_leaves_the_next_navigation_free() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = host.turn("refused");
+    let page = turn.navigate(&fixture.url("/delayed-click")).await.unwrap();
+    click_on(&turn, &page.output, "Open window").await;
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let hold = host.hold_sites("refused", asker, true, unrestricted());
+    let url = fixture.url("/public-redirect");
+    let navigation = turn.navigate(&url);
+    tokio::pin!(navigation);
+    let request = tokio::select! {
+        result = &mut navigation => panic!("opened without asking: {result:?}"),
+        request = requests.recv() => request.unwrap(),
+    };
+    // Resume the caller only after the refusal and the window's
+    // interruption have both had time to reach the page.
+    request.answer(Err("declined".into()));
+    fixture.release_input.notify_one();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let error = soon("the refusal", navigation).await.unwrap_err();
+    assert!(error.to_string().contains("declined"), "{error}");
+    drop(hold);
+    let page = turn.snapshot().await.unwrap();
+    click_on(&turn, &page.output, "OK").await;
+    let form = fixture.url("/form");
+    let next = soon("the next navigation", turn.navigate(&form))
+        .await
+        .unwrap();
+    assert_eq!(next.url, form);
     host.shutdown().await;
 }
 
