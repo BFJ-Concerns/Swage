@@ -365,15 +365,6 @@ impl Thread {
         }
     }
 
-    /// Take what Codex said of a turn it has yet to say it began for the
-    /// turn's own, where nobody will be left to hear it say so.
-    fn take_held_for_ours(&mut self, turns: &CodexTurns, tell: &mut dyn FnMut(Heard)) {
-        for arrived in std::mem::take(&mut self.held) {
-            turns.take_for_asked(&self.id, &arrived.notification);
-            let _ = self.note(&arrived, turns, tell);
-        }
-    }
-
     /// Note what Codex said, where it is of one of these turns, and give how
     /// the one last asked for ended where it says that. An agent Codex
     /// started just now is stopped with the rest.
@@ -395,7 +386,8 @@ impl Thread {
             return None;
         }
         // Whichever of its agents did it.
-        match self.work.note(notification).and_then(items::heard) {
+        let told = self.work.note(notification);
+        match told.and_then(|told| items::heard(&told, &self.id)) {
             Some(ended @ Heard::Did { .. }) if *since_stop => self.ended_since.push(ended),
             Some(heard) => tell(heard),
             None => {}
@@ -443,7 +435,7 @@ impl Thread {
         rest.extend(
             cut_off
                 .iter()
-                .map(|piece| items::cut_off(piece, is_stopped(&piece.thread_id, turns))),
+                .map(|piece| items::cut_off(piece, &self.id, is_stopped(&piece.thread_id, turns))),
         );
         self.tell_of_a_cut_off(turns, &mut |heard| rest.push(heard));
         rest
@@ -507,7 +499,6 @@ fn take_for_the_record(
 ) {
     if let Some(thread) = thread {
         thread.catch_up(turns, tell);
-        thread.take_held_for_ours(turns, tell);
         for heard in thread.take_rest(turns) {
             tell(heard);
         }
@@ -557,8 +548,8 @@ async fn follow_late_start(
             loop {
                 turns.no_start_awaited().await;
                 turns.ask_again_of_what_had_not_begun();
-                let goes_on = stop_all(&turns, thread.as_mut(), &mut tell).await;
-                if !goes_on.may_have_started {
+                stop_all(&turns, thread.as_mut(), &mut tell).await;
+                if !turns.may_yet_start() {
                     return;
                 }
             }
@@ -596,7 +587,7 @@ async fn record_what_goes_on(
     } else {
         (
             "installed_program_not_stopped",
-            "Codex did not stop work it was asked to stop",
+            "Codex did not say that it had stopped work it was asked to stop",
         )
     };
     let recorded = record_audit(
@@ -1002,9 +993,6 @@ impl Worker for Codex<'_> {
             }
             let tell = &mut |heard| rest.push(heard);
             thread.catch_up(&self.turns, tell);
-            if shuts_down.is_cancelled() {
-                thread.take_held_for_ours(&self.turns, tell);
-            }
         }
         rest.extend(thread.take_rest(&self.turns));
         if thread.work.went_unheard() {
@@ -1047,7 +1035,7 @@ impl Worker for Codex<'_> {
             thread.take_rest(&self.turns).into_iter().for_each(tell);
         }
         record_what_goes_on(self.state, execution, &on_record, &goes_on).await;
-        if goes_on.may_have_started {
+        if self.turns.may_yet_start() {
             // A gateway that shuts down waits for what this then records.
             self.state.record_writes.spawn(follow_late_start(
                 self.state.clone(),

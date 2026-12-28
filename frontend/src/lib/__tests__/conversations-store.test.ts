@@ -522,7 +522,10 @@ describe("the thread a conversation opens on", () => {
 
     await store.selectConversation("conv-1");
 
-    expect(onRecordRead).toHaveBeenCalledWith(expect.anything(), "branch-1", undefined);
+    expect(onRecordRead).toHaveBeenCalled();
+    const branchReads = onRecordRead.mock.calls.filter(([, threadId]) => threadId === "branch-1");
+    expect(branchReads).not.toEqual([]);
+    for (const [, , checkMissing] of branchReads) expect([...(checkMissing ?? [])]).toEqual([]);
   });
 });
 

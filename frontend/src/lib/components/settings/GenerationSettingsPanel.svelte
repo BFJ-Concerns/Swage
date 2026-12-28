@@ -9,7 +9,8 @@
     settings: SettingsResponse;
     heldPresets: ReadonlySet<string>;
     discardHeld: (group: "generation_presets", id: string) => boolean;
-    unreadable?: Partial<Record<NumberSetting, true>>;
+    /** The numbers on screen that do not read as one, by preset. */
+    unreadable?: Record<string, Partial<Record<NumberSetting, true>>>;
     refusal?: string;
     metadataDrafts?: Record<string, string>;
   }
@@ -37,12 +38,10 @@
   });
   function takeNumber(setting: NumberSetting, input: HTMLInputElement): void {
     if (!currentPreset) return;
-    const { [setting]: _was, ...readable } = unreadable;
-    if (input.validity.badInput) {
-      unreadable = { ...readable, [setting]: true };
-      return;
-    }
-    unreadable = readable;
+    const { [setting]: _was, ...rest } = unreadable[selectedPreset] ?? {};
+    const problems = input.validity.badInput ? { ...rest, [setting]: true as const } : rest;
+    unreadable = Object.keys(problems).length > 0 ? { [selectedPreset]: problems } : {};
+    if (input.validity.badInput) return;
     currentPreset[setting] = input.value === "" ? null : input.valueAsNumber;
     changed();
   }
@@ -107,8 +106,8 @@
 </div></div>
 {#if currentPreset}
   {#key selectedPreset}
-  <div class="field"><div class="key">{settingsLabels["generation_presets.*.max_tokens"]}<small>Maximum number of tokens to generate.</small></div><div class="val"><input type="number" data-preset={selectedPreset} class="text small" use:showNumber={currentPreset.max_tokens} aria-invalid={unreadable.max_tokens ? "true" : undefined} onchange={(event) => takeNumber("max_tokens", event.currentTarget)} min="0" step="1" placeholder="—" />{#if unreadable.max_tokens}<small class="refusal" role="alert">That is not a number, so the limit stays as it was.</small>{/if}</div></div>
-  <div class="field"><div class="key">{settingsLabels["generation_presets.*.temperature"]}<small>0 is most deterministic, 2 is most varied. Leave blank for the provider default.</small></div><div class="val"><input type="number" data-preset={selectedPreset} class="text small" use:showNumber={currentPreset.temperature} aria-invalid={unreadable.temperature ? "true" : undefined} onchange={(event) => takeNumber("temperature", event.currentTarget)} min="0" max="2" step="0.1" placeholder="—" />{#if unreadable.temperature}<small class="refusal" role="alert">That is not a number, so the temperature stays as it was.</small>{/if}</div></div>
+  <div class="field"><div class="key">{settingsLabels["generation_presets.*.max_tokens"]}<small>Maximum number of tokens to generate.</small></div><div class="val"><input type="number" data-preset={selectedPreset} class="text small" use:showNumber={currentPreset.max_tokens} aria-invalid={unreadable[selectedPreset]?.max_tokens ? "true" : undefined} onchange={(event) => takeNumber("max_tokens", event.currentTarget)} min="0" step="1" placeholder="—" />{#if unreadable[selectedPreset]?.max_tokens}<small class="refusal" role="alert">That is not a number, so the limit stays as it was.</small>{/if}</div></div>
+  <div class="field"><div class="key">{settingsLabels["generation_presets.*.temperature"]}<small>0 is most deterministic, 2 is most varied. Leave blank for the provider default.</small></div><div class="val"><input type="number" data-preset={selectedPreset} class="text small" use:showNumber={currentPreset.temperature} aria-invalid={unreadable[selectedPreset]?.temperature ? "true" : undefined} onchange={(event) => takeNumber("temperature", event.currentTarget)} min="0" max="2" step="0.1" placeholder="—" />{#if unreadable[selectedPreset]?.temperature}<small class="refusal" role="alert">That is not a number, so the temperature stays as it was.</small>{/if}</div></div>
   <div class="field"><div class="key">{settingsLabels["generation_presets.*.stop_sequences"]}<small>One per line. Generation stops when the model outputs any of these.</small></div><div class="val"><textarea class="text" rows="4" value={(currentPreset.stop_sequences ?? []).join("\n")} oninput={(event) => { currentPreset.stop_sequences = event.currentTarget.value.split("\n").filter(Boolean); changed(); }} placeholder="One stop sequence per line"></textarea></div></div>
   <div class="field"><div class="key"><label for={`${id}-metadata`}>{settingsLabels["generation_presets.*.metadata"]}</label><small>JSON value sent with each request to providers that read request metadata (such as plugin providers). Leave blank for none.</small></div><div class="val val-stack"><textarea class="text" rows="4" id={`${id}-metadata`} aria-invalid={selectedPreset in metadataDrafts ? "true" : undefined} aria-describedby={selectedPreset in metadataDrafts ? `${id}-metadata-error` : undefined} value={metadataText(selectedPreset)} oninput={(event) => updateMetadata(selectedPreset, event.currentTarget.value)} placeholder={'{ "tier": "fast" }'}></textarea>{#if selectedPreset in metadataDrafts}<small id={`${id}-metadata-error`} role="alert">{metadataProblem(metadataDrafts[selectedPreset])}</small>{/if}</div></div>
   {/key}

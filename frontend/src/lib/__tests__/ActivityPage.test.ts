@@ -233,6 +233,19 @@ describe("ActivityPage", () => {
     expect(link?.textContent).toContain("Plan the release");
   });
 
+  it("lists a run Swage stopped under, with a way to cancel it", async () => {
+    const overview = liveFleet();
+    overview.sessions = [];
+    overview.workflow_runs = [{ ...overview.workflow_runs[0], state: "interrupted" }];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const row = rowLinkingTo("/workflow-runs/run-1");
+    expect(sectionHeaded("Waiting workflows").contains(row)).toBe(true);
+    expect(badgeLabels(row)).toEqual(["Interrupted"]);
+    expect(buttonNamed("Cancel run", row)).toBeDefined();
+  });
+
   it("attributes live runs and child sessions and sends their wind-down commands", async () => {
     vi.useFakeTimers();
     const channel = fakeChannel();

@@ -28,8 +28,8 @@ fn key(params: &Value, id_path: &str) -> Option<Key> {
 /// What an event says of Codex's work.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Told {
-    /// It has begun something, by the item it announced for it.
-    Began(Value),
+    /// It has begun something, and announced an item for it.
+    Began(Piece),
     /// Something of it is over.
     Over(Piece),
 }
@@ -102,7 +102,7 @@ impl Work {
                 self.under_way.insert(key.clone(), Piece::of(params));
                 self.announced
                     .insert(key)
-                    .then(|| Told::Began(params["item"].clone()))
+                    .then(|| Told::Began(Piece::of(params)))
             }
             "item/fileChange/patchUpdated" => {
                 let piece = self.under_way.get_mut(&key(params, "/itemId")?)?;
@@ -224,10 +224,10 @@ mod tests {
         assert_eq!(work.note(&raw("one", call("a"))), None);
         assert_eq!(work.note(&raw("one", call("b"))), None);
         let started = event("item/started", "one", command("a", "inProgress"));
-        assert_eq!(
-            work.note(&started),
-            Some(Told::Began(command("a", "inProgress")))
-        );
+        let Some(Told::Began(begun)) = work.note(&started) else {
+            panic!("it has begun");
+        };
+        assert_eq!(begun.item, command("a", "inProgress"));
         // Said again as it goes on, it has begun once.
         let updated = event("item/updated", "one", command("a", "inProgress"));
         assert_eq!(work.note(&updated), None);

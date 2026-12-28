@@ -2026,6 +2026,99 @@
       ],
       "type": "object"
     },
+    "ChecksAfterRestart": {
+      "description": "The install's checks as the gateway will run them once it next starts.",
+      "properties": {
+        "access_gate": {
+          "$ref": "#/$defs/AccessGateMode",
+          "description": "How a binding beyond loopback gates requests; loopback is never gated."
+        },
+        "ask_before_changes": {
+          "description": "Whether what an agent would change in a new session in the scope\nwaits for the person's yes.",
+          "type": "boolean"
+        },
+        "browser_hosts": {
+          "description": "The sites an agent's browser opens without the person being asked,\neach a host exactly as an address names it, on a private network or\nthis machine included. The gateway's own address is refused whatever\nis listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "egress_hosts": {
+          "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "environment_passthrough": {
+          "description": "The gateway's environment variables, by name, that every command\nstarted for an agent is also given. The install's alone, set in its\nconfiguration file and read when the gateway starts.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "local_sockets": {
+          "description": "The local sockets a sandboxed command may connect to beyond its own,\neach a socket or a folder of them, by absolute path or from `~/`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permission_preset": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "The preset a new session in the scope starts under."
+        },
+        "questions_skipped": {
+          "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, and what waited for a yes is had\nwithout one. A tool denied by name stays denied.",
+          "type": "boolean"
+        },
+        "require_approval": {
+          "description": "The tools an attended session is asked about before they run.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        },
+        "sandbox_enabled": {
+          "type": "boolean"
+        },
+        "sandbox_network": {
+          "$ref": "#/$defs/SandboxNetwork",
+          "description": "What a sandboxed command reaches on the network."
+        },
+        "tools_asked_about": {
+          "description": "The tools a session will ask about, as\n`SecuritySettingsResponse::tools_asked_about` gives them now.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": "array"
+        },
+        "waits_for_yes": {
+          "description": "What waits for the person's yes before an agent has it, each by its\nname, such as `administrator`; `private` is the\nprivate places together. Where the list applies, changes to the list\nor to how freely agents run also wait without being listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sandbox_enabled",
+        "sandbox_network",
+        "require_approval",
+        "access_gate",
+        "permission_preset",
+        "waits_for_yes",
+        "ask_before_changes",
+        "questions_skipped",
+        "local_sockets",
+        "egress_hosts",
+        "browser_hosts",
+        "environment_passthrough",
+        "tools_asked_about"
+      ],
+      "type": "object"
+    },
     "ClientEvent": {
       "description": "Events sent by the client over the WebSocket connection.",
       "oneOf": [
@@ -13319,13 +13412,13 @@
         "after_restart": {
           "anyOf": [
             {
-              "$ref": "#/$defs/EffectiveSecurityChecks"
+              "$ref": "#/$defs/ChecksAfterRestart"
             },
             {
               "type": "null"
             }
           ],
-          "description": "The install's checks as its configuration file has them, where a\nhand edit left it otherwise than `effective`. They take effect when\nthe gateway next starts."
+          "description": "The install's checks as its configuration file has them, where a\nhand edit left them, or the tools asked about, otherwise than they\nrun. They take effect when the gateway next starts."
         },
         "available_tools": {
           "description": "Tools currently registered with the gateway, available to the approval picker.",
@@ -13348,6 +13441,16 @@
         },
         "scope": {
           "$ref": "#/$defs/SettingsScope"
+        },
+        "tools_asked_about": {
+          "description": "The tools a session in the scope asks about before they run, under any\npreset but `unrestricted`: `effective.require_approval` with bundles\nexpanded and tools the scope denies left out, and the tools that\nalways ask. Absent from a record made before it was kept.",
+          "items": {
+            "$ref": "#/$defs/RequireApprovalEntry"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
