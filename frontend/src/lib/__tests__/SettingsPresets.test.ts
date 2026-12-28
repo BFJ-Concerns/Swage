@@ -388,4 +388,32 @@ describe("SettingsPage: generation presets", () => {
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(payload.models["proxy:MixedCase-Model"].generation_preset).toBe("missing-preset");
   });
+
+  it("gives a model a preset only once the preset can save as it is shown", async () => {
+    const settings = configuredProvider();
+    const key = settings.default_model;
+    settings.generation_presets = {
+      fast: { max_tokens: 5, temperature: null, stop_sequences: [] },
+      slow: { max_tokens: 9, temperature: null, stop_sequences: [] },
+    };
+    settings.models[key].generation_preset = "slow";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => buttonNamed("fast").click());
+    const tokens = () => document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    type(tokens(), "-1");
+    flushSync();
+    [...document.querySelectorAll<HTMLButtonElement>(".model-row button")].find((button) => button.textContent === "fast")!.click();
+    await vi.advanceTimersByTimeAsync(1000);
+    // The saved preset called fast holds other numbers than those shown.
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(`Model ${key} takes preset fast once that preset saves.`);
+    type(tokens(), "512");
+    await vi.advanceTimersByTimeAsync(1000);
+    const [request] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(request.generation_presets.fast.max_tokens).toBe(512);
+    expect(request.models[key].generation_preset).toBe("fast");
+  });
 });

@@ -24,6 +24,7 @@ import {
   openInstallation,
   openModelSettings,
   openProvider,
+  providerHead,
   pick,
   saveState,
   type,
@@ -675,5 +676,115 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[key].capabilities).toEqual({
       effort: { control: "levels", levels: ["low", "high"], can_disable: false }, supports_tools: true,
     });
+  });
+
+  // A page whose provider was removed elsewhere while its key was being
+  // typed, so its draft waits for a decision.
+  async function heldProvider() {
+    const refresh = await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "pending");
+    await refresh(emptySettings());
+    expect(buttonNamed("Restore provider")).toBeTruthy();
+    return refresh;
+  }
+
+  function replacementProvider(): SettingsResponse {
+    const live = configuredProvider();
+    live.providers.proxy.base_url = "https://theirs.example";
+    live.models = { "proxy:theirs": { ...live.models["proxy:MixedCase-Model"], model_id: "theirs" } };
+    live.default_model = "proxy:theirs";
+    live.light_model = "proxy:theirs";
+    return live;
+  }
+
+  function removeModelRow(key: string): void {
+    openModelSettings(key);
+    flushSync(() => document.getElementById(document.querySelector(`button[aria-label="Settings for ${key}"]`)!.getAttribute("aria-controls")!)!
+      .querySelector<HTMLButtonElement>(".danger")!.click());
+  }
+
+  it("keeps the saved model choices while the provider that holds them waits for a decision", async () => {
+    const refresh = await heldProvider();
+    await refresh(replacementProvider());
+    vi.useFakeTimers();
+    removeModelRow("proxy:theirs");
+    choose(document.querySelector<HTMLSelectElement>("#default-model")!, "proxy:theirs");
+    await vi.advanceTimersByTimeAsync(1000);
+    for (const [request] of vi.mocked(settingsApi.saveSettings).mock.calls) {
+      expect(request).toMatchObject({ light_model: "proxy:theirs", default_model: "proxy:theirs" });
+      expect(request.models["proxy:theirs"]).toBeDefined();
+    }
+    buttonNamed("Discard my draft").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(offerSwitch("proxy:theirs")).toBeTruthy();
+    expect(document.querySelector<HTMLSelectElement>("#light-model")!.value).toBe("proxy:theirs");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("removes a provider with the model whose draft is held", async () => {
+    const key = "proxy:MixedCase-Model";
+    const refresh = await editingAcrossReadings("providers", configuredProvider());
+    await openProvider();
+    openModelSettings(key);
+    type(nameField(key), "my name");
+    const gone = configuredProvider();
+    gone.models = {};
+    gone.default_model = "";
+    await refresh(gone);
+    const back = configuredProvider();
+    back.models[key].aliases = ["their name"];
+    await refresh(back);
+    expect(buttonNamed("Replace saved model")).toBeTruthy();
+    vi.useFakeTimers();
+    flushSync(() => buttonNamed("Remove this provider…").click());
+    document.querySelector<HTMLButtonElement>('[aria-label^="Remove provider "]')!.click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const [request] = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)!;
+    expect(request.providers).toEqual({});
+    expect(request.models).toEqual({});
+  });
+
+  it("says which address a replacement overwrites and whose models it takes", async () => {
+    const refresh = await heldProvider();
+    await refresh(replacementProvider());
+    const notice = document.querySelector(".draft-conflict")!.textContent!;
+    expect(notice).toContain("https://theirs.example");
+    expect(notice).toContain("https://Proxy.Example/v1");
+    expect(notice).toContain("proxy:theirs");
+  });
+
+  it("restores a provider with the models that went with it, and says which", async () => {
+    const key = "proxy:MixedCase-Model";
+    const initial = configuredProvider();
+    initial.models["proxy:listed"] = { ...initial.models[key], model_id: "listed", from_listing: true };
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "pending");
+    await refresh(emptySettings());
+    const notice = document.querySelector(".draft-conflict")!.textContent!;
+    expect(notice).toContain(key);
+    expect(notice).not.toContain("proxy:listed");
+    expect(notice).toContain("listing");
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Restore provider").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const [request] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(request.providers.proxy.base_url).toBe("https://Proxy.Example/v1");
+    expect(Object.keys(request.models)).toEqual([key]);
+  });
+
+  it("asks a later provider of a discarded one's name for nothing until it is opened", async () => {
+    const refresh = await heldProvider();
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    await refresh(replacementProvider());
+    expect(providerHead("proxy").getAttribute("aria-expanded")).toBe("false");
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+    await openProvider("proxy");
+    expect(settingsApi.discoverModels).toHaveBeenCalled();
   });
 });

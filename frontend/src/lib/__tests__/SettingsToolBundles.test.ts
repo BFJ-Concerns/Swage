@@ -596,4 +596,105 @@ describe("SettingsPage: tool bundles", () => {
     expect(sent.tools?.allow).toEqual(["looking"]);
     expect(saveState()).toBe("All changes saved");
   });
+
+  function removeBundle(name: string): void {
+    document.querySelector<HTMLButtonElement>(`button[aria-label="Remove the bundle ${name}"]`)!.click();
+    flushSync();
+  }
+
+  // A page whose readings the test gives, one after another.
+  async function openTools(initial: SettingsResponse) {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    return async (live: SettingsResponse) => {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.update((count) => count + 1);
+      await flushUi();
+    };
+  }
+
+  it.each(["answered", "lost"])("keeps a new bundle's denial when the bundle is renamed and removed during its first save, then put back (reply %s)", async (reply) => {
+    const refresh = await openTools(emptySettings());
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise);
+    if (reply === "answered") save.mockRejectedValueOnce(new Error("Nothing was saved."));
+    addBundle("reading");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Tool deny rules", "reading");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    removeBundle("looking");
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read"] };
+    live.tools.deny = ["reading"];
+    if (reply === "answered") pending.resolve(live);
+    else pending.reject(new TypeError("Failed to fetch"));
+    await flushUi();
+    if (reply === "lost") await refresh(live);
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({ bundles: { reading: ["file_read"] }, deny: ["reading", "browser_*"] });
+  });
+
+  it("asks which of two bundles to keep when both windows start one of the same name beside a removal", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    const refresh = await openTools(initial);
+    vi.mocked(settingsApi.saveSettings).mockRejectedValue(new Error("Nothing was saved."));
+    removeBundle("reading");
+    addBundle("notes");
+    pick("Add to Tools in notes", "url_fetch");
+    const live = structuredClone(initial);
+    live.tools.bundles.notes = ["shell"];
+    await refresh(live);
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    const notes = document.querySelector('[aria-label="Tools in notes"]')!;
+    expect(notes.textContent).toContain("url_fetch");
+    expect(notes.textContent).not.toContain("shell");
+    expect(document.body.textContent).toContain("Bundle “notes” was added elsewhere.");
+  });
+
+  it("says which bundle took which name when two with the same tools are renamed in one save", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], looking: ["file_read"], notes: ["shell"] };
+    initial.tools.deny = ["reading"];
+    await openTools(initial);
+    renameBundle("reading", "a");
+    renameBundle("looking", "b");
+    pick("Add to Tools in notes", "url_fetch");
+    await waitForSaveCall();
+    const [request] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(request.renamed_bundles).toEqual({ reading: "a", looking: "b" });
+    expect(request.tools?.deny).toEqual(["a"]);
+    // A save of tools alone says that it renames none.
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    await flushUi();
+    pick("Add to Tools in notes", "file_edit");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].renamed_bundles).toEqual({});
+  });
+
+  it("brings a bundle's denial back with it when the bundle removed elsewhere is restored", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.deny = ["reading"];
+    const refresh = await openTools(initial);
+    pick("Add to Tools in reading", "shell");
+    await refresh(emptySettings());
+    buttonNamed("Restore bundle").click();
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools).toMatchObject({
+      bundles: { reading: ["file_read", "shell"] }, deny: ["reading"],
+    });
+  });
 });

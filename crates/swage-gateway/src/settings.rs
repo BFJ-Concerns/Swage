@@ -510,6 +510,7 @@ pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest
     SaveSettingsRequest {
         model_baseline: None,
         runtime_baseline: None,
+        renamed_bundles: None,
         default_provider: settings.default_provider.clone(),
         providers: settings
             .providers
@@ -928,6 +929,7 @@ pub async fn save_settings(
                     &state.active_config().runtime,
                     &baseline,
                     &request.runtime,
+                    request.renamed_bundles.as_ref(),
                 )?;
             }
             if let Some(baseline) = request.model_baseline.take() {
@@ -1173,10 +1175,10 @@ fn refuse_what_a_change_cannot_carry(
             )
         });
     }
-    for baseline in ["model_baseline", "runtime_baseline"] {
-        if change.contains_key(baseline) {
+    for field in ["model_baseline", "runtime_baseline", "renamed_bundles"] {
+        if change.contains_key(field) {
             return refuse(format!(
-                "`{baseline}` belongs to a save of the whole document. A change names only what \
+                "`{field}` belongs to a save of the whole document. A change names only what \
                  it changes."
             ));
         }
@@ -1525,6 +1527,7 @@ fn apply_runtime_edits(
     running: &swage_protocol::client::runtime_settings::RuntimeSettings,
     baseline: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
     draft: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
+    said: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<swage_protocol::client::runtime_settings::RuntimeSettingsUpdate, ApiError> {
     fn value(of: &impl Serialize) -> Result<Value, ApiError> {
         serde_json::to_value(of).map_err(|error| ApiError::validation(error.to_string()))
@@ -1534,6 +1537,7 @@ fn apply_runtime_edits(
             &read.permissions.bundles,
             &edit.permissions.bundles,
             &running.tools.permissions.bundles,
+            said,
         )?;
     }
     let (running, baseline) = (value(running)?, value(baseline)?);
@@ -1874,6 +1878,7 @@ async fn change_catalogue_locked(
     let SaveSettingsRequest {
         model_baseline: _,
         runtime_baseline: _,
+        renamed_bundles,
         default_provider,
         providers: requested_providers,
         default_model,
@@ -2123,6 +2128,7 @@ async fn change_catalogue_locked(
         state,
         &previous_config.runtime.tools.permissions.bundles,
         &next_runtime.tools.permissions.bundles,
+        renamed_bundles.as_ref(),
     )
     .await?;
     renames.follow(&mut next_runtime.tools.permissions.allow);
@@ -2346,6 +2352,7 @@ async fn change_catalogue_locked(
                 &runtime_config.runtime.tools.permissions,
                 &prior_file.runtime.tools.permissions,
                 &written.runtime.tools.permissions,
+                renamed_bundles.as_ref(),
             )
             .await?;
             let refused = scope_files::refusals(
@@ -7166,6 +7173,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -7472,6 +7480,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -7806,6 +7815,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "unset".to_string(),
             providers,
             default_model: String::new(),
@@ -7885,6 +7895,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -8056,6 +8067,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -8137,6 +8149,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: String::new(),
@@ -8260,6 +8273,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: "fast".to_string(),

@@ -93,6 +93,30 @@ describe("SettingsPage: providers", () => {
     open.mockRestore();
   });
 
+  it("stops watching a sign-in begun just before the page is left", async () => {
+    const settings = emptySettings();
+    settings.providers.codex = { protocol: "codex", display_name: "Codex", has_credential: false };
+    settings.default_provider = "codex";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    const begun = Promise.withResolvers<{ method: "browser"; auth_url: string; login_id: string }>();
+    vi.mocked(settingsApi.startProviderSignIn).mockReturnValue(begun.promise);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    flushSync(() => buttonNamed("Sign in with browser").click());
+    await unmount(component);
+    component = undefined;
+    vi.useFakeTimers();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockClear();
+    begun.resolve({ method: "browser", auth_url: "https://auth.example/", login_id: "login" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(open).toHaveBeenCalledWith("https://auth.example/", "_blank", "noopener,noreferrer");
+    expect(settingsApi.fetchProviderSignIn).not.toHaveBeenCalled();
+    open.mockRestore();
+  });
+
   it("says which address an agent set and lets the person trust it", async () => {
     const settings = configuredProvider();
     settings.agent_set_addresses = ["providers.proxy.base_url"];

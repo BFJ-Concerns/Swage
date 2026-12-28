@@ -1445,6 +1445,13 @@ pub struct SaveSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub runtime_baseline: Option<RuntimeSettingsUpdate>,
+    /// The tool bundles this save gives a new name, each old name with the
+    /// new one, so that the rules naming them follow; empty where it renames
+    /// none. Absent, a bundle that is gone and a new one with exactly its
+    /// tools are taken for one bundle renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub renamed_bundles: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
 }

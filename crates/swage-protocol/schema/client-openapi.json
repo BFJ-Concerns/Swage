@@ -11102,6 +11102,16 @@
             },
             "type": "object"
           },
+          "renamed_bundles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The tool bundles this save gives a new name, each old name with the\nnew one, so that the rules naming them follow; empty where it renames\nnone. Absent, a bundle that is gone and a new one with exactly its\ntools are taken for one bundle renamed.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "runtime_baseline": {
             "anyOf": [
               {

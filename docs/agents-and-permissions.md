@@ -852,8 +852,13 @@ switched off. A deny rule that already has the new name starts to withhold
 the bundle's tools, and the page tells you where. An allow rule that already
 has it stops the rename, since it would allow tools it does not allow now.
 Where a rule cannot follow, Swage saves nothing and tells you which rule it is
-and what to write. Give a bundle its new name and save before you change
-its tools: with both in one save, Swage can't tell that it's the same bundle.
+and what to write.
+
+The page says in each save which bundles it renames, so you can also change a
+bundle's tools as you rename it. An API client can say the same in
+`renamed_bundles`. A save without it, an agent's included, has to show the
+rename by its tools: send the new name first and the change to its tools
+after, and rename two bundles that hold the same tools one at a time.
 
 Removing a bundle that a topic's, agent's or task's rule names is refused
 until that rule lists its tools instead, or no longer names it. The bundle
