@@ -548,11 +548,29 @@ pub(crate) async fn reauthorise_session_worker_placement(
         return Ok(None);
     };
     let context_id = recorded.authority_context_id;
+    // A delegation borrows only its placement from the session that
+    // dispatched it. Follow a placement handed on unchanged back to that
+    // session, so its current answers decide this directory alone.
+    let mut granting_session = session.id;
+    let mut origin = session.origin.clone();
+    while let swage_storage::SessionOrigin::Delegation { parent_session_id } = origin {
+        let Some(parent) = state.storage.get_session(parent_session_id).await? else {
+            break;
+        };
+        granting_session = parent.id;
+        if recorded_placement(parent.metadata.as_ref())
+            .map_err(refused)?
+            .is_none_or(|placement| placement.authority_context_id != context_id)
+        {
+            break;
+        }
+        origin = parent.origin;
+    }
     let placement = reauthorise_recorded_placement(
         state,
         session.topic_id,
         context_id,
-        Some(session.id),
+        Some(granting_session),
         session.active_workspace_attachment_id,
         None,
         recorded,

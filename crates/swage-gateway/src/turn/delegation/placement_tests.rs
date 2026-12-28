@@ -1213,6 +1213,7 @@ async fn delegated_worktree_closes_when_its_source_is_taken_away() {
 #[derive(Clone, Copy)]
 enum Withdrawal {
     Close,
+    DetachWithSessionRead,
     DetachOverReadOnlyParent,
     RevokeOverReadOnlyParent,
 }
@@ -1220,6 +1221,7 @@ enum Withdrawal {
 #[tokio::test(flavor = "multi_thread")]
 async fn delegated_worktree_keeps_only_read_access_when_its_writable_source_is_taken_away() {
     for change in [
+        Withdrawal::DetachWithSessionRead,
         Withdrawal::DetachOverReadOnlyParent,
         Withdrawal::RevokeOverReadOnlyParent,
     ] {
@@ -1251,7 +1253,10 @@ async fn withdraw_during_delegation(worktree: bool, change: Withdrawal) {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     register_test_agent(storage.as_ref(), "agent-b").await;
-    if read_remains {
+    if matches!(
+        change,
+        Withdrawal::DetachOverReadOnlyParent | Withdrawal::RevokeOverReadOnlyParent
+    ) {
         storage
             .create_workspace_attachment(NewWorkspaceAttachment {
                 topic_id: topic.id,
@@ -1353,6 +1358,16 @@ async fn withdraw_during_delegation(worktree: bool, change: Withdrawal) {
     )
     .with_worktree_root(fixture.path().join("worker-worktrees"))
     .with_test_sandbox();
+    if matches!(change, Withdrawal::DetachWithSessionRead) {
+        remember_for_test(
+            &state,
+            location_question(&repo, LocationAccess::Read),
+            RememberedFor::Session {
+                session_id: parent.id,
+            },
+        )
+        .await;
+    }
     let outcome = GatewayDelegationHandler::new(state.clone())
         .handle_delegation(
             "agent-b",
