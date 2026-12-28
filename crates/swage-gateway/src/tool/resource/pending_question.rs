@@ -19,14 +19,17 @@ pub(super) const PENDING_QUESTION: ResourceRoutes = ResourceRoutes {
         words from its `prompt`, which work it came from, and how they can answer:\n\
         - with the buttons, in the conversation that asked or in Activity;\n\
         - by saying or typing \"allow\" or \"don't allow\" in the conversation that asked, or in \
-        a chat linked to Swage that the question was sent to. It has to be the whole message, \
-        and where several wait there, it answers the one asked first.\n\
-        \"Allow\" alone gives the first answer in `offered`, and they can say how far it goes, \
-        as in \"allow for this conversation\" or \"allow everywhere\", where `offered` has it. A \
-        question whether to keep a change is answered with \"keep it\" or \"put it back\".\n\n\
+        a linked chat that received the question. The answer must be the whole message.\n\
+        If a reply could answer several questions in a linked chat, it allows nothing. \
+        Swage asks which question they mean. Tell them to pick the question from the options \
+        Swage gives them in that chat.\n\
+        For one question, \"allow\" alone gives the first scope in `offered`. They can say \
+        how far it goes, as in \"allow for this conversation\" or \"allow everywhere\", where \
+        `offered` has it. A question whether to keep a change is answered with \"keep it\" or \
+        \"put it back\".\n\n\
         Only the person can allow a question, and an allowing answer from you is refused. When \
         they tell you to allow one, or say yes to it among other words, it is still waiting: \
-        say so, and give them the word that answers it. To refuse one, call \
+        say so, and tell them how to answer that question as above. To refuse one, call \
         `answer_pending_question` with `decision` as `rejected`, and only for a question they \
         have told you to refuse. They can allow a refused one later, from the conversation \
         that asked. What is asked about at all is changed with `security_settings`. A \

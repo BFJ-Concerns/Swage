@@ -37,14 +37,17 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         as it names it, and asks for what is on the person's list of things that wait for their \
         yes.\n\
         - `unrestricted_but_asks`, “No limits, but asks about the short list”: it has \
-        everything, and asks only for what is on that list.\n\
-        - `unrestricted`, “No limits”: it has everything, asks for nothing on that list, and \
-        runs commands outside the sandbox.\n\
-        Beside any of them, `ask_before_changes` says whether each change waits for the \
-        person's yes. `switch_permission_preset` changes both when the person asks for that, and \
-        only then: do not suggest a freer way as a way past a question or a refusal. The call \
-        puts the change to the person, so you need not ask first, and nothing has changed until \
-        they say yes. A change applies from the conversation's next turn, and making another \
+        everything, and asks for what is on that list.\n\
+        - `unrestricted`, “No limits”: it runs commands outside the sandbox and asks nothing, \
+        even before changing the limits or the list. Swage tells the person afterwards what \
+        changed. The other presets ask before changing limits unless questions are skipped.\n\
+        With any preset, `ask_before_changes` separately makes each change wait for the \
+        person's yes.\n\n\
+        Use `switch_permission_preset` only when the person asks for a change. Do not suggest \
+        a freer way past a question or a refusal. Send both `preset` and `ask_before_changes`, \
+        keeping whichever they did not ask to change. Omitting `ask_before_changes` turns it \
+        off. Swage asks for any permission the calling turn needs, so you need not ask first. \
+        A change applies from the conversation's next turn, and making another \
         conversation stricter stops the turn it is running. The list, and the way new \
         conversations run, are changed with `security_settings`.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \

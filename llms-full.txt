@@ -154,8 +154,8 @@ Each configurable domain is one tool whose name is also its grant and the
 `agent_definition`, `model_provider`, `topic`, `security_settings`,
 `settings`, `skill`, `channel` and `turn_graph`.
 
-`*` grants every tool. A change that would loosen what holds an agent waits
-for the person's yes instead: see [What waits for a yes](#what-waits-for-a-yes).
+`*` grants every tool. Whether an agent can change its limits without asking
+depends on [how the calling turn runs](#what-waits-for-a-yes).
 
 A tool marked route-made below is made from the routes its page calls
 (`swage-gateway/src/tool/resource/`). A call names an `operation` with its
@@ -172,7 +172,7 @@ parameters and body schema and runs nothing.
 | `skill` | Route-made (`tool/resource/skill.rs`): `list_skills`, with `topic_id` in `query` to include a topic's, `agent_id` one agent's own, and `every_agent` those only an agent's directory holds; `switch_skill` | Whether a skill is on for the install, at once, the calling turn's later calls included |
 | `channel` | Route-made (`tool/resource/channel.rs`): `list_channel_statuses`, `list_channel_links`, `list_channel_link_codes`, `create_channel_link_code` | Link codes, for Telegram alone, each used once and lasting 24 hours. A chat that redeems a new code moves to that code's topic and agent, in a new session. `list_channel_link_codes` gives an agent each code as `[REDACTED]`. An agent's code with a `home_target` is refused, and `list_channel_links` gives an agent a link's `home_target` with its `url` cut to its origin |
 | `topic` | Route-made (`tool/resource/topic.rs`): `list_topics`, `get_topic`, `create_topic`, `update_topic`, `delete_topic`, `list_topic_workspaces`, `list_directories`, `attach_topic_workspace`, `update_topic_workspace_trust`, `relink_topic_workspace`, `detach_topic_workspace`, `list_topic_default_surfaces`, `add_topic_default_surface`, `remove_topic_default_surface`, `list_general_agent_definitions`, `list_topic_agent_definitions`, `set_default_agent` | Topics as the sidebar and a topic's settings page change them. See [Topics from an agent](#topics-from-an-agent) |
-| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. No tool switches a session's preset (`THE_PERSONS_ALONE`, `tool/resource/catalogue.rs`). |
+| `conversation` (not in the bundle) | Route-made (`tool/resource/conversation.rs`): `list_recent_sessions`, `list_conversations`, `list_topic_sessions`, `get_conversation`, `create_conversation`, `create_topic_session`, `list_conversation_branches`, `get_thread`, `create_conversation_branch`, `abandon_thread`, `cancel_conversation_turn`, `delete_conversation`, `list_session_materials`, `create_material`, `archive_material`, `set_conversation_model`, `get_conversation_effort`, `set_conversation_effort`, `get_permission_preset`, `switch_permission_preset` | Conversations as the sidebar and the conversation view change them. `PUT /api/conversations/{id}/model` makes a model the conversation's from its next turn through `conversation_model::select`, by its catalogue key or an alias. Stopping and deleting the calling session are refused with 409 (`RouteCaller::is_session`). `PUT /api/conversations/{id}/effort` sets any conversation's effort through `conversation_effort::set`, recorded as `session_effort` against the calling session; `session_effort` stays the calling session's own. Sending and reply controls are `conversation_turn`'s. See [Permission presets](#permission-presets) for switching an open session. |
 | `secret` (not in the bundle) | Route-made (`tool/resource/secret.rs`): `list_secrets`, `get_secret`, `create_secret`, `generate_secret`, `rotate_secret`, `revoke_secret`, `restore_secret`, `validate_secret`, `change_secret`, `remove_secret` | The secrets API. No answer to an agent carries a value. See [Secrets from an agent](#secrets-from-an-agent) |
 | `remembered_answer` (not in the bundle) | Route-made (`tool/resource/remembered_answer.rs`): `list_remembered_answers`, `list_topic_remembered_answers`, `forget_remembered_answer` | Settings → Security's remembered answers. `forget_answer` records `answer_forgotten` with `source` and the forgetting agent, its session and turn (`agent_id`, `agent_session_id`, `agent_turn_id`), beside the answer's own `session_id`. |
 | `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
@@ -240,8 +240,9 @@ effort chosen for it.
 ### Editing security lists
 
 Before a `security_settings` save, `read` the same installation or topic.
-For each of `local_sockets`, `egress_hosts`, `browser_hosts` and
-`require_approval` you edit or reset, send two values under the same field name.
+For each list you edit or reset (`local_sockets`, `egress_hosts`,
+`browser_hosts`, `require_approval`, `waits_for_yes`), send two values under
+the same field name.
 
 - In `list_baseline`, copy the original array exactly from `overrides`,
   including `[]`. Use `effective` only where that field is absent from
@@ -252,6 +253,8 @@ For each of `local_sockets`, `egress_hosts`, `browser_hosts` and
   or `null` to clear the override and inherit again.
 
 Swage applies the differences to the saved and running lists separately.
+With the original strings in `list_baseline.waits_for_yes`, sending
+`waits_for_yes: []` keeps entries another editor added since the read.
 If a conflict stops the save, nothing in that call was saved. Read the scope
 again. If the edit or reset would undo another editor's change, ask the
 person which to keep. Otherwise, rebuild the edit from the fresh reading,
@@ -397,6 +400,13 @@ narrowest first. `answer_pending_question` (`POST /api/approvals/{id}`) refuses
 one, at the person's word. Only the person allows: an agent's allowing answer to
 any question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
+
+For a question that accepts an answer in words, the person can send “allow”
+or “don't allow” as the whole message in the conversation that asked or a
+linked chat that received it. “Allow” alone takes the first scope in
+`offered`. Suggest a wider scope only if the question offers it. If several
+questions are open in a linked chat, point them to the
+[choice Swage offers there](#questions-that-wait-and-answers-in-words).
 
 Each refusal is recorded as `agent_stood_in` with `approval` (the question's id)
 in the asking session's trail.
@@ -796,10 +806,11 @@ plugin and nested Python dispatchers:
   as a `resource_decided` event with the decision `had`.
 - Opening an address in the browser names its site, and `reach_site`
   (`tool/browser.rs`) decides it by the run's account (`TurnAccess::now`), as
-  a shell command's `needs` is. A host in the browser's `allow_hosts`, or one
-  a remembered answer or a page handed back covers, opens; a run that can take
-  the site has it, recorded as `taken`; one that has to ask puts a `site`
-  question, left with the person where nobody attends.
+  a shell command's `needs` is. A host in the browser's `allow_hosts` opens
+  unless it waits for the person's yes. A remembered answer or a page the
+  person handed back can also open the site. A run that can take the site
+  has it, recorded as `taken`. One that has to ask puts a `site` question,
+  left with the person where nobody attends.
 
   - **What is decided.** Each address a page's top-level document moves to: the
     one `browser_navigate` was given, a redirect, a form submission, a
@@ -862,9 +873,11 @@ plugin and nested Python dispatchers:
     leave Antigravity's sandbox. Any other needs `unconfined`.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
-An agent switches it with `conversation`'s `switch_permission_preset`, a change
-to the limits that waits for the person's yes ([What waits for a
-yes](#what-waits-for-a-yes)). The person's own switch to unrestricted without a
+An agent reads the conversation's choice with `conversation`'s
+`get_permission_preset` and sends both `preset` and `ask_before_changes` to
+`switch_permission_preset`, keeping any value the person did not ask to
+change. The [calling turn's limits](#what-waits-for-a-yes) decide whether
+Swage asks before switching. The person's own switch to unrestricted without a
 remembered answer raises a question the
 session owns (`QuestionOwner::Session`, subject `unrestricted`, scopes
 `once`, `everywhere`) and returns `confirmation_required` with its
@@ -978,15 +991,19 @@ re-exported by `swage-config/src/model.rs`) is:
 
 ### What waits for a yes
 
-Three things make a call wait for the person's yes, whoever attends:
+**No limits** (`unrestricted`) itself asks nothing, even when an agent
+changes the limits or the list of what waits. Swage tells the person what
+changed afterwards. The separate `ask_before_changes` choice still makes
+each change wait for the person's yes under any preset.
+
+When the turn reviews calls, three things make a call wait, whoever attends:
 
 - `CallEffect::Admit` (`Tool::effect`): the call opens something to later
   turns, such as attaching a folder. A resource tool lists such operations in
   its `admits`.
-- `Tool::changes_limits`: the call changes what holds an agent. It asks in
-  every preset, by itself each time (`Resource::is_the_limits`), and offers
-  `once` alone. A resource tool names such operations in its `limits`. Only
-  `dangerously_skip_permissions` passes it. Where only what is stored tells
+- `Tool::changes_limits`: the call changes what holds an agent. It asks
+  each time (`Resource::is_the_limits`) and offers `once` alone. A resource
+  tool names such operations in its `limits`. Where only what is stored tells
   whether a call does so, the tool asks as it runs: `agent_definition` does
   for a `create` or `delete` that changes the tools an existing agent of that
   id may call (`changed_tools`), and `task_definition` for an `upsert` of a task
@@ -998,7 +1015,8 @@ Three things make a call wait for the person's yes, whoever attends:
   `administrator`, `unconfined`, `private`. `turn/access.rs::waits_for_a_yes`
   adds `the_limits()`, and with `administrator` the root sockets of Docker
   and Podman. A `folder:`, `site:` or `service:` entry names one such place,
-  and wins over whatever opens it. A `tool:` entry is refused in favour of
+  and takes precedence over grants. [Open command networking](#sandbox-configuration)
+  cannot enforce a site restriction. A `tool:` entry is refused in favour of
   `require_approval`, and any other kind because nothing would hold an agent to
   it (`WaitsForYes::from_str`). A login's own mark says
   whether it waits (`LoginDetails::waits_for_yes`, read by `login::add_to`),
@@ -1227,7 +1245,7 @@ the tool alone.
 | `folder:` | In `needs`, of `shell`, `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
 | `folder.read:` | Nothing to name under `takes_what_it_needs`, where a command reads it anyway; otherwise by the file tool that reads there | The same |
 | `tool:` | By calling it (`ToolExecutionStrategy::have_tool`), or in `needs`. It is offered to the model from the next round | The dispatcher |
-| `site:` | By opening an address on it, in the browser or, for a site on this machine or a private network, `url_fetch`; or in `needs`, for a command under `sandbox.network = "proxy"` | The browser's site gate, `url_fetch`, the egress proxy. The gateway's own address stays shut |
+| `site:` | The browser names the site it opens. `url_fetch` names local and private sites and those in `waits_for_yes`, redirects included. A command under `sandbox.network = "proxy"` names it in `needs` | The browser's site gate, `url_fetch`, the egress proxy. The gateway's own address stays shut |
 | `service:` | In `needs`, by a socket's path or a folder of them | `SandboxPolicy::reachable_sockets` |
 | `login:` | In `needs`, of `shell` and `python_execute`, for a login that waits for the person's yes; one the run already has is fetched without naming it | `TurnAccess::admit_fetch`, for a program that fetches it, and the browser as it types one |
 | `unconfined` | In `needs`, for the one command or program | The execution strategy, which runs that call on the host |
@@ -1446,12 +1464,15 @@ sandbox calls a model: the child serves tool calls only.
 | `sandbox.environment_passthrough` | list of variable names; read from the install's `config.toml` only, when the gateway starts | `[]` |
 
 `network = "open"` shares the host's network, with the operator's proxy
-variables. `"none"` leaves the sandbox its own network namespace. `"proxy"`
-routes every connection through the gateway's recording proxy
-(`swage-sandbox/src/egress.rs`, policy in `swage-gateway/src/egress.rs`):
-each is recorded as an `egress_connection` audit event, hosts in
-`egress_hosts` are reached, and any other host goes to the request judge
-(`[judge] model`), refused without its yes.
+variables. Swage cannot enforce `site:` entries in `waits_for_yes` on commands
+with open networking. `"none"` leaves the sandbox its own network namespace.
+`"proxy"` routes every connection through the gateway's recording proxy
+(`swage-sandbox/src/egress.rs`, policy in `swage-gateway/src/egress.rs`).
+Each is recorded as an `egress_connection` audit event. Where `waits_for_yes`
+applies, only the person can allow a connection to a site on it, even if
+the site is public or matches an entry in `egress_hosts` or `browser_hosts`.
+For other sites, the proxy lets the turn reach hosts it already has and
+refuses the rest unless the request judge (`[judge] model`) allows them.
 
 With no sandbox setting in the configuration cascade, per-turn sandboxing is
 on (`SandboxConfig::default()` in `swage-protocol/src/client/settings.rs`). A
@@ -1748,12 +1769,15 @@ closed `<details>`.
 | The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
 | The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
-Several questions can be open at once. An answer in words goes to one a turn
-waits on before any the conversation keeps, and to the first asked of either
-(`in_words::open_in`); the page's card shows the same one. `unrestricted` is
-answered in the control that raised it, never in words. The inbox of the
-linked chats is read by one drain at a time, and a reply leaves it before its
-answer is given, so no reply answers two questions.
+In the conversation, an answer in words goes to the question shown on the
+page. A question a turn waits on comes before one the conversation keeps,
+then the first asked takes precedence (`in_words::open_in`). `unrestricted`
+is answered in the control that raised it, never in words.
+
+In a linked chat, a reply that could answer several open questions allows
+nothing. Swage asks which question the person means and offers an explicit
+choice in that chat. One reply answers at most one question, however often
+the inbox is read.
 
 A person's message that is an answer and nothing more is taken as one
 (`question/in_words.rs`): over the WebSocket, from a channel and from
@@ -2509,8 +2533,8 @@ Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
 and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `egress_hosts`, `browser_hosts` (`tools.browser.allow_hosts`),
-`require_approval`,
-`permission_preset` (the preset new sessions in the scope start under),
+`require_approval`, `waits_for_yes` (the names of resources that need the
+person's permission), `permission_preset` (the preset for new sessions),
 `ask_before_changes` (whether they also ask before each change) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
@@ -2524,9 +2548,10 @@ host is refused.
 
 For list edits, `GET` the same scope first. In the `PUT` body, copy each
 list you change (`local_sockets`, `egress_hosts`, `browser_hosts`,
-`require_approval`) into `list_baseline` under its own name, exactly as it appears in `overrides`
-(even `[]`) or, where that field is absent, in `effective`. Send the edited
-array at the top level, preserving unchanged approval fields including
+`require_approval`, `waits_for_yes`) into `list_baseline` under its own name,
+exactly as it appears in `overrides` (even `[]`) or, where that field is
+absent, in `effective`. Send the edited array at the top level, preserving
+unchanged approval fields including
 `timeout` and `timeout_policy`, or send `null` there to reset the override.
 Swage applies the differences separately to the running installation and
 its file, which can hold changes waiting for a restart. A conflict (409)
@@ -2537,6 +2562,11 @@ before saving.
 HTTP clients can deliberately replace a whole list by supplying it without
 a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
 requires a baseline for every list edit and reset.
+
+Where `waits_for_yes` applies, a `site:<host>` entry requires the person's
+permission for the browser, `url_fetch` and proxied commands, even if
+`browser_hosts` or `egress_hosts` includes the site. Swage cannot enforce
+this restriction on commands with `sandbox_network` set to `open`.
 
 Both routes return a `SecuritySettingsResponse` with the following fields.
 
@@ -6398,7 +6428,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `url_fetch` | Fetch content from a URL. One on this machine or a private network names its `site:`, which the run has, takes or is refused (`Destination` in `tool/url_fetch.rs`). |
+| `url_fetch` | Fetch content from a URL. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
 ### Documentation

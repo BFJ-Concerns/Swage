@@ -70,7 +70,8 @@ impl Tool for UrlFetchTool {
          comes back with little in it; the `browser_*` tools, where they are offered, read \
          such a page. Fetching an address on this machine or a private network, such as a \
          development server's, asks for its site: you have it at once, or the call asks the \
-         person and waits for the answer. Swage's own address is never opened. A \
+         person and waits for the answer. The call also checks public sites on the person's \
+         `waits_for_yes` list for their permission. Swage's own address is never opened. A \
          redirect is followed, each address it leads to meeting the same checks as the one \
          given, and `final_url` in the result is the address that answered in the end. The \
          call fails, naming the address it stopped at, when a redirect leads to a refused \

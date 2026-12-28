@@ -44,8 +44,8 @@ Settings → Security (`security_settings.rs`, `GET`/`PUT
 /api/settings/security` and `/api/topics/{id}/settings/security`) reads
 and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `egress_hosts`, `browser_hosts` (`tools.browser.allow_hosts`),
-`require_approval`,
-`permission_preset` (the preset new sessions in the scope start under),
+`require_approval`, `waits_for_yes` (the names of resources that need the
+person's permission), `permission_preset` (the preset for new sessions),
 `ask_before_changes` (whether they also ask before each change) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
@@ -59,9 +59,10 @@ host is refused.
 
 For list edits, `GET` the same scope first. In the `PUT` body, copy each
 list you change (`local_sockets`, `egress_hosts`, `browser_hosts`,
-`require_approval`) into `list_baseline` under its own name, exactly as it appears in `overrides`
-(even `[]`) or, where that field is absent, in `effective`. Send the edited
-array at the top level, preserving unchanged approval fields including
+`require_approval`, `waits_for_yes`) into `list_baseline` under its own name,
+exactly as it appears in `overrides` (even `[]`) or, where that field is
+absent, in `effective`. Send the edited array at the top level, preserving
+unchanged approval fields including
 `timeout` and `timeout_policy`, or send `null` there to reset the override.
 Swage applies the differences separately to the running installation and
 its file, which can hold changes waiting for a restart. A conflict (409)
@@ -72,6 +73,11 @@ before saving.
 HTTP clients can deliberately replace a whole list by supplying it without
 a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
 requires a baseline for every list edit and reset.
+
+Where `waits_for_yes` applies, a `site:<host>` entry requires the person's
+permission for the browser, `url_fetch` and proxied commands, even if
+`browser_hosts` or `egress_hosts` includes the site. Swage cannot enforce
+this restriction on commands with `sandbox_network` set to `open`.
 
 Both routes return a `SecuritySettingsResponse` with the following fields.
 
@@ -3933,7 +3939,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `url_fetch` | Fetch content from a URL. One on this machine or a private network names its `site:`, which the run has, takes or is refused (`Destination` in `tool/url_fetch.rs`). |
+| `url_fetch` | Fetch content from a URL. A local or private address names its `site:` (`Destination` in `tool/url_fetch.rs`). Where `waits_for_yes` applies, fetching a site on it requires the person's permission even at a public address or on a redirect. |
 | `web_search` | Search through the configured provider. `page` counts from 1 and `max_results` defaults to ten per page. |
 
 ### Documentation
