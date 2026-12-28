@@ -95,8 +95,11 @@ pub(crate) async fn apply_provider_snapshot_event(
         }
         AgentEvent::ProviderAttempt { mut record, .. } => {
             // Adapter previews precede wrapper admission. The transport's
-            // pre-dispatch record is joined by the attempt's own ID.
+            // pre-dispatch record is joined by the attempt's own ID. A
+            // request an installed program was handed passes no wrapper and
+            // is recorded as it was handed over.
             if state.provider_calls.is_some()
+                && record.route_id != crate::installed_program::ATTEMPT_ROUTE
                 && record.outcome
                     != swage_protocol::client::context::ProviderAttemptOutcome::NotSent
             {

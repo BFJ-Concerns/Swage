@@ -39,6 +39,8 @@ fn every_run() -> Value {
 /// `roleWork(role)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoleModels {
+    /// The recorded prefix predates the role option and answer attribution.
+    pub predates_role_work: bool,
     /// Each applicable role's catalogue key, or `None` for a role that names
     /// no model: what `workerModel(role)` returns.
     pub keys: BTreeMap<String, Option<String>>,

@@ -36,6 +36,20 @@ pub fn render() -> String {
          export const PAGE_REQUEST_HEADER = \"{}\";\n",
         super::page_token::PAGE_REQUEST_HEADER
     );
+    let _ = writeln!(
+        out,
+        "/** Set on `POST /api/secrets`, adds a login that nobody asked for: one that\n \
+         * would answer an agent's waiting request is refused. */\n\
+         export const SEPARATE_LOGIN_HEADER = \"{}\";\n",
+        crate::hosting::SEPARATE_LOGIN_HEADER
+    );
+    let _ = writeln!(
+        out,
+        "/** Carries to `PUT /api/secrets/{{id}}/details` the `updated_at` the secret\n \
+         * was read with: a change of one that has changed since is refused. */\n\
+         export const SECRET_VERSION_HEADER = \"{}\";\n",
+        crate::hosting::SECRET_VERSION_HEADER
+    );
     out.push_str(
         "let baseUrl = \"\";\n\n\
          /** Prefix every request with a base URL (empty means same-origin). */\n\

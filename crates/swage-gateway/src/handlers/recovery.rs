@@ -51,6 +51,12 @@ pub async fn import_gateway_recovery(
     State(state): State<AppState>,
     Json(req): Json<ImportGatewayRecoveryRequest>,
 ) -> Result<StatusCode, ApiError> {
-    crate::onboarding::import_gateway_recovery_bundle(&state, req.bundle).await?;
+    // On a task of its own, so that a client that goes away leaves no half of
+    // it behind.
+    tokio::spawn(async move {
+        crate::onboarding::import_gateway_recovery_bundle(&state, req.bundle).await
+    })
+    .await
+    .map_err(|error| swage_core::GatewayError::RuntimeError(error.to_string()))??;
     Ok(StatusCode::ACCEPTED)
 }

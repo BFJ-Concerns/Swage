@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use swage_storage::AuditStore;
 use tower::ServiceExt;
 
-use super::tests::{Package, fixture_with_package};
+use super::tests::{Package, call_for, fixture_with_package};
 
 const PLUGIN: &str = "secret-probe";
 const BINDINGS: &str = "/api/plugins/secret-probe/secret-bindings";
@@ -72,6 +72,84 @@ async fn http(router: &Router, method: &str, path: &str, json: Value) -> (Status
         "secret leaked on {path}"
     );
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_grants_its_password_from_the_persons_store_until_the_person_replaces_it() {
+    use crate::tool::{Tool, plugin_package::PluginPackageTool, resource::resource_tools};
+
+    let root = tempfile::tempdir().unwrap();
+    let file = format!("'{}'/\"$SWAGE_LOGIN_ID\"", root.path().display());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.logins.save_command = format!("cat > {file}");
+    config.runtime.logins.read_command = format!("cat {file}");
+    config.runtime.logins.remove_command = format!("rm {file}");
+    let fixture = Box::pin(fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: PLUGIN,
+            manifest: MANIFEST,
+            script: SCRIPT,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    ))
+    .await;
+    let base = swage_tool::context::MockToolContext::new("gateway", fixture.session_id.to_string());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let context = crate::tool_executor::GatewayToolContext::new(&base, tx, fixture.storage.clone())
+        .with_app_state(Some(fixture.state.clone()));
+    let stored = resource_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "secret")
+        .unwrap()
+        .execute(
+            json!({"operation": "create_secret", "body": {
+                "name": "catalogue", "material_kind": "password", "owner_kind": "agent",
+                "scope_kind": "plugin", "scope_id": PLUGIN,
+                "backend_kind": "managed", "value": MATERIAL,
+            }}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored["backend_kind"], "command");
+    let id = stored["id"].as_str().unwrap();
+    assert_eq!(stored["in_own_store"], true);
+    let grant = json!({
+        "action": "grant_secret", "plugin": PLUGIN, "revision": 1,
+        "secret_name": "catalogue", "secret_id": id,
+    });
+    PluginPackageTool
+        .execute(grant.clone(), &context)
+        .await
+        .unwrap();
+    let read = async || {
+        Box::pin(super::invoke(
+            &fixture.state,
+            &crate::config_change::RouteCaller::PERSON,
+            call_for(&fixture, fixture.reply_id, "probe", 1, None),
+        ))
+        .await
+        .unwrap()
+        .message
+    };
+    let answer = read().await;
+    assert!(answer.ends_with("[REDACTED_SECRET]"), "{answer}");
+    assert!(!answer.contains(MATERIAL));
+
+    let router = crate::server::build_router(fixture.state.clone());
+    let (status, _) = http(
+        &router,
+        "POST",
+        &format!("/api/secrets/{id}/rotate"),
+        json!({"value": "the persons password"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read().await, "HostCapabilityError");
+    assert!(PluginPackageTool.execute(grant, &context).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

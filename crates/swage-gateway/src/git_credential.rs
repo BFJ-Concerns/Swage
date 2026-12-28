@@ -3,9 +3,9 @@
 //! A sandboxed git's only credential helper asks the gateway over a socket,
 //! and the gateway answers from the operator's own git credential helpers,
 //! run on the host with the operator's configuration. The sandbox never
-//! reads the files those helpers keep their credentials in, and no secret
-//! registered with the gateway is ever an answer: a governed secret never
-//! reaches a sandboxed command.
+//! reads the files those helpers keep their credentials in, and no login
+//! stored in Swage is ever an answer: a program fetches one of those by name
+//! (`crate::login`), and one kept for git is reached by a helper that does.
 
 use std::{
     io::{BufRead, Write},

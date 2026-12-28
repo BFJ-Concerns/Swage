@@ -27,6 +27,7 @@
   import DevicesPanel from "./DevicesPanel.svelte";
   import GenerationSettingsPanel from "./settings/GenerationSettingsPanel.svelte";
   import ProviderSettingsPanel from "./settings/ProviderSettingsPanel.svelte";
+  import LoginsPanel from "./settings/LoginsPanel.svelte";
   import RecoverySettingsPanel from "./settings/RecoverySettingsPanel.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
   import PluginsPanel from "./PluginsPanel.svelte";
@@ -145,6 +146,8 @@
   // the field still in focus, since closing, reloading and Back leave no
   // field.
   let untakenField = $state<HTMLInputElement | null>(null);
+  let unsavedLogins = $state(false);
+  const loginsShown = $derived(active && tab === "logins" && settings !== null);
   // The field whose typed text the page put back after the gateway's
   // values redrew it (keepTypedText).
   let restoredField: HTMLInputElement | null = null;
@@ -198,7 +201,7 @@
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     takeTypedField();
-    if (!editsPending && !isPersisting && !refusedEditsShown) return;
+    if (!editsPending && !isPersisting && !refusedEditsShown && !unsavedLogins) return;
     event.preventDefault();
     event.returnValue = "";
   }
@@ -426,6 +429,7 @@
         ...connectionForSave(id, provider, last.providers[id]),
         command: provider.command,
         state_dir: provider.state_dir,
+        program_setup: provider.program_setup,
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
@@ -1026,7 +1030,7 @@
       await onSettingsSaved?.();
       status = archiveDelayChanged
         ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
-        : "Saved. Changes apply to new turns.";
+        : tab === "logins" ? "Settings saved." : "Saved. Changes apply to new turns.";
       saveSucceeded = true;
       return true;
     } catch (err) {
@@ -1092,7 +1096,7 @@
 
   const heading = $derived(settingsPage(tab));
   // The pages whose fields are the gateway's settings, saved from here.
-  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice"]);
+  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice", "logins"]);
   const editsGatewaySettings = $derived(GATEWAY_SETTINGS_TABS.has(tab));
 
   // Agents, skills, commands, plugins and channels are resolved for a topic,
@@ -1128,7 +1132,7 @@
       // Navigation hides the form. Keep its draft through the last write
       // or until the person can recover a failed save.
       if (canAutosave) void untrack(persist);
-      else retainDraft = saveFailed || refusedEditsShown;
+      else retainDraft = saveFailed || refusedEditsShown || unsavedLogins;
       return;
     }
     if (!canAutosave) return;
@@ -1141,8 +1145,15 @@
 
 {#snippet saveStatus()}
   {@const unsaved = editsPending || refusedEditsShown || untakenField !== null}
+  {#if unsavedLogins}
+    <span class="save-state unsaved" role="status">{tab === "logins" ? "Login changes not saved" : "Login changes on the Logins page not saved"}</span>
+  {/if}
   <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
-    {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
+    {#if tab === "logins"}
+      {isPersisting ? "Saving settings…" : saveFailed ? "Settings not saved" : unsaved ? "Settings not saved yet" : "Settings saved"}
+    {:else}
+      {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
+    {/if}
   </span>
 {/snippet}
 
@@ -1169,10 +1180,10 @@
   {/if}
 {/snippet}
 
-{#if !active}
-  {#if failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
-{:else}
-  <div class="settings-page">
+{#if !active && failedSave}<div class="detached">{@render errorNotice()}</div>{/if}
+{#if active || unsavedLogins}
+  <!-- A login being entered stays here, out of sight, until its page is open again. -->
+  <div class="settings-page" hidden={!active}>
     {#if editsGatewaySettings && settings}
       <div class="save-dock">
         {@render saveStatus()}
@@ -1259,7 +1270,14 @@
   {/if}
 
   <div class="settings-content">
-    {#if editsGatewaySettings && !settings}
+    {#if settings && (loginsShown || unsavedLogins)}
+      <div hidden={!loginsShown}>
+        <LoginsPanel bind:settings bind:unsavedLogins savedStore={(saved ?? settings).logins} {refusals} />
+      </div>
+    {/if}
+    {#if !active || loginsShown}
+      <!-- Only the logins above. -->
+    {:else if editsGatewaySettings && !settings}
       <p class="settings-empty">{error ? "" : "Loading settings…"}</p>
     {:else if tab === "providers" && settings}
       {#key restarts}
@@ -1322,6 +1340,10 @@
     height: 100%;
     display: flex;
     flex-direction: column;
+  }
+
+  .settings-page[hidden] {
+    display: none;
   }
 
   .settings-scroll {

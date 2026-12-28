@@ -68,15 +68,19 @@ pub trait Sandbox: Send + Sync {
         tool_name: &str,
         params: Value,
     ) -> Result<ToolCallResult, SandboxError> {
-        self.execute_tool_with_stop(tool_name, params, None).await
+        self.execute_tool_in_call(tool_name, params, None, &[])
+            .await
     }
 
-    /// Dispatch with the running turn's Stop signal, if one exists.
-    async fn execute_tool_with_stop(
+    /// Dispatch with what the running call carries: the turn's Stop signal,
+    /// if one exists, and the environment its programs have beside the
+    /// sandbox's own.
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: Value,
         stop: Option<&CallStop>,
+        environment: &[(String, String)],
     ) -> Result<ToolCallResult, SandboxError>;
 
     /// Terminate the agent process and clean up resources.

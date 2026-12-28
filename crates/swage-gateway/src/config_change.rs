@@ -63,6 +63,13 @@ impl<'a> ConfigChangeCaller<'a> {
         asker: None,
     };
 
+    /// The gateway removing a login kept only until now.
+    pub const LOGIN_ENDED: Self = Self {
+        source: "login_ended",
+        asker: None,
+        session_id: None,
+    };
+
     /// The gateway following a provider's model listing.
     pub const MODEL_LISTING: Self = Self {
         source: "model_listing",

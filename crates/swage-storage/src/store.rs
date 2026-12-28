@@ -1,20 +1,23 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use swage_core::StorageError;
 use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
+use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
     ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
-    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
-    LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, Material, MaterialTitle, Message,
-    MessageHistory, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
-    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
-    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
-    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage,
+    InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry,
+    LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LoginAnswer,
+    LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
+    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
+    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
+    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
+    NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial, NewMessage,
     NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleDeliveries, NewScheduleRun,
     NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
     NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
@@ -613,6 +616,18 @@ pub trait TurnQueueStore: Send + Sync {
             "reserved queue IDs are unsupported".into(),
         ))
     }
+    /// Queue once under a stable ID, writing the receipt in the same transaction.
+    /// An existing receipt means nothing to announce, even after consumption.
+    async fn enqueue_turn_input_once(
+        &self,
+        _id: Uuid,
+        _input: NewQueuedTurnInput,
+        _receipt: NewAuditEvent,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "durable queue receipts are unsupported".into(),
+        ))
+    }
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
     /// claiming them for the queued input. The interruption is the parent's
@@ -662,6 +677,17 @@ pub trait TurnQueueStore: Send + Sync {
         }
         self.drain_queued_turn_inputs(session_id, agent_id).await
     }
+    /// Whether the person stopped any of the work that `options` continues,
+    /// or it is gone.
+    async fn work_stopped(
+        &self,
+        options: &crate::model::QueuedTurnOptions,
+    ) -> Result<bool, StorageError>;
+
+    /// Take out of every queue the inputs that would go on with work since
+    /// stopped, and return the conversation and id of each.
+    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError>;
+
     /// Cancel a turn before admission and restore the inputs it took.
     ///
     /// A separately submitted request keeps its reserved ID in the queue.
@@ -848,7 +874,30 @@ pub trait OrientationCardStore: Send + Sync {
 
 #[async_trait]
 pub trait SecretStore: AuditStore + Send + Sync {
-    async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
+    /// Record how to find an external entry before trying to save it. The
+    /// notice has its own id so dismissing it cannot delete a live login.
+    async fn record_password_store_notice(
+        &self,
+        login: Uuid,
+        notice: SecretProblem,
+    ) -> Result<(), StorageError>;
+    /// Entries no login points to, with the login each was saved for.
+    async fn password_store_notices(&self) -> Result<Vec<(Uuid, SecretProblem)>, StorageError>;
+    /// Forget a notice after removal or acknowledgement, only if detached.
+    async fn clear_password_store_notice(&self, id: Uuid) -> Result<(), StorageError>;
+    async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError> {
+        self.create_secret_answering(secret, LoginAnswer::ByName)
+            .await?
+            .ok_or_else(|| StorageError::QueryFailed("secret was not saved".into()))
+    }
+    /// When answering, create and settle together or do neither. None means
+    /// the request changed, the login expired, or a separate addition
+    /// would answer a waiting question.
+    async fn create_secret_answering(
+        &self,
+        secret: NewSecretRecord,
+        request: LoginAnswer,
+    ) -> Result<Option<SecretRecord>, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
     /// Replace a secret's value, where it is read from and its metadata.
@@ -868,6 +917,79 @@ pub trait SecretStore: AuditStore + Send + Sync {
     ) -> Result<SecretRecord, StorageError>;
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
+    /// Change what a secret is listed as and replace what is kept with it.
+    /// Marking it to wait for the person's yes ends each yes to it remembered
+    /// until now, in the same write.
+    async fn set_secret_details(
+        &self,
+        id: Uuid,
+        name: String,
+        details: LoginDetails,
+        maker: SecretChangeMaker<'_>,
+    ) -> Result<SecretRecord, StorageError> {
+        self.set_secret_details_if_current(id, name, details, maker, None)
+            .await
+    }
+
+    /// [`Self::set_secret_details`], refused where the secret has changed
+    /// since it stood at `version`: revoked, restored, given another value or
+    /// changed in another window.
+    async fn set_secret_details_if_current(
+        &self,
+        id: Uuid,
+        name: String,
+        details: LoginDetails,
+        maker: SecretChangeMaker<'_>,
+        version: Option<DateTime<Utc>>,
+    ) -> Result<SecretRecord, StorageError>;
+    /// Delete a secret and its value, taking back every grant of it to a
+    /// plugin, forgetting every remembered yes to it, and recording each. The
+    /// removal is recorded with `event`, and does not happen without it.
+    async fn remove_secret(
+        &self,
+        id: Uuid,
+        maker: SecretChangeMaker<'_>,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError>;
+    /// The secrets that have reached their end: a date at or before `now`, a
+    /// conversation that is archived or gone, or a schedule that has made its
+    /// last run or is gone. One that has stays ended though its conversation is
+    /// reopened or its schedule runs again, until it is given another end.
+    async fn ended_secrets(&self, now: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError>;
+    /// Whether `end` has come by `now`, as [`Self::ended_secrets`] takes it.
+    async fn is_over(&self, end: KeptUntil, now: DateTime<Utc>) -> Result<bool, StorageError>;
+    /// Keep `at` as when the secret was last used, unless a later use is kept.
+    async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
+    /// Record that an agent asks for a login, in place of the request
+    /// `replaces`. An agent that already waits for one of that name in the
+    /// same conversation has that request back, with `false`, and it is then
+    /// the later turn's, whose Stop ends it and whose schedules hear of it.
+    async fn create_login_request(
+        &self,
+        request: NewLoginRequest,
+        replaces: Option<Uuid>,
+    ) -> Result<(LoginRequest, bool), StorageError>;
+    async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
+    /// The schedules whose run made the request.
+    async fn login_request_schedules(&self, id: Uuid) -> Result<Vec<Uuid>, StorageError>;
+    /// The logins `session_id` is waiting for, or with none every session,
+    /// oldest first.
+    async fn waiting_login_requests(
+        &self,
+        session_id: Option<Uuid>,
+    ) -> Result<Vec<LoginRequest>, StorageError>;
+    /// Settle against the login as read, or decline with none. Only an
+    /// explicit grant may add the asking agent, in the same write. Return
+    /// None if the request or login changed first.
+    async fn settle_login_request(
+        &self,
+        id: Uuid,
+        login: Option<&SecretRecord>,
+        grant: Option<NewAuditEvent>,
+    ) -> Result<Option<LoginRequest>, StorageError>;
+    /// Settled answers still to be given to the conversation.
+    async fn pending_login_answers(&self) -> Result<Vec<(LoginRequest, String)>, StorageError>;
+    async fn finish_login_answer(&self, id: Uuid) -> Result<(), StorageError>;
     async fn get_managed_secret_value(&self, id: Uuid) -> Result<Option<String>, StorageError>;
     /// The registered secret values this store masks out of the conversation
     /// records it writes — turn input and replies, messages, tool calls, queued
@@ -1599,37 +1721,6 @@ pub trait ThreadStore: Send + Sync {
     /// `StorageError::NotFound` if `id` is unknown.
     async fn update_state(&self, id: Uuid, state: ThreadState) -> Result<(), StorageError>;
 
-    /// Harness thread associated with this Swage thread, when one exists.
-    async fn get_codex_thread_id(&self, _id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(None)
-    }
-
-    /// Replace the harness thread mapping. A changed permission envelope may
-    /// deliberately start a fresh Codex thread.
-    async fn set_codex_thread_id(
-        &self,
-        _id: Uuid,
-        _codex_thread_id: Option<&str>,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::ConstraintViolation(
-            "Codex thread mapping is unsupported by this store".to_string(),
-        ))
-    }
-
-    /// What the Codex thread of `set_codex_thread_id` was started with: the
-    /// session's tools it was offered and the settings it was opened under.
-    async fn get_codex_thread_setup_json(&self, _id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(None)
-    }
-
-    async fn set_codex_thread_setup_json(
-        &self,
-        _id: Uuid,
-        _setup_json: Option<&str>,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
     /// The conversation a maker's program keeps of this thread, when one
     /// does.
     async fn get_program_conversation(
@@ -1826,8 +1917,9 @@ pub trait PluginStore: Send + Sync {
 
     /// Change the grant and record its old and new IDs in one transaction,
     /// with who changed it. An agent's grant is refused unless the secret is
-    /// a managed one of an agent's as the grant is written. A person's grant
-    /// of what an agent had granted makes the grant the person's.
+    /// one an agent stored in Swage or the person's store. Check as the grant
+    /// is written. A person's grant of what an agent had granted makes
+    /// the grant the person's.
     async fn set_plugin_secret_grant(
         &self,
         declaration: &PluginSecretDeclaration,
@@ -1997,6 +2089,10 @@ pub trait ApprovalStore: Send + Sync {
     /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
     /// decision and reason. Returns how many questions were recorded.
+    ///
+    /// The Stop itself is recorded in the same write, so that work the turn
+    /// left waiting stays stopped even where the turn's own ending was
+    /// already being written.
     async fn record_turn_questions_stopped(
         &self,
         turn_id: Uuid,
@@ -2019,7 +2115,31 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
+    ) -> Result<StoredRememberedAnswer, StorageError> {
+        self.remember_answer_if_current(answer, approval_id, None)
+            .await
+    }
+
+    /// A mark made since a login question was answered ends that answer
+    /// even if it was still being written. Check in the same transaction.
+    async fn remember_answer_if_current(
+        &self,
+        answer: RememberedAnswer,
+        approval_id: Option<Uuid>,
+        login: Option<(Uuid, u32)>,
     ) -> Result<StoredRememberedAnswer, StorageError>;
+
+    /// Approve the question `id` where it still waits, and keep its answer,
+    /// in one write. `None` says that it no longer waited. `Some(false)`
+    /// says that it is approved and nothing is kept, since the login it is
+    /// about was marked or stopped being usable after the answer was given.
+    async fn approve_and_remember(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        answer: RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+    ) -> Result<Option<bool>, StorageError>;
 
     /// Every answer remembered for a question asked at `place`: those
     /// remembered for its session, for its topic, and for every session,
@@ -2145,6 +2265,9 @@ pub trait ScheduleStore: Send + Sync {
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError>;
 
+    /// The runs whose briefs the turn carried out.
+    async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError>;
+
     async fn list_schedule_runs(&self, schedule_id: Uuid)
     -> Result<Vec<ScheduleRun>, StorageError>;
 
@@ -2250,6 +2373,11 @@ pub trait ChannelQueueStore: Send + Sync {
     async fn list_channel_messages_by_turn(
         &self,
         turn_id: Uuid,
+    ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// The inbox rows with these ids, in the order they arrived.
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
     /// Attribute presented inbox rows to `turn_id`: the failed turn a
     /// queued channel message refused at admission took, which presented
@@ -3343,6 +3471,12 @@ mod tests {
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
             unimplemented!()
         }
+        async fn channel_messages(
+            &self,
+            _: &[Uuid],
+        ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
+            unimplemented!()
+        }
         async fn present_channel_messages_on(
             &self,
             _: Uuid,
@@ -3495,6 +3629,15 @@ mod tests {
             _: &str,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
+            unimplemented!()
+        }
+        async fn work_stopped(
+            &self,
+            _: &crate::model::QueuedTurnOptions,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
             unimplemented!()
         }
         async fn queued_api_request(
@@ -3684,6 +3827,19 @@ mod tests {
 
     #[async_trait]
     impl SecretStore for StubStorage {
+        async fn record_password_store_notice(
+            &self,
+            _: Uuid,
+            _: SecretProblem,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn password_store_notices(&self) -> Result<Vec<(Uuid, SecretProblem)>, StorageError> {
+            unimplemented!()
+        }
+        async fn clear_password_store_notice(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
             swage_core::RegisteredSecretValues::default()
         }
@@ -3695,7 +3851,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn create_secret(&self, _: NewSecretRecord) -> Result<SecretRecord, StorageError> {
+        async fn create_secret_answering(
+            &self,
+            _: NewSecretRecord,
+            _: LoginAnswer,
+        ) -> Result<Option<SecretRecord>, StorageError> {
             unimplemented!()
         }
         async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError> {
@@ -3716,6 +3876,66 @@ mod tests {
             unimplemented!()
         }
         async fn restore_secret(&self, _: Uuid) -> Result<SecretRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn set_secret_details_if_current(
+            &self,
+            _: Uuid,
+            _: String,
+            _: LoginDetails,
+            _: SecretChangeMaker<'_>,
+            _: Option<DateTime<Utc>>,
+        ) -> Result<SecretRecord, StorageError> {
+            unimplemented!()
+        }
+        async fn remove_secret(
+            &self,
+            _: Uuid,
+            _: SecretChangeMaker<'_>,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn ended_secrets(&self, _: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn is_over(&self, _: KeptUntil, _: DateTime<Utc>) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn record_secret_use(&self, _: Uuid, _: DateTime<Utc>) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn create_login_request(
+            &self,
+            _: NewLoginRequest,
+            _: Option<Uuid>,
+        ) -> Result<(LoginRequest, bool), StorageError> {
+            unimplemented!()
+        }
+        async fn get_login_request(&self, _: Uuid) -> Result<Option<LoginRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn login_request_schedules(&self, _: Uuid) -> Result<Vec<Uuid>, StorageError> {
+            unimplemented!()
+        }
+        async fn waiting_login_requests(
+            &self,
+            _: Option<Uuid>,
+        ) -> Result<Vec<LoginRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn pending_login_answers(&self) -> Result<Vec<(LoginRequest, String)>, StorageError> {
+            unimplemented!()
+        }
+        async fn finish_login_answer(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn settle_login_request(
+            &self,
+            _: Uuid,
+            _: Option<&SecretRecord>,
+            _: Option<NewAuditEvent>,
+        ) -> Result<Option<LoginRequest>, StorageError> {
             unimplemented!()
         }
         async fn get_managed_secret_value(&self, _: Uuid) -> Result<Option<String>, StorageError> {
@@ -4649,11 +4869,21 @@ mod tests {
         async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
-        async fn remember_answer(
+        async fn remember_answer_if_current(
             &self,
             _: RememberedAnswer,
             _: Option<Uuid>,
+            _: Option<(Uuid, u32)>,
         ) -> Result<StoredRememberedAnswer, StorageError> {
+            unimplemented!()
+        }
+        async fn approve_and_remember(
+            &self,
+            _: Uuid,
+            _: Option<&str>,
+            _: RememberedAnswer,
+            _: Option<(Uuid, u32)>,
+        ) -> Result<Option<bool>, StorageError> {
             unimplemented!()
         }
         async fn remembered_answers(
@@ -4711,6 +4941,9 @@ mod tests {
             unimplemented!()
         }
         async fn get_schedule_run(&self, _: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_runs_of_turn(&self, _: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
             unimplemented!()
         }
         async fn list_schedule_runs(&self, _: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
@@ -5409,6 +5642,7 @@ mod tests {
                 external_reference: None,
                 metadata: serde_json::json!({}),
                 value: Some("secret".into()),
+                details: LoginDetails::default(),
             }));
             std::mem::drop(t.list_secrets());
             std::mem::drop(t.get_secret(id));
@@ -5416,6 +5650,7 @@ mod tests {
                 id,
                 SecretRotation {
                     value: Some("rotated".into()),
+                    value_replaced_elsewhere: false,
                     external_reference: None,
                     metadata: serde_json::json!({}),
                 },

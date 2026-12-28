@@ -124,7 +124,7 @@ const SERVING_SECRET: &str = "FROM plugin_secret_grants g
      JOIN plugin_revisions r ON r.plugin_name = g.plugin_name AND r.revision = g.revision
      JOIN secrets s ON s.id = g.secret_id
      WHERE g.plugin_name = ?1 AND g.revision = ?2 AND g.declared_name = ?3 AND r.active = 1
-     AND s.status = 'active' AND
+     AND s.status = 'active' AND s.ended_at IS NULL AND
          (s.scope_kind = 'global' OR (s.scope_kind = 'plugin' AND s.scope_id = g.plugin_name))
      AND (?4 IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = ?4))
      AND (json_array_length(r.manifest, '$.provides.provider_wrappers') > 0
@@ -410,11 +410,43 @@ pub(super) fn take_back_agents_grants(
     id: Uuid,
     maker: SecretChangeMaker<'_>,
 ) -> rusqlite::Result<()> {
+    take_back_grants(
+        conn,
+        id,
+        "made_by_agent = 1",
+        "Took back an agent's grant of a secret that is now the person's",
+        maker,
+    )
+}
+
+/// Remove every grant of the secret `id`, whoever made it, recording each as
+/// taken back by `maker`, who is removing the secret.
+pub(super) fn take_back_every_grant(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    maker: SecretChangeMaker<'_>,
+) -> rusqlite::Result<()> {
+    take_back_grants(
+        conn,
+        id,
+        "TRUE",
+        "Took back a grant of a secret that was removed",
+        maker,
+    )
+}
+
+fn take_back_grants(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    which: &str,
+    summary: &str,
+    maker: SecretChangeMaker<'_>,
+) -> rusqlite::Result<()> {
     let taken_back = conn
-        .prepare(
-            "DELETE FROM plugin_secret_grants WHERE secret_id = ?1 AND made_by_agent = 1
-             RETURNING plugin_name, revision, declared_name",
-        )?
+        .prepare(&format!(
+            "DELETE FROM plugin_secret_grants WHERE secret_id = ?1 AND {which}
+             RETURNING plugin_name, revision, declared_name"
+        ))?
         .query_map([id.to_string()], |row| {
             Ok(PluginSecretDeclaration {
                 plugin_name: row.get(0)?,
@@ -426,14 +458,7 @@ pub(super) fn take_back_agents_grants(
     for declared in &taken_back {
         super::audit::insert_audit_event(
             conn,
-            grant_event(
-                declared,
-                "secret_revoked",
-                "Took back an agent's grant of a secret that is now the person's",
-                Some(id),
-                None,
-                maker,
-            ),
+            grant_event(declared, "secret_revoked", summary, Some(id), None, maker),
         )?;
     }
     Ok(())
@@ -690,9 +715,13 @@ impl PluginStore for SqliteStorage {
 
             if let Some(id) = secret_id {
                 if maker.by_agent {
+                    // The gateway marks an entry it saved in the person's
+                    // store with kept_with. A direct command has no such mark.
                     let agents: bool = transaction.query_row(
                         "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1
-                         AND owner_kind = ?2 AND backend_kind = 'managed')",
+                         AND owner_kind = ?2 AND (backend_kind = 'managed'
+                           OR (backend_kind = 'command'
+                               AND json_type(metadata_json, '$.kept_with') = 'object')))",
                         params![id.to_string(), AGENT_OWNER],
                         |row| row.get(0),
                     )?;
@@ -700,8 +729,10 @@ impl PluginStore for SqliteStorage {
                         return Ok(PluginSecretGrantChange::NotAnAgentsSecret);
                     }
                 }
+                super::secret::keep_ends_reached(&transaction, Utc::now())?;
                 let available: bool = transaction.query_row(
                     "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND status = 'active'
+                     AND ended_at IS NULL
                      AND (scope_kind = 'global' OR (scope_kind = 'plugin' AND scope_id = ?2)))",
                     params![id.to_string(), declared.plugin_name],
                     |row| row.get(0),
@@ -777,6 +808,10 @@ impl PluginStore for SqliteStorage {
     ) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
+            // Unlocking the password store may have taken the login past its end.
+            if secret.details.kept_until.is_some() {
+                super::secret::keep_ends_reached(&transaction, Utc::now())?;
+            }
             let still_current: bool = transaction.query_row(
                 &format!(
                     "SELECT EXISTS (SELECT 1 {SERVING_SECRET}
@@ -794,6 +829,7 @@ impl PluginStore for SqliteStorage {
             )?;
             if still_current {
                 super::audit::insert_audit_event(&transaction, event)?;
+                super::secret::keep_last_use(&transaction, secret.id, Utc::now())?;
             }
             transaction.commit()?;
             Ok(still_current)

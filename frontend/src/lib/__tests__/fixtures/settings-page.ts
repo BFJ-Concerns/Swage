@@ -253,7 +253,7 @@ export async function editingAcrossReadings(tab: "generation" | "providers" | "t
 }
 
 export function offerSavedKey() {
-  vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+  vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
 }
 
 export function changeKey(source: "paste" | "selection") {
@@ -270,6 +270,7 @@ export function openInstallation(): void {
   window.localStorage.clear();
   vi.mocked(pluginsApi.listPlugins).mockReset().mockResolvedValue([]);
   vi.mocked(pluginsApi.readPluginListing).mockReset().mockResolvedValue(listing([]));
+  vi.mocked(settingsApi.fetchProviderSignIn).mockReset().mockResolvedValue({ status: "signed_out", account: null });
   vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
   vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
   vi.mocked(settingsApi.fetchSettingsChoices).mockReset().mockResolvedValue({ catalogues: [] });
@@ -283,6 +284,7 @@ export function openInstallation(): void {
     providers: Object.fromEntries(Object.entries(payload.providers).map(([id, { api_key, ...provider }]) => [id, {
       ...provider,
       api_key_secret_ref: provider.api_key_secret_ref ?? (api_key ? `secret://managed/${id}` : null),
+      program_setup: provider.program_setup ?? false,
       has_credential: Boolean(provider.api_key_secret_ref || provider.api_key_env || api_key),
     }])),
     default_provider: payload.default_provider,
@@ -304,6 +306,7 @@ export function openInstallation(): void {
     sessions: payload.sessions ?? held.sessions,
     memory: payload.memory ?? held.memory,
     judge: payload.judge ?? held.judge,
+    logins: payload.logins ?? held.logins,
     attachments: payload.attachments ?? held.attachments,
     voice: payload.voice ?? held.voice,
     restart_required: true,

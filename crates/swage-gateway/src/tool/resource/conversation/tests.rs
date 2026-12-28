@@ -662,9 +662,10 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         .await
         .unwrap();
     let line = format!(
-        "start of file {} booking {} Delivery\nMonday parcel-secret",
+        "start of file {} booking {} Delivery\nMonday parcel-secret {} hidden-ending",
         "a".repeat(4000),
-        "b".repeat(150)
+        "b".repeat(150),
+        "c".repeat(1472)
     );
     let lookup = NewToolCall {
         turn_id: turn.id,
@@ -714,6 +715,40 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         })
         .await
         .unwrap();
+    let explain = json!({"operation":"get_thread","explain":true});
+    let explanation = tool.execute(explain.clone(), &context).await.unwrap();
+    for (position, id, name, arguments, result, status) in [
+        (3, "guide", "conversation", explain, explanation, "success"),
+        (
+            4,
+            "missing",
+            "conversation",
+            json!({"operation":"get_thread"}),
+            json!({"error":"The requested thread is unavailable"}),
+            "error",
+        ),
+        (
+            5,
+            "failed-read",
+            "tool_result_read",
+            json!({}),
+            json!("The reference was malformed"),
+            "error",
+        ),
+    ] {
+        store
+            .create_tool_call(NewToolCall {
+                call_id: id.into(),
+                tool: name.into(),
+                arguments: arguments.to_string(),
+                result: Some(result.to_string()),
+                status: Some(status.into()),
+                position,
+                ..lookup.clone()
+            })
+            .await
+            .unwrap();
+    }
     let mut reply = append_message(thread, Role::Assistant, "Expected Monday");
     reply.turn_id = Some(turn.id);
     let reply = store.append_message(reply).await.unwrap();
@@ -750,6 +785,23 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
             "query":{"around_message_id":reply.id,"around_call_id":call,"text":text}
         })
     };
+    // A value registered since the search now crosses the edge of the
+    // longer passage. Neither a partial quote nor a hit may reveal it.
+    store
+        .registered_secret_values()
+        .replace(vec!["parcel-secret".into(), "hidden-ending".into()]);
+    for (id, words) in [
+        ("guide", "around_message_id"),
+        ("missing", "thread is unavailable"),
+        ("failed-read", "reference was malformed"),
+    ] {
+        let page = tool.execute(search(words), &context).await.unwrap();
+        let hits = page["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{page}");
+        assert_eq!(hits[0]["call_id"], id);
+        let opened = tool.execute(open(id, words), &context).await.unwrap();
+        assert!(opened.to_string().contains(words));
+    }
     let detail = tool
         .execute(open("lookup-1", "monday"), &context)
         .await
@@ -761,6 +813,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     assert!(passage.contains("booking") && passage.contains("Delivery\nMonday"));
     assert!(!passage.contains("start of file"));
     assert!(!detail.to_string().contains("parcel-secret"));
+    assert!(!passage.contains("hidden"));
     assert_eq!(calls[0]["truncated"], true);
     let mut incomplete = open("lookup-1", "monday");
     incomplete["query"]["text"] = json!(null);
@@ -768,6 +821,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         incomplete,
         open("lookup-2", "monday"),
         open("lookup-1", "parcel-sec"),
+        open("lookup-1", "hidden"),
         open("history", "Monday"),
         open("lookup-1", " "),
     ] {
@@ -788,6 +842,10 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     // The whole reads include an earlier search answer inside the reply.
     store
         .update_response(turn.id, "Expected Monday")
+        .await
+        .unwrap();
+    store
+        .update_structured_output(turn.id, &json!({"day":"Monday"}))
         .await
         .unwrap();
     let reader = store
@@ -861,7 +919,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
                 .to_string(),
             result: Some(json!({"output":page.to_string(),"tool":"conversation"}).to_string()),
             position: reread_position,
-            ..lookup
+            ..lookup.clone()
         })
         .await
         .unwrap();
@@ -890,6 +948,59 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
             tool.execute(search(hidden), &context).await.unwrap()["matches"],
             json!([])
         );
+    }
+
+    // Register a value after reading the branch but before focusing its
+    // result. Both the preview and the match must reflect the change.
+    let anchor = store
+        .append_message(append_message(
+            thread,
+            Role::User,
+            format!("{}amber-ending", "x".repeat(75)),
+        ))
+        .await
+        .unwrap();
+    let child = store
+        .create_branch_beside(thread, anchor.id, false, None, None)
+        .await
+        .unwrap()
+        .child_thread_id;
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: child,
+            agent_id: lookup.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: turn.id,
+            result: Some(json!("parcel amber-ending").to_string()),
+            ..lookup
+        })
+        .await
+        .unwrap();
+    let mut reply = append_message(child, Role::Assistant, "Delivered");
+    reply.turn_id = Some(turn.id);
+    let reply = store.append_message(reply).await.unwrap();
+    for text in ["parcel", "amber"] {
+        store.registered_secret_values().replace(vec![]);
+        let request = json!({"operation":"get_thread","path":{"id":child},
+            "query":{"around_message_id":reply.id,"around_call_id":"lookup-1","text":text}});
+        let result = crate::handlers::conversations::REGISTER_DURING_READ
+            .scope("amber-ending".into(), tool.execute(request, &context))
+            .await;
+        if text == "amber" {
+            assert!(result.is_err());
+        } else {
+            let detail = result.unwrap();
+            let preview = detail["branch"]["branched_from_preview"].as_str().unwrap();
+            assert!(preview.starts_with("xxx") && !preview.contains("amber"));
+            assert!(!detail.to_string().contains("amber"));
+        }
     }
 }
 

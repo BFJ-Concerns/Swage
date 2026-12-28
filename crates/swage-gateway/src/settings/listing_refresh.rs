@@ -1033,6 +1033,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some("SWAGE_LISTING_KEY_READ_ONCE_TEST".into()),
+                details: Default::default(),
             })
             .await
             .unwrap();

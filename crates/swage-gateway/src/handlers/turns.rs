@@ -345,6 +345,7 @@ pub(crate) async fn accept_submission(
                 retry_of: req.retry_of,
                 output_schema: req.output_schema,
                 compaction_focus: req.compaction_focus,
+                ..Default::default()
             });
             let queued = crate::turn_queue::queue_arrival(
                 &state,
@@ -586,6 +587,9 @@ fn serving_models(snapshot: &str) -> Result<Vec<TurnServingModel>, serde_json::E
     let native_models = evidence
         .provider_attempts
         .into_iter()
+        // An installed program's own word on its models is in the evidence
+        // beside these, by the names the program has for them.
+        .filter(|attempt| attempt.route_id != crate::installed_program::ATTEMPT_ROUTE)
         .filter_map(|attempt| {
             let served = attempt.outcome == ProviderAttemptOutcome::Succeeded
                 || (attempt.contributed_output

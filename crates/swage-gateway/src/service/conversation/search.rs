@@ -57,10 +57,7 @@ impl ConversationService {
         session: &Session,
         secrets: &[String],
     ) -> Result<SessionLabel, GatewayError> {
-        let preview = |mut text: String| {
-            mask_record_text(&mut text, secrets);
-            super::message_preview(&text)
-        };
+        let preview = |text| super::message_preview(text, secrets);
         if let Some(opening) = self
             .storage
             .session_opening(session.id)
@@ -157,6 +154,9 @@ impl ConversationService {
                 None => HashSet::new(),
             };
             for mut message in detail.messages.into_iter().rev() {
+                // The only hit can be the oldest reply in a long thread.
+                // Give Stop a turn even on a miss or an inherited message.
+                tokio::task::yield_now().await;
                 let key = (session_key, thread_key, message.position);
                 if inherited.contains(&(message.position, message.timestamp))
                     || cursor.is_some_and(|(start, _)| key > start)
@@ -329,14 +329,38 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             Some(actual) => (&actual.tool, &actual.arguments),
             None => (&call.tool, &call.arguments),
         };
+        // An explanation describes the operation without performing it.
+        // A failed call reports its own error, even for a history reader.
+        if arguments.get("explain") == Some(&Value::Bool(true))
+            || call
+                .status
+                .as_deref()
+                .is_some_and(|status| status != "success")
+        {
+            continue;
+        }
         let operation = arguments.get("operation").and_then(Value::as_str);
         if tool == crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL {
-            call.result = None;
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("output");
+            }
         } else if tool == CONVERSATION.kind() {
             match operation {
-                Some(
-                    "search_conversations" | "get_thread" | "get_conversation" | "abandon_thread",
-                ) => call.result = None,
+                Some("search_conversations") => {
+                    if let Some(fields) = result.as_object_mut() {
+                        fields.remove("matches");
+                        fields.remove("next_cursor");
+                    }
+                }
+                Some("get_thread" | "get_conversation" | "abandon_thread") => {
+                    if let Some(fields) = result.as_object_mut() {
+                        fields.remove("messages");
+                        fields.remove("queued");
+                        if let Some(branch) = fields.get_mut("branch") {
+                            remove_previews(branch);
+                        }
+                    }
+                }
                 Some(
                     "list_recent_sessions"
                     | "list_conversations"
@@ -353,6 +377,7 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             && let Some(fields) = result.as_object_mut()
         {
             fields.remove("assistant_response");
+            fields.remove("structured_output");
         }
     }
 }
@@ -374,47 +399,56 @@ fn remove_previews(value: &mut Value) {
 
 impl ConversationService {
     pub(crate) fn focus_result(
-        &self,
         message: &mut MessageView,
         call_id: &str,
         text: &str,
+        secrets: Arc<Vec<String>>,
     ) -> Result<(), GatewayError> {
         validate_query(text)?;
-        let sought = SoughtText::new(text, self.storage.registered_secret_values().current())?;
-        exclude_transcript_copies(message);
-        mask_message(message, &sought.secrets);
-        // Providers can reuse an id across rounds of a reply. Keep the
-        // matching passages in order, even if more than one qualifies.
-        let mut matched = false;
-        message.parts.retain_mut(|part| {
-            let MessagePart::ToolCall { call } = part else {
-                return true;
-            };
-            if call.call_id != call_id {
-                return false;
-            }
-            let Some(result) = &mut call.result else {
-                return false;
-            };
-            let mut reading = ResultReading::default();
-            reading.read(result, &sought.text);
-            let Some(found) = reading.found else {
-                return false;
-            };
-            let passage = quoted(&reading.text, found, 1500);
-            call.truncated |= passage != reading.text;
-            *result = Value::String(passage);
-            matched = true;
-            true
-        });
-        if !matched {
-            return Err(GatewayError::Storage(StorageError::NotFound {
-                entity: "matching tool result".into(),
-                id: message.id.to_string(),
-            }));
-        }
-        Ok(())
+        let sought = SoughtText::new(text, secrets)?;
+        focus_passage(message, call_id, &sought.text, &sought.secrets)
     }
+}
+
+fn focus_passage(
+    message: &mut MessageView,
+    call_id: &str,
+    pattern: &Regex,
+    secrets: &[String],
+) -> Result<(), GatewayError> {
+    exclude_transcript_copies(message);
+    mask_message(message, secrets);
+    // Providers can reuse an id across rounds of a reply. Keep the
+    // matching passages in order, even if more than one qualifies.
+    let mut matched = false;
+    message.parts.retain_mut(|part| {
+        let MessagePart::ToolCall { call } = part else {
+            return true;
+        };
+        if call.call_id != call_id {
+            return false;
+        }
+        let Some(result) = &mut call.result else {
+            return false;
+        };
+        let mut reading = ResultReading::default();
+        reading.read(result, pattern);
+        let Some(found) = reading.found else {
+            return false;
+        };
+        let passage = quoted(&reading.text, found, 1500);
+        call.truncated |= passage != reading.text;
+        *result = Value::String(passage);
+        matched = true;
+        true
+    });
+    if !matched {
+        return Err(GatewayError::Storage(StorageError::NotFound {
+            entity: "matching tool result".into(),
+            id: message.id.to_string(),
+        }));
+    }
+    Ok(())
 }
 
 fn result_excerpt(value: &Value, pattern: &Regex) -> Option<String> {

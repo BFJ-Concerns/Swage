@@ -302,6 +302,12 @@ pub struct EffectReceipt {
 pub trait WorkflowHost: Send + Sync {
     fn record(&self, _kind: &str, _message: String) {}
 
+    /// Whether this call is still in the part of the journal written
+    /// when the script header applied to every worker turn.
+    fn replaying_legacy_worker_options(&self) -> bool {
+        false
+    }
+
     fn budget_spent(&self) -> u64 {
         0
     }

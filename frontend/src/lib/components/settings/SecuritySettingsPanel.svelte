@@ -13,8 +13,6 @@
   import { choiceValues, type SettingsChoicesResponse } from "../../settings-choices";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
-  import StoredSecretProblems from "./StoredSecretProblems.svelte";
-  import WebsitePasswords from "./WebsitePasswords.svelte";
   import WebsiteSignIn from "./WebsiteSignIn.svelte";
   import { CHECK_LABELS, relaxedBy, topicsWithOwnChecks, type TopicOwnChecks } from "../../security-settings";
   import { listTopics } from "../../api/topics";
@@ -75,8 +73,11 @@
   const PRESET_LABELS: Record<PermissionPreset, string> = {
     workspace: "Workspace — asks at the boundary",
     read_only: "Read-only — reads and browses, never acts",
+    takes_what_it_needs: "Gets what it needs — asks only for what is on the list",
+    unrestricted_but_asks: "No limits — asks only for what is on the list",
     unrestricted: "Unrestricted — asks nothing, no sandbox",
   };
+  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
   const approvalWords = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry
     : [entry.tool, entry.timeout != null && `after ${entry.timeout} seconds`, entry.timeout_policy].filter(Boolean).join(", ");
   // Each check by its name here, and what a set of checks makes of it.
@@ -339,8 +340,10 @@
           <div class="setting-control">
             <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => beginEdit("permission_preset")}>
               <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
-              {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
-                <option {value}>{label}</option>
+              {#each Object.keys(PRESET_LABELS) as PermissionPreset[] as value (value)}
+                {#if OFFERED.includes(value) || value === presetDefault}
+                  <option {value}>{PRESET_LABELS[value]}</option>
+                {/if}
               {/each}
             </select>
           </div>
@@ -406,11 +409,7 @@
 </section>
 
 <RememberedAnswers {topicId} />
-{#if !topicId}
-  <StoredSecretProblems />
-  <WebsitePasswords />
-  <WebsiteSignIn {onNavigate} />
-{/if}
+{#if !topicId}<WebsiteSignIn {onNavigate} />{/if}
 
 <style>
   .in-force {

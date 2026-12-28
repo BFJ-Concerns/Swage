@@ -1,7 +1,7 @@
 //! A turn's sandbox policy, kept current with the record between tool calls.
 //!
 //! What a turn's commands may reach is derived in one place,
-//! [`PolicySource::reach`], from what the record holds when it is called. A
+//! [`PolicySource::derive`], from what the record holds when it is called. A
 //! turn derives it when its dispatcher is built and again at the first tool
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
@@ -15,8 +15,9 @@
 //!
 //! Two rules make a change reach the turns that are running:
 //!
-//! - **Whatever a policy depends on is read inside [`PolicySource::reach`]**,
-//!   from the record, never handed to a running sandbox by the code that
+//! - **Whatever a policy depends on is read inside [`PolicySource::derive`]**,
+//!   from the record or from what the turn itself has taken
+//!   ([`TurnAccess`]), never handed to a running sandbox by the code that
 //!   changed it. A grant a later derivation would not find is not a grant.
 //! - **The code that changes the record says so**: it writes the change,
 //!   then calls `state.sandbox_grants.changed()`, before it lets the turn go
@@ -31,18 +32,14 @@
 //! fails: the call is refused, never run under a policy the record no longer
 //! gives.
 
-use crate::tool::workspace::{led_elsewhere, led_elsewhere_under};
+use crate::tool::workspace::led_elsewhere;
 use tokio::sync::{RwLock, RwLockReadGuard, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::dispatcher::{
-    PolicyRoots, SandboxBackend, apply_worker_placement_permission,
-    build_sandbox_config_with_placement, build_turn_sandbox, grant_remembered_locations,
+    PolicyRoots, SandboxBackend, build_sandbox_config_with_placement, build_turn_sandbox,
 };
-use super::{
-    AgentConfig, AppState, Arc, ExecutionIsolation, Sandbox, TrustedWorkspacePolicy, Uuid,
-    load_workspace_attachment_access,
-};
+use super::{Arc, ExecutionIsolation, Sandbox, TurnAccess, Uuid};
 
 /// Counts the changes made to what sandbox policies are derived from. One
 /// count serves the whole gateway: a change names no session, and a turn it
@@ -75,16 +72,8 @@ impl SandboxGrants {
 /// derive it again while it runs.
 pub(super) struct PolicySource {
     pub(super) skill_files: crate::skill::TurnSkillFiles,
-    pub(super) state: AppState,
-    pub(super) config: swage_config::ResolvedConfig,
-    pub(super) agent_config: AgentConfig,
-    pub(super) session_metadata: Option<serde_json::Value>,
-    pub(super) topic_id: Option<Uuid>,
-    pub(super) active_workspace_attachment_id: Option<Uuid>,
-    pub(super) session_id: Option<Uuid>,
-    /// A delegation builds the sandbox before its child session exists.
-    /// The build and its audit still belong to the sender.
-    pub(super) delegated_session: std::sync::OnceLock<Uuid>,
+    /// What the turn may use. The policy asks it for the folders to open.
+    pub(super) access: Arc<TurnAccess>,
     pub(super) turn_id: Option<Uuid>,
     /// The turn's git credential bridge, which every policy derived for the
     /// turn points git at.
@@ -92,122 +81,35 @@ pub(super) struct PolicySource {
 }
 
 impl PolicySource {
-    /// The locations the record grants the turn now, with the access each
-    /// is granted for. Every grant a sandboxed command is to see joins the
-    /// policy here.
-    async fn workspace_policy(&self) -> TrustedWorkspacePolicy {
-        let attachments = match self.topic_id {
-            Some(topic_id) => {
-                match load_workspace_attachment_access(&self.state.storage, topic_id).await {
-                    Ok(access) => Some(access),
-                    Err(error) => {
-                        tracing::warn!(%topic_id, %error, "cannot read the topic's attachments; remembered locations are mounted read-only");
-                        None
-                    }
-                }
-            }
-            None => Some(Vec::new()),
-        };
-        let attachments_known = attachments.is_some();
-        let mut policy = TrustedWorkspacePolicy::from_attachments(
-            attachments.unwrap_or_default(),
-            self.active_workspace_attachment_id,
-        );
-        if super::worker_placement_metadata_present(self.session_metadata.as_ref()) {
-            apply_worker_placement_permission(
-                &mut policy,
-                &self.agent_config,
-                self.placement_access().await,
-            );
-        }
-        // The attachments were looked at as they were read; a placed worker's
-        // directory is the one its session recorded.
-        policy.active_workspace.take_if(|grant| {
-            let place = led_elsewhere_under(&self.state.config_root, &grant.path);
-            if let Some(place) = &place {
-                tracing::warn!(path = %grant.path.display(), place = %place.display(), "the turn's folder now leads somewhere else; it is left out of the sandbox");
-            }
-            place.is_some()
-        });
-        let answers =
-            crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
-                .await;
-        grant_remembered_locations(
-            &mut policy,
-            &answers,
-            self.session_metadata.as_ref(),
-            attachments_known,
-        );
-        policy
-    }
-
-    /// A worktree can be outside the folder that authorised it. Its path
-    /// alone cannot tell whether the source still allows writes.
-    async fn placement_access(&self) -> Option<swage_protocol::client::question::LocationAccess> {
-        use swage_protocol::client::question::LocationAccess;
-        let access = |write| {
-            if write {
-                LocationAccess::Write
-            } else {
-                LocationAccess::Read
-            }
-        };
-        let Some(session_id) = self
-            .session_id
-            .or_else(|| self.delegated_session.get().copied())
-        else {
-            // Provisioning only. bind_placement checks the child session
-            // before the worker can make its first call.
-            let write = self
-                .session_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get(super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            return Some(access(write));
-        };
-        let session = match self.state.storage.get_session(session_id).await {
-            Ok(Some(session)) => session,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(%session_id, %error, "cannot read the session a worker's placement is recorded in");
-                return None;
-            }
-        };
-        match super::reauthorise_session_worker_placement(&self.state, &session).await {
-            Ok(placement) => placement
-                .filter(|place| place.path == self.agent_config.working_directory)
-                .map(|place| access(place.can_write)),
-            Err(error) => {
-                tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
-                None
-            }
-        }
-    }
-
     /// What the turn's commands may reach as the record stands: the one
     /// derivation, made when the turn's dispatcher is built and again after
     /// every change.
     async fn derive(&self) -> Result<Derived, swage_core::SandboxError> {
-        let roots = PolicyRoots::from_environment(&self.state.config_root)?;
-        let placement = self.state.provider_call_placement_file.as_deref();
-        let workspace_policy = self.workspace_policy().await;
+        let TurnAccess {
+            state,
+            config,
+            agent_config,
+            ..
+        } = &*self.access;
+        let roots = PolicyRoots::from_environment(&state.config_root)?;
+        let placement = state.provider_call_placement_file.as_deref();
+        let folders = self.access.folders().await;
         let mut policy = build_sandbox_config_with_placement(
-            &self.agent_config,
-            Some(&workspace_policy),
+            agent_config,
+            Some(&folders),
             &roots,
-            &self.config,
+            config,
             placement,
         )?;
-        for path in self.skill_files.read_roots(&self.state.config_root) {
+        for path in self.skill_files.read_roots(&state.config_root) {
             if !policy.read_only_paths.contains(&path) {
                 policy.read_only_paths.push(path);
             }
         }
         // The gateway takes a request from its own machine as the person's.
-        policy.refused_ports.extend(self.state.gateway_port);
+        policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
-            places: places_told_by(&policy, &workspace_policy.read_only_limits),
+            places: places_told_by(&policy, &folders.read_only_limits),
             reach: policy,
         })
     }
@@ -224,15 +126,15 @@ impl PolicySource {
         // configuration that signs nothing leaves sandboxed git signing
         // nothing.
         let signer = match crate::git_signer::SigningConfig::from_host_git(
-            &self.agent_config.working_directory,
+            &self.access.agent_config.working_directory,
         )
         .await
         {
             // What the sandbox may write, so that the host never runs a
             // signing program the sandbox could have replaced.
             Some(signing) => Some(crate::git_signer::SignerServer::start(
-                self.state.storage.clone(),
-                self.session_id,
+                self.access.state.storage.clone(),
+                self.access.session_id,
                 self.turn_id,
                 signing.refusing_programs_under(&reach.write_paths),
             )?),
@@ -240,6 +142,7 @@ impl PolicySource {
         };
         let mut sandbox = reach.clone();
         self.credentials.configure(&mut sandbox)?;
+        self.access.open_logins_to(&mut sandbox)?;
         if let Some(signer) = &signer {
             signer.configure(&mut sandbox)?;
         }
@@ -392,7 +295,7 @@ impl TurnSandbox {
         source: PolicySource,
         egress: Option<swage_sandbox::EgressSetup>,
     ) -> Result<Self, swage_core::SandboxError> {
-        if let Some(directory) = &source.agent_config.tool_output_directory {
+        if let Some(directory) = &source.access.agent_config.tool_output_directory {
             tokio::fs::create_dir_all(directory)
                 .await
                 .map_err(|error| swage_core::SandboxError::SpawnFailed {
@@ -402,12 +305,13 @@ impl TurnSandbox {
                     ),
                 })?;
         }
-        let grants = source.state.sandbox_grants.clone();
+        let grants = source.access.state.sandbox_grants.clone();
         let ended = CancellationToken::new();
         // The session's preset decides with the configuration, for every
         // build a delegated one included: unrestricted runs unsandboxed.
-        let requested = super::workspace::session_policy(&source.config, &source.state.config)
-            .requests_sandbox();
+        let requested =
+            super::workspace::session_policy(&source.access.config, &source.access.state.config)
+                .requests_sandbox();
         if !requested {
             return Ok(Self {
                 source,
@@ -428,8 +332,8 @@ impl TurnSandbox {
         let policy = Arc::new(source.policy(reach).await?);
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         let build = build_turn_sandbox(
-            &source.state,
-            &source.config,
+            &source.access.state,
+            &source.access.config,
             policy.sandbox(),
             egress.clone(),
         )
@@ -460,18 +364,19 @@ impl TurnSandbox {
         &self,
         session_id: Uuid,
     ) -> Result<(), swage_core::SandboxError> {
-        if !super::worker_placement_metadata_present(self.source.session_metadata.as_ref()) {
+        let access = &self.source.access;
+        if !super::worker_placement_metadata_present(access.session_metadata.as_ref()) {
             return Ok(());
+        }
+        if *access.delegated_session.get_or_init(|| session_id) != session_id {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "the worker's folder belongs to another session".into(),
+            });
         }
         let Some(live) = &self.live else {
             return Ok(());
         };
         let mut current = live.write().await;
-        if *self.source.delegated_session.get_or_init(|| session_id) != session_id {
-            return Err(swage_core::SandboxError::Unavailable {
-                message: "the worker's folder belongs to another session".into(),
-            });
-        }
         self.derive_again(&mut current, self.grants.revision())
             .await
     }
@@ -509,7 +414,8 @@ impl TurnSandbox {
         let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
             return Vec::new();
         };
-        crate::egress::hosts_refused_since(self.source.state.storage.as_ref(), turn_id, since).await
+        let storage = &self.source.access.state.storage;
+        crate::egress::hosts_refused_since(storage.as_ref(), turn_id, since).await
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so
@@ -574,8 +480,8 @@ impl TurnSandbox {
             return Ok(());
         }
         let build = build_turn_sandbox(
-            &self.source.state,
-            &self.source.config,
+            &self.source.access.state,
+            &self.source.access.config,
             policy.sandbox(),
             self.egress.clone(),
         )
@@ -628,7 +534,7 @@ impl TurnSandbox {
         &self,
         reach: &swage_sandbox::SandboxConfig,
     ) -> Result<(), swage_core::StorageError> {
-        let (entity_kind, entity_id) = match (self.source.turn_id, self.source.session_id) {
+        let (entity_kind, entity_id) = match (self.source.turn_id, self.source.access.session_id) {
             (Some(turn_id), _) => ("turn", turn_id.to_string()),
             (None, Some(session_id)) => ("session", session_id.to_string()),
             // A dispatcher built for no turn and no session: the gateway's
@@ -636,11 +542,12 @@ impl TurnSandbox {
             (None, None) => ("gateway", "sandbox".to_owned()),
         };
         self.source
+            .access
             .state
             .storage
             .create_audit_event(swage_storage::NewAuditEvent {
                 id: format!("sandbox-policy-changed-{}", Uuid::new_v4()),
-                session_id: self.source.session_id,
+                session_id: self.source.access.session_id,
                 entity_kind: entity_kind.into(),
                 entity_id,
                 event_kind: "sandbox_policy_changed".into(),
@@ -659,11 +566,12 @@ impl Sandbox for TurnSandbox {
         Ok(())
     }
 
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: serde_json::Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
@@ -680,7 +588,7 @@ impl Sandbox for TurnSandbox {
                 message: "this turn runs no sandbox process".into(),
             })?;
         sandbox
-            .execute_tool_with_stop(tool_name, params, stop)
+            .execute_tool_in_call(tool_name, params, stop, environment)
             .await
     }
 
@@ -699,7 +607,7 @@ impl Sandbox for TurnSandbox {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{GatewayDispatcherRequest, build_gateway_dispatcher};
+    use super::super::{AgentConfig, AppState, GatewayDispatcherRequest, build_gateway_dispatcher};
     use super::*;
     use crate::service::{CreateWorkspaceAttachmentRequest, WorkspaceAttachmentService};
     use crate::test_support::{MockProvider, SandboxedFileTool, sandboxed_turn_config};
@@ -801,20 +709,25 @@ mod tests {
         )
         .unwrap();
         let mut source = PolicySource {
-            delegated_session: Default::default(),
-            state,
-            config,
+            access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
+                state,
+                config,
+                agent_config: AgentConfig::new("worker").with_tool_root(
+                    root.path(),
+                    vec![root.path().to_owned()],
+                    crate::turn::ToolRootSource::ManagedScratch,
+                ),
+                session_metadata: None,
+                topic_id: None,
+                active_workspace_attachment_id: None,
+                session_id: None,
+                handed_on: None,
+                taken: Default::default(),
+                logins: Default::default(),
+            }),
             credentials,
-            agent_config: AgentConfig::new("worker").with_tool_root(
-                root.path(),
-                vec![root.path().to_owned()],
-                crate::turn::ToolRootSource::ManagedScratch,
-            ),
             skill_files: Default::default(),
-            session_metadata: None,
-            topic_id: None,
-            active_workspace_attachment_id: None,
-            session_id: None,
             turn_id: None,
         };
 
@@ -826,13 +739,19 @@ mod tests {
         std::fs::write(&path, replacement).unwrap();
         let alias = root.path().join("alias.toml");
         std::fs::hard_link(&previous, &alias).unwrap();
-        source.config.permission_preset = PermissionPreset::Workspace;
+        Arc::get_mut(&mut source.access)
+            .unwrap()
+            .config
+            .permission_preset = PermissionPreset::Workspace;
         let error = source.derive().await.err().expect("a second name");
         assert!(error.to_string().contains("has another name"), "{error}");
         std::fs::remove_file(alias).unwrap();
 
         for preset in [PermissionPreset::ReadOnly, PermissionPreset::Workspace] {
-            source.config.permission_preset = preset;
+            Arc::get_mut(&mut source.access)
+                .unwrap()
+                .config
+                .permission_preset = preset;
             let policy = source.derive().await.unwrap().reach;
             assert!(policy.read_only_paths.contains(&path), "{preset:?}");
             assert_eq!(
@@ -874,7 +793,6 @@ mod tests {
         let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
         attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
         let source = PolicySource {
-            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -882,14 +800,21 @@ mod tests {
                 Some(state.config_root.clone()),
             )
             .unwrap(),
-            state,
-            config,
-            agent_config: AgentConfig::new("gateway").with_workspace(&folder, vec![folder.clone()]),
+            access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
+                state,
+                config,
+                agent_config: AgentConfig::new("gateway")
+                    .with_workspace(&folder, vec![folder.clone()]),
+                session_metadata: None,
+                topic_id: Some(topic_id),
+                active_workspace_attachment_id: None,
+                session_id: None,
+                handed_on: None,
+                taken: Default::default(),
+                logins: Default::default(),
+            }),
             skill_files: Default::default(),
-            session_metadata: None,
-            topic_id: Some(topic_id),
-            active_workspace_attachment_id: None,
-            session_id: None,
             turn_id: None,
         };
         let sandbox = TurnSandbox::start(source, None).await.unwrap();
@@ -943,7 +868,6 @@ mod tests {
             .await
             .unwrap();
         let source = PolicySource {
-            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -951,15 +875,21 @@ mod tests {
                 Some(state.config_root.clone()),
             )
             .unwrap(),
-            state,
-            config,
-            agent_config: AgentConfig::new("gateway")
-                .with_workspace(&project, vec![project.clone()]),
+            access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
+                state,
+                config,
+                agent_config: AgentConfig::new("gateway")
+                    .with_workspace(&project, vec![project.clone()]),
+                session_metadata: None,
+                topic_id: Some(topic_id),
+                active_workspace_attachment_id: None,
+                session_id: None,
+                handed_on: None,
+                taken: Default::default(),
+                logins: Default::default(),
+            }),
             skill_files: Default::default(),
-            session_metadata: None,
-            topic_id: Some(topic_id),
-            active_workspace_attachment_id: None,
-            session_id: None,
             turn_id: None,
         };
         let sandbox = TurnSandbox::start(source, None).await.unwrap();
@@ -1001,7 +931,6 @@ mod tests {
         let worktree = state.config_root.join(&made);
         std::fs::create_dir_all(&worktree).unwrap();
         let source = PolicySource {
-            delegated_session: Default::default(),
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
                 None,
@@ -1009,18 +938,24 @@ mod tests {
                 Some(state.config_root.clone()),
             )
             .unwrap(),
-            state,
-            config,
-            agent_config: AgentConfig::new("worker")
-                .with_workspace(&worktree, vec![worktree.clone()]),
+            access: Arc::new(TurnAccess {
+                delegated_session: Default::default(),
+                state,
+                config,
+                agent_config: AgentConfig::new("worker")
+                    .with_workspace(&worktree, vec![worktree.clone()]),
+                session_metadata: Some(serde_json::json!({
+                    crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: worktree,
+                    crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+                })),
+                topic_id: Some(topic_id),
+                active_workspace_attachment_id: None,
+                session_id: None,
+                handed_on: None,
+                taken: Default::default(),
+                logins: Default::default(),
+            }),
             skill_files: Default::default(),
-            session_metadata: Some(serde_json::json!({
-                crate::turn::WORKER_PLACEMENT_CWD_METADATA_KEY: worktree,
-                crate::turn::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
-            })),
-            topic_id: Some(topic_id),
-            active_workspace_attachment_id: None,
-            session_id: None,
             turn_id: None,
         };
         let sandbox = TurnSandbox::start(source, None).await.unwrap();
@@ -1177,15 +1112,20 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
-                delegated_session: Default::default(),
+                access: Arc::new(TurnAccess {
+                    delegated_session: Default::default(),
+                    state: state.clone(),
+                    config,
+                    agent_config,
+                    session_metadata: None,
+                    topic_id: Some(topic_id),
+                    active_workspace_attachment_id: None,
+                    session_id: Some(session.id),
+                    handed_on: None,
+                    taken: Default::default(),
+                    logins: Default::default(),
+                }),
                 skill_files: Default::default(),
-                state: state.clone(),
-                config,
-                agent_config,
-                session_metadata: None,
-                topic_id: Some(topic_id),
-                active_workspace_attachment_id: None,
-                session_id: Some(session.id),
                 turn_id: Some(turn.id),
                 credentials,
             },
@@ -1218,9 +1158,16 @@ mod tests {
             })
             .await
             .unwrap();
-        crate::question::remember_answer(&state, &approval, AnswerScope::Session, &[])
+        let answer = crate::question::answer_to_keep(&state, &approval, AnswerScope::Session, &[])
+            .await
+            .unwrap()
+            .expect("an answer for the session is kept");
+        state
+            .storage
+            .approve_and_remember(approval.id, None, answer, None)
             .await
             .unwrap();
+        state.sandbox_grants.changed();
         let allowed = sandbox.policy().await.unwrap().unwrap();
         assert!(reaches(&allowed), "{:?}", allowed.reach());
         assert!(!allowed.reach().write_paths.contains(&reference));
@@ -1281,15 +1228,20 @@ mod tests {
             .unwrap();
             let sandbox = TurnSandbox::start(
                 PolicySource {
-                    delegated_session: Default::default(),
+                    access: Arc::new(TurnAccess {
+                        delegated_session: Default::default(),
+                        state: state.clone(),
+                        config,
+                        agent_config,
+                        session_metadata: None,
+                        topic_id: Some(topic_id),
+                        active_workspace_attachment_id: None,
+                        session_id: None,
+                        handed_on: None,
+                        taken: Default::default(),
+                        logins: Default::default(),
+                    }),
                     skill_files: Default::default(),
-                    state: state.clone(),
-                    config,
-                    agent_config,
-                    session_metadata: None,
-                    topic_id: Some(topic_id),
-                    active_workspace_attachment_id: None,
-                    session_id: None,
                     turn_id: None,
                     credentials,
                 },
@@ -1359,15 +1311,20 @@ mod tests {
         .unwrap();
         let sandbox = TurnSandbox::start(
             PolicySource {
-                delegated_session: Default::default(),
+                access: Arc::new(TurnAccess {
+                    delegated_session: Default::default(),
+                    state: state.clone(),
+                    config,
+                    agent_config,
+                    session_metadata: None,
+                    topic_id: Some(topic_id),
+                    active_workspace_attachment_id: None,
+                    session_id: None,
+                    handed_on: None,
+                    taken: Default::default(),
+                    logins: Default::default(),
+                }),
                 skill_files: Default::default(),
-                state: state.clone(),
-                config,
-                agent_config,
-                session_metadata: None,
-                topic_id: Some(topic_id),
-                active_workspace_attachment_id: None,
-                session_id: None,
                 turn_id: None,
                 credentials,
             },

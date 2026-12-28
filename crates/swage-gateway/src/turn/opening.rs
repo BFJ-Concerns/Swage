@@ -15,8 +15,12 @@
 //!
 //! A program that keeps the conversation itself goes on in it only while the
 //! records here say everything it was sent ahead of what was said, since
-//! nothing else would tell that a part of it has to go
-//! ([`SettledOpening::record`]).
+//! nothing else would tell that a part of it has to go. It is given its
+//! instructions and tools anew at every turn, so it goes on through most
+//! openings made afresh, as a new version of Swage makes one by altering a
+//! tool. Such an opening keeps what the program still holds of the ones
+//! before it, and tells it what no longer holds of anything it was told
+//! ([`Outlasted`]).
 //!
 //! Three more things open a conversation afresh, each where nothing would
 //! have been served anyway or no other place will do: another model
@@ -102,6 +106,14 @@ struct SentOpening {
     /// Whether what was sent held a value then stored as a secret. The record
     /// masks it, so nothing else in it says so.
     held_a_secret: bool,
+    /// What was sent under the openings before this one that a program goes
+    /// on holding in a conversation of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    still_held: Vec<String>,
+    /// The parts, by element and key, that such a program was told of there
+    /// in the conversation itself, where only another note puts them right.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    told_before: BTreeSet<(String, String)>,
 }
 
 /// The opening a conversation stands on, with what its turns have told since.
@@ -210,6 +222,12 @@ pub(super) struct OpeningTurn<'a> {
     pub lent: BTreeSet<String>,
 }
 
+/// The changes a turn tells the model of, and the words it does so in.
+type Telling = (Vec<OpeningChange>, String);
+
+/// What a turn tells as it opens afresh, and what it assembles.
+type AfreshAgain = (Option<Telling>, Vec<Box<dyn ContextElement>>);
+
 /// What a turn sends ahead of its conversation, and the conversation.
 pub(super) struct SettledOpening {
     thread_id: Uuid,
@@ -223,20 +241,70 @@ pub(super) struct SettledOpening {
     pub definitions: Option<Vec<serde_json::Value>>,
     account: Option<OpeningAccount>,
     /// What the turn tells, and the words it does so in.
-    tells: Option<(Vec<OpeningChange>, String)>,
+    tells: Option<Telling>,
     /// What it tells instead should it come to open afresh. `successor`
     /// carries it.
-    tells_afresh: Option<(Vec<OpeningChange>, String)>,
+    tells_afresh: Option<Telling>,
     lent: BTreeSet<String>,
     /// The turn's opening were it to open afresh, with the definitions of
     /// its tools.
     afresh: Option<(SentOpening, Vec<(String, serde_json::Value)>)>,
-    /// The parts of the opening this one takes the place of, where an opening
-    /// that says the same parts says all that has been sent
-    /// ([`StandingOpening::parts_alone`]).
-    replaced: Option<Vec<KeptElement>>,
+    /// What a program that keeps the conversation holds of what was sent
+    /// before, where it goes on in it should the turn open afresh.
+    outlasted: Option<Outlasted>,
+    /// The turn opened afresh for a program that begins another conversation
+    /// after all, where that differs.
+    begins_again: Option<AfreshAgain>,
     /// What the opening stands on, where an earlier turn first sent it.
     rests_on: Option<RestsOn>,
+}
+
+/// What a program goes on holding once another opening takes the place of the
+/// one a conversation stood on.
+struct Outlasted {
+    /// The elements that opening sent.
+    elements: Vec<KeptElement>,
+    /// The notes told since, and what was held before.
+    texts: Vec<String>,
+    /// The parts it has been told of in the conversation itself.
+    told_of: BTreeSet<(String, String)>,
+    /// Those of them that the new opening says otherwise than it was last
+    /// told, which it has to be told.
+    changed: Vec<OpeningChange>,
+}
+
+impl Outlasted {
+    /// Whether a program can go on where the assembly leaves out the elements
+    /// `left_out`: a part of one that it was told of would still stand.
+    fn goes_with(&self, left_out: &BTreeSet<String>) -> bool {
+        !self
+            .told_of
+            .iter()
+            .any(|(element, _)| left_out.contains(element))
+    }
+
+    /// What of it the opening `sent` does not say itself.
+    fn beside(self, sent: &SentOpening) -> Vec<String> {
+        let says = |text: &String| {
+            sent.elements
+                .iter()
+                .filter(|element| !sent.left_out.contains(&element.name))
+                .any(|element| element_texts(element).any(|said| said == text))
+        };
+        let mut held: Vec<String> = self
+            .elements
+            .iter()
+            .flat_map(element_texts)
+            .filter(|text| !says(text))
+            .cloned()
+            .collect();
+        for text in self.texts {
+            if !held.contains(&text) {
+                held.push(text);
+            }
+        }
+        held
+    }
 }
 
 /// What must reach the model for the opening an earlier turn sent, with what
@@ -276,13 +344,16 @@ fn holds_a_secret(text: &str, values: &[String]) -> bool {
     mask_record_text(&mut text.to_owned(), values)
 }
 
-fn element_holds_a_secret(element: &KeptElement, values: &[String]) -> bool {
+fn element_texts(element: &KeptElement) -> impl Iterator<Item = &String> {
     element
         .parts
         .iter()
         .map(|part| &part.text)
         .chain(&element.unfilled)
-        .any(|text| holds_a_secret(text, values))
+}
+
+fn element_holds_a_secret(element: &KeptElement, values: &[String]) -> bool {
+    element_texts(element).any(|text| holds_a_secret(text, values))
 }
 
 /// The skills a call loaded in `history` that the turn, which would say
@@ -342,11 +413,32 @@ fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<Opening
         .collect()
 }
 
+impl SentOpening {
+    /// Whether the model was sent under this opening what `other` would have
+    /// it sent.
+    fn says_the_same_as(&self, other: &Self) -> bool {
+        let sent = |elements: &[KeptElement]| -> Vec<KeptElement> {
+            let sent = elements.iter();
+            sent.filter(|element| !self.left_out.contains(&element.name))
+                .cloned()
+                .collect()
+        };
+        self.model == other.model
+            && self.tools == other.tools
+            && sent(&self.elements) == sent(&other.elements)
+    }
+}
+
 impl StandingOpening {
     /// Whether what going on from here would send again holds one of the
     /// `values` stored as secrets.
     fn holds_a_secret(&self, values: &[String]) -> bool {
         self.sent.held_a_secret
+            || self
+                .sent
+                .still_held
+                .iter()
+                .any(|text| holds_a_secret(text, values))
             || self
                 .notes
                 .iter()
@@ -359,16 +451,64 @@ impl StandingOpening {
                 .any(|element| element_holds_a_secret(element, values))
     }
 
-    /// The parts the opening sent, where they and `tools` are all that has
-    /// been sent: no note was told since, and each tool it listed is among
-    /// `tools`, defined as it was.
-    fn parts_alone(&self, tools: &BTreeMap<String, String>) -> Option<Vec<KeptElement>> {
-        let tools_stand = self
-            .sent
-            .tools
-            .iter()
-            .all(|(name, digest)| tools.get(name) == Some(digest));
-        (self.notes.is_empty() && tools_stand).then(|| self.not_left_out(&self.sent.elements))
+    /// What a program that goes on in its own conversation holds of this
+    /// opening, where the turn opens afresh, saying `now` and offering
+    /// `tools`. The new instructions and tools take the place of the ones it
+    /// had, but not of what the conversation told it since.
+    fn outlasted(
+        &self,
+        history: &[ChatMessage],
+        told_at: &[usize],
+        now: &[KeptElement],
+        tools: &BTreeMap<String, (String, serde_json::Value)>,
+    ) -> Outlasted {
+        let (told, by_result) = self.known(history, told_at);
+        let mut told_of = self.sent.told_before.clone();
+        told_of.extend(
+            self.notes
+                .iter()
+                .flat_map(|note| &note.changes)
+                .map(|change| (change.element.clone(), change.key.clone())),
+        );
+        told_of.extend(
+            by_result
+                .iter()
+                .map(|skill| (SKILLS_ELEMENT.to_owned(), skill.clone())),
+        );
+        let mut changed = self.changed_since(&told, &by_result, now);
+        changed.retain(|change| told_of.contains(&(change.element.clone(), change.key.clone())));
+        // One withdrawn is not on the new list, which says enough.
+        let given_back = tools.keys().filter(|name| {
+            told_of.contains(&(TOOLS.to_owned(), (*name).clone()))
+                && (told.part(TOOLS, name) == Some(None) || !self.sent.tools.contains_key(*name))
+        });
+        changed.extend(given_back.map(|name| tool_change(name, true)));
+        let notes = self.notes.iter().map(|note| &note.text);
+        Outlasted {
+            elements: self.not_left_out(&self.sent.elements),
+            texts: self.sent.still_held.iter().chain(notes).cloned().collect(),
+            told_of,
+            changed,
+        }
+    }
+
+    /// What `now` says otherwise than the model was `told`, where the skills
+    /// `by_result` names were last told of by a call's result.
+    fn changed_since(
+        &self,
+        told: &Told,
+        by_result: &BTreeSet<String>,
+        now: &[KeptElement],
+    ) -> Vec<OpeningChange> {
+        let mut changed = changes(told, &self.not_left_out(now));
+        // A call's result gives a skill's text without the line it opens with
+        // elsewhere.
+        for change in &mut changed {
+            if change.element == SKILLS_ELEMENT && by_result.contains(&change.key) {
+                change.earlier = None;
+            }
+        }
+        changed
     }
 
     /// Those of `elements` the opening's assembly did not leave out.
@@ -569,7 +709,8 @@ pub(super) async fn settle(
             tells_afresh: None,
             lent: turn.lent,
             afresh: None,
-            replaced: None,
+            outlasted: None,
+            begins_again: None,
             rests_on: None,
         });
     }
@@ -597,13 +738,19 @@ pub(super) async fn settle(
             .map(|(name, (digest, _))| (name.clone(), digest.clone()))
             .collect(),
         held_a_secret: false,
+        still_held: Vec::new(),
+        told_before: BTreeSet::new(),
     };
     let all_definitions = || tools.values().cloned().collect::<Vec<_>>();
 
     let secrets = super::provider_record::known_secret_values(state).await;
-    let replaced = standing
-        .as_ref()
-        .and_then(|standing| standing.parts_alone(&afresh.tools));
+    let outlasted = match &standing {
+        Some(standing) if goes_on_in_a_program(state, &turn, standing).await? => {
+            let sent_history = under_opening.as_deref().unwrap_or(&messages);
+            Some(standing.outlasted(sent_history, &told_at, &now, &tools))
+        }
+        _ => None,
+    };
     let kept = match (standing, &secrets) {
         (None, _) => Err(OpeningReason::First),
         // Whether it holds one cannot be told.
@@ -622,16 +769,9 @@ pub(super) async fn settle(
             match tools_as_sent(state, &standing, &told, &beside).await? {
                 None => Err(OpeningReason::Tools),
                 Some((definitions, tool_changes)) => {
-                    let carried_now = standing.not_left_out(&now);
-                    let mut changed = changes(&told, &carried_now);
-                    // A call's result gives a skill's text without the line
-                    // it opens with elsewhere.
-                    for change in &mut changed {
-                        if change.element == SKILLS_ELEMENT && by_result.contains(&change.key) {
-                            change.earlier = None;
-                        }
-                    }
-                    let skill_results: Vec<_> = carried_now
+                    let mut changed = standing.changed_since(&told, &by_result, &now);
+                    let skill_results: Vec<_> = standing
+                        .not_left_out(&now)
                         .iter()
                         .filter(|element| element.name == SKILLS_ELEMENT)
                         .flat_map(|element| &element.parts)
@@ -671,16 +811,45 @@ pub(super) async fn settle(
         }
     };
 
+    // A program that cannot be told what changed would go by what it was told
+    // before.
+    let outlasted = outlasted
+        .filter(|_| {
+            matches!(
+                kept,
+                Ok(_) | Err(OpeningReason::Model | OpeningReason::Tools)
+            )
+        })
+        .filter(|outlasted| outlasted.changed.is_empty() || tell_on.is_some());
     // An opening made afresh leaves out a skill the conversation loaded and
     // the person has since switched off, but the calls that loaded it are
     // still there to follow, or in a summary of them.
-    let mut afresh_messages = messages.clone();
-    let tells_afresh = tell_on.and_then(|index| {
-        let withdrawn = withdrawn_skills(&messages, &now);
-        let note = change_note(&withdrawn)?;
-        afresh_messages[index] = noted(afresh_messages[index].clone(), &note);
-        Some((withdrawn, note))
+    let told_afresh = |held: &[OpeningChange]| {
+        let mut messages = messages.clone();
+        let tells = tell_on.and_then(|index| {
+            let mut changed = withdrawn_skills(&messages, &now);
+            for change in held {
+                if !changed
+                    .iter()
+                    .any(|told| told.element == change.element && told.key == change.key)
+                {
+                    changed.push(change.clone());
+                }
+            }
+            let note = change_note(&changed)?;
+            messages[index] = noted(messages[index].clone(), &note);
+            Some((changed, note))
+        });
+        (tells, messages)
+    };
+    let held = outlasted
+        .as_ref()
+        .map_or(&[][..], |outlasted| &outlasted.changed);
+    let begins_again = (!held.is_empty()).then(|| {
+        let (tells, messages) = told_afresh(&[]);
+        (tells, with_history(&now, &elements, messages))
     });
+    let (tells_afresh, afresh_messages) = told_afresh(held);
     let successor = with_history(&now, &elements, afresh_messages.clone());
     let afresh_record = Some((afresh.clone(), all_definitions()));
     match kept {
@@ -699,8 +868,8 @@ pub(super) async fn settle(
             tells_afresh: None,
             lent: turn.lent,
             afresh: afresh_record,
-            replaced: replaced
-                .filter(|_| matches!(reason, OpeningReason::Model | OpeningReason::Tools)),
+            outlasted,
+            begins_again,
             rests_on: None,
         }),
         Ok((standing, definitions, changed, note, skill_results)) => {
@@ -723,7 +892,9 @@ pub(super) async fn settle(
                 ..
             } = standing;
             let rests_on = RestsOn {
-                as_it_stands: sent == afresh && notes.is_empty() && changed.is_empty(),
+                as_it_stands: sent.says_the_same_as(&afresh)
+                    && notes.is_empty()
+                    && changed.is_empty(),
                 told_of_another_element: notes
                     .iter()
                     .flat_map(|note| &note.changes)
@@ -770,7 +941,8 @@ pub(super) async fn settle(
                 tells_afresh,
                 lent: turn.lent,
                 afresh: afresh_record,
-                replaced: None,
+                outlasted,
+                begins_again,
                 rests_on: Some(rests_on),
             })
         }
@@ -778,7 +950,7 @@ pub(super) async fn settle(
 }
 
 /// What a note tells of, as the turn's report names it.
-fn labels(told: Option<&(Vec<OpeningChange>, String)>) -> Vec<String> {
+fn labels(told: Option<&Telling>) -> Vec<String> {
     told.into_iter()
         .flat_map(|(changes, _)| changes)
         .map(|change| change.label.clone())
@@ -835,21 +1007,37 @@ pub(super) struct SentTurnOpening {
 
 impl SettledOpening {
     /// Assemble the turn. Where what an earlier turn's opening rests on does
-    /// not reach the model, the turn opens afresh.
+    /// not reach the model, the turn opens afresh. Where it does and the
+    /// assembly leaves out something a program was told of, the program
+    /// begins another conversation, and is told nothing of what is left out.
     pub(super) async fn assemble(
         &mut self,
         program: &mut dyn TurnAssembler,
     ) -> Result<AssemblyOutput, String> {
-        let output = program.assemble(&self.elements).await?;
+        let mut output = program.assemble(&self.elements).await?;
         let reason = self
             .rests_on
             .as_ref()
             .and_then(|rests_on| rests_on.missing_from(&output, program.carries_every_element()));
-        let Some(reason) = reason else {
-            return Ok(output);
-        };
-        self.open_afresh(reason);
-        program.assemble(&self.successor).await
+        if let Some(reason) = reason {
+            self.open_afresh(reason);
+            output = program.assemble(&self.successor).await?;
+        }
+        if self.rests_on.is_none()
+            && let (Some(outlasted), Some((afresh, _))) = (&self.outlasted, &self.afresh)
+            && !outlasted.goes_with(&left_out(&afresh.elements, &output.report))
+        {
+            self.outlasted = None;
+            if let Some((tells, elements)) = self.begins_again.take() {
+                if let Some(account) = &mut self.account {
+                    account.told = labels(tells.as_ref());
+                }
+                self.tells = tells;
+                self.successor = elements;
+                output = program.assemble(&self.successor).await?;
+            }
+        }
+        Ok(output)
     }
 
     fn open_afresh(&mut self, reason: OpeningReason) {
@@ -878,6 +1066,8 @@ impl SettledOpening {
             && !rests_on.as_it_stands
         {
             self.open_afresh(OpeningReason::Compaction);
+            // The program goes by the summary too.
+            self.outlasted = None;
         }
         let opened_for = self
             .account
@@ -900,13 +1090,24 @@ impl SettledOpening {
         if let Some(reason) = opened_for
             && let Some((mut sent, sent_definitions)) = self.afresh
         {
-            sent.left_out = sent
-                .elements
-                .iter()
-                .map(|element| element.name.clone())
-                .filter(|name| is_left_out(name, report))
-                .collect();
-            let_go_of_kept_conversations(state, self.thread_id, self.replaced, &sent).await?;
+            sent.left_out = left_out(&sent.elements, report);
+            match self
+                .outlasted
+                .filter(|outlasted| outlasted.goes_with(&sent.left_out))
+            {
+                Some(outlasted) => {
+                    sent.told_before.clone_from(&outlasted.told_of);
+                    sent.still_held = outlasted.beside(&sent);
+                }
+                // A program is to start another conversation, which holds
+                // nothing of this one.
+                None => {
+                    state
+                        .storage
+                        .set_program_conversation(self.thread_id, None)
+                        .await?;
+                }
+            }
             // One that cannot be checked is not gone on from.
             let secrets = super::provider_record::known_secret_values(state).await;
             sent.held_a_secret = secrets.map_or(true, |values| {
@@ -914,6 +1115,10 @@ impl SettledOpening {
                     .iter()
                     .filter(|element| !sent.left_out.contains(&element.name))
                     .any(|element| element_holds_a_secret(element, &values))
+                    || sent
+                        .still_held
+                        .iter()
+                        .any(|text| holds_a_secret(text, &values))
             });
             record.opening = Some(serde_json::to_value(&sent).expect("an opening is JSON"));
             record.opened_for = serde_json::to_value(reason)
@@ -938,36 +1143,21 @@ impl SettledOpening {
     }
 }
 
-/// Have a program that keeps the conversation `thread_id` start another, as
-/// the turn opens afresh with `sent` in place of `replaced`. The records
-/// before it are not read again, so nothing would say what else the program
-/// holds: a value quoted there and stored as a secret later would be sent
-/// again.
-async fn let_go_of_kept_conversations(
+/// Whether a program that keeps the conversation itself is there to go on in
+/// it: the one the `standing` opening went to.
+async fn goes_on_in_a_program(
     state: &AppState,
-    thread_id: Uuid,
-    replaced: Option<Vec<KeptElement>>,
-    sent: &SentOpening,
-) -> Result<(), swage_core::StorageError> {
-    // A Codex thread keeps the tools and the model it was started with, so a
-    // change of either has to start another.
-    state
-        .storage
-        .set_codex_thread_setup_json(thread_id, None)
-        .await?;
-    let says_it_all = replaced.is_some_and(|replaced| {
-        replaced.iter().eq(sent
-            .elements
-            .iter()
-            .filter(|element| !sent.left_out.contains(&element.name)))
-    });
-    if !says_it_all {
-        state
+    turn: &OpeningTurn<'_>,
+    standing: &StandingOpening,
+) -> Result<bool, swage_core::StorageError> {
+    let the_same = super::runtime_launch::installed_program(turn.config)
+        .is_some_and(|(provider, ..)| provider == standing.sent.model[0]);
+    Ok(the_same
+        && state
             .storage
-            .set_program_conversation(thread_id, None)
-            .await?;
-    }
-    Ok(())
+            .get_program_conversation(turn.thread_id)
+            .await?
+            .is_some())
 }
 
 /// Whether the assembly `report` accounts for left the element out.
@@ -977,6 +1167,15 @@ fn is_left_out(name: &str, report: &AssemblyReport) -> bool {
         .iter()
         .any(|omission| omission.element == name)
         || !report.elements.iter().any(|element| element.name == name)
+}
+
+/// Those of `elements` the assembly `report` accounts for left out, by name.
+fn left_out(elements: &[KeptElement], report: &AssemblyReport) -> BTreeSet<String> {
+    let names = elements.iter().map(|element| &element.name);
+    names
+        .filter(|name| is_left_out(name, report))
+        .cloned()
+        .collect()
 }
 
 impl RestsOn {

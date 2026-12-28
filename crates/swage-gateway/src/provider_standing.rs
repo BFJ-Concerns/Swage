@@ -647,6 +647,7 @@ mod tests {
                     scope_kind: "gateway".into(),
                     scope_id: None,
                     metadata: None,
+                    details: Default::default(),
                     value: None,
                     external_reference: Some(file.to_string_lossy().into_owned()),
                 })

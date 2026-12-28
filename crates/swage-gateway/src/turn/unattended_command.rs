@@ -113,7 +113,7 @@ pub(crate) async fn run_unattended_command(
         session_id
             .into_iter()
             .chain(command.behind.requested().iter().copied()),
-        build_gateway_dispatcher_for_unattended_execution(
+        Box::pin(build_gateway_dispatcher_for_unattended_execution(
             state,
             GatewayDispatcherRequest {
                 admission: admission.clone(),
@@ -139,7 +139,7 @@ pub(crate) async fn run_unattended_command(
                 session_id,
                 subject: command.asked_for_by,
             },
-        ),
+        )),
     )
     .await?;
 

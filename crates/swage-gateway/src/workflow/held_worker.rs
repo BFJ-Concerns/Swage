@@ -50,6 +50,7 @@ pub(super) fn check_held_worker_turn(
     worker: &HeldWorker,
     worker_id: Uuid,
     request: &AgentCallRequest,
+    legacy: bool,
 ) -> Result<(), String> {
     let fixed = [
         (
@@ -102,9 +103,22 @@ pub(super) fn check_held_worker_turn(
             "HeldWorkerError: worker {worker_id} fixes model at creation"
         ));
     }
-    if (request.session.is_none() && request.fallback_model != worker.open.fallback_model)
-        || (request.session.is_some() && request.fallback_model.is_some())
+    let changes_fallback = (request.session.is_none()
+        && request.fallback_model != worker.open.fallback_model)
+        || (request.session.is_some() && request.fallback_model.is_some());
+    // The release refused composition here, before taking a journal
+    // position. A script can have caught that refusal and parked.
+    if legacy
+        && (changes_fallback
+            || request.elements.is_some()
+            || request.variables.is_some()
+            || request.assembly.is_some())
     {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} cannot change fallback model or context composition after creation"
+        ));
+    }
+    if changes_fallback {
         return Err(format!(
             "HeldWorkerError: worker {worker_id} cannot change fallback model after creation"
         ));

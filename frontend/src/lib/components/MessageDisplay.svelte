@@ -537,12 +537,21 @@
       && !messages.some((other) => other.role === "assistant" && other.turn_id === message.turn_id);
   }
 
+  function beganItsTurn(message: (typeof messages)[number]): boolean {
+    if (!message.turn_id) return false;
+    const index = messages.indexOf(message);
+    // A person's request can be without its turn's id until it is recorded.
+    const answersThePerson = index > 0 && !messages[index - 1].turn_id && isPersonsMessage(messages[index - 1]);
+    return !answersThePerson && messages.findIndex((other) => other.turn_id === message.turn_id) === index;
+  }
+
   function endedWithoutReply(message: (typeof messages)[number]): boolean {
     if (message.turn_state !== "failed" && message.turn_state !== "interrupted" && message.turn_state !== "cancelled") return false;
     // A brief nobody typed, a schedule's or a delegated task, says how its
-    // turn ended as a person's request does. The platform's own account of
-    // a turn already says it.
-    if (message.role !== "user" || message.origin === "platform" || !isLastTurnMessage(message)) return false;
+    // turn ended as a person's request does, and so does what Swage began a
+    // turn of its own with. Its account of another's turn already says it.
+    if (message.role !== "user" || !isLastTurnMessage(message)) return false;
+    if (message.origin === "platform" && !beganItsTurn(message)) return false;
     if (!message.turn_id) {
       // A person's request settled live, before the gateway's record names
       // its turn: a reply would follow it directly.

@@ -29,12 +29,13 @@ pub use model::{
     BackgroundJobState, ChannelInboundMessage, ChannelInboundMessageState, ChannelLink,
     ContextSnapshotRecord, CurationAssertion, CurationAssertionKind, DeliveryRecord,
     DrainedTurnQueue, ExtractionDerivation, GateConfig, GateDecision, GateObservation, GateVerdict,
-    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
-    LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, Material, MaterialSourceKind,
-    MaterialStatus, MaterialTitle, Message, MessageHistory, MessageOrigin, ModuleSourceReplacement,
-    NewAgentDefinition, NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent,
-    NewBackgroundJob, NewChannelInboundMessage, NewChannelLink, NewCurationAssertion,
-    NewDeliveryRecord, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial,
+    InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry,
+    LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LoginDetails,
+    LoginRequest, LoginRequestState, Material, MaterialSourceKind, MaterialStatus, MaterialTitle,
+    Message, MessageHistory, MessageOrigin, ModuleSourceReplacement, NewAgentDefinition,
+    NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob,
+    NewChannelInboundMessage, NewChannelLink, NewCurationAssertion, NewDeliveryRecord,
+    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial,
     NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleDeliveries,
     NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
     NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
@@ -57,6 +58,7 @@ pub use model::{
     WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
+pub use sqlite::turn_queue::TURN_STOP_REQUESTED;
 pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};
 pub use store::{
     AgentDefinitionStore, AgentMessageStore, ApprovalStore, AttachmentStore, AuditStore,

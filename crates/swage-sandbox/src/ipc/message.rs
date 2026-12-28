@@ -51,6 +51,7 @@ mod tests {
             request_id: "req-1".into(),
             tool_name: "echo".into(),
             parameters: json!({"text": "hello"}),
+            environment: [("NAME".into(), "value".into())].into(),
         };
         let serialised = serde_json::to_value(&msg).unwrap();
         assert_eq!(serialised["kind"], "tool_call_request");
@@ -64,10 +65,12 @@ mod tests {
                 request_id,
                 tool_name,
                 parameters,
+                environment,
             } => {
                 assert_eq!(request_id, "req-1");
                 assert_eq!(tool_name, "echo");
                 assert_eq!(parameters, json!({"text": "hello"}));
+                assert_eq!(environment["NAME"], "value");
             }
             other => panic!("expected ToolCallRequest, got {other:?}"),
         }

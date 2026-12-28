@@ -8,6 +8,7 @@ import type { EffortChoices } from "./EffortChoices";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
+import type { LoginsConfig } from "./LoginsConfig";
 import type { MemoryConfig } from "./MemoryConfig";
 import type { ModelSettings } from "./ModelSettings";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
@@ -72,4 +73,4 @@ rules_taking_hold?: Array<string>,
  * provider. One it has not tried since it started, or whose last try
  * met none of these, has none.
  */
-provider_problems?: { [key in string]: ProviderProblem }, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+provider_problems?: { [key in string]: ProviderProblem }, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, logins: LoginsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

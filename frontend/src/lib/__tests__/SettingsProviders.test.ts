@@ -47,9 +47,255 @@ describe("SettingsPage: providers", () => {
     closeInstallation();
   });
 
+  // Two providers on the one Codex, the first of them open.
+  function codexProviders(): SettingsResponse {
+    const settings = emptySettings();
+    for (const [id, name] of [["codex", "Codex"], ["codex-work", "Codex at work"]] as const) {
+      settings.providers[id] = { protocol: "codex", display_name: name, has_credential: false };
+    }
+    settings.default_provider = "codex";
+    return settings;
+  }
+
+  function providerSection(id: string): HTMLElement {
+    return document.querySelector<HTMLElement>(`section[data-provider-id="${id}"]`)!;
+  }
+
+  function pressIn(id: string, name: string): void {
+    const button = [...providerSection(id).querySelectorAll("button")].find((candidate) => candidate.textContent?.trim() === name);
+    if (!button) throw new Error(`Button not found in ${id}: ${name}`);
+    flushSync(() => button.click());
+  }
+
+  const deviceSignIn = { method: "device_code", verification_url: "https://auth.example/device", user_code: "CODE-1234", login_id: "device" } as const;
+  const browserSignIn = { method: "browser", auth_url: "https://auth.example/", login_id: "browser" } as const;
+
+  it("shows a device code beside the provider it signs in to, until another sign-in is started", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex-work");
+    await openProvider("codex");
+
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    pressIn("codex", "Use device code");
+    await flushUi();
+    expect(providerSection("codex").querySelector<HTMLInputElement>(".device-code")?.value).toBe("CODE-1234");
+    expect(providerSection("codex-work").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex-work").textContent).not.toContain("Sign-in pending");
+
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(browserSignIn);
+    pressIn("codex", "Sign in with browser");
+    await flushUi();
+    expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex").textContent).toContain("Sign-in pending");
+    open.mockRestore();
+  });
+
+  it("takes a device code away once it can no longer be used", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex");
+    vi.useFakeTimers();
+    pressIn("codex", "Use device code");
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    flushSync();
+    expect(providerSection("codex").querySelector(".device-code")).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    flushSync();
+    expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex").textContent).toContain("Signed out");
+    expect(providerSection("codex").textContent).toContain("not finished in time");
+    open.mockRestore();
+  });
+
+  it("clears a failed sign-in check's error once a check goes through", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex");
+    vi.mocked(settingsApi.fetchProviderSignIn).mockRejectedValueOnce(new Error("Codex did not answer"));
+    pressIn("codex", "Check now");
+    await flushUi();
+    expect(providerSection("codex").textContent).toContain("Codex did not answer");
+    pressIn("codex", "Check now");
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Codex did not answer");
+  });
+
+  it("clears a failed check's error on both providers that share a sign-in once another is started", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockRejectedValue(new Error("Codex did not answer"));
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(browserSignIn);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex-work");
+    await openProvider("codex");
+    for (const id of ["codex", "codex-work"]) expect(providerSection(id).textContent).toContain("Codex did not answer");
+    pressIn("codex", "Sign in with browser");
+    await flushUi();
+    for (const id of ["codex", "codex-work"]) expect(providerSection(id).textContent).not.toContain("Codex did not answer");
+    open.mockRestore();
+  });
+
+  it("lists the models of the provider whose sign-in is checked, whichever was opened last", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex");
+    await openProvider("codex-work");
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    pressIn("codex", "Check now");
+    await flushUi();
+    expect(settingsApi.discoverModels).toHaveBeenCalledWith("codex", undefined, undefined);
+  });
+
+  it("shows a sign-in, a newer attempt and a sign-out on every provider that shares it", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    vi.mocked(settingsApi.signOutProvider).mockResolvedValue({ status: "signed_out", account: null });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex-work");
+    await openProvider("codex");
+    const status = (id: string) => providerSection(id).querySelector(".credential-status")?.textContent;
+
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(deviceSignIn);
+    pressIn("codex", "Use device code");
+    await flushUi();
+    pressIn("codex-work", "Use device code");
+    await flushUi();
+    expect(providerSection("codex").querySelector(".device-code")).toBeNull();
+    expect(providerSection("codex-work").querySelector(".device-code")).not.toBeNull();
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    pressIn("codex-work", "Check now");
+    await flushUi();
+    expect([status("codex"), status("codex-work")]).toEqual(["Signed in", "Signed in"]);
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
+    pressIn("codex", "Sign out");
+    await flushUi();
+    expect([status("codex"), status("codex-work")]).toEqual(["Signed out", "Signed out"]);
+    open.mockRestore();
+  });
+
+  it("stays signed out when a check from before the sign-out answers after it", async () => {
+    const settings = codexProviders();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: null });
+    vi.mocked(settingsApi.signOutProvider).mockResolvedValue({ status: "signed_out", account: null });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex");
+    let answer = (_: Awaited<ReturnType<typeof settingsApi.fetchProviderSignIn>>) => {};
+    vi.mocked(settingsApi.fetchProviderSignIn).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    pressIn("codex", "Check now");
+    pressIn("codex", "Sign out");
+    await flushUi();
+    answer({ status: "signed_in", account: null });
+    await flushUi();
+    expect(providerSection("codex").querySelector(".credential-status")?.textContent).toBe("Signed out");
+  });
+
+  it.each([
+    { account: { kind: "subscription", email: "person@example.com", plan: "plus" }, says: "your ChatGPT plan (plus)" },
+    { account: { kind: "api_key" }, says: "not to a ChatGPT plan" },
+    { account: { kind: "amazon_bedrock" }, says: "Amazon Web Services account" },
+  ] as const)("says what a Codex provider signed in with $account.kind is billed to", async ({ account, says }) => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex");
+    expect(providerSection("codex").textContent).toContain(says);
+  });
+
+  it("does not call Antigravity's Google sign-in a plan, which it may not have", async () => {
+    const settings = emptySettings();
+    settings.providers.antigravity = { protocol: "antigravity", display_name: "Antigravity", has_credential: false };
+    settings.default_provider = "antigravity";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "account", email: "person@example.com" } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("antigravity");
+    expect(providerSection("antigravity").textContent).toContain("to its plan where it has one, and otherwise by what they use");
+  });
+
+  it("lets Claude Code work on what it is set up with once the person says so, and names it", async () => {
+    const settings = emptySettings();
+    settings.providers.claude = { protocol: "claude-subscription", display_name: "Claude", has_credential: false, command: "claude" };
+    settings.default_provider = "claude";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const account = { kind: "own_setup", named: "ANTHROPIC_AUTH_TOKEN" } as const;
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "not_on_plan", account });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("claude");
+    const section = providerSection("claude");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("set up with ANTHROPIC_AUTH_TOKEN");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).not.toContain("Swage starts it with");
+    // What the person agrees to by the switch is said beside it.
+    const agreedTo = section.querySelector("#provider-claude-own-setup-help")?.textContent;
+    for (const handedOver of ["the commands that sign it in", "your choice of models", "the variables they set"]) {
+      expect(agreedTo).toContain(handedOver);
+    }
+
+    expect(section.textContent).toContain("reads nothing else of it");
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
+    flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
+    // Swage reads the person's settings of the program from now on, keys and all.
+    expect(section.textContent).not.toContain("reads nothing else");
+    expect(section.textContent).toContain("can hold an address or a key");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude).toMatchObject({ program_setup: true, command: "claude" });
+    await vi.waitFor(() => expect(section.textContent).toContain("Turns are billed to what Claude Code is set up with: ANTHROPIC_AUTH_TOKEN."));
+
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
+    command.value = "/opt/tools/claude-through-the-gateway";
+    flushSync(() => command.dispatchEvent(new Event("change", { bubbles: true })));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude.command).toBe("/opt/tools/claude-through-the-gateway");
+  });
+
+  it("shows the command Claude Code is started with while it may not use its own setup, and lets the person clear it", async () => {
+    const settings = emptySettings();
+    settings.providers.claude = { protocol: "claude-subscription", display_name: "Claude", has_credential: false, command: "/opt/tools/claude-through-the-gateway", program_setup: false };
+    settings.default_provider = "claude";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "not_on_plan", account: { kind: "own_setup", named: "ANTHROPIC_AUTH_TOKEN" } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("claude");
+    const section = providerSection("claude");
+    expect(section.querySelector(".sign-in-guidance")?.textContent).toContain("Swage starts it with /opt/tools/claude-through-the-gateway, which may be what sets it up that way. If so, empty “Command” below");
+
+    const command = section.querySelector<HTMLInputElement>("#provider-claude-command")!;
+    expect(command.value).toBe("/opt/tools/claude-through-the-gateway");
+    command.value = "";
+    flushSync(() => command.dispatchEvent(new Event("change", { bubbles: true })));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude.command).toBeNull();
+    expect(section.querySelector(".sign-in-guidance")?.textContent).not.toContain("Swage starts it with");
+  });
+
   it.each(["environment", "stored", "none"] as const)("reports %s credential source truthfully", async (source) => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider(source));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: source === "stored" ? [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }] : [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: source === "stored" ? [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }] : [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     // The closed heading says which key the provider has.
@@ -83,7 +329,7 @@ describe("SettingsPage: providers", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     flushSync();
     expect(document.body.textContent).toContain("Sign-in pending");
-    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { email: "person@example.com", plan: null } });
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "subscription", email: "person@example.com", plan: null } });
     await vi.advanceTimersByTimeAsync(2_000);
     flushSync();
     expect(document.body.textContent).toContain("Signed in as person@example.com");
@@ -192,7 +438,7 @@ describe("SettingsPage: providers", () => {
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
@@ -226,7 +472,7 @@ describe("SettingsPage: providers", () => {
     const managed_backend = { status: "ready" as const, detail: "", key_source: null };
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{
       id: "chosen", name: "Added key", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider",
-      backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
+      backend_kind: "managed", scope_kind: "global", metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
     }], problems: [], managed_backend });
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
     revision.set(1);
@@ -723,7 +969,7 @@ describe("SettingsPage: providers", () => {
 
   it("refreshes discovery after rotating a credential under the same reference", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     const revision = writable(0);
     const revisionValue = fromStore(revision);
     component = mount(SettingsPage, {
@@ -931,7 +1177,7 @@ describe("SettingsPage: providers", () => {
   it("says at the key's field that the provider refused the key, beside no banner and no stored badge", async () => {
     const { ApiError } = await import("../api/error");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Homelab proxy API key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" }, details: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.discoverModels).mockRejectedValue(new ApiError(502, "provider_refused_key", "https://proxy.example did not give its list of models: it refuses the key it was sent, or wants one and was sent none (HTTP 401 Unauthorized)"));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
@@ -1170,7 +1416,7 @@ describe("SettingsPage: providers", () => {
     expect(section.textContent).not.toContain("Sign in with browser");
     expect(section.querySelector('input[aria-label^="API key"]')).toBeNull();
 
-    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { email: "someone@example.com", plan: null } });
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "subscription", email: "someone@example.com", plan: null } });
     buttonNamed("Check now").click();
     await flushUi();
     expect(section.textContent).toContain("Signed in as someone@example.com");

@@ -926,6 +926,11 @@ const PATHS_MANIFEST: &str = r#"
     name = "run_python"
     label = "Run Python"
     text_label = "Program"
+
+    [[provides.reply_controls]]
+    name = "sign_in"
+    label = "Sign in"
+    text_label = "Command"
 "#;
 
 const PATHS_SCRIPT: &str = r#"
@@ -939,6 +944,10 @@ const PATHS_SCRIPT: &str = r#"
     });
     swage.provide.replyControl("run_python", async ({ text }) => {
       const result = await swage.callTool("python_execute", { code: text });
+      return { message: result.output };
+    });
+    swage.provide.replyControl("sign_in", async ({ text }) => {
+      const result = await swage.callTool("shell", { command: text, needs: ["login:bank"] });
       return { message: result.output };
     });
 "#;
@@ -2366,4 +2375,90 @@ async fn a_control_stops_with_the_agent_that_ran_it() {
         invoked.metadata["error"],
         "the agent that ran it was stopped"
     );
+}
+
+/// A command from a reply's button that needs a login waiting for the
+/// person's yes asks the person, who pressed it and is there to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_action_asks_for_the_login_its_command_needs() {
+    use swage_protocol::client::approval::ApprovalDecisionValue;
+    use swage_protocol::client::resource::ResourceItem;
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval.clear();
+    config.sandbox.enabled = false;
+    let shell = crate::tool::shell::ShellTool::new(
+        &config.runtime.tools,
+        crate::tool::shell::ShellEnvironment::Inherited,
+    );
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![Arc::new(shell)],
+        },
+        |_| async {},
+    )
+    .await;
+    remember_tool(&fixture, "shell").await;
+    fixture
+        .state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "bank".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("a-bank-password".into()),
+            external_reference: None,
+            details: swage_protocol::hosting::LoginDetails {
+                waits_for_yes: true,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    for (decision, runs) in [
+        (ApprovalDecisionValue::Rejected, false),
+        (ApprovalDecisionValue::Approved, true),
+    ] {
+        let state = fixture.state.clone();
+        let program = "echo signed in";
+        let call = call_for(&fixture, fixture.reply_id, "sign_in", 1, Some(program));
+        let mut pressed =
+            tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
+        let (approval_id, _, subject, _) = tokio::select! {
+            asked = super::tests::next_question(&mut listened) => asked,
+            ended = &mut pressed => panic!("ended with nobody asked: {ended:?}"),
+        };
+        let QuestionSubject::Resource { resource } = &subject else {
+            panic!("the login is asked about: {subject:?}");
+        };
+        assert!(
+            matches!(&resource.item, ResourceItem::Login { name, .. } if name == "bank"),
+            "{resource:?}"
+        );
+        super::tests::answer_question(
+            &fixture,
+            approval_id,
+            decision,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
+        let outcome = pressed.await.unwrap();
+        let ran = outcome.is_ok_and(|done| done.message.contains("signed in"));
+        assert_eq!(ran, runs);
+    }
 }

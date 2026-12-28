@@ -8,6 +8,13 @@ use super::Step;
 
 pub(super) const STEP: Step = Step {
     afterwards: "
+        -- 0.3.0 had model bindings but no role option or answeredBy.
+        -- Preserve that distinction here, before a run becomes
+        -- indistinguishable from one written by 0.4.0.
+        UPDATE workflow_runs SET models_json =
+            json_set(models_json, '$.predates_role_work', json('true'))
+        WHERE EXISTS (SELECT 1 FROM workflow_journal WHERE run_id = workflow_runs.id);
+
         -- The release kept a stop in the script result alone. Both a
         -- requested stop and a shutdown could leave this pair.
         UPDATE schedule_runs SET state = 'stopped'
