@@ -4905,9 +4905,12 @@ plugin upgrade, even when the displayed values stay the same. An identical
 repeat adds no entry. The entity ID is `{name}/{section}` for the default and
 `{name}/{section}/{dimension}/{key}` for an override. The audit event holds
 the plugin revision, the labels and values before and after, and their
-sources. A later plugin revision keeps saved field values that match its
-declaration. A field with no compatible override takes a compatible saved
-default or the manifest default.
+sources. Its `value_is` says of each field whether it followed a default
+or was fixed in place by a save. A save that fixes an inherited value
+therefore lists the field among its changes though the value is the same,
+and the event's summary names it. A later plugin revision keeps saved
+field values that match its declaration. A field with no compatible
+override takes a compatible saved default or the manifest default.
 
 Isolate handlers get the resolved scalar values in
 `context.settings[section][field]`. For a turn, the model is the catalogue

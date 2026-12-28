@@ -4931,6 +4931,9 @@ SQLite keys settings by plugin, section, dimension and catalogue key. Saving
 an object pins the complete resulting section, including fields inherited
 after a plugin upgrade. A change to what is stored commits together with its
 `configuration_change` event, even if the effective values stay the same.
+The event's states say of each field whether it followed a default or was
+fixed in place by a save (`value_is`), so a field the save fixed is among
+the event's `changes` and named in its summary though its value is the same.
 An identical repeat writes neither. The tool records the change against the
 calling session. The audit entity is `plugin_settings`
 `{name}/{section}` for defaults or `{name}/{section}/{dimension}/{key}` for an
