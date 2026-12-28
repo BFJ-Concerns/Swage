@@ -543,6 +543,44 @@ describe("turn context inspector trigger", () => {
     expect(buttons).not.toContain("Send again");
   });
 
+  describe("Try again after another attempt", () => {
+    const at = (second: number) => `2026-10-05T12:00:0${second}Z`;
+    const failed = (turn: string, second: number, content = "Summarise the document."): MessageView =>
+      ({ role: "user", origin: "user", content, timestamp: at(second), turn_id: turn, turn_state: "failed", failure_message: "Provider disconnected" });
+    const answered = (turn: string, second: number, content = "Summarise the document."): MessageView[] => [
+      { role: "user", origin: "user", content, timestamp: at(second), turn_id: turn, turn_state: "completed" },
+      { role: "assistant", origin: "assistant", content: "Here it is.", timestamp: at(second + 1), turn_id: turn, turn_state: "completed" },
+    ];
+    function offers(messages: MessageView[]) {
+      const streaming = makeStreamingStore();
+      streaming.startTurn = vi.fn();
+      component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
+      flushSync();
+      const tryAgain = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).filter((button) => button.textContent === "Try again");
+      return { tryAgain, streaming };
+    }
+
+    it("is no longer offered by a failure once the same request has been answered", () => {
+      expect(offers([failed("first", 0), ...answered("second", 1)]).tryAgain).toHaveLength(0);
+    });
+
+    it("is offered by the latest failure alone when the next attempt failed too", () => {
+      const { tryAgain, streaming } = offers([failed("first", 0), failed("second", 1)]);
+      expect(tryAgain).toHaveLength(1);
+      tryAgain[0].click();
+      expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith({ content: "Summarise the document.", retry_of: "second" });
+    });
+
+    it("is still offered by a failure after the person has asked for something else", () => {
+      expect(offers([failed("first", 0), ...answered("second", 1, "Never mind. List the files.")]).tryAgain).toHaveLength(1);
+    });
+
+    it("is still offered by a failure whose next attempt was stopped", () => {
+      const stopped: MessageView = { role: "user", origin: "user", content: "Summarise the document.", timestamp: at(1), turn_id: "second", turn_state: "cancelled" };
+      expect(offers([failed("first", 0), stopped]).tryAgain).toHaveLength(1);
+    });
+  });
+
   it("retries every person input in a drained refused turn in recorded order", async () => {
     const messages: MessageView[] = [
       { role: "user", origin: "user", content: "Unrelated request", timestamp: "2026-10-04T19:00:00Z", turn_id: "older-turn" },

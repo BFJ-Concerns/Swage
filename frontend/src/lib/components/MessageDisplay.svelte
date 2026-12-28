@@ -704,9 +704,27 @@
 
   function retryRequest(message: (typeof messages)[number]): Resubmission | null {
     if (threadAbandoned || message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
-    if (endedWithoutReply(message) && !message.turn_id) return message;
-    const input = turnRequest(message);
-    return input && message.turn_id ? { ...input, retryOf: message.turn_id } : input;
+    const input = endedWithoutReply(message) && !message.turn_id ? message : turnRequest(message);
+    if (!input || attemptedSince(message, input)) return null;
+    return message.turn_id ? { ...input, retryOf: message.turn_id } : input;
+  }
+
+  const ATTEMPT_SETTLED = new Set(["completed", "incomplete", "failed"]);
+
+  // Whether the request a failed turn was for has since been sent again on
+  // this thread and answered, or failed again. The offer to try again is
+  // then the later failure's, or nobody's: the request has had its answer.
+  // A later attempt that was stopped or cut off leaves the offer here.
+  function attemptedSince(message: (typeof messages)[number], request: Pick<MessageView, "content" | "attachments">): boolean {
+    const pictures = JSON.stringify(request.attachments ?? []);
+    const later = messages.slice(messages.indexOf(message) + 1);
+    const turns = new Set(later.flatMap((row) => row.turn_id && row.turn_id !== message.turn_id ? [row.turn_id] : []));
+    return [...turns].some((turnId) => {
+      const rows = later.filter((row) => row.turn_id === turnId);
+      if (!rows.some((row) => ATTEMPT_SETTLED.has(row.turn_state ?? ""))) return false;
+      const asked = turnRequest(rows[0]);
+      return asked !== null && asked.content === request.content && JSON.stringify(asked.attachments ?? []) === pictures;
+    });
   }
 
   // A retry names its failed attempt. Edits and Ask again already have a

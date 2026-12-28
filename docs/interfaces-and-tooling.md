@@ -3238,6 +3238,9 @@ about at the end are:
   depends on. A failed turn keeps its explanation and any tool calls it
   made, visible in the conversation after a reload. **Try again** resends
   the original request on the same thread. Each attempt stays visible.
+  Once the request has been sent again and answered, the failure stops
+  offering **Try again**. If it failed again, only the latest failure
+  offers it.
   If the earlier attempt produced no reply or tool call, the model sees
   the request once. A partial reply or tool call keeps the request that
   prompted it in the model's history.
