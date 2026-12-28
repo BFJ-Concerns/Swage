@@ -1220,6 +1220,7 @@ mod tests {
         AnswerScope, AskingWork, LocationAccess, QuestionPlace, QuestionSubject, RememberedAnswer,
         RememberedFor,
     };
+    use swage_protocol::client::resource::{Resource, ResourceItem};
 
     // -----------------------------------------------------------------------
     // Test helpers
@@ -2084,6 +2085,66 @@ mod tests {
             asked.id
         );
         assert!(use_with(arguments).await.unwrap().is_none());
+    }
+
+    async fn allowed_for_one_command(item: ResourceItem) {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let subject = QuestionSubject::for_resource(&Resource::here(item));
+        let arguments = serde_json::json!({"command": "date"});
+        let asked = storage
+            .create_approval(NewApprovalRequest {
+                subject: subject.clone(),
+                tool_arguments: Some(arguments.clone()),
+                ..tool_request(turn_id)
+            })
+            .await
+            .unwrap();
+        let session = asked.session_id.unwrap();
+        storage
+            .leave_question_waiting(asked.id, session)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .decide_session_question(session, asked.id, allow(AnswerScope::Once, Vec::new()))
+            .await
+            .unwrap();
+
+        let use_for = |arguments| {
+            storage.use_answer(
+                vec![session],
+                None,
+                subject.clone(),
+                Some(("shell".into(), arguments)),
+                Vec::new(),
+            )
+        };
+        assert!(
+            use_for(serde_json::json!({"command": "uptime"}))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            use_for(arguments.clone()).await.unwrap().unwrap().id,
+            asked.id
+        );
+        assert!(use_for(arguments).await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_yes_to_leave_the_sandbox_only_allows_the_command_shown() {
+        allowed_for_one_command(ResourceItem::Unconfined).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_yes_to_a_login_only_allows_the_command_shown() {
+        allowed_for_one_command(ResourceItem::Login {
+            id: Some(Uuid::new_v4()),
+            name: "mail".into(),
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

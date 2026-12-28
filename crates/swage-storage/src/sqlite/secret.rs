@@ -1504,6 +1504,7 @@ mod tests {
             .unwrap()
             .id;
         let mut asked = Vec::new();
+        let call = ("shell".to_owned(), serde_json::json!({"command": "date"}));
         for name in ["mail", "bank"] {
             let id = storage
                 .create_secret(login(name, LoginDetails::default()))
@@ -1525,8 +1526,8 @@ mod tests {
                     agent_id: "post".into(),
                     subject: subject.clone(),
                     offered: vec![AnswerScope::Once],
-                    tool_name: None,
-                    tool_arguments: None,
+                    tool_name: Some(call.0.clone()),
+                    tool_arguments: Some(call.1.clone()),
                     hook_name: None,
                     prompt: format!("Let the agent use {name}?"),
                     context: None,
@@ -1561,7 +1562,7 @@ mod tests {
         let mut taken = Vec::new();
         for (_, subject) in asked {
             let answer = storage
-                .use_answer(vec![session], None, subject, None, Vec::new())
+                .use_answer(vec![session], None, subject, Some(call.clone()), Vec::new())
                 .await
                 .unwrap();
             taken.push(answer.is_some());

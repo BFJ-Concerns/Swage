@@ -690,7 +690,13 @@ impl QuestionSubject {
     pub fn is_about_the_call(&self) -> bool {
         match self {
             Self::ToolCall { .. } | Self::Secret { .. } => true,
-            Self::Resource { resource } => resource.is_the_limits(),
+            Self::Resource { resource } => {
+                resource.is_the_limits()
+                    || matches!(
+                        resource.item,
+                        ResourceItem::Unconfined | ResourceItem::Login { .. }
+                    )
+            }
             Self::Skill { .. }
             | Self::Location { .. }
             | Self::Site { .. }
