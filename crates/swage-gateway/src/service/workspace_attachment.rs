@@ -201,7 +201,7 @@ impl WorkspaceAttachmentService {
         let grants = self.state.sandbox_grants.clone();
         let state = self.state.clone();
         self.state
-            .workspace_changes
+            .committed_changes
             .spawn(async move {
                 let workspace = storage
                     .change_workspace_attachment(

@@ -1525,3 +1525,35 @@ async fn a_topic_keeps_its_own_members_when_an_inherited_rule_moves() {
         assert!(!allowed(&state, &scoped, "shell"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_a_disconnected_bundle_save() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, BUNDLE);
+    define_agent(&state, "joiner", denying("review")).await;
+    let (reached, resume) = config_write_pause::before_write(global_config_path(home.path()));
+    let request = rename(&state, "review", Some("checks"));
+    let save = tokio::spawn({
+        let state = state.clone();
+        async move { save_settings(&state, request).await }
+    });
+    reached.await.unwrap();
+    save.abort();
+    let mut drain = Box::pin(state.drain_committed_changes());
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(50), &mut drain)
+        .await
+        .is_err();
+    resume.send(()).unwrap();
+    assert!(waited, "shutdown finished before the save");
+    drain.await;
+    assert!(
+        state
+            .active_config()
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .contains_key("checks")
+    );
+    assert!(!may_call(&state, &ScopeLocation::General, "joiner", "shell").await);
+}
