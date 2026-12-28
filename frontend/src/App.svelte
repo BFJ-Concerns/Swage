@@ -285,7 +285,7 @@
       const clientId = event.client_id;
       void shelf.get(KEPT_SEND + clientId).then((send) => {
         if (!isKeptSend(send) || send.conversation_id !== conversationId || send.client_id !== clientId) return;
-        streamingStore.takeUpKeptSends([{ ...send, state: "returned", reason: event.message }], readAt);
+        streamingStore.refusedElsewhere(send, event.message, readAt);
         lookForWhatIsKept(conversationId);
       }).catch((error: unknown) => console.warn("Could not read the refused message:", error));
     }
@@ -544,6 +544,7 @@
   ): Promise<void> {
     actionError = null;
     scopeGeneration += 1;
+    const generationBefore = streamingStore.streamFor(id).activeTurnGeneration;
     await conversationStore.selectConversation(id, isCurrent, (record) => {
       connectionStore.connectTo(id);
       if (!connectionStore.hasLocalStream(id)) return;
@@ -558,6 +559,10 @@
         recoveringTurn(id);
       };
       if (conversationStore.branchIdFor(id, stream.threadId) === null) {
+        // A turn that began while the record was read may not be in it yet,
+        // which says nothing of whether it has ended.
+        if (generation !== generationBefore && stream.turnId &&
+            !record.messages.some((row) => row.turn_id === stream.turnId)) return;
         settleFrom(record.messages, record.queued);
         return;
       }

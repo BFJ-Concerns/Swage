@@ -957,6 +957,41 @@ describe("ambient channel control path", () => {
       expect(document.body.textContent).not.toContain("The request failed");
     });
 
+    it("gives back on Stop a message still waiting after the turn it was sent behind has ended", async () => {
+      const signal = mockSessionSignal();
+      const request = {
+        id: "request-1", role: "user" as const, content: "History of conv-1", thread_id: "root-1",
+        turn_id: "turn-1", timestamp: "2026-08-29T10:00:01Z",
+      };
+      const read = vi.mocked(getConversation).mockImplementation(async (id: string) => ({
+        ...detail(id), messages: [{ ...request, turn_state: "processing" as const }],
+      }));
+      onTestFinished(() => { read.mockImplementation(async (id: string) => detail(id)); });
+      await mountAppOnConversation();
+      await tick();
+      fillDraft("Follow up");
+      flushSync(() => button("Queue", sessionRegion)!.click());
+      await tick();
+      read.mockImplementation(async (id: string) => ({
+        ...detail(id), messages: [{ ...request, turn_state: "completed" as const }],
+      }));
+      signal();
+      await vi.waitFor(() => expect(document.querySelector(composer)?.getAttribute("placeholder")).toContain("Write"));
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Waiting message"]')?.textContent).toContain("not sent yet"));
+      await vi.waitFor(() => expect(read.mock.results.length).toBeGreaterThan(1));
+      await tick();
+
+      expect(button("Stop", sessionRegion)).toBeDefined();
+      flushSync(() => button("Stop", sessionRegion)!.click());
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Follow up"));
+      expect(document.body.textContent).toContain("because you pressed Stop");
+      expect(button("Stop", sessionRegion)).toBeUndefined();
+
+      conversationSockets("conv-1").at(-1)!.simulateAttached();
+      await tick();
+      expect(messagesSentTo("conv-1")).toEqual([]);
+    });
+
     it.each([
       ["comes back before the connection is made", true],
       ["stays away", false],
@@ -1731,6 +1766,107 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.has("sent:waiting")).toBe(false);
     });
 
+    it("saves a refused message as given back, with the plugin's reason, while another draft is in the box", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      onTestFinished(() => other.close());
+      const shelf = await mountWith({
+        "draft-text:conv-1": "Something else",
+        "sent:waiting": {
+          ...sent, client_id: "waiting", conversation_id: "conv-1", content: "Refused words", page: "sender", state: "written",
+        },
+      });
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      const reason = "A plugin refused your message, so it did not reach the agent.";
+      wsClient.onEvent.mock.lastCall![0]({
+        type: "message_refused", client_id: "waiting", code: "request_failed", message: reason,
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Something else");
+      expect(shelf.kept.get("sent:waiting")).toEqual(expect.objectContaining({ state: "returned", reason }));
+    });
+
+    it("leaves a refused message refused when a read begun before the refusal comes back", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const signal = mockSessionSignal();
+      const other = openPage("sender");
+      onTestFinished(() => other.close());
+      const shelf = await mountWith({
+        "draft-text:conv-1": "Something else",
+        "sent:waiting": {
+          ...sent, client_id: "waiting", conversation_id: "conv-1", content: "Refused words", page: "sender", state: "written",
+        },
+      });
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      const late = Promise.withResolvers<Awaited<ReturnType<typeof getConversation>>>();
+      const read = vi.mocked(getConversation);
+      onTestFinished(() => { read.mockReset().mockImplementation(async (id) => detail(id)); });
+      read.mockClear().mockReturnValueOnce(late.promise);
+      signal();
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+
+      const reason = "A plugin refused your message, so it did not reach the agent.";
+      receive({ type: "messages_removed", session_id: "conv-1", message_ids: ["provisional"] });
+      receive({ type: "message_refused", client_id: "waiting", code: "request_failed", message: reason });
+      await tick();
+      // The gateway had recorded the message before the plugin decided.
+      late.resolve({ ...detail("conv-1"), messages: [...detail("conv-1").messages, {
+        id: "provisional", role: "user", content: "Refused words", thread_id: "root-1",
+        turn_id: "turn-1", client_id: "waiting", timestamp: sent.timestamp, turn_state: "pending",
+      }] });
+      await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+      expect(Array.from(document.querySelectorAll('[aria-label="Your message"]'), (row) => row.textContent).join())
+        .not.toContain("Refused words");
+      expect(shelf.kept.get("sent:waiting")).toEqual(expect.objectContaining({ state: "returned", reason }));
+    });
+
+    it("keeps a cleared message cleared when the gateway's record is read while the browser is still clearing it", async () => {
+      const signal = mockSessionSignal();
+      const shelf = await mountWith({
+        "sent:mine": { ...sent, client_id: "mine", conversation_id: "conv-1", state: "written", content: "Clear me" },
+      });
+      await vi.waitFor(() => expect(button("Clear")).toBeDefined());
+      const cleared = Promise.withResolvers<boolean>();
+      shelf.together = (changes) => { changes(); return cleared.promise; };
+      flushSync(() => button("Clear")!.click());
+      delete shelf.together;
+      const read = vi.mocked(getConversation);
+      onTestFinished(() => { read.mockReset().mockImplementation(async (id) => detail(id)); });
+      read.mockClear().mockImplementation(async (id) => ({ ...detail(id), queued: [{
+        id: "queued", client_id: "mine", thread_id: "root-1", origin: "user", content: "Clear me", queued_at: sent.timestamp,
+      }] }));
+      signal();
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')).not.toBeNull());
+      cleared.resolve(true);
+      await tick();
+      expect(shelf.kept.has("sent:mine")).toBe(false);
+    });
+
+    it("stops offering a branch's message to send again once the branch is seen working on it", async () => {
+      const read = vi.mocked(getThread);
+      const thread = { id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] };
+      read.mockResolvedValue(thread);
+      vi.mocked(listBranches).mockResolvedValue([{
+        child_thread_id: "branch-1", parent_thread_id: "root-1", branched_from_message_id: "m",
+        state: "processing", created_at: sent.timestamp,
+      }]);
+      onTestFinished(() => { read.mockReset(); vi.mocked(listBranches).mockResolvedValue([]); });
+      await mountWith({ "sent:later": {
+        ...sent, client_id: "later", conversation_id: "conv-1", thread_id: "branch-1", state: "written", content: "On the branch",
+      } });
+      await vi.waitFor(() => expect(button("Open branch")).toBeDefined());
+
+      read.mockResolvedValue({ ...thread, state: "processing", messages: [{
+        id: "row", role: "user", content: "On the branch", client_id: "later", thread_id: "branch-1",
+        turn_id: "turn-later", turn_state: "processing", timestamp: sent.timestamp,
+      }] });
+      flushSync(() => button("Open branch")!.click());
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Your message"]')?.textContent).toContain("On the branch"));
+      expect(button("Send again")).toBeUndefined();
+    });
+
     it("checks a refusal arriving through storage on an already open page, even with the sender open", async () => {
       Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
       onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
@@ -2340,6 +2476,36 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/providers"));
       expect(document.body.textContent).not.toContain("moved to a new conversation draft");
       expect([...shelf.kept.keys()].filter((key) => key.startsWith("draft-text:"))).toEqual([]);
+    });
+
+    it.each([true, false])("ends a stopped turn whose messages went back to the queue, its ending heard: %s", async (heard) => {
+      const signal = mockSessionSignal();
+      await mountWith({});
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      const input = { origin: "user" as const, client_id: "mine", thread_id: "root-1", content: "Held words" };
+      receive({ type: "queued_message_sent", session_id: "conv-1", queued_id: "queued-1", message: {
+        ...input, id: "msg-1", position: 2, turn_id: "turn-2", role: "user", parts: [],
+        timestamp: sent.timestamp, turn_state: "pending",
+      } });
+      receive({ type: "queue_drained", session_id: "conv-1", turn_id: "turn-2", thread_id: "root-1", queued_ids: ["queued-1"] });
+      await tick();
+
+      const read = vi.mocked(getConversation);
+      onTestFinished(() => { read.mockReset().mockImplementation(async (id) => detail(id)); });
+      read.mockClear().mockImplementation(async (id) => ({
+        ...detail(id), queued: [{ ...input, id: "queued-1", queued_at: sent.timestamp }],
+      }));
+      flushSync(() => button("Stop", sessionRegion)!.click());
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+      if (heard) receive({ type: "cancelled", turn_id: "turn-2" });
+      else signal();
+
+      await vi.waitFor(() => expect(button("Send", sessionRegion)).toBeDefined());
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain("Held words"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(document.body.textContent).not.toContain("could not be loaded");
+      expect(document.querySelector('[aria-label="Your message"]')?.textContent).not.toContain("Held words");
     });
 
     it("gives back a message, with its picture, that was stopped before the gateway held it", async () => {
