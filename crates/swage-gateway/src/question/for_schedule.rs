@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::{waiting, wording};
 use crate::state::AppState;
+use crate::turn::Limits;
 
 /// What the person has allowed every run of the schedule, oldest first.
 pub(crate) async fn allowed(
@@ -304,14 +305,33 @@ struct RunsAs {
     switched_off: bool,
 }
 
-/// Where the schedule's runs will ask, and what they will stand towards
-/// things as: what their scope starts a session with, and no freer than the
-/// conversation of `session_id`, which makes the schedule.
-async fn runs_as(
+/// The limits the schedule was left with, and what the person has allowed its
+/// runs since: as they stand to meet the limits of an agent that changes the
+/// schedule, resumes it or runs it.
+pub(crate) async fn limits_now(
     state: &AppState,
-    session_id: Uuid,
     schedule: &Schedule,
-) -> Result<RunsAs, GatewayError> {
+) -> Result<Limits, GatewayError> {
+    let kept = Limits::from_stored(schedule.limits_handed_on.as_ref())?;
+    if kept == Limits::NONE {
+        return Ok(kept);
+    }
+    let runs = runs_in(state, schedule).await?;
+    let answers = super::SessionAnswers::load_at(state, &runs.place).await;
+    kept.with_answers_since(state, &answers).await
+}
+
+/// Where a schedule's runs work.
+struct RunsIn {
+    /// With no session where each run opens its own.
+    place: QuestionPlace,
+    topic: swage_storage::Topic,
+    agent_id: String,
+    /// The conversation they go on in, where they do.
+    continued: Option<swage_storage::Session>,
+}
+
+async fn runs_in(state: &AppState, schedule: &Schedule) -> Result<RunsIn, GatewayError> {
     let (topic_id, agent_id, continued) = match &schedule.session_policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {
             let topic_id = match topic_id {
@@ -334,6 +354,38 @@ async fn runs_as(
         .get(topic_id)
         .await?
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+    let place = QuestionPlace {
+        // What was allowed the conversation that makes the schedule was not
+        // allowed a run with a session of its own.
+        session_id: (continued.as_ref()).map_or(Uuid::nil(), |session| session.id),
+        topic_id: (!topic.is_general).then_some(topic.id),
+        schedule_id: Some(schedule.id),
+        task_id: None,
+        agent_id: Some(agent_id.clone()),
+        turn_id: None,
+    };
+    Ok(RunsIn {
+        place,
+        topic,
+        agent_id,
+        continued,
+    })
+}
+
+/// Where the schedule's runs will ask, and what they will stand towards
+/// things as: what their scope starts a session with, and no freer than the
+/// conversation of `session_id`, which makes the schedule.
+async fn runs_as(
+    state: &AppState,
+    session_id: Uuid,
+    schedule: &Schedule,
+) -> Result<RunsAs, GatewayError> {
+    let RunsIn {
+        place,
+        topic,
+        agent_id,
+        continued,
+    } = runs_in(state, schedule).await?;
     let config = crate::turn::load_session_config(state, &topic.location(), &agent_id)?;
     let theirs = match &continued {
         Some(session) => crate::permission_preset::session_choice(state, session).await?,
@@ -343,16 +395,6 @@ async fn runs_as(
     // holds that one (`crate::permission_preset::limit_of`).
     let behind = crate::work_behind::of_session(state, session_id).await?;
     let runs = crate::permission_preset::for_session_opened_by(state, theirs, &behind).await?;
-    let place = QuestionPlace {
-        // What was allowed the conversation that makes the schedule was not
-        // allowed a run with a session of its own.
-        session_id: continued.map_or(Uuid::nil(), |session| session.id),
-        topic_id: (!topic.is_general).then_some(topic.id),
-        schedule_id: Some(schedule.id),
-        task_id: None,
-        agent_id: Some(agent_id.clone()),
-        turn_id: None,
-    };
     let mut access = RunAccess {
         preset: runs.preset,
         asks: crate::turn::access::waits_for_a_yes(state, &config),

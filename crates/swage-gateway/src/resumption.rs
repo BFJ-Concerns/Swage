@@ -446,7 +446,8 @@ async fn limits_of(
     let mut limits = Limits::NONE;
     for id in schedules {
         if let Some(schedule) = state.storage.get_schedule(*id).await? {
-            limits = limits.within(Limits::from_stored(schedule.limits_handed_on.as_ref())?);
+            let of_this_one = Limits::from_stored(schedule.limits_handed_on.as_ref())?;
+            limits = limits.within(of_this_one.for_schedule(schedule.id));
         }
     }
     Ok(limits)

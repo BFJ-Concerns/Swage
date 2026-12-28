@@ -368,8 +368,25 @@ pub(crate) struct SessionAnswers {
     /// The subjects allowed for this session, each from an answer whose
     /// scope includes it and that does not leave its work out.
     allowed: Vec<QuestionSubject>,
-    /// When each of those was given, in the same order.
-    given_at: Vec<chrono::DateTime<chrono::Utc>>,
+    /// How each of those was given, in the same order.
+    given: Vec<Given>,
+}
+
+/// When the person gave an answer, and the schedule they gave it to, if any.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Given {
+    at: chrono::DateTime<chrono::Utc>,
+    schedule: Option<Uuid>,
+}
+
+impl Given {
+    /// Whether the answer reaches work held to `limits` whatever they say: it
+    /// is newer than they are, or it was given to the schedule the work is a
+    /// run of.
+    pub(crate) fn reaches(self, limits: &swage_tool::run_access::RunAccess) -> bool {
+        limits.handed_on_at.is_some_and(|at| self.at > at)
+            || (self.schedule.is_some() && self.schedule == limits.schedule)
+    }
 }
 
 impl SessionAnswers {
@@ -450,9 +467,10 @@ impl SessionAnswers {
             // newer than its limits.
             for host in browser.given_sites(&session_id.to_string()) {
                 answers.allowed.push(QuestionSubject::Site { host });
-                answers
-                    .given_at
-                    .push(chrono::DateTime::<chrono::Utc>::MIN_UTC);
+                answers.given.push(Given {
+                    at: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                    schedule: None,
+                });
             }
         }
         answers
@@ -465,12 +483,22 @@ impl SessionAnswers {
         place: &QuestionPlace,
         work: AskingWork<'_>,
     ) -> Self {
-        let (allowed, given_at) = answers
+        let (allowed, given) = answers
             .into_iter()
             .filter(|stored| stored.answer.applies(place, work))
-            .map(|stored| (stored.answer.subject, stored.created_at))
+            .map(|stored| {
+                let schedule = match stored.answer.remembered_for {
+                    RememberedFor::Schedule { schedule_id } => Some(schedule_id),
+                    _ => None,
+                };
+                let given = Given {
+                    at: stored.created_at,
+                    schedule,
+                };
+                (stored.answer.subject, given)
+            })
             .unzip();
-        Self { allowed, given_at }
+        Self { allowed, given }
     }
 
     /// As [`Self::applying`], for answers given now.
@@ -494,19 +522,19 @@ impl SessionAnswers {
     }
 
     /// These answers less those that would open to a turn something the run
-    /// that handed on its work did not have. One the person gave after the
-    /// work was handed on is newer than its limits, and stands.
+    /// that handed on its work did not have. One that reaches the work
+    /// whatever its limits ([`Given::reaches`]) stands.
     pub(crate) fn within(self, handed_on: Option<&crate::turn::HandedOn>) -> Self {
         let Some(handed_on) = handed_on else {
             return self;
         };
-        let (allowed, given_at) = self
+        let (allowed, given) = self
             .allowed
             .into_iter()
-            .zip(self.given_at)
-            .filter(|(subject, given_at)| handed_on.before(*given_at) || handed_on.leaves(subject))
+            .zip(self.given)
+            .filter(|(subject, given)| handed_on.reached_by(*given) || handed_on.leaves(subject))
             .unzip();
-        Self { allowed, given_at }
+        Self { allowed, given }
     }
 
     /// Whether the person has already allowed what `asked` asks about.
@@ -545,15 +573,16 @@ impl SessionAnswers {
         self.allowed.clone()
     }
 
-    /// What the person allowed after `moment`.
-    pub(crate) fn given_after(
+    /// What the person allowed that reaches work held to `limits` whatever
+    /// they say ([`Given::reaches`]).
+    pub(crate) fn reaching(
         &self,
-        moment: chrono::DateTime<chrono::Utc>,
+        limits: &swage_tool::run_access::RunAccess,
     ) -> impl Iterator<Item = &QuestionSubject> {
         self.allowed
             .iter()
-            .zip(&self.given_at)
-            .filter(move |(_, given_at)| **given_at > moment)
+            .zip(&self.given)
+            .filter(move |(_, given)| given.reaches(limits))
             .map(|(subject, _)| subject)
     }
 
@@ -882,7 +911,7 @@ mod tests {
                 read_of(allowed.to_str().unwrap()),
                 read_of(unmade.to_str().unwrap()),
             ],
-            given_at: Vec::new(),
+            given: Vec::new(),
         };
         assert_eq!(answers.locations().len(), 2);
 

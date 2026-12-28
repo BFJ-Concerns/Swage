@@ -123,6 +123,12 @@ pub struct RunAccess {
     /// work all the same: whoever does the work holds it as its `own`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The schedule whose run these limits hold, where they hold one's. The
+    /// person's yes to a schedule is for all its runs, so it reaches this one
+    /// whether it was given before the limits were handed on or after. Work
+    /// the run hands on is held to what the run had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Uuid>,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -220,6 +226,7 @@ impl RunAccess {
             own: Vec::new(),
             handed_on: None,
             handed_on_at: None,
+            schedule: None,
             ..self.clone()
         };
         account
@@ -561,7 +568,9 @@ impl RunAccess {
             agents: both(self.agents, &other.agents),
             login_marks,
             handed_on: None,
-            handed_on_at: None,
+            // A yes is newer than both once it is newer than the later.
+            handed_on_at: self.handed_on_at.max(other.handed_on_at),
+            schedule: None,
         }
     }
 }

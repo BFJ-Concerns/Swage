@@ -1454,6 +1454,7 @@ impl TurnAccess {
             logins_unread: false,
             login_marks: Default::default(),
             handed_on_at: None,
+            schedule: None,
             handed_on: self
                 .handed_on
                 .as_ref()
@@ -1480,22 +1481,19 @@ impl TurnAccess {
         asks
     }
 
-    /// What the person allowed after the work was handed to this turn. It is
-    /// newer than the limits the work came with, so they do not reach it.
+    /// What the person allowed that the limits the work came with do not
+    /// reach: after it was handed to this turn, or to the schedule whose run
+    /// this is.
     fn allowed_since(
         &self,
         policy: &TrustedWorkspacePolicy,
         answers: &crate::question::SessionAnswers,
     ) -> Vec<Resource> {
-        let Some(handed_on_at) = self
-            .handed_on
-            .as_ref()
-            .and_then(|limits| limits.access.handed_on_at)
-        else {
+        let Some(handed_on) = &self.handed_on else {
             return Vec::new();
         };
         answers
-            .given_after(handed_on_at)
+            .reaching(&handed_on.access)
             .filter(|subject| match subject {
                 // As the policy takes it, which leaves out a folder that now
                 // leads somewhere else.

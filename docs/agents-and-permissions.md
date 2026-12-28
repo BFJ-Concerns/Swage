@@ -791,7 +791,8 @@ services they may use.
   conversation is answered as the conversation itself runs.
 - **Schedules.** Every run of a schedule an agent made keeps the limits that
   agent had when it made it, and so does the script a run starts with. If
-  another agent changes, resumes or runs it, the narrower of the two holds.
+  another agent changes, resumes or runs it, the narrower of the two holds,
+  though the schedule keeps [what you allowed it](#what-a-schedule-is-allowed).
   A check before a run looks at no file that the agent could not have read.
   Change what the schedule does yourself and it is yours: its runs have no
   limits but those of the conversation they run in.

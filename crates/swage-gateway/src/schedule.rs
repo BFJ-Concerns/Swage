@@ -503,7 +503,8 @@ async fn resolve_update_schedule(
     limits: Limits,
 ) -> Result<(NewSchedule, UpdateSchedule), GatewayError> {
     let existing = get_schedule(state, schedule_id).await?;
-    let limits = limits.after_changing(schedule_limits(&existing)?).stored();
+    let kept = crate::question::for_schedule::limits_now(state, &existing).await?;
+    let limits = limits.after_changing(kept).stored();
 
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
@@ -670,9 +671,9 @@ pub(crate) async fn resume_schedule_change(
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     let mut intended = resolve_resume_schedule(state, schedule_id).await?;
-    intended.limits_handed_on = Limits::from_stored(intended.limits_handed_on.as_ref())?
-        .within(limits)
-        .stored();
+    let existing = get_schedule(state, schedule_id).await?;
+    let kept = crate::question::for_schedule::limits_now(state, &existing).await?;
+    intended.limits_handed_on = kept.within(limits).stored();
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
@@ -992,11 +993,6 @@ pub(crate) async fn fire_now(
         },
     )
     .await
-}
-
-/// The limits a schedule's runs are held to.
-fn schedule_limits(schedule: &Schedule) -> Result<Limits, GatewayError> {
-    Limits::from_stored(schedule.limits_handed_on.as_ref())
 }
 
 /// Stop the script a schedule is running, for `caller`, and leave the
@@ -1945,14 +1941,17 @@ async fn run_body(
     let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
     let fired_sessions = fired_in.requested().to_vec();
     behind.add(fired_in);
-    let work = HandedWork {
-        limits: schedule_limits(schedule)?.within(limits),
-        behind,
-    };
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
     refuse_missing_agent(state, schedule, run.id).await?;
+    let work = HandedWork {
+        limits: crate::question::for_schedule::limits_now(state, schedule)
+            .await?
+            .within(limits)
+            .for_schedule(schedule.id),
+        behind,
+    };
 
     // The script comes before the gate, since it costs no model call and
     // what it wrote is something for the gate to go by.

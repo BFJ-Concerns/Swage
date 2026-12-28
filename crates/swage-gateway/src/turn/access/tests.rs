@@ -122,7 +122,7 @@ async fn delegated_turn(
     choice: impl Into<PermissionChoice>,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
 ) -> Option<Turn> {
-    turn_built(Limits::NONE, true, choice, answer, None, |_| {}).await
+    Box::pin(turn_built(Limits::NONE, true, choice, answer, None, |_| {})).await
 }
 
 /// As [`turn`], of a gateway serving `port`, with the configuration `adjust`
@@ -144,7 +144,7 @@ async fn turn_under(
     port: Option<u16>,
     adjust: impl FnOnce(&mut swage_config::ResolvedConfig),
 ) -> Option<Turn> {
-    turn_built(limits, false, choice, answer, port, adjust).await
+    Box::pin(turn_built(limits, false, choice, answer, port, adjust)).await
 }
 
 async fn turn_built(
@@ -782,6 +782,97 @@ async fn a_yes_given_after_work_was_handed_on_reaches_it() {
         .await
         .unwrap();
     assert_eq!(access.now().await.standing(&notes), Standing::Has);
+}
+
+/// The person's yes to a schedule is for its runs. It reaches one whose limits
+/// are newer than it, and not what an agent has sent into the conversation the
+/// schedule works in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_for_a_schedule_reaches_its_runs_and_no_other_work_beside_them() {
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    let session_id: Uuid = turn.ctx.session_id().parse().unwrap();
+    let schedule_id = turn
+        .state
+        .storage
+        .create_schedule(swage_storage::NewSchedule {
+            id: Uuid::new_v4(),
+            message: "Keep the notes".into(),
+            status: swage_storage::ScheduleStatus::Active,
+            kind: swage_storage::ScheduleKind::Interval,
+            expression: "3600".into(),
+            session_policy: swage_protocol::client::schedule::SessionPolicy::Continuation {
+                session_id,
+            },
+            creator: swage_storage::ScheduleCreator::User,
+            delivery_routing: json!({"deliver_to_origin": false, "explicit_targets": []}),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    turn.state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::Location {
+                    path: turn.notes.display().to_string(),
+                    access: LocationAccess::Write,
+                },
+                remembered_for: RememberedFor::Schedule { schedule_id },
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let from_an_agent = Limits::of(
+        RunAccess {
+            asks_before_changes: true,
+            ..RunAccess::default()
+        }
+        .hand_on(),
+    );
+    let notes: Resource = turn.notes_name().parse().unwrap();
+    for (limits, has) in [
+        (from_an_agent.clone().for_schedule(schedule_id), true),
+        (from_an_agent.clone().for_schedule(Uuid::new_v4()), false),
+        (from_an_agent, false),
+    ] {
+        // As it is kept with a run that waits its turn.
+        let limits = Limits::from_stored(limits.stored().as_ref()).unwrap();
+        let mut config = sandboxed_turn_config();
+        let handed_on = limits.hold(&mut config);
+        let access = TurnAccess {
+            place: Some(swage_protocol::client::question::QuestionPlace {
+                session_id,
+                schedule_id: Some(schedule_id),
+                ..Default::default()
+            }),
+            state: turn.state.clone(),
+            config,
+            agent_config: AgentConfig::new("gateway")
+                .with_workspace(&turn.own, vec![turn.own.clone()]),
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: Some(session_id),
+            handed_on,
+            taken: Default::default(),
+            logins: Default::default(),
+        };
+        let now = access.now().await;
+        assert_eq!(now.standing(&notes) == Standing::Has, has);
+        // Work the run hands on has what the run had, and no more.
+        let theirs = access.hand_on().await;
+        let theirs = theirs.hold(&mut sandboxed_turn_config()).unwrap();
+        assert_eq!(theirs.access.schedule, None);
+    }
 }
 
 /// A worktree made for a worker is the worker's whatever the limits of its

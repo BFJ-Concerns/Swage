@@ -634,6 +634,205 @@ async fn a_yes_for_a_schedule_covers_the_script_it_starts_with() {
     }
 }
 
+/// An agent that changes a schedule, sets it going again or runs it leaves it
+/// what the person allowed its runs, whoever made it and whether or not the
+/// agent could do the same itself. What the person allowed more widely after
+/// the schedule was made stays too, as far as the agent has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_a_schedule_has_outlasts_what_an_agent_does_with_it() {
+    use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+    use swage_protocol::client::resource::{Resource, ResourceItem};
+    use swage_storage::ApprovalStore;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Does {
+        Changes,
+        Resumes,
+        Runs,
+    }
+    /// An agent asked about each command, and one the person allowed them.
+    fn agent(allowed: bool) -> Limits {
+        let shell = vec![Resource::here(ResourceItem::Tool {
+            name: "shell".into(),
+        })];
+        let account = RunAccess {
+            preset: PermissionPreset::TakesWhatItNeeds,
+            held: if allowed { shell.clone() } else { Vec::new() },
+            asks: shell,
+            ..RunAccess::default()
+        };
+        Limits::of(account.hand_on())
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Allowed {
+        TheSchedule,
+        Everywhere,
+    }
+
+    let fixture = fixture(0, |config| {
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple("shell".into())];
+    })
+    .await;
+    // As a gateway starts: what waits for a yes from then on is known, so no
+    // run finds it newly listed and ends the yeses given before.
+    crate::security_settings::record_install_settings_in_force(&fixture.state)
+        .await
+        .unwrap();
+    for (made_by, allowed, does, has_it, runs) in [
+        (
+            Limits::NONE,
+            Allowed::TheSchedule,
+            Does::Changes,
+            false,
+            true,
+        ),
+        (
+            Limits::NONE,
+            Allowed::TheSchedule,
+            Does::Resumes,
+            false,
+            true,
+        ),
+        (Limits::NONE, Allowed::TheSchedule, Does::Runs, false, true),
+        (
+            agent(false),
+            Allowed::TheSchedule,
+            Does::Changes,
+            false,
+            true,
+        ),
+        (
+            agent(false),
+            Allowed::TheSchedule,
+            Does::Resumes,
+            false,
+            true,
+        ),
+        (agent(false), Allowed::TheSchedule, Does::Runs, false, true),
+        (agent(false), Allowed::Everywhere, Does::Changes, true, true),
+        (agent(false), Allowed::Everywhere, Does::Resumes, true, true),
+        (agent(false), Allowed::Everywhere, Does::Runs, true, true),
+        // An agent that has less than a schedule has through no yes of its
+        // own leaves it no more than the agent has.
+        (
+            Limits::NONE,
+            Allowed::Everywhere,
+            Does::Changes,
+            false,
+            false,
+        ),
+        (
+            agent(false),
+            Allowed::Everywhere,
+            Does::Changes,
+            false,
+            false,
+        ),
+        (agent(false), Allowed::Everywhere, Does::Runs, false, false),
+    ] {
+        // Whether the yes is there already or comes only afterwards.
+        for yes_comes_first in [true, false] {
+            let case = format!("{made_by:?} {allowed:?} {does:?} {has_it} {yes_comes_first}");
+            let schedule_id = crate::schedule::create_schedule_change(
+                &fixture.state,
+                request("echo first", ScriptFollowUp::DeliverOutput),
+                ScheduleCreator::User,
+                "test",
+                None,
+                made_by.clone(),
+            )
+            .await
+            .unwrap()
+            .id;
+            let give = async || {
+                let answer = RememberedAnswer {
+                    subject: QuestionSubject::ToolCall {
+                        tool: "shell".into(),
+                        action: None,
+                    },
+                    remembered_for: match allowed {
+                        Allowed::TheSchedule => RememberedFor::Schedule { schedule_id },
+                        Allowed::Everywhere => RememberedFor::Everywhere,
+                    },
+                    leaves_out: Vec::new(),
+                };
+                fixture.storage.remember_answer(answer, None).await.unwrap();
+            };
+            if yes_comes_first {
+                give().await;
+            }
+            let theirs = agent(has_it);
+            let mut fired_with = Limits::NONE;
+            match does {
+                Does::Changes => {
+                    let change = wire::UpdateScheduleRequest {
+                        message: Some("Look after both queues.".into()),
+                        ..Default::default()
+                    };
+                    crate::schedule::update_schedule_change(
+                        &fixture.state,
+                        schedule_id,
+                        change,
+                        "test",
+                        None,
+                        theirs,
+                    )
+                    .await
+                    .unwrap();
+                }
+                Does::Resumes => {
+                    crate::schedule::pause_schedule(&fixture.state, schedule_id)
+                        .await
+                        .unwrap();
+                    crate::schedule::resume_schedule_change(
+                        &fixture.state,
+                        schedule_id,
+                        "test",
+                        None,
+                        theirs,
+                    )
+                    .await
+                    .unwrap();
+                }
+                Does::Runs => fired_with = theirs,
+            }
+            if !yes_comes_first {
+                give().await;
+            }
+            let schedule = crate::schedule::get_schedule(&fixture.state, schedule_id)
+                .await
+                .unwrap();
+            let run = crate::schedule::fire(
+                &fixture.state,
+                schedule,
+                swage_storage::ScheduleRunTrigger::Manual,
+                None,
+                crate::schedule::FiredBy {
+                    limits: fired_with,
+                    ..crate::schedule::FiredBy::CLOCK
+                },
+            )
+            .await
+            .unwrap()
+            .ended()
+            .await
+            .unwrap();
+            // A yes given after the agent was done is newer than its limits.
+            let runs = runs || !yes_comes_first;
+            let ran = run.state != ScheduleRunState::Failed;
+            assert_eq!(ran, runs, "{case}: {run:?}");
+            for stored in fixture.storage.every_remembered_answer().await.unwrap() {
+                fixture
+                    .storage
+                    .forget_answer(stored.id, "test", None)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
+
 /// A script is work handed on like the rest of a schedule's run, so an agent
 /// that may not run commands gets none run by leaving one in a script, nor by
 /// starting a schedule the person made.

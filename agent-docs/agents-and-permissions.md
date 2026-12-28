@@ -1764,7 +1764,14 @@ not answered, wherever in the reply it does, unless a turn of that thread waits 
 seconds is refused and goes to no other question, and so is a yes for whom the
 question shown cannot be allowed for: the person is told what it does take. An answer given after
 work was handed on reaches it: `RunAccess::handed_on_at` is compared with when
-the answer was given.
+the answer was given, and where two accounts have met it is the later of their
+times. An answer given to a schedule reaches the schedule's runs whenever it was
+given: `Limits::for_schedule` names the schedule in the limits a run takes up,
+and `RunAccess::hand_on` leaves the name out, so work the run hands on, or an
+agent's message into the same conversation, has only what its sender had
+(`question::Given::reaches`). Before a schedule's own limits meet those of an
+agent that changes, resumes or runs it, `for_schedule::limits_now` adds to them
+what the person has allowed there since they were kept.
 
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the

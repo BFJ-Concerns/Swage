@@ -100,6 +100,45 @@ impl Limits {
         }
     }
 
+    /// These limits, holding a run of the schedule `id`.
+    pub(crate) fn for_schedule(mut self, id: uuid::Uuid) -> Self {
+        if let Some(access) = &mut self.0 {
+            access.schedule = Some(id);
+        }
+        self
+    }
+
+    /// These limits with what the person has allowed since they were kept,
+    /// which would reach the work by itself but for being older than the
+    /// limits they are about to meet. `answers` are those that apply where
+    /// the work is done.
+    pub(crate) async fn with_answers_since(
+        mut self,
+        state: &AppState,
+        answers: &crate::question::SessionAnswers,
+    ) -> Result<Self, GatewayError> {
+        let Some(access) = &mut self.0 else {
+            return Ok(self);
+        };
+        let since: Vec<_> = answers.reaching(access).cloned().collect();
+        for subject in since {
+            let Some(resource) = subject.resource() else {
+                access.answers.push(subject);
+                continue;
+            };
+            // A mark ends each yes given before it, so one that is still kept
+            // is newer than any mark there is.
+            if let (ResourceItem::Login { id: Some(id), .. }, Some(marks)) = (
+                &resource.item,
+                crate::question::login_marks(state, &subject).await?,
+            ) {
+                access.login_marks.insert(*id, marks);
+            }
+            access.held.push(resource);
+        }
+        Ok(self)
+    }
+
     /// What work that kept `kept` keeps once whoever these are the limits of
     /// has changed what it does. An agent leaves the smaller of the two; a
     /// person makes the work their own.
@@ -267,10 +306,9 @@ impl HandedOn {
         super::access::readable(&self.access, folder)
     }
 
-    /// Whether the work was handed on before `moment`: a yes given then is
-    /// newer than its limits.
-    pub(crate) fn before(&self, moment: chrono::DateTime<chrono::Utc>) -> bool {
-        self.access.handed_on_at.is_some_and(|at| moment > at)
+    /// Whether an answer `given` so reaches the work whatever its limits.
+    pub(crate) fn reached_by(&self, given: crate::question::Given) -> bool {
+        given.reaches(&self.access)
     }
 
     /// Whether an answer kept for the turn's own conversation still opens
