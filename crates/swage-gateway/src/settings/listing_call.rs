@@ -214,6 +214,11 @@ impl ListingCall {
             .map_err(|error| match error {
                 SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason))
                     .caused_by(call_stopped(&self.provider_id, stopped.reason)),
+                SendError::KeyRefused(refusal) => ApiError::new(
+                    swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+                    refusal.to_string(),
+                )
+                .caused_by(refusal),
                 SendError::ReplyStopped(stopped) => listing_failure(self.stopped(&stopped.reason)),
                 SendError::Redirect { status, .. } => listing_failure(format!(
                     "model discovery at {} returned a redirect (HTTP {status})",

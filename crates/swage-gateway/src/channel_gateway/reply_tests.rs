@@ -423,6 +423,8 @@ async fn a_chat_only_hears_about_a_key_for_a_key_problem() {
         (
             StreamChunk::ProviderFailure(ProviderError::KeyUnavailable {
                 message: "private detail".into(),
+                provider: None,
+                model: None,
             }),
             true,
         ),

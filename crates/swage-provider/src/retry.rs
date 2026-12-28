@@ -270,6 +270,7 @@ fn can_correct(error: &ProviderError) -> bool {
         error,
         ProviderError::Auth { .. }
             | ProviderError::KeyUnavailable { .. }
+            | ProviderError::KeyRefusedBefore { .. }
             | ProviderError::ClientUnavailable { .. }
             | ProviderError::CallStopped { .. }
             | ProviderError::Redirect { .. }

@@ -152,6 +152,7 @@ pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
     match error {
         ProviderError::Auth { .. }
         | ProviderError::KeyUnavailable { .. }
+        | ProviderError::KeyRefusedBefore { .. }
         | ProviderError::NotConnected(_)
         | ProviderError::AfterRedirect(_) => StreamChunk::ProviderFailure(error),
         _ if rejects_the_request(&error) => StreamChunk::ProviderFailure(error),

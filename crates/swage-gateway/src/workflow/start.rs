@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowRun,
 };
+use swage_provider::live_work::LiveWork;
 use swage_storage::{
     NewWorkflowRun, WorkflowCatalogueScope, WorkflowRunModels, WorkflowRunWorkerPlacement,
 };
@@ -184,6 +185,10 @@ pub(crate) async fn run_saved_workflow_for_slot(
     // detached task owns it through launch and returns the guard for the run.
     let stop = stop.map_or_else(CancellationToken::new, CancellationToken::child_token);
     let stop_start_on_drop = stop.clone().drop_guard();
+    let served = ServedTurn {
+        stop: stop.clone(),
+        work: LiveWork::current(),
+    };
     let starting = tokio::spawn({
         let state = state.clone();
         let stopped = stop.clone();
@@ -211,7 +216,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
                     graph_step,
                     ..run_models
                 }),
-                Some(stop),
+                Some(served),
             )
             .await;
             #[cfg(test)]
@@ -322,6 +327,21 @@ pub(super) fn slot_run_cancellation(
     }
 }
 
+/// The turn whose step waits for a run.
+pub(super) struct ServedTurn {
+    /// Stops the run with the step.
+    stop: CancellationToken,
+    /// The turn's work, which the run goes on with: a key refused to one is
+    /// refused to the other.
+    pub(super) work: Option<LiveWork>,
+}
+
+impl ServedTurn {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+}
+
 pub(super) async fn start_run(
     state: AppState,
     topic_id: Uuid,
@@ -342,7 +362,7 @@ pub(super) async fn start_run(
     workflow_call_tools: Option<Vec<String>>,
     inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
     model_context: Option<WorkflowRunModels>,
-    slot_stop: Option<CancellationToken>,
+    served: Option<ServedTurn>,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
     check_workflow_arguments(argument_schema.as_ref(), &args).map_err(ApiError::validation)?;
@@ -371,18 +391,15 @@ pub(super) async fn start_run(
         )
         .await
     };
-    let models = match &slot_stop {
-        Some(stop) => tokio::select! {
+    let models = match &served {
+        Some(ServedTurn { stop, .. }) => tokio::select! {
             biased;
             () = stop.cancelled() => return Err(ApiError::conflict("the turn was stopped".into())),
             result = capture => result?,
         },
         None => capture.await?,
     };
-    if slot_stop
-        .as_ref()
-        .is_some_and(CancellationToken::is_cancelled)
-    {
+    if served.as_ref().is_some_and(ServedTurn::is_stopped) {
         return Err(ApiError::conflict("the turn was stopped".into()));
     }
     let budget = serde_json::to_value(budget).map_err(internal)?;
@@ -438,7 +455,7 @@ pub(super) async fn start_run(
         if starting_turn.is_some() {
             crate::turn::deliver_workflow_arrivals(&state, Some(record.id)).await;
         }
-        launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
+        launch_existing_run_for_start(state, record, source, delivery_grant, served).await
     })
     .await
     .map_err(internal)?

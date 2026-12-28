@@ -594,8 +594,24 @@ async fn run_curator_turn<T>(
 }
 
 /// An idle pass also records a Stop against the stretch that was handed
-/// to this particular turn. Settle that before telling the end hooks.
+/// to this particular turn. Settle that before telling the end hooks. The
+/// steps, the pass's turn and those hooks are one piece of work.
 async fn run_and_settle_pass<T>(
+    state: &AppState,
+    curator_session_id: Uuid,
+    brief: String,
+    plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    record: impl AsyncFnOnce(Uuid, Result<CurationPass, GatewayError>) -> Result<T, GatewayError>,
+) -> Result<T, GatewayError> {
+    swage_provider::live_work::LiveWork::current()
+        .unwrap_or_default()
+        .within(heap_future::build(|| {
+            settle_pass(state, curator_session_id, brief, plan, record)
+        }))
+        .await
+}
+
+async fn settle_pass<T>(
     state: &AppState,
     curator_session_id: Uuid,
     brief: String,
@@ -751,6 +767,7 @@ async fn run_curator_pass(
         owner: std::sync::Mutex::new(Some(owner)),
         step_failure_plan: plan,
         turn_end,
+        work: swage_provider::live_work::LiveWork::current().unwrap_or_default(),
     });
     let input = swage_protocol::plugin::isolate::CuratorInput {
         brief: brief.clone(),
@@ -1076,6 +1093,8 @@ struct CuratorPassTurn {
     step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
     /// Where the turn keeps its hooks at `turn_end` for the pass to tell.
     turn_end: crate::turn::HeldTurnEnd,
+    /// The pass's work. A plugin asks for the turn from outside it.
+    work: swage_provider::live_work::LiveWork,
 }
 
 impl CuratorPassTurn {
@@ -1168,11 +1187,13 @@ impl crate::plugin::curation::PassTurn for CuratorPassTurn {
             message: error.to_string(),
         };
         let reply = self
-            .run_pass(
+            .work
+            .clone()
+            .within(self.run_pass(
                 request.message,
                 request.instructions,
                 self.plugin.as_deref(),
-            )
+            ))
             .await
             .map_err(failure)?;
         let tool_calls = self

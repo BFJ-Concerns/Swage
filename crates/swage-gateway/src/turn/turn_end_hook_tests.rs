@@ -1559,10 +1559,61 @@ async fn a_refusal_follows_a_streamed_turn_to_its_end_hook() {
     )
     .await;
     let told = told_end(&state).await;
-    assert!(
-        told.iter().any(|why| why.contains("refused the key")),
-        "{told:?}"
-    );
+    assert!(told.iter().any(|why| why.contains("refused")), "{told:?}");
     assert_eq!(received.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_work_an_outside_program_asked_for_to_its_end_hook() {
+    use tower::ServiceExt as _;
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let (state, _) = gateway_for_hooks(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        storage.clone(),
+    )
+    .await;
+    crate::test_support::save_one_model_at(&state, &url).await;
+    attach_end_hook(
+        &state,
+        root.path(),
+        r#"
+        try { await swage.complete({ messages: [{ role: "user", content: "end" }] }); }
+        catch (error) { return { action: "caught " + error.message }; }
+        return { action: "answered" };
+    "#,
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+    let response = crate::server::build_router((*state).clone())
+        .oneshot(
+            axum::http::Request::post("/api/messages")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "topic_id": topic.id,
+                        "sender_agent_id": "external",
+                        "recipient_agent_id": crate::service::BUILTIN_ASSISTANT_ID,
+                        "kind": "delegate",
+                        "payload": { "task": "say hello" },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+    let told = crate::test_support::observe_until(async || {
+        let told = told_end(&state).await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await
+    .expect("the end hook is told");
+    assert!(told[0].contains("caught"), "{told:?}");
+    assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

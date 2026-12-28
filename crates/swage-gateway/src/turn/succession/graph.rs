@@ -316,6 +316,9 @@ impl SummaryVisit {
         }
     }
 
+    /// `key_failed` where the step failed for a provider's key. That ends the
+    /// turn under its own name, so what the graph has a failed step do is
+    /// left out.
     async fn record_step(
         &self,
         call: StepInvocation<'_>,
@@ -324,6 +327,7 @@ impl SummaryVisit {
         location: Option<&str>,
         input: &Value,
         result: Result<Value, StepFailure>,
+        key_failed: bool,
     ) {
         let _ = crate::turn_graph::steps::record_step(
             &self.state,
@@ -337,7 +341,7 @@ impl SummaryVisit {
                 fallback,
                 location,
                 input: Some(input),
-                failures: self.failures.as_deref(),
+                failures: self.failures.as_deref().filter(|_| !key_failed),
                 cancellation: self.serving.cancellation(),
             },
             result,
@@ -397,6 +401,7 @@ impl SummaryExecutor<'_> {
         let secrets = crate::turn_graph::steps::StepSecrets::mask(&visit.state, input);
         let given = secrets.masked().clone();
         let input = given.clone();
+        let mut key_failure = None;
         let value = match &call.step.filler {
             StepFiller::Plugin { name } => {
                 let draw = slot_variant(
@@ -423,6 +428,10 @@ impl SummaryExecutor<'_> {
                             self.calls,
                         )
                         .await
+                        .map_err(|failure| {
+                            key_failure = failure.key_failure().cloned();
+                            StepFailure::from(failure)
+                        })
                     }
                     Err(reason) => Err(StepFailure::host(reason)),
                 }
@@ -466,9 +475,13 @@ impl SummaryExecutor<'_> {
                 location.as_deref(),
                 &given,
                 result.as_ref().map(account).map_err(Clone::clone),
+                key_failure.is_some(),
             )
             .await;
-        result.map_err(|error| SuccessionError::Summariser(error.to_string()))
+        result.map_err(|error| match key_failure {
+            Some(refused) => SuccessionError::Provider(refused),
+            None => SuccessionError::Summariser(error.to_string()),
+        })
     }
 }
 
@@ -547,6 +560,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
                     .as_ref()
                     .map(|summary| json!({ "summary": summary }))
                     .map_err(|error| StepFailure::host(error.to_string())),
+                matches!(&result, Err(SuccessionError::Provider(error)) if error.is_key_failure()),
             )
             .await;
         result

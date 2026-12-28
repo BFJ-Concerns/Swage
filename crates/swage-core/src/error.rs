@@ -109,13 +109,32 @@ pub enum ProviderError {
 
     /// The configured key could not be obtained locally. No request left.
     #[error("The API key cannot be read on this machine. {message} No request was sent.")]
-    KeyUnavailable { message: String },
+    KeyUnavailable {
+        message: String,
+        /// The provider whose key it is, and the model it was wanted for,
+        /// where the call was not for the caller's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 
     /// The endpoint rejected the request as unauthorised.
     #[error("provider {provider} refused the key it was sent, or wants one and was sent none")]
     Auth {
         provider: String,
         /// The model on the refused request, when the call reported one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+
+    /// The endpoint had refused this key earlier in the same piece of work,
+    /// so the request was held back (permanent). No request left, and the
+    /// endpoint said nothing new of the key.
+    #[error("provider {provider} has already refused this key, so the request was not sent")]
+    KeyRefusedBefore {
+        provider: String,
+        /// The model on the request that was refused, when it is known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
@@ -185,7 +204,35 @@ pub enum ProviderError {
 impl ProviderError {
     /// Another request with the same credentials cannot fix this failure.
     pub fn is_key_failure(&self) -> bool {
-        matches!(self, Self::Auth { .. } | Self::KeyUnavailable { .. })
+        matches!(
+            self,
+            Self::Auth { .. } | Self::KeyUnavailable { .. } | Self::KeyRefusedBefore { .. }
+        )
+    }
+
+    /// The failure itself says that no request left this machine.
+    pub fn never_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::KeyUnavailable { .. }
+                | Self::KeyRefusedBefore { .. }
+                | Self::ClientUnavailable { .. }
+                | Self::NotConnected(_)
+                | Self::CallStopped { sent: false, .. }
+        )
+    }
+
+    /// Name the route whose key could not be read, where nothing has yet.
+    #[must_use]
+    pub fn for_route(mut self, provider_id: &str, model_id: &str) -> Self {
+        if let Self::KeyUnavailable {
+            provider, model, ..
+        } = &mut self
+        {
+            provider.get_or_insert_with(|| provider_id.to_owned());
+            model.get_or_insert_with(|| model_id.to_owned());
+        }
+        self
     }
 
     /// Returns true if the error represents a transient failure that may

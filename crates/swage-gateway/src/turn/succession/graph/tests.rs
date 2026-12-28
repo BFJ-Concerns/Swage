@@ -1219,3 +1219,265 @@ async fn step_failure_stops_succession_without_runtime_compaction_or_a_model_rep
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].metadata["stopped"], true);
 }
+
+/// Answers a conversation's summary requests up to `answers`, then refuses
+/// the key. No reply may be asked for once it has.
+struct KeyRefusedAfter {
+    answers: usize,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for KeyRefusedAfter {
+    fn model_id(&self) -> &str {
+        "chat"
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) >= self.answers {
+            return Err(ProviderError::Auth {
+                provider: "office".into(),
+                model: Some("chat".into()),
+            });
+        }
+        Ok(CompletionResponse {
+            content: "summarised".into(),
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+            upstream: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("the turn uses no tools")
+    }
+
+    fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Box::pin(futures::stream::iter([StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        }]))
+    }
+}
+
+/// A turn over its threshold whose summary has a plugin's step, answering
+/// `script`, `position` the summary itself. Returns what became of the turn
+/// and how many requests the conversation's provider had.
+async fn turn_with_a_summary_step(
+    position: Option<StepPosition>,
+    script: &str,
+    answers: usize,
+    stops_the_turn: bool,
+) -> (swage_storage::model::Turn, usize) {
+    use swage_protocol::client::turn_graph::{StepFailureAction, TurnStep};
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let provider = Arc::new(KeyRefusedAfter {
+        answers,
+        asked: Default::default(),
+    });
+    let mut config = ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
+    config.providers.entries.insert(
+        "office".into(),
+        swage_config::ProviderEndpointConfig::default(),
+    );
+    config.providers.entries.insert(
+        "elsewhere".into(),
+        swage_config::ProviderEndpointConfig {
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            api_key_env: Some("SWAGE_TEST_SUMMARY_KEY_NEVER_SET".into()),
+            ..Default::default()
+        },
+    );
+    for (key, provider_id) in [("office:chat", "office"), ("elsewhere:notes", "elsewhere")] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider_id.into(),
+                model_id: key.split(':').next_back().unwrap().into(),
+                ..Default::default()
+            },
+        );
+    }
+    config.models.default = "office:chat".into();
+    config.providers.default = "office".into();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let function = if position.is_some() {
+        "notes"
+    } else {
+        "succession"
+    };
+    let package = root.path().join("notes");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        format!(
+            "name = \"notes\"\nversion = \"1\"\ndescription = \"Works on summaries.\"\n\
+             script = \"plugin.js\"\ngrants = [\"model\"]\n[[provides.slots]]\n\
+             name = \"{function}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        format!("swage.provide.slot(\"{function}\", async (input) => {{ {script} }});"),
+    )
+    .unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("notes", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::Succession)
+        .unwrap();
+    let filler = StepFiller::Plugin {
+        name: "notes".into(),
+    };
+    match position {
+        Some(position) => {
+            let at = if position == StepPosition::Before {
+                body
+            } else {
+                body + 1
+            };
+            graph.steps.insert(
+                at,
+                TurnStep {
+                    id: "notes".into(),
+                    slot: TurnSlot::Succession,
+                    position,
+                    filler,
+                    placed_by: None,
+                },
+            );
+        }
+        None => graph.steps[body].filler = filler,
+    }
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .append_message(AppendMessage {
+            agent_id: session.agent_id.clone(),
+            ..swage_storage::fixtures::append_message(
+                thread.id,
+                Role::User,
+                "older conversation ".repeat(3_500),
+            )
+        })
+        .await
+        .unwrap();
+    let mut input = crate::turn::TurnInput::from("Continue.");
+    if stops_the_turn {
+        input.step_failure_plan = crate::turn_graph::steps::StepFailurePlan::validate(
+            state.turn_graph.active(),
+            [("notes".into(), StepFailureAction::Stop)].into(),
+        )
+        .unwrap();
+    }
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = crate::turn::process_turn(
+        &state,
+        session.id,
+        None,
+        input,
+        tx,
+        Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
+            true,
+        ))),
+        None,
+    )
+    .await;
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    (turn, provider.asked.load(Ordering::SeqCst))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_refused_in_a_step_around_the_summary_ends_the_turn_as_a_refused_key() {
+    let ask = r#"await swage.complete({ messages: [{ role: "user", content: "notes" }] });
+        return input;"#;
+    let caught = r#"try { await swage.complete({ messages: [{ role: "user", content: "notes" }] }); }
+        catch (_) {}
+        return input;"#;
+    for (position, answers) in [(StepPosition::Before, 0), (StepPosition::After, 1)] {
+        for script in [ask, caught] {
+            for stops_the_turn in [false, true] {
+                let (turn, asked) =
+                    turn_with_a_summary_step(Some(position), script, answers, stops_the_turn).await;
+                let case = format!("{position:?}, stops {stops_the_turn}: {script}");
+                assert_eq!(turn.state, swage_storage::TurnState::Failed, "{case}");
+                let failure = turn
+                    .provider_failure
+                    .unwrap_or_else(|| panic!("{case}: {:?}", turn.failure_message));
+                assert!(failure.key_failure, "{case}");
+                assert_eq!(failure.provider_id.as_deref(), Some("office"), "{case}");
+                assert_eq!(asked, answers + 1, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_summarys_own_model_whose_key_cannot_be_read_names_its_own_provider() {
+    let (turn, _) = turn_with_a_summary_step(
+        None,
+        r#"const reply = await swage.complete({ messages: input.messages, model: "elsewhere:notes" });
+        return { summary: reply.content };"#,
+        usize::MAX,
+        false,
+    )
+    .await;
+    let failure = turn.provider_failure.expect("a key failure");
+    assert!(failure.key_failure);
+    assert_eq!(failure.provider_id.as_deref(), Some("elsewhere"));
+    assert_eq!(failure.model, "notes");
+}

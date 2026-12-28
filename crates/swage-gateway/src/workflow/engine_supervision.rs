@@ -26,6 +26,7 @@ use super::host::{ChannelWorkflowHost, HostCommandAdmission};
 use super::internal;
 use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
 use super::run_projection::{budget_wire, run_wire};
+use super::start::ServedTurn;
 use super::worker_placement::runtime_worker_placement;
 
 use crate::error::ApiError;
@@ -155,14 +156,14 @@ pub(super) async fn launch_existing_run_for_start(
     record: WorkflowRunRecord,
     source: String,
     delivery_grant: Option<Value>,
-    slot_stop: Option<CancellationToken>,
+    served: Option<ServedTurn>,
 ) -> Result<WorkflowRun, ApiError> {
     launch_detached(
         state,
         record,
         source,
         delivery_grant,
-        slot_stop,
+        served,
         UnlaunchedRun::Ends,
     )
     .await
@@ -202,7 +203,7 @@ async fn launch_detached(
     record: WorkflowRunRecord,
     source: String,
     delivery_grant: Option<Value>,
-    slot_stop: Option<CancellationToken>,
+    served: Option<ServedTurn>,
     unlaunched: UnlaunchedRun,
 ) -> Result<WorkflowRun, ApiError> {
     tokio::spawn(async move {
@@ -220,7 +221,7 @@ async fn launch_detached(
                 return Err(error);
             }
         };
-        Ok(start_generation(state, record, source, delivery_grant, slot_stop, prepared).await)
+        Ok(start_generation(state, record, source, delivery_grant, served, prepared).await)
     })
     .await
     .map_err(internal)?
@@ -448,7 +449,7 @@ async fn start_generation(
     record: WorkflowRunRecord,
     source: String,
     delivery_grant: Option<Value>,
-    slot_stop: Option<CancellationToken>,
+    served: Option<ServedTurn>,
     prepared: PreparedGeneration,
 ) -> WorkflowRun {
     let PreparedGeneration {
@@ -519,7 +520,7 @@ async fn start_generation(
         legacy_worker_options_through: record.legacy_worker_options_through,
         ..Default::default()
     }));
-    let host_task = tokio::spawn(run_host_commands_with_budget(
+    let host = run_host_commands_with_budget(
         state.clone(),
         record.id,
         topic_id,
@@ -540,7 +541,11 @@ async fn start_generation(
         PARK_TIMER_THRESHOLD_MS,
         Arc::clone(&host_admission),
         host_rx,
-    ));
+    );
+    let host_task = match served.as_ref().and_then(|served| served.work.clone()) {
+        Some(work) => tokio::spawn(work.within(host)),
+        None => tokio::spawn(host),
+    };
     let host: Arc<dyn WorkflowHost> = Arc::new(ChannelWorkflowHost {
         tx: host_tx,
         admission: host_admission,
@@ -563,7 +568,7 @@ async fn start_generation(
         captured_sources: captured_sources_grant,
     };
     #[cfg(test)]
-    if slot_stop.is_some()
+    if served.is_some()
         && let Some(session_id) = record.dispatching_session_id
     {
         super::staged_pauses::workflow_pause_test_hook::pause(
@@ -572,10 +577,7 @@ async fn start_generation(
         )
         .await;
     }
-    if slot_stop
-        .as_ref()
-        .is_some_and(CancellationToken::is_cancelled)
-    {
+    if served.as_ref().is_some_and(ServedTurn::is_stopped) {
         // The step that owns this run let go of it while it started: stop
         // it as a Stop would, unless an operator already has.
         let active = state.active_workflow_runs.lock().await;

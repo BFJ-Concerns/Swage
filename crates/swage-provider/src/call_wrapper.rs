@@ -201,6 +201,9 @@ impl From<CallStopped> for ProviderError {
 pub enum SendError {
     /// A wrapper stopped the call.
     Stopped(CallStopped),
+    /// The key was refused earlier in the same piece of work, so the
+    /// request was held back ([`ProviderError::KeyRefusedBefore`]).
+    KeyRefused(ProviderError),
     /// The wrapper stopped the reply at its head.
     ReplyStopped(CallStopped),
     /// The endpoint replied with a redirect that the wrapped call cannot follow.
@@ -226,6 +229,7 @@ impl From<SendError> for ProviderError {
                 reason: stopped.reason,
                 sent: false,
             },
+            SendError::KeyRefused(refusal) => refusal,
             SendError::ReplyStopped(stopped) => stopped.into(),
             SendError::Withdrawn { provider, sent } => Self::CallStopped {
                 provider,
@@ -290,16 +294,9 @@ pub async fn send_observed(
         provider: provider.to_owned(),
         sent: false,
     };
-    let prior_refusal = || {
-        crate::live_work::LiveWork::current()?
-            .refusal()
-            .map(|error| CallStopped {
-                provider: provider.to_owned(),
-                reason: error.to_string(),
-            })
-    };
-    if let Some(stop) = prior_refusal() {
-        return Err(SendError::Stopped(stop));
+    let prior_refusal = || crate::live_work::LiveWork::current()?.refusal();
+    if let Some(refusal) = prior_refusal() {
+        return Err(SendError::KeyRefused(refusal));
     }
     let Some(wrapper) = wrapper else {
         if is_withdrawn() {
@@ -417,9 +414,9 @@ pub async fn send_observed(
         watched.over(EndCause::Released).await;
         return Err(withdrawal());
     }
-    if let Some(stop) = prior_refusal() {
-        watched.over(EndCause::Stopped(stop.reason.clone())).await;
-        return Err(SendError::Stopped(stop));
+    if let Some(refusal) = prior_refusal() {
+        watched.over(EndCause::Stopped(refusal.to_string())).await;
+        return Err(SendError::KeyRefused(refusal));
     }
     let departure = Departure::new(replacement, sent);
     watched.dispatching(Arc::clone(&departure.connecting));

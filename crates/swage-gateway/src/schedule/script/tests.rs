@@ -1298,7 +1298,7 @@ pub(in crate::schedule) fn reader() -> swage_storage::NewAgentDefinition {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_schedule_loses_its_agent_while_the_conversation_is_busy() {
     for (shadowed, scripted) in [(false, false), (true, false), (false, true)] {
-        delete_while_queued(shadowed, scripted).await;
+        Box::pin(delete_while_queued(shadowed, scripted)).await;
     }
 }
 

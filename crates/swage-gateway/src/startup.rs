@@ -1051,7 +1051,11 @@ pub(crate) async fn read_provider_api_key(
     provider: &swage_config::ProviderEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
 ) -> Result<ProviderKeyRead, swage_core::ProviderError> {
-    use swage_core::ProviderError::KeyUnavailable;
+    let unavailable = |message| swage_core::ProviderError::KeyUnavailable {
+        message,
+        provider: None,
+        model: None,
+    };
     if let Some(reference) = provider.api_key_secret_ref.as_deref() {
         let resolved = secret_manager.resolve(reference).await.map_err(|error| {
             // A malformed reference may be the key itself pasted in
@@ -1065,14 +1069,12 @@ pub(crate) async fn read_provider_api_key(
                 };
                 format!("Could not read '{reference}': {detail}.")
             };
-            KeyUnavailable { message }
+            unavailable(message)
         })?;
         if resolved.record.material_kind != "provider_key" {
-            return Err(KeyUnavailable {
-                message: format!(
-                    "'{reference}' is not a provider key. Choose a provider key in Settings."
-                ),
-            });
+            return Err(unavailable(format!(
+                "'{reference}' is not a provider key. Choose a provider key in Settings."
+            )));
         }
         // The record is read before the value, so a rotation landing
         // between the two shows as a change.
@@ -5993,7 +5995,7 @@ mod tests {
             api_key_secret_ref: Some("private-value".to_owned()),
             ..Default::default()
         };
-        let Err(swage_core::ProviderError::KeyUnavailable { message }) =
+        let Err(swage_core::ProviderError::KeyUnavailable { message, .. }) =
             super::read_provider_api_key(&endpoint, &manager).await
         else {
             panic!("a malformed key reference must stop the call locally");

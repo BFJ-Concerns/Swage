@@ -513,3 +513,39 @@ pub(crate) async fn spawn_redirect_to_closed_port() -> (String, String) {
     });
     (origin, next)
 }
+
+/// An endpoint that refuses every key, and how many requests it had.
+pub(crate) async fn spawn_endpoint_refusing_every_key()
+-> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&received);
+    let app = axum::Router::new().fallback(move || async move {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        axum::http::StatusCode::UNAUTHORIZED
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    (url, received)
+}
+
+/// Save settings whose one model, the default, is served at `url`.
+pub(crate) async fn save_one_model_at(state: &crate::state::AppState, url: &str) {
+    crate::settings::save_settings(
+        state,
+        serde_json::from_value(serde_json::json!({
+            "default_provider": "local",
+            "providers": {
+                "local": { "protocol": "openai", "api": "chat_completions", "base_url": url },
+            },
+            "default_model": "local:chat",
+            "models": {
+                "local:chat": { "provider_id": "local", "model_id": "chat", "aliases": [] },
+            },
+            "generation_presets": {},
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
