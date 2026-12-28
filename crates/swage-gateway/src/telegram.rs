@@ -51,7 +51,9 @@ impl fmt::Debug for TelegramClientConfig {
 impl TelegramClient {
     pub fn new(config: TelegramClientConfig) -> Result<Self, GatewayError> {
         let http = swage_provider::http::build_client_for(&config.base_url, |builder| {
-            builder.timeout(config.request_timeout)
+            builder
+                .timeout(config.request_timeout)
+                .redirect(crate::channel_gateway::delivery_redirects())
         })
         .map_err(|reason| {
             GatewayError::ValidationError(format!("failed to build telegram HTTP client: {reason}"))
@@ -165,10 +167,16 @@ impl TelegramClient {
         }
         // An error of the request's own names its address, which holds the
         // token.
-        let response =
-            call.send()
-                .await
-                .map_err(|error| match ConnectFailure::beneath(&error) {
+        let response = crate::channel_gateway::delivery_response(call)
+            .await
+            .map_err(|error| {
+                let crate::channel_gateway::DeliveryRequestError::Request(error) = error else {
+                    return TelegramError {
+                        unanswered: true,
+                        ..self.failed(format_args!("redirected {method} but gave no confirmation"))
+                    };
+                };
+                match ConnectFailure::beneath(&error) {
                     Some(why) => self.failed(format_args!("could not be reached: {why}")),
                     None => TelegramError {
                         unanswered: true,
@@ -177,7 +185,8 @@ impl TelegramClient {
                             error.without_url()
                         ))
                     },
-                })?;
+                }
+            })?;
         let status = response.status();
         match status.as_u16() {
             200..300 => Ok(response),

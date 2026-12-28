@@ -53,6 +53,7 @@ fn webhook_client(
     swage_outbound_tls::http_client_builder(trust)
         .map_err(|error| error.to_string())?
         .timeout(timeout)
+        .redirect(delivery_redirects())
         .build()
         .map_err(|error| error.to_string())
 }
@@ -911,6 +912,41 @@ pub(crate) fn reason_words(error: &GatewayError) -> String {
     }
 }
 
+tokio::task_local! {
+    // The client is pooled, but only this request saw the redirect.
+    static REDIRECTED: std::cell::Cell<bool>;
+}
+
+pub(crate) fn delivery_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let _ = REDIRECTED.try_with(|seen| seen.set(true));
+        reqwest::redirect::Policy::default().redirect(attempt)
+    })
+}
+
+pub(crate) enum DeliveryRequestError {
+    Request(reqwest::Error),
+    AfterRedirect,
+}
+
+/// A receipt page cannot refuse the original POST. Even a failure to
+/// connect to it leaves the outcome of that POST unknown.
+pub(crate) async fn delivery_response(
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, DeliveryRequestError> {
+    REDIRECTED
+        .scope(std::cell::Cell::new(false), async {
+            let response = request.send().await;
+            if REDIRECTED.with(std::cell::Cell::get)
+                && !response.as_ref().is_ok_and(|r| r.status().is_success())
+            {
+                return Err(DeliveryRequestError::AfterRedirect);
+            }
+            response.map_err(DeliveryRequestError::Request)
+        })
+        .await
+}
+
 /// A gateway got an invalid response from upstream or stopped waiting for
 /// it. Neither status says whether the destination took the message.
 pub(crate) fn missing_upstream_answer(status: reqwest::StatusCode) -> bool {
@@ -1030,17 +1066,23 @@ pub(crate) async fn deliver_to_target(
                     "nothing could be sent to a web address from here ({reason})"
                 ))
             })?;
-            let response = client
-                .post(parsed)
-                .json(&serde_json::json!({
-                    "session_id": session_id,
-                    "content": content,
-                }))
-                .send()
+            let request = client.post(parsed).json(&serde_json::json!({
+                "session_id": session_id,
+                "content": content,
+            }));
+            let response = delivery_response(request)
                 .await
                 .map_err(|error| {
-                    // Any other fault comes after the message may have gone.
-                    let unsent = error.is_connect() || error.is_builder() || error.is_redirect();
+                    let DeliveryRequestError::Request(error) = error else {
+                        return DeliveryFailure {
+                            error: GatewayError::DeliveryFailed(format!(
+                                "the web address {origin} redirected the request but delivery was not confirmed"
+                            )),
+                            unanswered: true,
+                            confirmed_parts: 0,
+                        };
+                    };
+                    let unsent = error.is_connect() || error.is_builder();
                     let problem = if unsent {
                         "could not be reached"
                     } else if error.is_timeout() {

@@ -420,12 +420,33 @@ async fn inbound_responses_keep_confirmed_deliveries_alongside_refusals() {
     check_inbound_delivery(StatusCode::FORBIDDEN, "failed").await;
 }
 
-async fn check_inbound_delivery(answer: StatusCode, expected: &str) {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_page_cannot_refuse_a_reply_already_taken() {
+    use axum::{response::Redirect, routing::get};
+    let pages = Router::new()
+        .route("/refused", get(|| async { StatusCode::FORBIDDEN }))
+        .route("/loop", get(|| async { Redirect::to("/loop") }))
+        .route("/received", get(|| async { StatusCode::OK }));
+    let (pages, _server) = start_live_server(pages).await;
+    for (page, expected) in [
+        (format!("http://{pages}/refused"), "uncertain"),
+        ("http://127.0.0.1:0/missing".to_owned(), "uncertain"),
+        (format!("http://{pages}/loop"), "uncertain"),
+        (format!("http://{pages}/received"), "sent"),
+    ] {
+        check_inbound_delivery(Redirect::to(&page), expected).await;
+    }
+}
+
+async fn check_inbound_delivery(
+    answer: impl axum::response::IntoResponse + Clone + Send + Sync + 'static,
+    expected: &str,
+) {
     use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
     let (tx, mut received) = mpsc::unbounded_channel();
-    let destination = post(move |Json(body): Json<Value>| async move {
+    let destination = post(move |Json(body): Json<Value>| {
         tx.send(body).unwrap();
-        answer
+        std::future::ready(answer.clone())
     });
     let service = Router::new()
         .route("/bottest/sendMessage", destination.clone())
@@ -482,7 +503,7 @@ async fn check_inbound_delivery(answer: StatusCode, expected: &str) {
                 let sent = received.try_recv().unwrap();
                 assert!(sent["text"] == "once" || sent["content"] == "once");
                 assert!(received.try_recv().is_err());
-                if answer == StatusCode::FORBIDDEN {
+                if expected == "failed" {
                     // A development origin takes no messages. It alone
                     // cannot turn outright refusals into a partial send.
                     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -494,7 +515,7 @@ async fn check_inbound_delivery(answer: StatusCode, expected: &str) {
                 if mixed {
                     delivered.push(origin.clone());
                 }
-                if answer == StatusCode::OK {
+                if expected == "sent" {
                     delivered.push(target.clone());
                     assert!(body.get("uncertain_to").is_none());
                 } else {
@@ -546,7 +567,7 @@ async fn check_inbound_delivery(answer: StatusCode, expected: &str) {
                 let entries = log["deliveries"].as_array().unwrap();
                 assert_eq!(
                     entries.len(),
-                    delivered.len() + usize::from(mixed) + usize::from(answer != StatusCode::OK)
+                    delivered.len() + usize::from(mixed) + usize::from(expected != "sent")
                 );
                 assert!(
                     entries
