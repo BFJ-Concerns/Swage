@@ -112,6 +112,9 @@ const LEAVING_EVENT: &str = "provider_call_leaving";
 /// The audit event kind of a provider reply a placed wrapper rewrote.
 pub(crate) const REPLY_REWRITTEN_EVENT: &str = "provider_call_reply_rewritten";
 
+/// One completed or interrupted reply, in the order its wrappers read it.
+pub(crate) const REPLY_COMPARED_EVENT: &str = "provider_call_reply_compared";
+
 /// The audit event kind of a reply rewrite that never reached the adapter:
 /// a wrapper further on, or the transport, stopped the call first.
 pub(crate) const REPLY_PROPOSED_EVENT: &str = "provider_call_reply_rewrite_proposed";
@@ -793,8 +796,8 @@ impl CallWrapper for InstallCallWrapper {
                     wrapper: wrapper.clone(),
                     entered: Arc::clone(&entered),
                     open: true,
-                    rewrites: Vec::new(),
-                    comparison: ReplyComparison::default(),
+                    pending: Vec::new(),
+                    stream: ReplyBytes::default(),
                 });
             }
             let decision = wrapper
@@ -1205,138 +1208,78 @@ struct PluginReplyReader {
     /// Whether the wrapper is still to be told the call is over: it has not
     /// been handed the end, stopped the reply itself, or lost its program.
     open: bool,
-    /// The parts this wrapper has rewritten and not yet recorded.
-    rewrites: Vec<RewrittenPart>,
-    comparison: ReplyComparison,
+    /// A later wrapper or the transport can still refuse these parts.
+    pending: Vec<ReadPart>,
+    stream: ReplyBytes,
 }
 
-/// The transport chooses the boundaries. Either side of the comparison
-/// can be ahead of the other, including after a genuine edit.
-#[derive(Default)]
-struct ReplyComparison {
-    input: BytesMut,
-    output: BytesMut,
-    /// Keep one part as evidence of a move if the wrapper later
-    /// releases bytes after passing this part ahead of them. A deletion
-    /// must not make us buffer the entire rest of a stream.
-    crossed: Option<Bytes>,
-}
-
-/// The audit keeps the transport part itself. The comparison beside it
-/// can include bytes from an earlier part or leave a tail for a later one.
-struct RewrittenPart {
+struct ReadPart {
     kind: ReplyPartKind,
     handed: Option<Bytes>,
     passed: Bytes,
-    edit: Option<(Bytes, Bytes)>,
-    replaces_ahead: bool,
-    holding: bool,
-    released: bool,
 }
 
-impl ReplyComparison {
-    /// A pass can also be the release of the front of the buffer
-    /// followed by an equal-sized hold. Advance only on an exact match.
-    fn advance_matching(buffer: &mut BytesMut, bytes: &Bytes) -> bool {
-        if !buffer
+impl ReadPart {
+    fn changed(&self) -> bool {
+        self.handed.as_deref().unwrap_or_default() != self.passed
+    }
+}
+
+/// The two byte streams from their first difference, independent of how
+/// either side divided them into parts. Until a difference is certain,
+/// only the side that has run ahead needs storage.
+#[derive(Default)]
+struct ReplyBytes {
+    handed: BytesMut,
+    passed: BytesMut,
+    rewritten: bool,
+}
+
+impl ReplyBytes {
+    fn accept(&mut self, part: &ReadPart) {
+        if self.handed.is_empty() && self.passed.is_empty() && !part.changed() {
+            return;
+        }
+        self.rewritten = true;
+        self.handed
+            .extend_from_slice(part.handed.as_deref().unwrap_or_default());
+        self.passed.extend_from_slice(&part.passed);
+        let common = self
+            .handed
             .iter()
-            .chain(bytes.iter())
-            .take(bytes.len())
-            .eq(bytes.iter())
-        {
-            return false;
-        }
-        buffer.extend_from_slice(bytes);
-        buffer.advance(bytes.len());
-        true
-    }
-
-    fn pass(&mut self, bytes: &Bytes) {
-        if !self.input.is_empty()
-            && self.crossed.is_none()
-            && !Self::advance_matching(&mut self.input, bytes)
-        {
-            self.crossed = Some(bytes.clone());
-        }
-        if !self.output.is_empty() && !Self::advance_matching(&mut self.output, bytes) {
-            // The earlier insertion stands on its own.
-            self.output.clear();
+            .zip(&self.passed)
+            .take_while(|(a, b)| a == b)
+            .count();
+        for side in [&mut self.handed, &mut self.passed] {
+            if common == side.len() {
+                *side = BytesMut::new();
+            } else {
+                side.advance(common);
+            }
         }
     }
 
-    fn observe(
-        &mut self,
-        kind: ReplyPartKind,
-        handed: Option<Bytes>,
-        passed: &Bytes,
-    ) -> Option<RewrittenPart> {
-        let input = handed.as_deref().unwrap_or_default();
-        if input == passed && (kind != ReplyPartKind::End || self.input.is_empty()) {
-            self.pass(passed);
+    /// At Stop a strict prefix may just mean the wrapper was waiting for
+    /// more. Otherwise compare before masking, even for two secret values
+    /// that will look identical in the record.
+    fn change(self, stopped: bool, secrets: &[String]) -> Option<serde_json::Value> {
+        if self.passed.is_empty() && (stopped || self.handed.is_empty()) {
             return None;
         }
-
-        // Only input that agrees with the bytes already sent can account
-        // for them. Otherwise the earlier insertion stands on its own.
-        let overlap = input.len().min(self.output.len());
-        if input[..overlap] != self.output[..overlap] {
-            self.output.clear();
-        }
-        let replaces_ahead = !self.output.is_empty();
-        let mut output = passed.as_ref();
-        let mut released = false;
-        if !self.input.is_empty() && output.starts_with(&self.input) {
-            if let Some(crossed) = self.crossed.take() {
-                // Only now do we know the held bytes moved past this part.
-                self.input.extend_from_slice(&crossed);
-                self.output.extend_from_slice(&crossed);
-            } else {
-                // A fresh edit in the same part belongs to this part,
-                // even when it follows the return of an earlier hold.
-                output = &output[self.input.len()..];
-                self.input.clear();
-                released = true;
+        let suffix = self
+            .handed
+            .iter()
+            .rev()
+            .zip(self.passed.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let shown = |mut bytes: BytesMut| {
+            bytes.truncate(bytes.len() - suffix);
+            match call_bytes(&mask_reply_part(&bytes.freeze(), secrets)) {
+                CallBytes::Text(text) | CallBytes::Base64(text) => text,
             }
-        }
-        self.input.extend_from_slice(input);
-        self.output.extend_from_slice(output);
-        let paired = self.input.len().min(self.output.len());
-        let edit = if self.input[..paired] == self.output[..paired] {
-            self.input.advance(paired);
-            self.output.advance(paired);
-            if !self.output.is_empty() {
-                // Already sent, but later input may account for these bytes.
-                Some((Bytes::new(), Bytes::copy_from_slice(&self.output)))
-            } else if kind == ReplyPartKind::End && !self.input.is_empty() {
-                Some((self.input.split().freeze(), Bytes::new()))
-            } else {
-                None
-            }
-        } else {
-            // Compare only as far as the wrapper has answered. Even a
-            // changed part may end with input the wrapper is still holding.
-            let answered = if kind == ReplyPartKind::End {
-                self.input.len()
-            } else {
-                paired
-            };
-            Some((
-                self.input.split_to(answered).freeze(),
-                self.output.split().freeze(),
-            ))
         };
-        if self.input.is_empty() {
-            self.crossed = None;
-        }
-        Some(RewrittenPart {
-            kind,
-            handed,
-            passed: passed.clone(),
-            edit,
-            replaces_ahead,
-            holding: !self.input.is_empty(),
-            released,
-        })
+        Some(json!({"before": shown(self.handed), "after": shown(self.passed)}))
     }
 }
 
@@ -1411,21 +1354,35 @@ impl PluginReplyReader {
                 });
             }
         };
-        if let Some(part) = self.comparison.observe(kind, handed, &passed) {
-            self.rewrites.push(part);
-        }
+        self.pending.push(ReadPart {
+            kind,
+            handed,
+            passed: passed.clone(),
+        });
         Ok(passed)
     }
 
-    /// The record of the parts rewritten since the last one, if any were.
-    fn take_rewrites(&mut self, record: &CallRecord) -> Option<NewAuditEvent> {
-        if self.rewrites.is_empty() {
+    fn take_rewrites(
+        &mut self,
+        record: &CallRecord,
+        accepted: bool,
+        order: usize,
+    ) -> Option<NewAuditEvent> {
+        let mut parts = std::mem::take(&mut self.pending);
+        if accepted {
+            for part in &parts {
+                self.stream.accept(part);
+            }
+        }
+        parts.retain(ReadPart::changed);
+        if parts.is_empty() {
             return None;
         }
         let mut event = record
             .of(&self.wrapper.placed)
-            .reply_rewritten(std::mem::take(&mut self.rewrites), &record.secret_values());
+            .reply_rewritten(parts, &record.secret_values());
         event.metadata["location"] = json!(self.wrapper.function);
+        event.metadata["reply_order"] = json!(order);
         Some(event)
     }
 }
@@ -1543,17 +1500,50 @@ impl WrappedCallState {
         }
     }
 
-    fn take_rewrites(&mut self) -> Vec<NewAuditEvent> {
+    fn take_rewrites(&mut self, accepted: bool) -> Vec<NewAuditEvent> {
         let record = Arc::clone(&self.record);
         self.readers
             .iter_mut()
-            .filter_map(|reader| reader.take_rewrites(&record))
+            .enumerate()
+            .filter_map(|(order, reader)| reader.take_rewrites(&record, accepted, order))
             .collect()
+    }
+
+    /// One entry per reader, including a null for unchanged replies.
+    /// Taking the streams here leaves nothing for Drop to report twice.
+    fn finish_reply(&mut self, stopped: bool) -> Option<NewAuditEvent> {
+        if !self.readers.iter().any(|reader| reader.stream.rewritten) {
+            return None;
+        }
+        let secrets = self.record.secret_values();
+        let changes: Vec<_> = self
+            .readers
+            .iter_mut()
+            .map(|reader| std::mem::take(&mut reader.stream).change(stopped, &secrets))
+            .collect();
+        let scope = &self.record.scope;
+        let mut metadata = json!({
+            "turn_id": scope.turn_id,
+            "call_id": scope.call_id,
+            "attempt_id": scope.attempt_id,
+            "stopped": stopped,
+            "changes": changes,
+        });
+        swage_core::secret_masking::mask_json_strings(&mut metadata, &secrets);
+        Some(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: scope.session_id,
+            entity_kind: "provider_call".to_owned(),
+            entity_id: scope.call_id.to_string(),
+            event_kind: REPLY_COMPARED_EVENT.to_owned(),
+            summary: "Compared the reply each wrapper received with what it passed on".to_owned(),
+            metadata,
+        })
     }
 
     /// The rewrites handed on that no acceptance followed, as proposals.
     fn take_proposed_rewrites(&mut self) -> Vec<NewAuditEvent> {
-        let mut events = self.take_rewrites();
+        let mut events = self.take_rewrites(false);
         for event in &mut events {
             event.event_kind = REPLY_PROPOSED_EVENT.to_owned();
             event.summary = format!(
@@ -1570,6 +1560,7 @@ impl Drop for WrappedCallState {
         let mut events = std::mem::take(&mut self.decided);
         // A rewrite a caller went away before accepting was never passed on.
         events.extend(self.take_proposed_rewrites());
+        events.extend(self.finish_reply(true));
         let record = Arc::clone(&self.record);
         let deciding = self.deciding.take();
         if let Some((ref placed, ref entered)) = deciding
@@ -1728,7 +1719,10 @@ impl ReplyReader for WrappedCallState {
     }
 
     async fn part_accepted(&mut self) -> Result<(), CallStopped> {
-        let rewrites = self.take_rewrites();
+        let mut rewrites = self.take_rewrites(true);
+        if self.readers.iter().all(|reader| !reader.open) {
+            rewrites.extend(self.finish_reply(false));
+        }
         if self.record.write(rewrites).await {
             Ok(())
         } else {
@@ -2041,11 +2035,7 @@ impl WrappedCall<'_> {
 
     /// One transport part's rewrites, with credential fragments masked
     /// independently at each boundary before the part can be passed on.
-    fn reply_rewritten(
-        &self,
-        parts: Vec<RewrittenPart>,
-        secret_values: &[String],
-    ) -> NewAuditEvent {
+    fn reply_rewritten(&self, parts: Vec<ReadPart>, secret_values: &[String]) -> NewAuditEvent {
         let masked = |bytes: &Bytes| call_bytes(&mask_reply_part(bytes, secret_values));
         let parts: Vec<_> = parts
             .iter()
@@ -2053,27 +2043,9 @@ impl WrappedCall<'_> {
                 let mut recorded = json!({
                     "part": part.kind.name(),
                     "passed": masked(&part.passed),
-                    "changed": part.edit.is_some(),
                 });
                 if let Some(handed) = &part.handed {
                     recorded["handed"] = json!(masked(handed));
-                }
-                if part.holding {
-                    recorded["holding"] = json!(true);
-                }
-                if part.released {
-                    recorded["released"] = json!(true);
-                }
-                if part.replaces_ahead {
-                    recorded["replaces_ahead"] = json!(true);
-                }
-                if let Some((before, after)) = &part.edit {
-                    if part.handed.as_deref().unwrap_or_default() != before {
-                        recorded["before"] = json!(masked(before));
-                    }
-                    if after != &part.passed {
-                        recorded["after"] = json!(masked(after));
-                    }
                 }
                 recorded
             })

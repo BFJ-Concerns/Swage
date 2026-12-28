@@ -514,7 +514,6 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
 
     // Each accepted rewrite records what the wrapper received and passed on.
     let replies = events(&storage, REPLY_REWRITTEN_EVENT).await;
-    assert!(replies.len() >= 6, "{replies:?}");
     assert!(events(&storage, REPLY_PROPOSED_EVENT).await.is_empty());
     let attested: Vec<_> = replies
         .iter()
@@ -2380,8 +2379,8 @@ async fn a_turn_lists_what_a_wrapper_changed_and_not_what_it_handed_back() {
             (
                 &plugin("attested-calls"),
                 TurnChangePart::Reply,
-                &json!("first second "),
-                &json!("second first "),
+                &json!("first second"),
+                &json!("second first"),
             ),
         ]
     );
@@ -3813,11 +3812,7 @@ async fn wrapped_reply_changes(
     outer: Option<&str>,
     parts: &[&'static str],
     stop: bool,
-) -> (
-    String,
-    Vec<swage_protocol::client::context::TurnChange>,
-    usize,
-) {
+) -> (String, Vec<swage_protocol::client::context::TurnChange>) {
     let (send, receive) = tokio::sync::mpsc::unbounded_channel();
     let receive = Arc::new(Mutex::new(Some(receive)));
     let app = Router::new().route(
@@ -3860,8 +3855,10 @@ async fn wrapped_reply_changes(
         placement.insert(0, placed("sealed-calls", "sealed", 1));
     }
     let (state, storage) = gateway(&url, &packages, placement).await;
-    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
-        .replace(vec!["first-secret".into(), "second-secret".into()]);
+    if parts.contains(&"first-secret") {
+        swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
+            .replace(vec!["first-secret".into(), "second-secret".into()]);
+    }
     let topic = storage.general_scope().await.unwrap();
     let session = storage.create_session(new_session(topic.id)).await.unwrap();
     let turn_id = Uuid::new_v4();
@@ -3909,19 +3906,24 @@ async fn wrapped_reply_changes(
         )
         .await;
     server.abort();
+    if stop {
+        // Dropping the response hands its last audit write to the drain.
+        eventually(async || {
+            !events(&storage, super::REPLY_COMPARED_EVENT)
+                .await
+                .is_empty()
+        })
+        .await;
+    }
     let changes = crate::turn::changes::turn_changes(&state, turn_id, &[], false)
         .await
         .unwrap();
-    (
-        reply,
-        changes,
-        events(&storage, REPLY_REWRITTEN_EVENT).await.len(),
-    )
+    (reply, changes)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_stopped_while_a_wrapper_holds_its_tail_has_no_deletion() {
-    let (reply, changes, _) = wrapped_reply_changes(
+    let (reply, changes) = wrapped_reply_changes(
         r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"first"}};"#,
         None,
         &["first tail"],
@@ -3934,7 +3936,7 @@ async fn a_reply_stopped_while_a_wrapper_holds_its_tail_has_no_deletion() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_with_a_secret_replaced_shows_a_change_without_either_value() {
-    let (reply, changes, _) = wrapped_reply_changes(
+    let (reply, changes) = wrapped_reply_changes(
         r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"second-secret"}};"#,
         None,
         &["first-secret"],
@@ -3950,7 +3952,7 @@ async fn a_reply_with_a_secret_replaced_shows_a_change_without_either_value() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_with_an_added_prefix_records_only_the_prefix() {
-    let (reply, changes, writes) = wrapped_reply_changes(
+    let (reply, changes) = wrapped_reply_changes(
         r#"if (part.kind === "head") return {action:"rewrite", bytes:{text:"added "}};"#,
         None,
         &["first-secret"],
@@ -3958,7 +3960,6 @@ async fn a_reply_with_an_added_prefix_records_only_the_prefix() {
     )
     .await;
     assert_eq!(reply, "added first-secret");
-    assert_eq!(writes, 1);
     assert_eq!(changes[0].after, "added ");
 }
 
@@ -3969,7 +3970,7 @@ async fn a_reply_held_until_the_end_only_changes_if_the_tail_is_lost() {
             r#"if (part.kind === "body") return {{action:"rewrite", bytes:{{text:"first"}}}};
                if (part.kind === "end" && {release}) return {{action:"rewrite", bytes:{{text:"-secret"}}}};"#
         );
-        let (reply, changes, _) =
+        let (reply, changes) =
             wrapped_reply_changes(&decision, None, &["first-secret"], false).await;
         if release {
             assert_eq!(reply, "first-secret");
@@ -3982,28 +3983,24 @@ async fn a_reply_held_until_the_end_only_changes_if_the_tail_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_after_an_edit_leaves_out_only_the_held_tail() {
+async fn a_non_prefix_reply_shows_the_full_difference_on_stop_or_completion() {
     let decision = r#"
         if (part.kind === "body") return {action:"rewrite", bytes:{text:
             part.bytes.text === "hello" ? "HELLO" : "first"}};
     "#;
     for stop in [true, false] {
-        let (reply, changes, _) =
+        let (reply, changes) =
             wrapped_reply_changes(decision, None, &["hello", "first tail"], stop).await;
         assert_eq!(reply, "HELLOfirst");
         assert_eq!(changes.len(), 1);
-        if stop {
-            assert_eq!(changes[0].before, "hello");
-            assert_eq!(changes[0].after, "HELLO");
-        } else {
-            assert!(changes[0].before.as_str().unwrap().ends_with(" tail"));
-        }
+        assert_eq!(changes[0].before, "hellofirst tail");
+        assert_eq!(changes[0].after, "HELLOfirst");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn explicitly_passing_on_parts_after_an_insertion_records_only_the_insertion() {
-    let (reply, changes, writes) = wrapped_reply_changes(
+    let (reply, changes) = wrapped_reply_changes(
         r#"if (part.kind === "head") return {action:"rewrite", bytes:{text:"added "}};
            if (part.kind === "body") return {action:"rewrite", bytes:part.bytes};
            return {action:"rewrite", bytes:{text:""}};"#,
@@ -4013,13 +4010,12 @@ async fn explicitly_passing_on_parts_after_an_insertion_records_only_the_inserti
     )
     .await;
     assert_eq!(reply, "added helloworld");
-    assert_eq!(writes, 1);
     assert_eq!(changes[0].before, "");
     assert_eq!(changes[0].after, "added ");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wrappers_are_listed_at_their_first_edit_even_after_buffering() {
+async fn wrappers_are_listed_in_reply_order_even_after_buffering() {
     let inner = r#"
         if (part.kind === "body") {
             const text = part.bytes.text;
@@ -4034,30 +4030,27 @@ async fn wrappers_are_listed_at_their_first_edit_even_after_buffering() {
             return {action:"rewrite", bytes:{text:"HELLO"}};
     "#;
     for parts in [&["hello", "world"][..], &["hello tail", "release", "world"]] {
-        let (reply, changes, _) = wrapped_reply_changes(inner, Some(outer), parts, false).await;
+        let (reply, changes) = wrapped_reply_changes(inner, Some(outer), parts, false).await;
         assert!(reply.starts_with("HELLO") && reply.ends_with("WORLD"));
         assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].before, "hello");
-        assert_eq!(changes[0].after, "HELLO");
-        assert_eq!(changes[1].before, "world");
-        assert_eq!(changes[1].after, "WORLD");
+        assert_eq!(changes[0].before, "world");
+        assert_eq!(changes[0].after, "WORLD");
+        assert_eq!(changes[1].before, "hello");
+        assert_eq!(changes[1].after, "HELLO");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_mid_line_keeps_the_completed_edit_only() {
+async fn a_stop_mid_line_shows_what_the_wrapper_received_and_sent() {
     let decision = r#"
         if (part.kind === "body") return {action:"rewrite", bytes:{text:"HELLO\n"}};
     "#;
     for stop in [true, false] {
-        let (reply, changes, _) =
+        let (reply, changes) =
             wrapped_reply_changes(decision, None, &["hello\npartial"], stop).await;
         assert_eq!(reply, "HELLO\n");
         assert_eq!(changes.len(), 1);
-        assert_eq!(
-            changes[0].before,
-            if stop { "hello\n" } else { "hello\npartial" }
-        );
+        assert_eq!(changes[0].before, "hello\npartial");
         assert_eq!(changes[0].after, "HELLO\n");
     }
 }
@@ -4072,20 +4065,20 @@ async fn moving_a_reply_boundary_forward_does_not_claim_an_edit() {
                 text === " world" ? "world" : text.toUpperCase()}};
         }
     "#;
-    let (reply, changes, _) = wrapped_reply_changes(inner, None, &["hello", " world"], false).await;
+    let (reply, changes) = wrapped_reply_changes(inner, None, &["hello", " world"], false).await;
     assert_eq!(reply, "hello world");
     assert!(changes.is_empty(), "{changes:?}");
     let outer = r#"
         if (part.kind === "body" && part.bytes.text === "hello ")
             return {action:"rewrite", bytes:{text:"HELLO "}};
     "#;
-    let (reply, changes, _) =
+    let (reply, changes) =
         wrapped_reply_changes(inner, Some(outer), &["hello", " world", "again"], false).await;
     assert_eq!(reply, "HELLO worldAGAIN");
     assert_eq!(changes.len(), 2);
-    assert_eq!(changes[0].before, "hello ");
-    assert_eq!(changes[1].before, "again");
-    assert_eq!(changes[1].after, "AGAIN");
+    assert_eq!(changes[0].before, "again");
+    assert_eq!(changes[0].after, "AGAIN");
+    assert_eq!(changes[1].before, "hello");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4096,28 +4089,24 @@ async fn a_shortened_edit_does_not_make_every_later_pass_a_rewrite() {
         if (part.kind === "body" && part.bytes.text === "again")
             return {action:"rewrite", bytes:part.bytes};
     "#;
-    let (reply, changes, writes) =
+    let (reply, changes) =
         wrapped_reply_changes(decision, None, &["hello tail", "world", "again"], false).await;
     assert_eq!(reply, "HELLOworldagain");
-    assert_eq!(
-        writes, 2,
-        "the edit and the end confirming the missing tail"
-    );
     assert_eq!(changes[0].before, "hello tail");
     assert_eq!(changes[0].after, "HELLO");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_insertion_does_not_consume_the_next_parts_held_tail() {
+async fn a_stopped_insertion_and_missing_tail_show_the_intervening_text() {
     let decision = r#"
         if (part.kind === "body") return {action:"rewrite", bytes:{text:
             part.bytes.text === "hello" ? "hello added" : "next"}};
     "#;
-    let (reply, changes, _) =
+    let (reply, changes) =
         wrapped_reply_changes(decision, None, &["hello", "next tail"], true).await;
     assert_eq!(reply, "hello addednext");
-    assert_eq!(changes[0].before, "");
-    assert_eq!(changes[0].after, " added");
+    assert_eq!(changes[0].before, "next tail");
+    assert_eq!(changes[0].after, " addednext");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4129,8 +4118,7 @@ async fn a_forward_boundary_can_cross_an_encoded_part_and_reverse_direction() {
             return {action:"rewrite", bytes:{text:"ef"}};
         }
     "#;
-    let (reply, changes, _) =
-        wrapped_reply_changes(decision, None, &["a", "bcde", "f"], false).await;
+    let (reply, changes) = wrapped_reply_changes(decision, None, &["a", "bcde", "f"], false).await;
     assert_eq!(reply, "abcdef");
     assert!(changes.is_empty(), "{changes:?}");
 }
@@ -4144,18 +4132,12 @@ async fn a_suffix_left_out_does_not_claim_the_following_passes() {
             return {action:"rewrite", bytes:part.bytes};
     "#;
     for stop in [false, true] {
-        let (reply, changes, writes) =
+        let (reply, changes) =
             wrapped_reply_changes(decision, None, &["hello tail", "world", "again"], stop).await;
         assert_eq!(reply, "helloworldagain");
-        if stop {
-            assert!(changes.is_empty(), "{changes:?}");
-            assert_eq!(writes, 1);
-        } else {
-            assert_eq!(writes, 2);
-            assert_eq!(changes.len(), 1);
-            assert_eq!(changes[0].before, " tail");
-            assert_eq!(changes[0].after, "");
-        }
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before, " tail");
+        assert_eq!(changes[0].after, "");
     }
 }
 
@@ -4163,8 +4145,7 @@ async fn a_suffix_left_out_does_not_claim_the_following_passes() {
 async fn a_confirmed_deletion_precedes_the_edit_of_what_was_left() {
     let inner = r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"hello"}};"#;
     let outer = r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"HELLO"}};"#;
-    let (reply, changes, _) =
-        wrapped_reply_changes(inner, Some(outer), &["hello tail"], false).await;
+    let (reply, changes) = wrapped_reply_changes(inner, Some(outer), &["hello tail"], false).await;
     assert_eq!(reply, "HELLO");
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[0].before, " tail");
@@ -4184,18 +4165,17 @@ async fn a_matching_pass_can_release_held_bytes_after_an_edit() {
                 return {{action:"rewrite", bytes:{{text:"{release}"}}}};
         "#
         );
-        let (reply, changes, writes) =
+        let (reply, changes) =
             wrapped_reply_changes(&decision, None, &["hello\nabc", middle, "z"], false).await;
         assert_eq!(reply, format!("HELLO\nabc{middle}z"));
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].before, "hello\n");
-        assert_eq!(changes[0].after, "HELLO\n");
-        assert_eq!(writes, 2);
+        assert_eq!(changes[0].before, "hello");
+        assert_eq!(changes[0].after, "HELLO");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn releasing_a_hold_and_editing_in_one_part_uses_the_later_position() {
+async fn releasing_a_hold_and_editing_keeps_reply_order() {
     let inner = r#"
         if (part.kind === "body") return {action:"rewrite", bytes:{text:
             part.bytes.text === "hello tail" ? "hello" : " tailWORLD"}};
@@ -4204,14 +4184,14 @@ async fn releasing_a_hold_and_editing_in_one_part_uses_the_later_position() {
         if (part.kind === "body" && part.bytes.text === "hello")
             return {action:"rewrite", bytes:{text:"HELLO"}};
     "#;
-    let (reply, changes, _) =
+    let (reply, changes) =
         wrapped_reply_changes(inner, Some(outer), &["hello tail", "world"], false).await;
     assert_eq!(reply, "HELLO tailWORLD");
     assert_eq!(changes.len(), 2);
-    assert_eq!(changes[0].before, "hello");
-    assert_eq!(changes[0].after, "HELLO");
-    assert_eq!(changes[1].before, "world");
-    assert_eq!(changes[1].after, "WORLD");
+    assert_eq!(changes[0].before, "world");
+    assert_eq!(changes[0].after, "WORLD");
+    assert_eq!(changes[1].before, "hello");
+    assert_eq!(changes[1].after, "HELLO");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4223,9 +4203,60 @@ async fn matching_passes_can_release_a_hold_in_stages_without_an_edit() {
             return {action:"rewrite", bytes:{base64:"Yg=="}};
         if (part.kind === "end") return {action:"rewrite", bytes:{text:"cab"}};
     "#;
-    let (reply, changes, writes) =
+    let (reply, changes) =
         wrapped_reply_changes(decision, None, &["hello abc", "a", "b"], false).await;
     assert_eq!(reply, "hello abcab");
     assert!(changes.is_empty(), "{changes:?}");
-    assert_eq!(writes, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_release_after_a_pass_shows_the_rearranged_bytes() {
+    let script = r#"
+        if (part.kind === "body") {
+            if (part.bytes.text === "hello!\n") return {action:"rewrite", bytes:{text:"hello"}};
+            if (globalThis.seen) return {action:"rewrite", bytes:{text:"!"}};
+            globalThis.seen = true;
+        }
+        if (part.kind === "end") return {action:"rewrite", bytes:{text:"\n\n"}};
+    "#;
+    let (reply, changes) =
+        wrapped_reply_changes(script, None, &["hello!\n", "\n", "\n"], false).await;
+    assert_eq!(reply, "hello\n!\n\n");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].before, "!\n");
+    assert_eq!(changes[0].after, "\n!");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_includes_the_stretch_between_a_hold_and_a_later_edit() {
+    let script = r#"
+        if (part.kind === "body" && part.bytes.text === "hello tail")
+            return {action:"rewrite", bytes:{text:"hello"}};
+        if (part.kind === "body" && part.bytes.text === "again")
+            return {action:"rewrite", bytes:{text:"AGAIN"}};
+    "#;
+    let (reply, changes) =
+        wrapped_reply_changes(script, None, &["hello tail", "world", "again"], true).await;
+    assert_eq!(reply, "helloworldAGAIN");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].before, " tailworldagain");
+    assert_eq!(changes[0].after, "worldAGAIN");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_inserting_a_newline_precedes_the_wrapper_editing_it() {
+    let inner = r#"
+        if (part.kind === "body") return {action:"rewrite", bytes:{text:
+            part.bytes.text === "hello" ? "hello!\n" : ""}};
+    "#;
+    let outer = r#"
+        if (part.kind === "body") return {action:"rewrite", bytes:{text:"hello!?"}};
+    "#;
+    let (reply, changes) = wrapped_reply_changes(inner, Some(outer), &["hello", "!"], false).await;
+    assert_eq!(reply, "hello!?");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].before, "");
+    assert_eq!(changes[0].after, "\n");
+    assert_eq!(changes[1].before, "\n");
+    assert_eq!(changes[1].after, "?");
 }
