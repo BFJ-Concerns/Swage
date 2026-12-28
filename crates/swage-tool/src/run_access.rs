@@ -302,6 +302,22 @@ impl RunAccess {
                 .is_some_and(|other| other.waits_for_a_yes(asked))
     }
 
+    /// Whether `asked` waits for the person's yes only because it is on their
+    /// list: off it, the run would have the thing or could take it.
+    pub fn waits_only_as_listed(&self, asked: &Resource) -> bool {
+        self.standing(asked) == Standing::MustAsk
+            && self.without_the_list().standing(asked) < Standing::MustAsk
+    }
+
+    /// This account with nothing on the person's list, here or in the limits
+    /// handed to the run.
+    fn without_the_list(&self) -> Self {
+        let mut account = self.clone();
+        account.asks.clear();
+        account.handed_on = (self.handed_on.as_ref()).map(|by| Box::new(by.without_the_list()));
+        account
+    }
+
     /// The folders the person has wait for their yes one by one, by name,
     /// where the private places wait together. Those of the run that handed
     /// on the work are among them.

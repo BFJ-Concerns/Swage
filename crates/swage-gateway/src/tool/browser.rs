@@ -371,8 +371,20 @@ async fn with_site_decisions<T>(
             };
             // A yes only grants permission for the site. Keep the check
             // immediately before the request goes out too, since the
-            // address can change while the question is open.
-            if let Err(error) = crate::browser::check_destination(&target, tool_name).await {
+            // address can change while the question is open. A site that
+            // would open unasked but for the person's list opens on their
+            // yes wherever it leads.
+            let only_listed = match target.host_str() {
+                Some(host) => {
+                    browser.host_configured(host)
+                        || (access.now().await)
+                            .waits_only_as_listed(&Resource::site(&site_host(host)))
+                }
+                None => false,
+            };
+            if !only_listed
+                && let Err(error) = crate::browser::check_destination(&target, tool_name).await
+            {
                 request.answer(Err(refusal_reason(error)));
                 continue;
             }
@@ -1160,6 +1172,13 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
+        fixture_with(&["configured.example"], &[]).await
+    }
+
+    /// The settings open the sites of `allow_hosts`, and `listed` waits for
+    /// the person's yes besides what does as shipped.
+    async fn fixture_with(allow_hosts: &[&str], listed: &[&str]) -> Fixture {
+        let allow_hosts: Vec<String> = allow_hosts.iter().map(|&host| host.into()).collect();
         let root = tempfile::tempdir().unwrap();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let general = storage.general_scope().await.unwrap();
@@ -1168,7 +1187,11 @@ mod tests {
             .await
             .unwrap();
         let mut config = swage_config::ResolvedConfig::default();
-        config.runtime.tools.browser.allow_hosts = vec!["configured.example".into()];
+        config.runtime.tools.browser.allow_hosts = allow_hosts.clone();
+        config
+            .waits_for_yes
+            .0
+            .extend(listed.iter().map(|name| name.parse().unwrap()));
         let state = crate::state::AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -1184,7 +1207,7 @@ mod tests {
             host,
             session.id.to_string(),
             &swage_config::BrowserToolConfig {
-                allow_hosts: vec!["configured.example".into()],
+                allow_hosts,
                 ..Default::default()
             },
         );
@@ -1352,6 +1375,56 @@ mod tests {
             answered.await.expect("the held request is answered"),
             crate::browser::SiteAnswer::Unanswered
         );
+    }
+
+    /// A site on the person's own network that would open unasked, and that
+    /// the person lists to wait for their yes, opens on that yes. One the run
+    /// could not open anyway stays shut, and nobody is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_site_on_a_private_address_is_asked_about_where_it_would_have_opened() {
+        const HERE: &[&str] = &["127.0.0.1"];
+        for (allowed, preset, asks) in [
+            (HERE, PermissionPreset::Workspace, true),
+            (HERE, PermissionPreset::UnrestrictedButAsks, true),
+            (&[][..], PermissionPreset::UnrestrictedButAsks, true),
+            (&[][..], PermissionPreset::TakesWhatItNeeds, true),
+            (&[][..], PermissionPreset::Workspace, false),
+        ] {
+            let fixture = fixture_with(allowed, &["site:127.0.0.1"]).await;
+            let person = Arc::new(Person {
+                answer: Ok(AnswerScope::Once),
+                asked: Mutex::new(Vec::new()),
+            });
+            let ctx = fixture.call_context(
+                Arc::clone(&person) as Arc<dyn AskQuestion>,
+                preset,
+                TurnAttendance::Attended,
+            );
+            let browser = fixture.tool.browser.as_deref().unwrap();
+            let (request, answered) =
+                crate::browser::SiteRequest::for_tests("http://127.0.0.1/today", "127.0.0.1");
+            let answer =
+                with_site_decisions(browser, "browser_navigate", &ctx, false, async |sites| {
+                    let SiteDecisions::Ask { asker, .. } = sites else {
+                        panic!("a turn's call asks about sites");
+                    };
+                    asker.send(request).unwrap();
+                    Ok(answered.await.expect("the held request is answered"))
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                answer == crate::browser::SiteAnswer::Go,
+                asks,
+                "{preset:?}, allowed {allowed:?}: {answer:?}"
+            );
+            let expected = if asks {
+                vec![site("127.0.0.1")]
+            } else {
+                vec![]
+            };
+            assert_eq!(*person.asked.lock().unwrap(), expected);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

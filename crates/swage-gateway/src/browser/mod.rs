@@ -3293,7 +3293,11 @@ impl Hop {
             }
         };
         // Between calls the request stays blocked. Only suggest asking
-        // about the site if permission could let this address through.
+        // about the site if permission could let this address through, as it
+        // does wherever a site the settings open leads.
+        if configured {
+            return stopped(SiteRefusal::NoDecision);
+        }
         match check_destination(&parsed, "browser_navigate").await {
             Ok(()) if permitted => None,
             Ok(()) => stopped(SiteRefusal::NoDecision),
