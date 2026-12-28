@@ -76,8 +76,11 @@ async fn refuse_one_it_has(state: &AppState, wanted: &NewLoginRequest) -> Result
         let its_own = stored.iter().find(|login| admits(login, &wanted.agent_id));
         return match its_own {
             Some(login) => invalid(format!(
-                "a login called \"{}\" is already stored, a `{}` {}, and `list` shows how you \
-                 may use it",
+                "a login called \"{}\" is already stored: a `{}` {}. If that is the one you \
+                 need, `list` shows how you may use it, and the person can change its value in \
+                 Settings, under Logins, if it no longer works. If you need one for another \
+                 account, of another kind, or for somewhere this one cannot be used, `ask` for it \
+                 under a different `name`",
                 login.name,
                 login.material_kind,
                 login.scope_id.as_deref().map_or_else(
