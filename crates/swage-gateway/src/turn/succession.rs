@@ -2022,8 +2022,7 @@ mod tests {
             let result =
                 pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, degradation, 3).await;
             let failure = result
-                .err()
-                .expect("preparation failed")
+                .expect_err("preparation failed")
                 .key_failure("turn-default", None)
                 .unwrap();
             assert_eq!(failure.model, expected);
