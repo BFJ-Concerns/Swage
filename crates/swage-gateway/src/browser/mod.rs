@@ -1102,9 +1102,14 @@ impl BrowserTurn {
                     let url = current_url(&page.page).await?;
                     if let Some(stopped) = self.site_hop(page).decide(&url).await {
                         page.refs.clear();
-                        return Err(stopped
-                            .into_error(tool, PagePlace::Stayed, &self.page_secrets(page))
-                            .before_execution());
+                        let error =
+                            stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page));
+                        let error = if page.boxes.now().is_some() {
+                            cannot_answer(error)
+                        } else {
+                            error
+                        };
+                        return Err(error.before_execution());
                     }
                     let _call = match kind {
                         BrowserActionKind::Action => {
@@ -2117,7 +2122,11 @@ impl BrowserTurn {
         // Chromium could not identify must never pass unchecked.
         let url = open.url.as_deref().ok_or_else(|| unknown_box_site(tool))?;
         if let Some(stopped) = self.site_hop(page).decide(url).await {
-            return Err(stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page)));
+            return Err(cannot_answer(stopped.into_error(
+                tool,
+                PagePlace::Stayed,
+                &self.page_secrets(page),
+            )));
         }
         Ok(url)
     }
@@ -2840,10 +2849,20 @@ enum BoxInput<'a> {
 }
 
 fn unknown_box_site(tool_name: &str) -> ToolError {
-    ToolError::ExecutionFailed {
+    cannot_answer(ToolError::ExecutionFailed {
         name: tool_name.to_owned(),
         message: "the site that opened the message box could not be identified".into(),
+    })
+}
+
+fn cannot_answer(mut error: ToolError) -> ToolError {
+    if let ToolError::ExecutionFailed { message, .. } = &mut error {
+        *message = short_detail(&format!(
+            "{} {message}",
+            message_box_definition::CANNOT_ANSWER
+        ));
     }
+    error
 }
 
 /// Bound a notice only after masking, so a cut cannot leave part of a secret.

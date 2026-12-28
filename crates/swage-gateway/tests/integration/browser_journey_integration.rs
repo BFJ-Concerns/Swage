@@ -1830,6 +1830,7 @@ async fn a_window_is_named_and_checked_again_when_answered() {
             .expect_err("the question is refused");
         assert!(error.to_string().contains("refused here"), "{error}");
         assert_eq!(asked.lock().unwrap().len(), 2);
+        assert!(error.to_string().contains("browser_hand_over"), "{error}");
         let (_, audit) = turn.click(&ok).await.expect("still there to answer");
         assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
     }
@@ -5527,6 +5528,7 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
                 .expect_err("the agent cannot answer the message"),
         ] {
             let message = error.to_string();
+            assert!(message.contains("browser_hand_over"), "{message}");
             assert!(message.contains("could not be identified"), "{message}");
             assert!(
                 !message.contains("Framed?") && !message.contains("`browser_act`"),
