@@ -4191,7 +4191,11 @@ fn browser_error(
     let tool_name = tool_name.to_string();
     move |error| ToolError::ExecutionFailed {
         name: tool_name.clone(),
-        message: format!("{context}: {error}"),
+        message: if matches!(error, CdpError::Timeout) && tool_name != "browser" {
+            result_definition::PAGE_UNRESPONSIVE.to_owned()
+        } else {
+            format!("{context}: {error}")
+        },
     }
 }
 
@@ -4787,6 +4791,17 @@ pub(crate) mod tests {
             "strings": table,
         }))
         .expect("snapshot shape")
+    }
+
+    #[test]
+    fn page_timeouts_offer_the_controls_that_close_a_stuck_page() {
+        for tool in ["browser_navigate", "browser_snapshot", "browser_act"] {
+            let error = super::browser_error(tool, "failed")(super::CdpError::Timeout);
+            let shown = swage_agent::agent::format_tool_error_for_model(&error);
+            assert!(shown.contains("Open its browser"), "{shown}");
+            assert!(shown.contains("Close without finishing"), "{shown}");
+            assert!(shown.contains("browser_navigate"), "{shown}");
+        }
     }
 
     #[test]
