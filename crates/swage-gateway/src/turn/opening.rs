@@ -1051,16 +1051,41 @@ impl SettledOpening {
         });
     }
 
+    /// Leave out of what the turn tells a note that `messages`, which it is
+    /// about to send, do not carry. A program that holds what the note was to
+    /// correct is to start another conversation.
+    fn keep_to_what_is_told(&mut self, messages: &[ChatMessage]) {
+        if self
+            .tells
+            .as_ref()
+            .is_none_or(|(_, note)| carries_note(messages, note))
+        {
+            return;
+        }
+        self.tells = None;
+        if let Some(account) = &mut self.account {
+            account.told.clear();
+        }
+        if self
+            .outlasted
+            .as_ref()
+            .is_some_and(|outlasted| !outlasted.changed.is_empty())
+        {
+            self.outlasted = None;
+        }
+    }
+
     /// Record what the turn is about to open with or tell, before it is
-    /// sent, as `report` accounts for it. Where a summary took the place of
+    /// sent, as `sent` accounts for it. Where a summary took the place of
     /// the earlier conversation (`succeeded`) the turn runs on `successor`,
     /// so it opens afresh.
     pub(super) async fn record(
         mut self,
         state: &AppState,
         succeeded: bool,
-        report: &AssemblyReport,
+        sent: (&AssemblyReport, &[ChatMessage]),
     ) -> Result<SentTurnOpening, swage_core::StorageError> {
+        let (report, messages) = sent;
         if succeeded
             && let Some(rests_on) = &self.rests_on
             && !rests_on.as_it_stands
@@ -1069,6 +1094,7 @@ impl SettledOpening {
             // The program goes by the summary too.
             self.outlasted = None;
         }
+        self.keep_to_what_is_told(messages);
         let opened_for = self
             .account
             .as_ref()
@@ -1160,6 +1186,14 @@ async fn goes_on_in_a_program(
             .is_some())
 }
 
+/// Whether one of `messages` carries `note`.
+fn carries_note(messages: &[ChatMessage], note: &str) -> bool {
+    messages
+        .iter()
+        .flat_map(ChatMessage::content)
+        .any(|part| matches!(part, ContentPart::Text { text } if text.contains(note)))
+}
+
 /// Whether the assembly `report` accounts for left the element out.
 fn is_left_out(name: &str, report: &AssemblyReport) -> bool {
     report
@@ -1199,14 +1233,10 @@ impl RestsOn {
         {
             return Some(OpeningReason::Assembly);
         }
-        let holds = |note: &String| {
-            output.messages.iter().any(|message| {
-                message.content().iter().any(
-                    |part| matches!(part, ContentPart::Text { text } if text.contains(note.as_str())),
-                )
-            })
-        };
-        let reaches_the_model = self.notes.iter().all(holds)
+        let reaches_the_model = self
+            .notes
+            .iter()
+            .all(|note| carries_note(&output.messages, note))
             && self
                 .skill_results
                 .iter()
