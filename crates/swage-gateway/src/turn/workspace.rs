@@ -348,9 +348,25 @@ pub(crate) async fn resolve_authorised_worker_directory(
     // A placement is answered for only through the dispatching session's
     // own answers; one dispatched with no session takes none.
     let remembered_locations = match session_id {
-        Some(session_id) => crate::question::SessionAnswers::load(state, session_id)
-            .await
-            .locations(),
+        Some(session_id) => {
+            // For a new delegation the context is the dispatching turn.
+            // A recorded placement can name a different session's turn.
+            let turn = state
+                .turn_ownership
+                .session(session_id)
+                .holder()
+                .await
+                .filter(|turn| *turn == context_id);
+            match crate::question::turn_question_place(state, session_id, turn).await {
+                Ok(place) => crate::question::SessionAnswers::load_at(state, &place)
+                    .await
+                    .locations(),
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot read the dispatching turn's location grants");
+                    Vec::new()
+                }
+            }
+        }
         None => Vec::new(),
     };
     // A grant is of the place its path named, so one that leads elsewhere by

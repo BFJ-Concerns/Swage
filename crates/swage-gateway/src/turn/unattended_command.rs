@@ -337,14 +337,10 @@ async fn resolve(
         config,
         handed_on,
     } = configure(state, place, command.work).await?;
-    let place = QuestionPlace {
-        schedule_id: Some(command.schedule_id),
-        ..match &session {
-            Some(session) => crate::question::question_place(state, session.id).await?,
-            None => {
-                crate::question::place_without_session(state, None, &topic, &agent_id, None).await?
-            }
-        }
+    let schedule = Some(command.schedule_id);
+    let place = match &session {
+        Some(session) => crate::question::session_question_place(session, &topic, schedule),
+        None => crate::question::place_without_session(schedule, &topic, &agent_id, None),
     };
     if let Some(own) = own {
         let audited_to = command.audited_to(session.as_ref().map(|session| session.id));

@@ -28,11 +28,11 @@ use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use swage_core::GatewayError;
-use swage_protocol::client::question::{QuestionOwner, QuestionPlace, QuestionSubject};
+use swage_protocol::client::question::{QuestionOwner, QuestionSubject};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin, NewApprovalRequest};
 use uuid::Uuid;
 
-use super::{question_place, waiting, wording};
+use super::{turn_question_place, waiting, wording};
 use crate::config_change::{AgentCaller, ConfigChangeCaller, RouteCaller};
 use crate::conversation_model::Answering;
 use crate::error::ApiError;
@@ -238,10 +238,7 @@ async fn question_about(
     let subject = QuestionSubject::KeepChange {
         change: wording::change_words(&changed),
     };
-    let place = QuestionPlace {
-        turn_id,
-        ..question_place(state, conversation).await?
-    };
+    let place = turn_question_place(state, conversation, turn_id).await?;
     Ok(NewApprovalRequest {
         owner: QuestionOwner::Session(conversation),
         agent_id: agent.agent_id.to_string(),

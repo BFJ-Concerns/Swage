@@ -369,9 +369,7 @@ async fn invoke_control(
             .map_err(|error| ReplyControlError::Refused(error.message))?,
         &message,
         &target.declaration.label,
-        crate::question::session_question_place(state, &session, &scope.topic)
-            .await
-            .map_err(|error| ReplyControlError::Internal(error.to_string()))?,
+        scope.agent_config.question_place.clone(),
         scope.config.runtime.hitl.clone(),
         scope.handed_on.clone(),
     ));
@@ -781,6 +779,7 @@ struct SessionConfig {
     topic: swage_storage::Topic,
     config: swage_config::ResolvedConfig,
     model_refusal: Option<String>,
+    schedule_id: Option<Uuid>,
     /// The limits of the agent that runs the control, where one does.
     handed_on: Option<HandedOn>,
 }
@@ -835,6 +834,7 @@ async fn session_config(
         Err(error) => return Err(configuration_error(error)),
     };
     Ok(SessionConfig {
+        schedule_id: work.behind.schedule_id,
         topic,
         config,
         model_refusal,
@@ -875,12 +875,14 @@ impl SessionScope {
         browser: Arc<crate::browser::BrowserTurn>,
     ) -> Self {
         let SessionConfig {
+            schedule_id,
             topic,
             config,
             model_refusal,
             handed_on,
         } = settled;
-        let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
+        let place = crate::question::session_question_place(session, &topic, schedule_id);
+        let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
             &config,
@@ -888,10 +890,11 @@ impl SessionScope {
             &topic,
             session.id,
             session.active_workspace_attachment_id,
-            &crate::question::SessionAnswers::load(state, session.id).await,
+            &crate::question::SessionAnswers::load_at(state, &place).await,
             handed_on.as_ref(),
         )
         .await;
+        agent_config.question_place = place;
         Self {
             browser,
             topic,
@@ -974,7 +977,7 @@ impl ReplyControlHost {
         let build = crate::turn::build_gateway_dispatcher(
             state,
             crate::turn::GatewayDispatcherRequest {
-                place: None,
+                place: Some(&agent_config.question_place),
                 admission: None,
                 tool_surface: None,
                 browser: Some(Arc::clone(browser)),

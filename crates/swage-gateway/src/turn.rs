@@ -1895,7 +1895,34 @@ async fn coordinate_turn(
 
     // The agent's configuration is settled before context is assembled: the
     // standing text (orientation, memory) asks which tools this turn will offer.
-    let remembered_answers = crate::question::SessionAnswers::load(state, session_id)
+    let schedule_id = record_failed_turn_on_error(
+        state,
+        session_id,
+        prepared_turn_id,
+        crate::work_behind::schedule_of_turn(state, prepared_turn_id, work.behind.schedule_id)
+            .await,
+    )
+    .await?;
+    // A worker normally keeps its dispatch on the workflow run. Questions
+    // and further hand-offs know the particular turn that asked.
+    if workflow_run_id.is_some() && schedule_id.is_some() {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            crate::work_behind::keep(
+                state,
+                Some(session_id),
+                crate::work_behind::TURN,
+                prepared_turn_id,
+                &work.behind,
+            )
+            .await,
+        )
+        .await?;
+    }
+    let place = crate::question::session_question_place(&session, &topic, schedule_id);
+    let remembered_answers = crate::question::SessionAnswers::load_at(state, &place)
         .await
         .within(handed_on.as_ref());
     append_remembered_write_locations(
@@ -1930,13 +1957,7 @@ async fn coordinate_turn(
         agent_config.max_output_retries = max_retries;
     }
     agent_config.approval_prompts_enabled = attendance == TurnAttendance::Attended;
-    agent_config.question_place = record_failed_turn_on_error(
-        state,
-        session_id,
-        prepared_turn_id,
-        crate::question::session_question_place(state, &session, &topic).await,
-    )
-    .await?;
+    agent_config.question_place = place;
     agent_config.remembered_answers = remembered_answers.subjects();
     if worker_placement_metadata_present(session.metadata.as_ref()) {
         // A placed worker's directory is its whole filesystem authority, so

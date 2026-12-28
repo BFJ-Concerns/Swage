@@ -2022,14 +2022,11 @@ impl DelegationHandler for GatewayDelegationHandler {
             );
         }
         let place = crate::question::place_without_session(
-            &self.state,
-            Some(sender_session_id),
+            work.schedule_id,
             &topic,
             target_agent_id,
             bounds.task_definition_id.clone(),
-        )
-        .await
-        .map_err(work_unread)?;
+        );
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
@@ -2042,6 +2039,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             handed_on.as_ref(),
         )
         .await;
+        target_agent_config.question_place = place.clone();
         target_agent_config.model_id = Some(selection.model_id.clone());
         let output_limit = super::runtime_launch::settle_output_limit(
             &target_resolved,

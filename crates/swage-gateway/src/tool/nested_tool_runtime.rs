@@ -703,6 +703,7 @@ async fn dispatch_on_behalf_with(
                             crate::question::remembered_location_root(
                                 state,
                                 session_id,
+                                ctx.answer_place(session_id).as_ref(),
                                 std::path::Path::new(&request.path),
                                 request.access,
                                 request.within_private.as_deref().map(std::path::Path::new),
@@ -943,12 +944,14 @@ impl NestedToolRuntime {
         subject: &QuestionSubject,
     ) -> bool {
         match (&self.app_state, Uuid::parse_str(ctx.session_id())) {
-            (Some(state), Ok(session_id)) => {
-                crate::question::SessionAnswers::load(state, session_id)
-                    .await
-                    .within(ctx.handed_on())
-                    .cover(subject)
-            }
+            (Some(state), Ok(session_id)) => crate::question::SessionAnswers::load_for(
+                state,
+                Some(session_id),
+                ctx.answer_place(session_id).as_ref(),
+            )
+            .await
+            .within(ctx.handed_on())
+            .cover(subject),
             _ => false,
         }
     }
@@ -976,6 +979,7 @@ impl NestedToolRuntime {
             && let Some(root) = crate::question::remembered_location_root(
                 state,
                 session_id,
+                gateway_ctx.answer_place(session_id).as_ref(),
                 std::path::Path::new(path),
                 access,
                 within_private.as_deref().map(std::path::Path::new),

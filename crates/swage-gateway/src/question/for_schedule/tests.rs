@@ -314,14 +314,11 @@ async fn a_helper_has_what_was_allowed_its_agent_task_and_schedule() {
         .unwrap()
         .unwrap();
     let place = crate::question::place_without_session(
-        &gateway.state,
-        Some(run),
+        Some(id_of(&made)),
         &topic,
         "researcher",
         Some("summary".into()),
-    )
-    .await
-    .unwrap();
+    );
     let tool = |name: &str| QuestionSubject::ToolCall {
         tool: name.into(),
         action: None,

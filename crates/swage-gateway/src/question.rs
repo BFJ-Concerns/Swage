@@ -37,10 +37,8 @@ use uuid::Uuid;
 
 use crate::{error::ApiError, plugin::process::limits_changed, state::AppState};
 
-/// Where a session's questions are asked: the session, its topic where it
-/// runs under one, the schedule it is at work for, the task it works under and
-/// its agent. A session started without a topic belongs to the general scope,
-/// which is no topic to remember an answer for.
+/// Where the session alone asks. Only a specific request can also have
+/// answers the person gave a schedule.
 pub(crate) async fn question_place(
     state: &AppState,
     session_id: Uuid,
@@ -58,56 +56,58 @@ pub(crate) async fn question_place(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    session_question_place(state, &session, &topic).await
+    Ok(session_question_place(&session, &topic, None))
 }
 
-pub(crate) async fn session_question_place(
+/// A question asked by a particular turn, including a helper whose
+/// request was kept before it had a session.
+pub(crate) async fn turn_question_place(
     state: &AppState,
+    session_id: Uuid,
+    turn_id: Option<Uuid>,
+) -> Result<QuestionPlace, GatewayError> {
+    let mut place = question_place(state, session_id).await?;
+    if let Some(turn) = turn_id {
+        let work = crate::work_behind::of_turn(state, turn).await?;
+        place.schedule_id =
+            crate::work_behind::schedule_of_turn(state, turn, work.schedule_id).await?;
+        place.turn_id = Some(turn);
+    }
+    Ok(place)
+}
+
+pub(crate) fn session_question_place(
     session: &swage_storage::Session,
     topic: &swage_storage::Topic,
-) -> Result<QuestionPlace, GatewayError> {
-    // A helper of a schedule's run works for the schedule too; a schedule
-    // that goes on in a conversation has it for as long as its turn runs.
-    let schedule_id = match crate::session_lineage::root_of(state, session).await? {
-        crate::session_lineage::Root::Schedule(schedule_id) => Some(schedule_id),
-        crate::session_lineage::Root::Conversation(root) => {
-            state.storage.schedule_at_work(root).await?
-        }
-        crate::session_lineage::Root::WorkflowRun(_) => None,
-    };
-    Ok(QuestionPlace {
+    schedule_id: Option<Uuid>,
+) -> QuestionPlace {
+    QuestionPlace {
         session_id: session.id,
-        topic_id: (!topic.is_general).then_some(topic.id),
-        schedule_id,
-        task_id: session.dispatch_bounds.task_definition_id.clone(),
-        agent_id: Some(session.agent_id.clone()),
-        turn_id: None,
-    })
+        ..place_without_session(
+            schedule_id,
+            topic,
+            &session.agent_id,
+            session.dispatch_bounds.task_definition_id.clone(),
+        )
+    }
 }
 
-/// Where work with no session of its own yet asks: what `agent_id` does in
-/// `topic`, under `task_id` where it was given one, handed on by the work in
-/// `parent`. A schedule's work is the schedule's through every hand it
-/// passes.
-pub(crate) async fn place_without_session(
-    state: &AppState,
-    parent: Option<Uuid>,
+/// A helper takes its schedule from the request that started it, before
+/// it has a session of its own.
+pub(crate) fn place_without_session(
+    schedule_id: Option<Uuid>,
     topic: &swage_storage::Topic,
     agent_id: &str,
     task_id: Option<String>,
-) -> Result<QuestionPlace, GatewayError> {
-    let schedule_id = match parent {
-        Some(parent) => question_place(state, parent).await?.schedule_id,
-        None => None,
-    };
-    Ok(QuestionPlace {
+) -> QuestionPlace {
+    QuestionPlace {
         session_id: Uuid::nil(),
         topic_id: (!topic.is_general).then_some(topic.id),
         schedule_id,
         task_id,
         agent_id: Some(agent_id.to_owned()),
         turn_id: None,
-    })
+    }
 }
 
 /// Whether questions are switched off where `session_id`'s are asked, for the
@@ -224,6 +224,7 @@ pub(crate) async fn login_at_answer(
 pub(crate) async fn remembered_location_root(
     state: &AppState,
     session_id: Uuid,
+    place: Option<&QuestionPlace>,
     path: &Path,
     access: LocationAccess,
     within_private: Option<&Path>,
@@ -238,7 +239,7 @@ pub(crate) async fn remembered_location_root(
             return None;
         }
     }
-    let remembered = SessionAnswers::load(state, session_id)
+    let remembered = SessionAnswers::load_for(state, Some(session_id), place)
         .await
         .within(handed_on)
         .locations();

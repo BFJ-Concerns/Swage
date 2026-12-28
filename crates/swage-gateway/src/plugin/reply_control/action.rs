@@ -680,6 +680,7 @@ impl ReplyAction {
                     if let Some(root) = crate::question::remembered_location_root(
                         state,
                         self.place.session_id,
+                        Some(&self.place),
                         std::path::Path::new(&path),
                         access,
                         within_private.as_deref().map(std::path::Path::new),
@@ -836,13 +837,12 @@ impl ReplyAction {
         state: &crate::state::AppState,
         question: ActionQuestion<'_>,
     ) -> Result<ActionAnswer, HostCallFailure> {
-        let session_id = self.place.session_id;
         // A location's remembered answers are the shared filesystem
         // authority's to weigh (`dispatch_asking`): an answer for a place
         // covers it here without knowing which protected places it holds.
         let remembered = !question.each_time
             && !matches!(question.subject, QuestionSubject::Location { .. })
-            && crate::question::SessionAnswers::load(state, session_id)
+            && crate::question::SessionAnswers::load_at(state, &self.place)
                 .await
                 .within(self.handed_on.as_ref())
                 .cover(&question.subject);
@@ -873,7 +873,7 @@ impl ReplyAction {
             .effect(QuestionWait {
                 state: state.clone(),
                 owner: self.reference,
-                session_id,
+                place: self.place.clone(),
                 agent_id: question.agent_id.to_owned(),
                 subject: question.subject,
                 offered,
@@ -977,7 +977,7 @@ enum Waited {
 struct QuestionWait {
     state: crate::state::AppState,
     owner: ReplyActionRef,
-    session_id: Uuid,
+    place: QuestionPlace,
     agent_id: String,
     subject: QuestionSubject,
     offered: Vec<swage_protocol::client::question::AnswerScope>,
@@ -1001,7 +1001,7 @@ impl InvocationEffect for QuestionWait {
             message: error.to_string(),
         };
         let state = self.state.clone();
-        let session_id = self.session_id;
+        let session_id = self.place.session_id;
         let timeout_at = self.clock.deadline();
         let timeout_policy = self
             .clock
@@ -1033,7 +1033,7 @@ impl InvocationEffect for QuestionWait {
                     context: Some(self.context.clone()),
                     timeout_at,
                     timeout_policy: timeout_policy.clone(),
-                    place: None,
+                    place: Some(self.place.clone()),
                 },
             )
             .await
@@ -1151,14 +1151,14 @@ impl InvocationEffect for QuestionWait {
         }
         state
             .send_to_session(
-                self.session_id,
+                self.place.session_id,
                 &ServerEvent::ApprovalExpired {
                     approval_id,
                     timeout_policy,
                 },
             )
             .await;
-        crate::service::announce_session_updated(&state.broadcast, self.session_id);
+        crate::service::announce_session_updated(&state.broadcast, self.place.session_id);
         Ok(())
     }
 }

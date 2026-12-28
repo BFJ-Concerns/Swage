@@ -109,6 +109,10 @@ pub(crate) struct Behind {
     /// `sessions`. Read through [`Self::requested`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_by: Option<Vec<Uuid>>,
+    /// The schedule that asked for this work, only on a specific request.
+    /// Other work running in the same session contributes no answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) schedule_id: Option<Uuid>,
 }
 
 /// What in a session asked for something: one of its turns, or a reply
@@ -141,6 +145,7 @@ impl Behind {
         whole: true,
         held_by: None,
         requested_by: None,
+        schedule_id: None,
     };
 
     /// The work of `session_id` alone, held by that session.
@@ -187,6 +192,9 @@ impl Behind {
 
     /// Take in what else was behind the same thing.
     pub(crate) fn add(&mut self, other: Self) {
+        if self.schedule_id != other.schedule_id {
+            self.schedule_id = None;
+        }
         let mut requested = self.requested().to_vec();
         for session in other.requested() {
             if !requested.contains(session) {
@@ -266,10 +274,15 @@ pub(crate) async fn of_request(
         Asker::Turn(turn) => kept(state, TURN, turn).await?,
         Asker::ReplyControl(invocation) => kept(state, REPLY_CONTROL, invocation).await?,
     };
+    let inherited = kept.as_ref().and_then(|work| work.schedule_id);
+    behind.schedule_id = match asker {
+        Asker::Turn(turn) => schedule_of_turn(state, turn, inherited).await?,
+        Asker::ReplyControl(_) => inherited,
+    };
     if let Some(kept) = kept {
         led_here.extend(kept.requested().to_vec());
     }
-    // A worker's turns keep no work of their own: the run's is theirs.
+    // A worker's requests also include those kept on its workflow run.
     if matches!(asker, Asker::Turn(_))
         && let Some(session) = state.storage.get_session(session_id).await?
         && let SessionOrigin::WorkflowWorker { run_id } = session.origin
@@ -533,6 +546,52 @@ pub(crate) async fn of_continued_turn(
         Some(turn) => of_turn(state, turn.id).await?,
         None => Behind::NOTHING,
     })
+}
+
+/// Only the inputs admitted to this turn decide whose answers it has. A
+/// batch that also contains independent work has no schedule of its own.
+/// A direct hand-off carries the schedule that made the request, even if
+/// its run has ended since.
+pub(crate) async fn schedule_of_turn(
+    state: &AppState,
+    turn: Uuid,
+    inherited: Option<Uuid>,
+) -> Result<Option<Uuid>, GatewayError> {
+    let runs = state.storage.schedule_runs_of_turn(turn).await?;
+    let Some(sources) = state.storage.admitted_queued_sources(turn).await? else {
+        return Ok(match runs.first() {
+            Some(first) if runs.iter().all(|run| run.schedule_id == first.schedule_id) => {
+                Some(first.schedule_id)
+            }
+            Some(_) => None,
+            None => inherited,
+        });
+    };
+    let mut schedule = None;
+    for source in sources {
+        let id = if let Some(run_id) = source.schedule_run_id {
+            runs.iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.schedule_id)
+        } else if source.queued_id == turn && inherited.is_some() {
+            // An agent's reserved submission keeps its turn id in the queue.
+            inherited
+        } else {
+            let options = source.queue.and_then(|queue| queue.turn_options);
+            match options
+                .as_ref()
+                .map(|options| options.resume_schedules.as_slice())
+            {
+                Some([id]) => Some(*id),
+                _ => None,
+            }
+        };
+        if id.is_none() || (schedule.is_some() && id != schedule) {
+            return Ok(None);
+        }
+        schedule = id;
+    }
+    Ok(schedule)
 }
 
 /// The work behind a turn: nothing for one the person started.

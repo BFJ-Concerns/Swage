@@ -78,7 +78,7 @@ pub(super) async fn settle_turn_dispatcher(
     let dispatcher_build = match build_gateway_dispatcher(
         state,
         GatewayDispatcherRequest {
-            place: None,
+            place: Some(&agent_config.question_place),
             admission: Some(Arc::clone(&admission)),
             tool_surface: Some(tool_surface.clone()),
             browser: None,
@@ -247,7 +247,7 @@ pub(super) async fn settle_turn_dispatcher(
                 build_gateway_dispatcher(
                     state,
                     GatewayDispatcherRequest {
-                        place: None,
+                        place: Some(&agent_config.question_place),
                         admission: Some(Arc::clone(&admission)),
                         tool_surface: Some(tool_surface.clone()),
                         browser: None,

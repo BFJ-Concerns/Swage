@@ -266,6 +266,14 @@ impl GatewayToolContext {
         self.access.as_ref()
     }
 
+    /// Where this call asks, including the schedule of the work that made it.
+    pub(crate) fn answer_place(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Option<swage_protocol::client::question::QuestionPlace> {
+        self.access.as_ref()?.answer_place(Some(session_id))
+    }
+
     /// The limits the call's work came with, where another run handed it on.
     pub(crate) fn handed_on(&self) -> Option<&crate::turn::HandedOn> {
         self.access.as_ref()?.handed_on()

@@ -616,7 +616,7 @@ impl TurnAccess {
 
     /// Where the turn's work is asked about, with the session it has turned
     /// out to run in where it was handed on before it had one.
-    pub(super) fn answer_place(
+    pub(crate) fn answer_place(
         &self,
         session_id: Option<Uuid>,
     ) -> Option<swage_protocol::client::question::QuestionPlace> {

@@ -262,7 +262,11 @@ async fn execute_external_delegate_message(
         behind: match &sender_session {
             Some(sender) => {
                 let asker = sender_turn_id.map(crate::work_behind::Asker::Turn);
-                crate::work_behind::of_request(&state, sender.id, asker).await?
+                // Naming an earlier turn keeps its bounds. The person
+                // sending this message starts the new work themselves.
+                let mut request = crate::work_behind::of_request(&state, sender.id, asker).await?;
+                request.schedule_id = None;
+                request
             }
             None => crate::work_behind::Behind::NOTHING,
         },
@@ -323,13 +327,11 @@ async fn execute_external_delegate_message(
     session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
         serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
     let place = crate::question::place_without_session(
-        &state,
-        sender_session.as_ref().map(|session| session.id),
+        work.schedule_id,
         &topic,
         &delegate_msg.recipient_agent_id,
         bounds.task_definition_id.clone(),
-    )
-    .await?;
+    );
     let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
         &state,
         delegate_msg.recipient_agent_id.clone(),
@@ -342,6 +344,7 @@ async fn execute_external_delegate_message(
         handed_on.as_ref(),
     )
     .await;
+    target_agent_config.question_place = place.clone();
     target_agent_config.approval_prompts_enabled = false;
     let target_context_transfer_config = target_resolved
         .runtime

@@ -38,7 +38,7 @@ use swage_storage::{PendingChannelOrigin, Storage};
 use swage_tool::question::{QuestionError, TakenYes, ToolQuestion};
 use uuid::Uuid;
 
-use super::{deadline, question_place};
+use super::deadline;
 use crate::error::ApiError;
 use crate::resumption::conversation_of;
 use crate::state::AppState;
@@ -99,8 +99,7 @@ pub(crate) async fn leave(
     let conversation = conversation_of(state, session_id).await?;
     let place = QuestionPlace {
         agent_id: Some(agent_id.to_owned()),
-        turn_id,
-        ..question_place(state, session_id).await?
+        ..super::turn_question_place(state, session_id, turn_id).await?
     };
     let call = (question.tool_name, question.arguments);
     let also_opens = AlsoOpens::told_in(question.context.as_ref());
