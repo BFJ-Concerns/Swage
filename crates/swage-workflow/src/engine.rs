@@ -818,12 +818,13 @@ const HOST_SHIM: &str = r#"
                         // Everything about a worker that is settled as it
                         // opens: what `session()` takes, and what the header
                         // gives a worker once and never again.
-                        const workerCreationOptions = new Set([
+                        const releaseCreationOptions = new Set([
                             "agent", "task", "tools", "skills", "model", "fallbackModel",
-                            "effort", "cwd", "isolation", "elements", "variables",
-                            "assembly", "label", "role",
+                            "effort", "cwd", "isolation", "label", "role",
                         ]);
                         const briefingOptions = ["elements", "variables", "assembly"];
+                        const workerCreationOptions = new Set([...releaseCreationOptions, ...briefingOptions]);
+                        const creationOptionsFor = legacy => legacy ? releaseCreationOptions : workerCreationOptions;
                         // What the header still gives a turn of a held worker.
                         const heldTurnHeader = () => {
                             const header = { ...__defaults };
@@ -1043,23 +1044,18 @@ const HOST_SHIM: &str = r#"
                             // controls such as maxAttempts. Opening a worker
                             // consumes only creation defaults; send() applies
                             // turn controls when there is a turn to govern.
-                            if (replayingLegacyOptions()) {
-                                for (const key of Object.keys(options)) {
-                                    if (options[key] !== undefined && briefingOptions.includes(key)) {
-                                        throw heldWorkerError(`unknown session() option '${key}'`);
-                                    }
-                                }
-                            }
+                            const legacy = replayingLegacyOptions();
+                            const creationOptions = creationOptionsFor(legacy);
                             const allDefaults = mergeDefaults({});
                             const merged = {};
-                            for (const key of workerCreationOptions) {
+                            for (const key of creationOptions) {
                                 if (allDefaults[key] !== undefined) merged[key] = allDefaults[key];
                             }
                             for (const key of Object.keys(options)) {
                                 if (options[key] !== undefined) merged[key] = options[key];
                             }
                             for (const key of Object.keys(merged)) {
-                                if (!workerCreationOptions.has(key)) {
+                                if (!creationOptions.has(key)) {
                                     throw heldWorkerError(
                                         `unknown session() option '${key}'`
                                     );
@@ -1093,7 +1089,8 @@ const HOST_SHIM: &str = r#"
                             };
                             const briefing = {};
                             for (const key of briefingOptions) {
-                                if (merged[key] != null) briefing[key] = merged[key];
+                                const value = legacy ? allDefaults[key] : merged[key];
+                                if (value != null) briefing[key] = value;
                             }
                             const snapshot = JSON.parse(agentRequestJson(briefing, "session"));
                             const opened = unwrapHostResponse(await __workerOpen(JSON.stringify(open)));
@@ -1131,7 +1128,7 @@ const HOST_SHIM: &str = r#"
                             });
                             return worker;
                         };
-                        const validateSendOptions = (options) => {
+                        const validateSendOptions = (options, legacy) => {
                             for (const key of Object.keys(options)) {
                                 if (options[key] === undefined) continue;
                                 // A turn option is admitted even where creation
@@ -1139,7 +1136,7 @@ const HOST_SHIM: &str = r#"
                                 // in the record without touching the worker's
                                 // envelope.
                                 if (workerTurnOptions.has(key)) continue;
-                                if (workerCreationOptions.has(key)) {
+                                if (creationOptionsFor(legacy).has(key)) {
                                     throw heldWorkerError(
                                         `'${key}' is fixed when a worker is created; open a new worker instead of changing it mid-session`
                                     );
@@ -1187,13 +1184,16 @@ const HOST_SHIM: &str = r#"
                         // agentStart validates synchronously and exposes the
                         // handle. agent and send return only its result promise.
                         const startCall = (caller, prompt, options, worker) => {
-                            validateAgentPrompt(prompt, caller);
-                            validateAgentOptions(options, caller);
                             const legacy = replayingLegacyOptions();
-                            let state;
+                            // A caught refusal can itself be input to the next
+                            // recorded call. Keep the release validation order.
+                            const releaseSend = legacy && caller === "send";
+                            let state = releaseSend ? requireWorker(worker, "send()") : undefined;
+                            validateAgentPrompt(prompt, caller);
+                            if (!releaseSend) validateAgentOptions(options, caller);
                             if (caller === "send") {
-                                state = requireWorker(worker, "send()");
-                                validateSendOptions(options);
+                                state ??= requireWorker(worker, "send()");
+                                validateSendOptions(options, legacy);
                                 options = {...options, label: options.label ?? state.creation.label};
                             } else if (!legacy) {
                                 state = heldWorkerStates.get(options.worker) ??
@@ -2247,6 +2247,7 @@ mod tests {
     }
 
     struct SurfaceHost {
+        legacy_until_event: bool,
         agent_requests: Mutex<Vec<AgentCallRequest>>,
         resolved_working_directories: Mutex<Vec<Option<String>>>,
         placement_requests: Mutex<
@@ -2287,6 +2288,7 @@ mod tests {
     impl SurfaceHost {
         fn new() -> Self {
             Self {
+                legacy_until_event: false,
                 agent_requests: Mutex::new(Vec::new()),
                 resolved_working_directories: Mutex::new(Vec::new()),
                 placement_requests: Mutex::new(Vec::new()),
@@ -2328,6 +2330,10 @@ mod tests {
 
     #[async_trait]
     impl WorkflowHost for SurfaceHost {
+        fn replaying_legacy_worker_options(&self) -> bool {
+            self.legacy_until_event && self.awaited_events.lock().expect("awaits").is_empty()
+        }
+
         async fn run_agent_call(
             &self,
             request: AgentCallRequest,
@@ -2539,6 +2545,62 @@ mod tests {
         async fn captured_sources(&self, _: CancellationToken) -> Result<Value, String> {
             Ok(self.captured_sources.clone())
         }
+    }
+
+    async fn replay_until_event(source: &str) -> (Value, Vec<AgentCallRequest>) {
+        let host = Arc::new(SurfaceHost {
+            legacy_until_event: true,
+            ..SurfaceHost::new()
+        });
+        let output = WorkflowEngine::new(EngineLimits::default())
+            .execute_hosted(
+                source,
+                "null",
+                CancellationToken::new(),
+                Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+            )
+            .await
+            .expect("script replays and continues");
+        let requests = std::mem::take(&mut *host.agent_requests.lock().unwrap());
+        (serde_json::from_str(&output).unwrap(), requests)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn caught_worker_refusals_reproduce_the_recorded_agent_inputs() {
+        let (result, requests) = replay_until_event(
+            r#"
+            const w = await session();
+            for (const key of ["variables", "elements", "assembly"]) {
+                try { await send(w, "try", {[key]: null}); }
+                catch (e) { await agent(e.name + ": " + e.message); }
+                try { await session({unknown: true, [key]: null}); }
+                catch (e) { await agent(e.message); }
+            }
+            try { await send(null, 4); } catch (e) { await agent(e.name); }
+            try { await send(w, "try", null); } catch (e) { await agent(e.name); }
+            await send(w, "empty options", []);
+            await awaitEvent({kinds: ["operator.continue"]});
+            try { await send(w, "now", {variables: null}); }
+            catch (e) { return e.message; }
+            "#,
+        )
+        .await;
+        assert_eq!(
+            requests.iter().map(|r| &r.prompt).collect::<Vec<_>>(),
+            [
+                "HeldWorkerError: unknown send() option 'variables'",
+                "unknown session() option 'unknown'",
+                "HeldWorkerError: unknown send() option 'elements'",
+                "unknown session() option 'unknown'",
+                "HeldWorkerError: unknown send() option 'assembly'",
+                "unknown session() option 'unknown'",
+                "HeldWorkerError",
+                "TypeError",
+                "empty options",
+            ]
+        );
+        assert!(result.as_str().unwrap().contains("fixed"));
     }
 
     #[tokio::test(flavor = "current_thread")]
