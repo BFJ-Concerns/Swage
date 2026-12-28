@@ -174,7 +174,7 @@
 
   /** Whether a worker's row has to say which run it is part of: its group is not that run's own. */
   function runApart(entry: RecentSessionsEntry, { workflow_worker: worker }: RecentSession): boolean {
-    return !!worker && !(entry.source.kind === "workflow_run" && entry.source.id === worker.run_id);
+    return !(entry.source.kind === "workflow_run" && entry.source.id === worker?.run_id);
   }
 
   function latestOutcome(entry: RecentSessionsEntry): string {
@@ -204,7 +204,8 @@
   function sourceLabel(entry: RecentSessionsEntry): string {
     switch (entry.source.kind) {
       case "conversation":
-        return messagePreview(
+        // A worker stands alone once the conversation that started it is gone.
+        return entry.source.session.workflow_worker?.label ?? messagePreview(
           entry.source.session.opening_message ?? entry.source.session.message_preview ?? "New session",
         );
       case "schedule":
@@ -238,6 +239,13 @@
     }
   }
 </script>
+
+{#snippet partOf(session: RecentSession)}
+  {#if session.workflow_worker}
+    {@const run = `Part of ${workedRun(session.workflow_worker)}`}
+    <span class="part-of" title={run}>{run}</span>
+  {/if}
+{/snippet}
 
 <section class="session-index" aria-label={showArchived ? "Archived sessions" : "Sessions"}>
   <header class="index-head">
@@ -303,9 +311,11 @@
               <span class="mark {mark}" aria-hidden="true"></span>
               <span class="row-text">
                 <span class="preview">{sourceLabel(entry)}</span>
+                {#if session}{@render partOf(session)}{/if}
                 <span class="meta">
                   {#if session}
                     <span class="topic-label" title={session.topic_name}>{session.topic_name}</span>
+                    {#if session.workflow_worker}<span>{openedWords(session)}</span>{/if}
                   {:else if entry.source.kind === "schedule"}
                     <span>Schedule</span>
                   {:else}
@@ -344,10 +354,7 @@
                       <span class="mark {automatedMark}" aria-hidden="true"></span>
                       <span class="row-text">
                         <span class="preview">{automated.workflow_worker?.label ?? messagePreview(automated.message_preview ?? originLabel(automated))}</span>
-                        {#if runApart(entry, automated)}
-                          {@const run = `Part of ${workedRun(automated.workflow_worker!)}`}
-                          <span class="part-of" title={run}>{run}</span>
-                        {/if}
+                        {#if runApart(entry, automated)}{@render partOf(automated)}{/if}
                         <span class="meta">
                           <span>{openedWords(automated)}</span>
                           {#if automatedWords}<span class="state-words {automatedMark}">{automatedWords}</span>{/if}

@@ -356,6 +356,24 @@ describe("SessionIndex", () => {
     expect(document.body.textContent).not.toContain("__workflow_ephemeral__");
   });
 
+  it("names a worker's run where the conversation that started it is gone", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      conversationEntry(makeSession({
+        agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+        origin: { kind: "workflow_worker", run_id: "run-a" },
+        workflow_worker: { run_id: "run-a", run_name: "survey", run_given: "Bath", label: "Read the sources" },
+      })),
+      conversationEntry(makeSession({ id: "own", message_preview: "Plan the trip" })),
+    ]);
+    component = mount(SessionIndex, { target: document.body });
+    await settle();
+    const [worker, own] = [...document.querySelectorAll(".entries > li")].map((row) => row.textContent);
+    expect(worker).toContain("Read the sources");
+    expect(worker).toContain("Part of survey: Bath");
+    expect(worker).toContain("Workflow worker");
+    expect(own).not.toContain("Part of");
+  });
+
   it("narrows to a topic with the filter and returns to all sessions", async () => {
     const general = conversationEntry(makeSession({ id: "a", message_preview: "General conversation" }));
     const ops = conversationEntry(makeSession({ id: "b", topic_id: "topic-ops", topic_name: "Ops", message_preview: "Ops conversation" }));
