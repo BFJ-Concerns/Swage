@@ -17,6 +17,10 @@ sent?: Array<string> | null,
  */
 without_effect?: Array<ToolWithoutEffect>,
 /**
+ * Deny entries that match no tool here, even through a bundle or pattern.
+ */
+unmatched_denials?: Array<string>,
+/**
  * What the rules allow: `*` for every tool a wildcard grants, or tools
  * by name. A tool `deny` withholds is not listed, nor is `*` where
  * `deny` withholds every tool it stands for.

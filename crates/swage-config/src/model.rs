@@ -1770,6 +1770,10 @@ pub struct ResolvedConfig {
     /// as `declared_skills` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
+    /// Each deny entry with its own bundle members, before the dispatcher
+    /// joins lists and expands bundles. A tool can join the registry later.
+    #[serde(skip)]
+    pub original_denials: Vec<(String, Vec<String>)>,
     /// Which of the tool lists this configuration carries come from a topic's
     /// or an agent's file and not from the installation. Runtime-only, set as
     /// the layers are merged.

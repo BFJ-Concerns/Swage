@@ -2,7 +2,7 @@
 //! Neither model replay nor the memory indexes represent that transcript.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -12,8 +12,9 @@ use serde_json::Value;
 use swage_core::{GatewayError, StorageError, secret_masking::mask_record_text};
 use swage_protocol::client::conversation::{
     ConversationMatch, ConversationSearchQuery, ConversationSearchResponse, MessageOrigin,
+    MessagePart, ToolCallView,
 };
-use swage_storage::store::RecordedText;
+use swage_storage::{Session, SessionOrigin, store::RecordedText};
 use uuid::Uuid;
 
 use super::{ConversationService, MessageView};
@@ -28,20 +29,73 @@ const CONTEXT: usize = 90;
 type Created = (DateTime<Utc>, Uuid);
 type Cursor = ((Created, Created, i32), usize);
 
+enum SessionLabel {
+    Opening(String),
+    Preview(String),
+}
+
 impl ConversationService {
     pub(crate) async fn search_conversations(
         &self,
         query: ConversationSearchQuery,
     ) -> Result<ConversationSearchResponse, GatewayError> {
-        if query.text.trim().is_empty() || query.text.chars().count() > 512 {
-            return Err(GatewayError::ValidationError(
-                "Search text must contain a word or symbol and be at most 512 characters.".into(),
-            ));
+        validate_query(&query.text)?;
+        let registry = self.storage.registered_secret_values();
+        loop {
+            let sought = SoughtText::new(&query.text, registry.current())?;
+            let page = self.search_page(&query, &sought).await?;
+            // A newly registered value can straddle the edge of an excerpt.
+            // Masking an already shortened page cannot hide that or undo a hit.
+            if registry.current() == sought.secrets {
+                return Ok(page);
+            }
         }
-        let sought = SoughtText::new(
-            &query.text,
-            self.storage.registered_secret_values().current(),
-        )?;
+    }
+
+    async fn session_label(
+        &self,
+        session: &Session,
+        secrets: &[String],
+    ) -> Result<SessionLabel, GatewayError> {
+        let preview = |mut text: String| {
+            mask_record_text(&mut text, secrets);
+            super::message_preview(&text)
+        };
+        if let Some(opening) = self
+            .storage
+            .session_opening(session.id)
+            .await?
+            .map(preview)
+            .filter(|text| !text.is_empty())
+        {
+            return Ok(SessionLabel::Opening(opening));
+        }
+        let latest = self
+            .storage
+            .session_preview(session.id)
+            .await?
+            .map(preview)
+            .filter(|text| !text.is_empty());
+        // A call may be the only visible part of a reply. Use the same
+        // fallback as the session list when there is no text to preview.
+        let label = latest.unwrap_or_else(|| {
+            match session.origin {
+                SessionOrigin::Direct => "New session",
+                SessionOrigin::ScheduleRun { .. } => "Scheduled run",
+                SessionOrigin::WorkflowWorker { .. } => "Workflow worker",
+                SessionOrigin::Delegation { .. } => "Delegated",
+                SessionOrigin::MemoryCuration { .. } => "Memory curation",
+            }
+            .to_owned()
+        });
+        Ok(SessionLabel::Preview(label))
+    }
+
+    async fn search_page(
+        &self,
+        query: &ConversationSearchQuery,
+        sought: &SoughtText,
+    ) -> Result<ConversationSearchResponse, GatewayError> {
         let cursor: Option<Cursor> = query
             .cursor
             .as_deref()
@@ -81,30 +135,48 @@ impl ConversationService {
         }
         threads.sort_unstable_by_key(|(key, _)| Reverse(*key));
         let mut page = ConversationSearchResponse::default();
+        let mut labels = HashMap::new();
         for ((session_key, thread_key), session) in threads {
+            tokio::task::yield_now().await;
             let thread_id = thread_key.1;
             let detail = match self.get_thread_detail(thread_id).await {
                 Err(GatewayError::Storage(StorageError::NotFound { .. })) => continue,
                 detail => detail?,
             };
-            let secrets = self.storage.registered_secret_values().current();
+            // A branch gives copies fresh ids but keeps their position and
+            // creation time. An exclusive cut can reuse the anchor position
+            // for a new message, even one with exactly the same words.
+            let inherited: HashSet<_> = match detail.branch {
+                Some(branch) => self
+                    .storage
+                    .list_messages_by_thread(branch.parent_thread_id)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.position, row.created_at))
+                    .collect(),
+                None => HashSet::new(),
+            };
             for mut message in detail.messages.into_iter().rev() {
                 let key = (session_key, thread_key, message.position);
-                if cursor.is_some_and(|(start, _)| key > start)
-                    || matches_in(&message, &sought.text).next().is_none()
+                if inherited.contains(&(message.position, message.timestamp))
+                    || cursor.is_some_and(|(start, _)| key > start)
                 {
                     continue;
                 }
+                exclude_transcript_copies(&mut message);
                 // Match again once masked, not only mask on delivery. Otherwise
                 // a hit reveals a secret fragment even if the excerpt hides it.
-                if !secrets.is_empty() {
-                    mask_message(&mut message, &secrets);
+                if !sought.secrets.is_empty() {
+                    if matches_in(&message, &sought.text).next().is_none() {
+                        continue;
+                    }
+                    mask_message(&mut message, &sought.secrets);
                 }
                 let skip = match cursor {
                     Some((start, ordinal)) if start == key => ordinal,
                     _ => 0,
                 };
-                for (ordinal, (tool, excerpt)) in
+                for (ordinal, (call, excerpt)) in
                     matches_in(&message, &sought.text).enumerate().skip(skip)
                 {
                     if page.matches.len() == PAGE_SIZE {
@@ -114,20 +186,33 @@ impl ConversationService {
                         );
                         return Ok(page);
                     }
+                    let label = match labels.entry(session.id) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(self.session_label(&session, &sought.secrets).await?)
+                        }
+                    };
+                    let (opening_message, message_preview) = match label {
+                        SessionLabel::Opening(text) => (Some(text.clone()), None),
+                        SessionLabel::Preview(text) => (None, Some(text.clone())),
+                    };
                     page.matches.push(ConversationMatch {
+                        opening_message,
+                        message_preview,
+                        call_id: call.map(|call| call.call_id.clone()),
                         session_id: session.id,
                         topic_id: (session.topic_id != general).then_some(session.topic_id),
                         archived: session.archived_at.is_some(),
                         thread_id,
                         message_id: message.id,
                         timestamp: message.timestamp,
-                        speaker: if tool.is_some() {
+                        speaker: if call.is_some() {
                             MessageOrigin::Tool
                         } else {
                             message.origin
                         },
                         agent_id: detail.agent_id.clone(),
-                        tool,
+                        tool: call.map(|call| call.tool.clone()),
                         excerpt,
                     });
                 }
@@ -143,6 +228,15 @@ struct SoughtText {
     /// `text`, or the way JSON writes it inside a string.
     recorded: Regex,
     secrets: Arc<Vec<String>>,
+}
+
+fn validate_query(text: &str) -> Result<(), GatewayError> {
+    if text.trim().is_empty() || text.chars().count() > 512 {
+        return Err(GatewayError::ValidationError(
+            "Search text must contain a word or symbol and be at most 512 characters.".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl SoughtText {
@@ -203,7 +297,7 @@ static UNUSUAL_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
 fn matches_in<'a>(
     message: &'a MessageView,
     pattern: &'a Regex,
-) -> impl Iterator<Item = (Option<String>, String)> + 'a {
+) -> impl Iterator<Item = (Option<&'a ToolCallView>, String)> + 'a {
     let text = message
         .submitted_content
         .as_deref()
@@ -213,14 +307,120 @@ fn matches_in<'a>(
     text.into_iter()
         .chain(message.tool_calls().filter_map(move |call| {
             let text = result_excerpt(call.result.as_ref()?, pattern)?;
-            Some((Some(call.tool.clone()), text))
+            Some((Some(call), text))
         }))
+}
+
+// A read of history can contain earlier reads, including search answers.
+// Classify the executed operation before masking can change its name.
+// Only the search view is filtered. Opening the original thread still
+// shows the complete record of what each call returned.
+fn exclude_transcript_copies(message: &mut MessageView) {
+    use swage_tool::configuration::{CONVERSATION, CONVERSATION_TURN};
+
+    for part in &mut message.parts {
+        let MessagePart::ToolCall { call } = part else {
+            continue;
+        };
+        let Some(result) = &mut call.result else {
+            continue;
+        };
+        let (tool, arguments) = match &call.admitted_as {
+            Some(actual) => (&actual.tool, &actual.arguments),
+            None => (&call.tool, &call.arguments),
+        };
+        let operation = arguments.get("operation").and_then(Value::as_str);
+        if tool == crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL {
+            call.result = None;
+        } else if tool == CONVERSATION.kind() {
+            match operation {
+                Some(
+                    "search_conversations" | "get_thread" | "get_conversation" | "abandon_thread",
+                ) => call.result = None,
+                Some(
+                    "list_recent_sessions"
+                    | "list_conversations"
+                    | "list_topic_sessions"
+                    | "list_conversation_branches"
+                    | "create_conversation_branch",
+                ) => {
+                    remove_previews(result);
+                }
+                _ => {}
+            }
+        } else if tool == CONVERSATION_TURN.kind()
+            && operation == Some("get_turn")
+            && let Some(fields) = result.as_object_mut()
+        {
+            fields.remove("assistant_response");
+        }
+    }
+}
+
+// Lists also report facts of their own, such as a schedule's instructions.
+// Remove only copied messages, including those in grouped sessions.
+fn remove_previews(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(remove_previews),
+        Value::Object(fields) => {
+            fields.remove("opening_message");
+            fields.remove("message_preview");
+            fields.remove("branched_from_preview");
+            fields.values_mut().for_each(remove_previews);
+        }
+        _ => {}
+    }
+}
+
+impl ConversationService {
+    pub(crate) fn focus_result(
+        &self,
+        message: &mut MessageView,
+        call_id: &str,
+        text: &str,
+    ) -> Result<(), GatewayError> {
+        validate_query(text)?;
+        let sought = SoughtText::new(text, self.storage.registered_secret_values().current())?;
+        exclude_transcript_copies(message);
+        mask_message(message, &sought.secrets);
+        // Providers can reuse an id across rounds of a reply. Keep the
+        // matching passages in order, even if more than one qualifies.
+        let mut matched = false;
+        message.parts.retain_mut(|part| {
+            let MessagePart::ToolCall { call } = part else {
+                return true;
+            };
+            if call.call_id != call_id {
+                return false;
+            }
+            let Some(result) = &mut call.result else {
+                return false;
+            };
+            let mut reading = ResultReading::default();
+            reading.read(result, &sought.text);
+            let Some(found) = reading.found else {
+                return false;
+            };
+            let passage = quoted(&reading.text, found, 1500);
+            call.truncated |= passage != reading.text;
+            *result = Value::String(passage);
+            matched = true;
+            true
+        });
+        if !matched {
+            return Err(GatewayError::Storage(StorageError::NotFound {
+                entity: "matching tool result".into(),
+                id: message.id.to_string(),
+            }));
+        }
+        Ok(())
+    }
 }
 
 fn result_excerpt(value: &Value, pattern: &Regex) -> Option<String> {
     let mut reading = ResultReading::default();
     reading.read(value, pattern);
-    Some(quoted(&reading.text, reading.found?))
+    Some(quoted(&reading.text, reading.found?, CONTEXT))
 }
 
 /// A tool's result written out for a reader, one value to a line beside the
@@ -289,19 +489,19 @@ fn is_field_name(name: &str) -> bool {
 }
 
 fn excerpt(text: &str, pattern: &Regex) -> Option<String> {
-    Some(quoted(text, pattern.find(text)?.range()))
+    Some(quoted(text, pattern.find(text)?.range(), CONTEXT))
 }
 
 /// The words at `found` with those around them.
-fn quoted(text: &str, found: Range<usize>) -> String {
+fn quoted(text: &str, found: Range<usize>, context: usize) -> String {
     let start = text[..found.start]
         .char_indices()
         .rev()
-        .nth(CONTEXT - 1)
+        .nth(context - 1)
         .map_or(0, |(index, _)| index);
     let end = text[found.end..]
         .char_indices()
-        .nth(CONTEXT)
+        .nth(context)
         .map_or(text.len(), |(index, _)| found.end + index);
     let mut snippet = String::new();
     if start > 0 {

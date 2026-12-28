@@ -22,9 +22,9 @@
 
   let { placement, canRestart, restarting, readings, onrestart }: Props = $props();
 
-  // The list as it was last read here, which `draft` is a change to.
+  // The last reading supplies the restart status and the saved list.
   let held = $state<ProviderWrapperSettings | null>(null);
-  let draft = $state<ProviderWrapperChoice[]>([]);
+  let edit = $state<{ original: ProviderWrapperChoice[]; choices: ProviderWrapperChoice[] } | null>(null);
   let adding = $state("");
   let busy = $state(false);
   let problem = $state("");
@@ -32,53 +32,57 @@
   const nameOf = (choice: ProviderWrapperChoice) => `${choice.wrapper} · ${choice.plugin}`;
   const keyOf = (choice: ProviderWrapperChoice) => JSON.stringify([choice.plugin, choice.wrapper, choice.revision]);
   const keysOf = (choices: ProviderWrapperChoice[]) => JSON.stringify(choices.map(keyOf));
-  const edited = $derived(held !== null && keysOf(draft) !== keysOf(held.saved));
   const choicesIn = (choices: ProviderWrapperChoice[]): ProviderWrapperChoice[] =>
     choices.map(({ plugin, wrapper, revision }) => ({ plugin, wrapper, revision }));
+  const draft = $derived(edit?.choices ?? choicesIn(held?.saved ?? []));
   const addable = $derived((held?.offered ?? []).filter((offer) => !draft.some((choice) => keyOf(choice) === keyOf(offer))));
   const placedElsewhere = (offer: ProviderWrapperChoice) =>
     draft.find((choice) => choice.plugin === offer.plugin && choice.wrapper === offer.wrapper);
 
   function show(settings: ProviderWrapperSettings): void {
     held = settings;
-    draft = choicesIn(settings.saved);
+    edit = null;
     adding = "";
+  }
+
+  function editAgainst(original: ProviderWrapperChoice[], choices: ProviderWrapperChoice[]) {
+    return keysOf(choices) === keysOf(original) ? null : { original, choices };
+  }
+
+  function change(choices: ProviderWrapperChoice[]): void {
+    if (!held || busy) return;
+    edit = editAgainst(edit?.original ?? choicesIn(held.saved), choices);
+    if (edit) return;
+
+    // Hand edits send no notification. Once the draft is undone, only a
+    // fresh read can say what a restart would use or offer that restart.
+    held = null;
+    adding = "";
+    problem = "";
+    void load();
   }
 
   let reading = 0;
   async function load(): Promise<void> {
+    if (busy) return;
     const request = ++reading;
-    problem = "";
     try {
       const live = await fetchProviderWrappers();
-      if (request === reading) show(live);
+      if (request !== reading) return;
+      if (!live.offered.some(choice => keyOf(choice) === adding)) adding = "";
+      if (held?.unreadable_revision && live.unreadable_revision && held.unreadable_revision !== live.unreadable_revision) {
+        problem = "The file has changed again. Check it before replacing it.";
+      } else problem = "";
+      held = live;
     } catch (err) {
       if (request !== reading) return;
       problem = err instanceof Error ? err.message : "Could not load the saved wrapper list.";
     }
   }
 
-  // Read the list again, for a save made elsewhere or another run of the
-  // gateway. A change being made here stays, and with it the list it is a
-  // change to: saving it is refused where that is no longer the saved one.
-  async function reread(): Promise<void> {
-    const request = ++reading;
-    const before = held;
-    try {
-      const live = await fetchProviderWrappers();
-      if (request !== reading || held !== before || busy) return;
-      if (!live.offered.some(choice => keyOf(choice) === adding)) adding = "";
-      if (edited && before) held = { ...live, saved: before.saved };
-      else if (before && keysOf(live.saved) === keysOf(before.saved)) held = live;
-      else show(live);
-    } catch (err) {
-      console.error("Failed to read the wrappers around provider calls again:", err);
-    }
-  }
-
   $effect(() => {
     void readings;
-    untrack(() => void (held ? reread() : load()));
+    untrack(() => void load());
   });
 
   // A wrapper is listed once, so another revision of one takes its place.
@@ -86,12 +90,12 @@
     const offer = addable.find((choice) => keyOf(choice) === adding);
     if (!offer) return;
     const replaced = placedElsewhere(offer);
-    draft = replaced ? draft.map((choice) => (choice === replaced ? { ...offer } : choice)) : [...draft, { ...offer }];
+    change(replaced ? draft.map((choice) => (choice === replaced ? { ...offer } : choice)) : [...draft, { ...offer }]);
     adding = "";
   }
 
   function moveUp(index: number): void {
-    draft = draft.toSpliced(index - 1, 2, draft[index], draft[index - 1]);
+    change(draft.toSpliced(index - 1, 2, draft[index], draft[index - 1]));
   }
 
   // Retain remote additions and the current revisions of untouched
@@ -101,7 +105,7 @@
     const id = (choice: ProviderWrapperChoice) => JSON.stringify([choice.plugin, choice.wrapper]);
     const read = new Map(original.map(choice => [id(choice), choice]));
     const local = new Map(draft.map(choice => [id(choice), choice]));
-    const combined = choicesIn(live.saved).filter(choice => !read.has(id(choice)) || local.has(id(choice)));
+    let combined = choicesIn(live.saved).filter(choice => !read.has(id(choice)) || local.has(id(choice)));
     const expected = original.filter(choice => local.has(id(choice))).map(id);
     for (const choice of draft) {
       const key = id(choice);
@@ -116,27 +120,37 @@
       const byId = new Map(combined.map(choice => [id(choice), choice]));
       const ordered = draft.flatMap(choice => byId.get(id(choice)) ?? []);
       let next = 0;
-      draft = combined.map(choice => local.has(id(choice)) ? ordered[next++] : choice);
-    } else draft = combined;
+      combined = combined.map(choice => local.has(id(choice)) ? ordered[next++] : choice);
+    }
+    edit = editAgainst(choicesIn(live.saved), combined);
     held = live;
     adding = "";
   }
 
-  async function save(): Promise<void> {
-    if (!held) return;
+  async function save(replaceUnreadable?: string): Promise<void> {
+    if (!held || busy || (held.problem && !replaceUnreadable)) return;
     busy = true;
     problem = "";
     ++reading;
-    const original = choicesIn(held.saved);
+    const original = edit?.original ?? choicesIn(held.saved);
     try {
-      show(await saveProviderWrappers($state.snapshot(draft), original));
+      const choices = $state.snapshot(draft);
+      show(replaceUnreadable
+        ? await saveProviderWrappers(choices, [], replaceUnreadable)
+        : await saveProviderWrappers(choices, original));
     } catch (err) {
       problem = err instanceof Error ? err.message : "Could not save the wrapper list.";
-      const live = await fetchProviderWrappers().catch(() => null);
-      if (live && keysOf(live.saved) !== keysOf(original)) {
+      let live: ProviderWrapperSettings;
+      try {
+        live = await fetchProviderWrappers();
+      } catch {
+        problem += " Could not reload the saved list.";
+        return;
+      }
+      if (!live.problem && keysOf(live.saved) !== keysOf(original)) {
         keepEdits(original, live);
         problem += " Check the combined list before saving again.";
-      } else if (live) held = live;
+      } else held = live;
     } finally {
       busy = false;
     }
@@ -192,11 +206,11 @@
   {#if held?.restart_required}
     <div class="notice warning">
       <span>The saved list differs from the active one. Restart Swage to apply it (this stops any running turns).{canRestart ? "" : " Stop and start Swage to apply it."}</span>
-      {#if canRestart}<button type="button" class="btn small" disabled={restarting || edited || busy} onclick={onrestart}>Restart Swage</button>{/if}
+      {#if canRestart}<button type="button" class="btn small" disabled={restarting || edit !== null || busy} onclick={onrestart}>Restart Swage</button>{/if}
     </div>
   {/if}
   {#if held?.problem}
-    <p class="notice error" role="alert"><span>Could not read the saved list, and Swage cannot start with it: {held.problem}. Save a new list below to replace it.</span></p>
+    <p class="notice error" role="alert"><span>Could not read the saved list, and Swage cannot start with it: {held.problem}. {held.unreadable_revision ? "Replacing the file overwrites everything in it with the list below." : "Check the file on the gateway and reload the list."}</span></p>
   {/if}
 
   <div class="setting stacked">
@@ -215,7 +229,7 @@
               <li>
                 <span class="name">{nameOf(choice)} · revision {choice.revision}</span>
                 <button type="button" class="btn small" disabled={busy || index === 0} aria-label={`Move ${nameOf(choice)} up`} onclick={() => moveUp(index)}>Move up</button>
-                <button type="button" class="btn small" disabled={busy} aria-label={`Remove ${nameOf(choice)}`} onclick={() => { draft = draft.toSpliced(index, 1); }}>Remove</button>
+                <button type="button" class="btn small" disabled={busy} aria-label={`Remove ${nameOf(choice)}`} onclick={() => change(draft.toSpliced(index, 1))}>Remove</button>
                 {#if unmet}<p class="problem">Cannot be used now: {unmet}.</p>{/if}
               </li>
             {/each}
@@ -234,7 +248,13 @@
         {:else if held.offered.length === 0}
           <small class="setting-note">No installed plugin offers a wrapper.</small>
         {/if}
-        {#if edited || held.problem}
+        {#if held.problem}
+          {#if held.unreadable_revision}
+            {@const revision = held.unreadable_revision}
+            <button type="button" class="btn primary" disabled={busy || restarting} onclick={() => void save(revision)}>{busy ? "Replacing…" : "Replace unreadable file"}</button>
+          {/if}
+          <button type="button" class="btn small" disabled={busy} onclick={() => void load()}>Reload list</button>
+        {:else if edit}
           <button type="button" class="btn primary" disabled={busy || restarting} onclick={() => void save()}>{busy ? "Saving…" : "Save"}</button>
         {/if}
       {:else if !problem}

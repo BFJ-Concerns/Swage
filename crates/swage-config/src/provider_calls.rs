@@ -97,10 +97,17 @@ impl ProviderCallPlacement {
     /// file that cannot be read as a placement or lists a wrapper twice: each
     /// is a problem the caller must not take for an empty placement.
     pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
+        Self::from_bytes(&Self::path(root), &Self::read_bytes(root)?)
+    }
+
+    /// Read once for editing. Keep even malformed bytes so a replacement can
+    /// be checked against the exact file that produced the error. An absent
+    /// file stands for the empty placement that a save would create.
+    pub fn read_bytes(root: &Path) -> Result<Vec<u8>, ConfigProblem> {
         let path = Self::path(root);
         match open_regular_file(&path, Access::Read) {
-            Ok(mut file) => Self::read_open_file(&path, &mut file),
-            Err(Unread::Absent) => Ok(Self::default()),
+            Ok(mut file) => Self::read_checked(&path, &mut file),
+            Err(Unread::Absent) => Ok(EMPTY_PLACEMENT.as_bytes().to_vec()),
             Err(error) => Err(read_problem(&path, error)),
         }
     }
@@ -108,20 +115,30 @@ impl ProviderCallPlacement {
     /// Validate and read the file already opened beneath the held data root.
     /// The path identifies the file in diagnostics.
     pub fn read_open_file(path: &Path, file: &mut std::fs::File) -> Result<Self, ConfigProblem> {
-        use std::io::Read as _;
+        Self::from_bytes(path, &Self::read_checked(path, file)?)
+    }
 
-        let text = (|| {
-            let metadata = file.metadata().map_err(Unread::Failed)?;
-            if let Some(kind) = unholdable(&metadata) {
-                return Err(Unread::NotRegular(kind));
-            }
-            let mut text = String::new();
-            file.read_to_string(&mut text).map_err(Unread::Failed)?;
-            Ok(text)
-        })()
-        .map_err(|error| read_problem(path, error))?;
+    fn read_checked(path: &Path, file: &mut std::fs::File) -> Result<Vec<u8>, ConfigProblem> {
+        use std::io::Read as _;
+        let failed = |error| read_problem(path, Unread::Failed(error));
+        if let Some(kind) = unholdable(&file.metadata().map_err(failed)?) {
+            return Err(read_problem(path, Unread::NotRegular(kind)));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(failed)?;
+        Ok(bytes)
+    }
+
+    /// Interpret the same bytes that the editor will check before writing.
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigProblem> {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            placement_problem(
+                path,
+                format!("what stands around provider calls could not be read: {error}"),
+            )
+        })?;
         let problem = |message| placement_problem(path, message);
-        let placement: Self = toml::from_str(&text).map_err(|error| {
+        let placement: Self = toml::from_str(text).map_err(|error| {
             problem(format!(
                 "what stands around provider calls could not be read: {}",
                 error.message()
@@ -154,13 +171,28 @@ impl ProviderCallPlacement {
     /// refused as [`Self::load`] refuses it. Where the write fails part-way,
     /// what the file held is written back.
     pub fn save(&self, root: &Path) -> Result<(), ConfigProblem> {
-        use std::io::{Read as _, Seek as _, Write as _};
+        self.write(root, None).map(|_| ())
+    }
+
+    /// Return false without writing if the open file has changed since the
+    /// gateway checked it, including an edit made outside the gateway lock.
+    pub fn save_if_unchanged(&self, root: &Path, expected: &[u8]) -> Result<bool, ConfigProblem> {
+        self.write(root, Some(expected))
+    }
+
+    fn write(&self, root: &Path, expected: Option<&[u8]>) -> Result<bool, ConfigProblem> {
+        use std::io::{Seek as _, Write as _};
 
         let path = Self::path(root);
         self.check_each_placed_once()
             .map_err(|message| placement_problem(&path, message))?;
         let text = self.to_file_text();
         let mut file = match open_regular_file(&path, Access::Write) {
+            Err(Unread::Absent)
+                if expected.is_some_and(|bytes| bytes != EMPTY_PLACEMENT.as_bytes()) =>
+            {
+                return Ok(false);
+            }
             Err(Unread::Absent) => {
                 Self::settle(root)?;
                 open_regular_file(&path, Access::Write)
@@ -174,12 +206,10 @@ impl ProviderCallPlacement {
                 format!("what stands around provider calls could not be written: {error}"),
             )
         };
-        let metadata = file.metadata().map_err(unwritten)?;
-        if let Some(kind) = unholdable(&metadata) {
-            return Err(read_problem(&path, Unread::NotRegular(kind)));
+        let held = Self::read_checked(&path, &mut file)?;
+        if expected.is_some_and(|expected| expected != held) {
+            return Ok(false);
         }
-        let mut held = Vec::new();
-        file.read_to_end(&mut held).map_err(unwritten)?;
         let mut write_over = |contents: &[u8], length: usize| -> std::io::Result<()> {
             file.rewind()?;
             file.write_all(contents)?;
@@ -202,7 +232,8 @@ impl ProviderCallPlacement {
                     ),
                 ),
             }
-        })
+        })?;
+        Ok(true)
     }
 
     fn to_file_text(&self) -> String {
@@ -467,6 +498,21 @@ mod tests {
             std::fs::write(ProviderCallPlacement::path(root.path()), text).expect("write file");
         }
         ProviderCallPlacement::load(root.path())
+    }
+
+    #[test]
+    fn a_hand_edit_after_validation_survives_the_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = ProviderCallPlacement::path(root.path());
+        std::fs::write(&path, "wrappers = []").unwrap();
+        let expected = ProviderCallPlacement::read_bytes(root.path()).unwrap();
+        std::fs::write(&path, "wrappers = [").unwrap();
+        assert!(
+            !ProviderCallPlacement::default()
+                .save_if_unchanged(root.path(), &expected)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "wrappers = [");
     }
 
     #[test]

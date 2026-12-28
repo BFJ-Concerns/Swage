@@ -50,11 +50,12 @@ pub(super) fn request(
 
     let mut pairs = url::form_urlencoded::Serializer::new(String::new());
     for parameter in &route.query_parameters {
-        match query.get(&parameter.name).and_then(scalar_text) {
+        let supplied = query.get(&parameter.name).filter(|value| !value.is_null());
+        match supplied.and_then(scalar_text) {
             Some(value) => {
                 pairs.append_pair(&parameter.name, &value);
             }
-            None if parameter.required => {
+            None if parameter.required || supplied.is_some() => {
                 return Err(format!(
                     "`{operation}` needs `{}` in `query`.",
                     parameter.name
