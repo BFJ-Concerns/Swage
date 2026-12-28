@@ -87,8 +87,20 @@ pub(crate) async fn save_with_previous(
     request: SaveSecuritySettingsRequest,
     caller: ConfigChangeCaller<'_>,
 ) -> Result<(SecuritySettingsResponse, Option<SecuritySettingsResponse>), ApiError> {
+    let writer = state.config_updates.lock().await;
+    save_under_lock(state, &writer, scope, request, caller).await
+}
+
+/// Setup also needs to check whether the install still awaits a choice
+/// under the same lock as the save.
+pub(crate) async fn save_under_lock(
+    state: &AppState,
+    _writer: &tokio::sync::MutexGuard<'_, ()>,
+    scope: SettingsScope,
+    request: SaveSecuritySettingsRequest,
+    caller: ConfigChangeCaller<'_>,
+) -> Result<(SecuritySettingsResponse, Option<SecuritySettingsResponse>), ApiError> {
     validate_overrides(&scope, &request)?;
-    let _config_update = state.config_updates.lock().await;
     let resolved = ResolvedScope::resolve(state, &scope).await?;
     let before = resolved.reading(state).await?;
     let recorded = last_record(state, &resolved).await?;

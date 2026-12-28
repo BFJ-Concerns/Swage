@@ -21,7 +21,7 @@ use swage_storage::{AuditEvent, AuditEventFilter, NewAuditEvent};
 
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
-use crate::security_settings::{read_security_settings, save_security_settings};
+use crate::security_settings::{read_security_settings, save_under_lock};
 use crate::state::AppState;
 
 const ENTITY_KIND: &str = "setup";
@@ -67,6 +67,10 @@ pub async fn answer_setup(
     State(state): State<AppState>,
     Json(request): Json<AnswerSetupRequest>,
 ) -> Result<Json<SetupResponse>, ApiError> {
+    // A second window can answer or skip while the first is saving.
+    // Check again when it is our turn and record the answer before
+    // another writer can change the install's choice.
+    let writer = state.config_updates.lock().await;
     if !waiting(&state).await? {
         return Err(ApiError::conflict(
             "How agents run has already been chosen. Change it in Settings, under Security.".into(),
@@ -75,8 +79,9 @@ pub async fn answer_setup(
     let preset = request
         .permission_preset
         .unwrap_or(PermissionPreset::NEW_INSTALL);
-    save_security_settings(
+    save_under_lock(
         &state,
+        &writer,
         SettingsScope::Install,
         SaveSecuritySettingsRequest {
             permission_preset: Some(Some(preset)),
@@ -97,6 +102,7 @@ pub async fn answer_setup(
         )
     };
     record(&state, ANSWERED, &summary).await?;
+    drop(writer);
     get_setup(State(state)).await
 }
 
@@ -242,6 +248,50 @@ mod tests {
         // install.
         std::fs::remove_file(root.path().join("config.toml")).unwrap();
         assert!(!is_waiting(&start(&storage, root.path()).await).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_window_can_answer_setup_even_when_the_other_skips() {
+        for other in [None, Some(PermissionPreset::Unrestricted)] {
+            let (storage, root) = fixture();
+            let state = start(&storage, root.path()).await;
+            let choice = PermissionPreset::TakesWhatItNeeds;
+            let (first, second) = tokio::join!(answer(&state, Some(choice)), answer(&state, other));
+            let (accepted, refused) = match (first, second) {
+                (Ok(()), Err(error)) => (choice, error),
+                (Err(error), Ok(())) => (other.unwrap_or(PermissionPreset::NEW_INSTALL), error),
+                replies => panic!("expected one setup answer and one conflict, got {replies:?}"),
+            };
+            assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(written(&state).await, Some(accepted));
+            assert_eq!(state.active_config().permission_preset, accepted);
+            assert!(!is_waiting(&state).await);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skipping_setup_cannot_replace_a_choice_being_saved_in_security() {
+        let (storage, root) = fixture();
+        let state = start(&storage, root.path()).await;
+        let choice = PermissionPreset::TakesWhatItNeeds;
+        let save = crate::security_settings::save_security_settings(
+            &state,
+            SettingsScope::Install,
+            SaveSecuritySettingsRequest {
+                permission_preset: Some(Some(choice)),
+                ..Default::default()
+            },
+            ConfigChangeCaller::OPERATOR_HTTP,
+        );
+        // The Settings window starts its save first.
+        let (saved, skipped) = tokio::join!(biased; save, answer(&state, None));
+        saved.unwrap();
+        assert_eq!(
+            skipped.unwrap_err().status(),
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(written(&state).await, Some(choice));
+        assert_eq!(state.active_config().permission_preset, choice);
     }
 
     #[tokio::test(flavor = "multi_thread")]
