@@ -178,6 +178,34 @@ describe("SettingsPage: tool bundles", () => {
     expect(document.body.textContent).not.toContain("agent Joiner");
   });
 
+  it.each(["replace", "discard"])("asks before accepting extra tools after a lost first reply (%s)", async choice => {
+    const refresh = await openTools(emptySettings());
+    const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    addBundle("reading");
+    pick("Add to Tools in reading", "file_read");
+    await waitForSaveCall();
+    await flushUi();
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read", "shell"], writing: ["file_edit"] };
+    save.mockClear();
+    await refresh(live);
+    const members = () => document.querySelector('[aria-label="Tools in reading"]')!.textContent;
+    expect(document.body.textContent).toContain("Bundle “reading” was added elsewhere.");
+    expect(members()).toContain("file_read");
+    expect(members()).not.toContain("shell");
+    expect(save).not.toHaveBeenCalled();
+    if (choice === "discard") {
+      buttonNamed("Discard my draft").click();
+      await flushUi();
+      expect(members()).toContain("shell");
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      buttonNamed("Replace saved bundle").click();
+      await waitForSaveCall();
+      expect(save.mock.calls[0][0].tools?.bundles).toEqual({ reading: ["file_read"], writing: ["file_edit"] });
+    }
+  });
+
   it("keeps one bundle when a reply is lost and another window changes Tools", async () => {
     const refresh = await openTools(emptySettings());
     const pending = Promise.withResolvers<SettingsResponse>();
