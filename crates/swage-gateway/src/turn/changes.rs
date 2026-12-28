@@ -263,6 +263,8 @@ struct StreamedReply<'a> {
     at: usize,
     /// The reply may still be on its way.
     arriving: bool,
+    /// The latest comparison made before the audit trail masked each part.
+    changed: Option<bool>,
     handed: Vec<u8>,
     passed: Vec<u8>,
 }
@@ -275,6 +277,7 @@ impl<'a> StreamedReply<'a> {
             call: &event.metadata["call_id"],
             at,
             arriving,
+            changed: None,
             handed: Vec::new(),
             passed: Vec::new(),
         };
@@ -289,6 +292,7 @@ impl<'a> StreamedReply<'a> {
     }
 
     fn add(&mut self, event: &AuditEvent) {
+        self.changed = event.metadata["reply_changed"].as_bool();
         for part in event.metadata["parts"].as_array().into_iter().flatten() {
             for (side, bytes) in [
                 (&mut self.handed, &part["handed"]),
@@ -308,7 +312,9 @@ impl<'a> StreamedReply<'a> {
     /// where the wrapper passed it on as it came, however it cut the pieces,
     /// or is so far only holding the rest of it.
     fn change(self, secrets: &[String]) -> Option<(Value, Value)> {
-        if self.arriving && self.handed.starts_with(&self.passed) {
+        if self.changed == Some(false)
+            || (self.changed.is_none() && self.arriving && self.handed.starts_with(&self.passed))
+        {
             return None;
         }
         // Each piece was masked on its own; a secret the pieces split is
@@ -320,7 +326,9 @@ impl<'a> StreamedReply<'a> {
             }
             CallBytes::Base64(encoded) => encoded,
         };
-        what_changed(&json!(shown(&self.handed)), &json!(shown(&self.passed)))
+        let before = shown(&self.handed);
+        let after = shown(&self.passed);
+        (self.changed == Some(true) || before != after).then(|| (json!(before), json!(after)))
     }
 }
 

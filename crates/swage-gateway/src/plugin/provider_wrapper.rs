@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 use swage_config::{PlacedWrapper, ProviderCallPlacement, ResolvedConfig};
@@ -794,7 +794,7 @@ impl CallWrapper for InstallCallWrapper {
                     entered: Arc::clone(&entered),
                     open: true,
                     rewrites: Vec::new(),
-                    held: 0,
+                    comparison: ReplyComparison::default(),
                 });
             }
             let decision = wrapper
@@ -1207,10 +1207,42 @@ struct PluginReplyReader {
     open: bool,
     /// The parts this wrapper has rewritten and not yet recorded.
     rewrites: Vec<RewrittenPart>,
-    /// How many more bytes this wrapper has been handed than it has passed
-    /// on. While it is not zero, a part passed on as it came lands elsewhere
-    /// in the reply than it stood, so it is recorded with the rewrites.
-    held: i64,
+    comparison: ReplyComparison,
+}
+
+/// Compare the two streams before masking, across any differences in
+/// chunking. Keep only the unmatched tail until the first differing byte.
+/// After that, no later part can make the streams equal again.
+#[derive(Default)]
+struct ReplyComparison {
+    handed: BytesMut,
+    passed: BytesMut,
+    different: bool,
+}
+
+impl ReplyComparison {
+    fn observe(&mut self, handed: &[u8], passed: &[u8]) {
+        if self.different || (self.handed.is_empty() && self.passed.is_empty() && handed == passed)
+        {
+            return;
+        }
+        self.handed.extend_from_slice(handed);
+        self.passed.extend_from_slice(passed);
+        let common = self.handed.len().min(self.passed.len());
+        if self.handed[..common] != self.passed[..common] {
+            self.different = true;
+            self.handed = BytesMut::new();
+            self.passed = BytesMut::new();
+        } else {
+            self.handed.advance(common);
+            self.passed.advance(common);
+        }
+    }
+
+    /// A missing tail is a deletion only once the wrapper accepts the end.
+    fn changed(&self, ended: bool) -> bool {
+        self.different || !self.passed.is_empty() || (ended && !self.handed.is_empty())
+    }
 }
 
 /// One part of a reply a wrapper rewrote, or moved past another.
@@ -1267,14 +1299,15 @@ impl PluginReplyReader {
             .await;
         match decision {
             Ok(ReplyDecision::Continue) => {
-                if kind == ReplyPartKind::End {
-                    self.open = false;
-                }
                 let passed = handed.unwrap_or_default();
-                if self.held != 0 && !passed.is_empty() {
+                let held = !self.comparison.handed.is_empty();
+                self.comparison.observe(&passed, &passed);
+                // A part moved ahead of held bytes, or the wrapper ended
+                // without releasing them. Ordinary passes need no write.
+                if held && self.comparison.changed(kind == ReplyPartKind::End) {
                     self.rewrites.push(RewrittenPart {
                         kind,
-                        handed: Some(passed.clone()),
+                        handed: (kind == ReplyPartKind::Body).then(|| passed.clone()),
                         passed: passed.clone(),
                     });
                 }
@@ -1282,11 +1315,8 @@ impl PluginReplyReader {
             }
             Ok(ReplyDecision::Rewrite { bytes }) => match bytes_of(&bytes) {
                 Some(passed) => {
-                    if kind == ReplyPartKind::End {
-                        self.open = false;
-                    }
-                    self.held += handed.as_ref().map_or(0, Bytes::len) as i64;
-                    self.held -= passed.len() as i64;
+                    self.comparison
+                        .observe(handed.as_deref().unwrap_or_default(), &passed);
                     self.rewrites.push(RewrittenPart {
                         kind,
                         handed,
@@ -1337,6 +1367,7 @@ impl PluginReplyReader {
             .of(&self.wrapper.placed)
             .reply_rewritten(std::mem::take(&mut self.rewrites), &record.secret_values());
         event.metadata["location"] = json!(self.wrapper.function);
+        event.metadata["reply_changed"] = json!(self.comparison.changed(!self.open));
         Some(event)
     }
 }

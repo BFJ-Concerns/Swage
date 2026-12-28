@@ -3805,3 +3805,143 @@ async fn an_answer_whose_read_is_not_recorded_reaches_no_wrapper() {
         .expect_err("refused");
     assert!(error.to_string().contains("handed"), "{error}");
 }
+
+/// Read a reply through a placed wrapper. Leaving the body open lets the
+/// caller stop as soon as it has received the first bytes.
+async fn wrapped_reply_changes(
+    decision: &str,
+    stop: bool,
+) -> (
+    String,
+    Vec<swage_protocol::client::context::TurnChange>,
+    usize,
+) {
+    let app = Router::new().route(
+        "/",
+        post(move || async move {
+            let body = futures::stream::once(async move {
+                Ok::<_, std::io::Error>(if stop { "first tail" } else { "first-secret" })
+            });
+            axum::body::Body::from_stream(
+                body.chain(futures::stream::pending().take(usize::from(stop))),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let script = format!(
+        r#"swage.provide.providerWrapper("attested", {{
+        request() {{ return {{ action: "continue" }}; }},
+        reply({{ part }}) {{
+            {decision}
+            return {{ action: "continue" }};
+        }}
+    }});"#
+    );
+    let (state, storage) = gateway(
+        &url,
+        &[(ATTESTED.0, &script)],
+        vec![placed("attested-calls", "attested", 1)],
+    )
+    .await;
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
+        .replace(vec!["first-secret".into(), "other-secret".into()]);
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let turn_id = Uuid::new_v4();
+    let reply = swage_provider::attribution::COMPLETION_ATTRIBUTION
+        .scope(
+            swage_provider::attribution::CompletionAttribution {
+                session_id: session.id,
+                turn_id: Some(turn_id),
+            },
+            async {
+                let mut response = swage_provider::call_wrapper::send(
+                    swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
+                    state.provider_call_wrapper().as_ref(),
+                    "hosted",
+                    "",
+                    reqwest::Client::new().post(url).body("request"),
+                )
+                .await
+                .unwrap();
+                if stop {
+                    let bytes =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), response.chunk())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                    String::from_utf8(bytes.to_vec()).unwrap()
+                } else {
+                    response.text().await.unwrap()
+                }
+            },
+        )
+        .await;
+    server.abort();
+    let changes = crate::turn::changes::turn_changes(&state, turn_id, &[], false)
+        .await
+        .unwrap();
+    (
+        reply,
+        changes,
+        events(&storage, REPLY_REWRITTEN_EVENT).await.len(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_stopped_while_a_wrapper_holds_its_tail_has_no_deletion() {
+    let (reply, changes, _) = wrapped_reply_changes(
+        r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"first"}};"#,
+        true,
+    )
+    .await;
+    assert_eq!(reply, "first");
+    assert!(changes.is_empty(), "{changes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_with_a_secret_replaced_shows_a_change_without_either_value() {
+    let (reply, changes, _) = wrapped_reply_changes(
+        r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"other-secret"}};"#,
+        false,
+    )
+    .await;
+    assert_eq!(reply, "other-secret");
+    assert_eq!(changes.len(), 1);
+    let marker = swage_core::secret_masking::REDACTED_SECRET;
+    assert_eq!(changes[0].before, marker);
+    assert_eq!(changes[0].after, marker);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_with_an_added_prefix_records_only_the_prefix() {
+    let (reply, changes, writes) = wrapped_reply_changes(
+        r#"if (part.kind === "head") return {action:"rewrite", bytes:{text:"added "}};"#,
+        false,
+    )
+    .await;
+    assert_eq!(reply, "added first-secret");
+    assert_eq!(writes, 1);
+    assert_eq!(changes[0].after, "added ");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_held_until_the_end_only_changes_if_the_tail_is_lost() {
+    for release in [false, true] {
+        let decision = format!(
+            r#"if (part.kind === "body") return {{action:"rewrite", bytes:{{text:"first"}}}};
+               if (part.kind === "end" && {release}) return {{action:"rewrite", bytes:{{text:"-secret"}}}};"#
+        );
+        let (reply, changes, _) = wrapped_reply_changes(&decision, false).await;
+        if release {
+            assert_eq!(reply, "first-secret");
+            assert!(changes.is_empty(), "{changes:?}");
+        } else {
+            assert_eq!(reply, "first");
+            assert_eq!(changes.len(), 1);
+        }
+    }
+}
