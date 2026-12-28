@@ -1297,21 +1297,7 @@ impl ReplyBytes {
             while matches!(whole.get(end), Some(0x80..=0xbf)) {
                 end += 1;
             }
-            // Match before cropping. Even one differing letter inside a
-            // secret needs a marker, but that letter elsewhere is public.
-            let mut masked = Vec::new();
-            for secret in secret_ranges(&whole, secrets) {
-                if secret.start >= end || start == end {
-                    break;
-                }
-                if secret.end > start {
-                    masked.extend_from_slice(&whole[start..secret.start.max(start)]);
-                    masked
-                        .extend_from_slice(swage_core::secret_masking::REDACTED_SECRET.as_bytes());
-                    start = secret.end.min(end);
-                }
-            }
-            masked.extend_from_slice(&whole[start..end]);
+            let masked = mask_reply_span(&whole, start..end, secrets);
             match call_bytes(&masked) {
                 CallBytes::Text(text) | CallBytes::Base64(text) => text,
             }
@@ -1932,14 +1918,21 @@ fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
 }
 
 fn mask_reply_part(part: &Bytes, values: &[String]) -> Vec<u8> {
+    mask_reply_span(part, 0..part.len(), values)
+}
+
+/// A reply may start or finish partway through a secret, even on normal
+/// completion if a wrapper shortened it. Check the available bytes before
+/// cropping so the edges of the displayed edit are not mistaken for cuts
+/// in the stream.
+fn mask_reply_span(part: &[u8], shown: std::ops::Range<usize>, values: &[String]) -> Vec<u8> {
+    if shown.is_empty() {
+        return Vec::new();
+    }
     let mut prefix = 0;
     let mut suffix = 0;
     for value in values.iter().map(String::as_bytes) {
-        if !part.is_empty()
-            && value
-                .windows(part.len())
-                .any(|window| window == part.as_ref())
-        {
+        if value.windows(part.len()).any(|window| window == part) {
             return swage_core::secret_masking::REDACTED_SECRET
                 .as_bytes()
                 .to_vec();
@@ -1958,18 +1951,32 @@ fn mask_reply_part(part: &Bytes, values: &[String]) -> Vec<u8> {
             suffix = length;
         }
     }
-    // One or both boundaries may cover the entire part.
-    let end = (part.len() - suffix).max(prefix);
-    let masked = masked_run(&[part.slice(prefix..end)], values);
-    let marker = swage_core::secret_masking::REDACTED_SECRET.as_bytes();
-    let mut output = Vec::new();
+    // A boundary fragment can overlap a complete secret. Include both
+    // matches so neither can leave the other partly visible.
+    let mut ranges = secret_ranges(part, values);
     if prefix != 0 {
-        output.extend_from_slice(marker);
+        ranges.push(0..prefix);
     }
-    output.extend_from_slice(&masked[0]);
-    if suffix != 0 && end == part.len() - suffix {
-        output.extend_from_slice(marker);
+    if suffix != 0 {
+        ranges.push(part.len() - suffix..part.len());
     }
+    if prefix != 0 || suffix != 0 {
+        ranges.sort_unstable_by_key(|range| range.start);
+    }
+
+    let mut output = Vec::new();
+    let mut at = shown.start;
+    for secret in ranges {
+        if secret.start >= shown.end || at == shown.end {
+            break;
+        }
+        if secret.end > at {
+            output.extend_from_slice(&part[at..secret.start.max(at)]);
+            output.extend_from_slice(swage_core::secret_masking::REDACTED_SECRET.as_bytes());
+            at = secret.end.min(shown.end);
+        }
+    }
+    output.extend_from_slice(&part[at..shown.end]);
     output
 }
 

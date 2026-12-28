@@ -3967,6 +3967,64 @@ async fn a_reply_edit_masks_only_letters_inside_a_secret() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reply_change_masks_secrets_cut_at_stream_boundaries() {
+    let marker = swage_core::secret_masking::REDACTED_SECRET;
+    for stop in [false, true] {
+        for (input, output, before, after) in [
+            (
+                "data: first-secret",
+                "DATA: first-secre",
+                format!("data: {marker}"),
+                format!("DATA: {marker}"),
+            ),
+            (
+                "data: first-secre",
+                "DATA: [hidden]",
+                format!("data: {marker}"),
+                "DATA: [hidden]".into(),
+            ),
+            (
+                "irst-secret here",
+                "irst-secret HERE",
+                "here".into(),
+                "HERE".into(),
+            ),
+            (
+                "irst-secret here",
+                "[hidden] HERE",
+                format!("{marker} here"),
+                "[hidden] HERE".into(),
+            ),
+            (
+                "public",
+                "irst-secret HERE",
+                "public".into(),
+                format!("{marker} HERE"),
+            ),
+            ("first-secre", "first-secrX", marker.into(), "X".into()),
+            ("public", "irst-secre", "public".into(), marker.into()),
+        ] {
+            let decision = format!(
+                r#"if (part.kind === "body") return {{action:"rewrite", bytes:{{text:{output:?}}}}};"#
+            );
+            let (_, changes) = wrapped_reply_changes(&decision, None, &[input], stop).await;
+            assert_eq!(changes[0].before, before);
+            assert_eq!(changes[0].after, after);
+        }
+        let (_, changes) = wrapped_reply_changes(
+            r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:
+                part.bytes.text === "data: fir" ? "DATA: fir" : "st-secre"}};"#,
+            None,
+            &["data: fir", "st-secret"],
+            stop,
+        )
+        .await;
+        assert_eq!(changes[0].before, format!("data: {marker}"));
+        assert_eq!(changes[0].after, format!("DATA: {marker}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reply_stopped_while_a_wrapper_holds_its_tail_has_no_deletion() {
     let (reply, changes) = wrapped_reply_changes(
         r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"first"}};"#,
@@ -4031,15 +4089,15 @@ async fn a_reply_held_until_the_end_only_changes_if_the_tail_is_lost() {
 async fn a_non_prefix_reply_shows_the_full_difference_on_stop_or_completion() {
     let decision = r#"
         if (part.kind === "body") return {action:"rewrite", bytes:{text:
-            part.bytes.text === "hello" ? "HELLO" : "first"}};
+            part.bytes.text === "hello" ? "HELLO" : "plain"}};
     "#;
     for stop in [true, false] {
         let (reply, changes) =
-            wrapped_reply_changes(decision, None, &["hello", "first tail"], stop).await;
-        assert_eq!(reply, "HELLOfirst");
+            wrapped_reply_changes(decision, None, &["hello", "plain tail"], stop).await;
+        assert_eq!(reply, "HELLOplain");
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].before, "hellofirst tail");
-        assert_eq!(changes[0].after, "HELLOfirst");
+        assert_eq!(changes[0].before, "helloplain tail");
+        assert_eq!(changes[0].after, "HELLOplain");
     }
 }
 
