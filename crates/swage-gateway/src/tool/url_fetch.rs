@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use super::call_limits;
+use super::cut_edges::Cut;
 use super::output_window::{OutputWindow, optional_offset_bytes};
 use async_trait::async_trait;
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
@@ -440,9 +441,14 @@ fn fetch_html_output_value(
     stored_body_bytes: usize,
     retained: &RetainedBody<'_>,
 ) -> Value {
+    let body_cut = total_body_bytes > stored_body_bytes;
+    // The line end that closes the page's text would stand between a stored
+    // value the body was cut inside and the end.
+    let text = if body_cut { text.trim_end() } else { text };
     let mut value = truncated_output_value(text, max_output_bytes);
     describe_retained_body(&mut value, retained);
-    if total_body_bytes > stored_body_bytes {
+    if body_cut {
+        Cut::Leading.note_in(&mut value);
         value["truncated"] = json!(true);
         value["total_bytes"] = json!(total_body_bytes);
         value["raw_body_follow_up"] = file_read_follow_up(retained.artifact_path);
@@ -730,6 +736,24 @@ pub(crate) fn html_to_text(bytes: &[u8]) -> String {
     // html2text::from_read expects a `Read` impl and a terminal width in chars.
     // 120 is wide enough to avoid wrapping most prose and code blocks.
     html2text::from_read(bytes, 120).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// What a fetch answers for an HTML `body` of which it held `held` bytes.
+#[cfg(test)]
+pub(super) fn html_page_cut_at(body: &str, held: usize) -> Value {
+    let mut captured = CapturedBody::new("text/html; charset=utf-8", 0, held);
+    captured.decode(body.as_bytes(), true);
+    fetch_html_output_value(
+        &html_to_text(captured.window.output.as_bytes()),
+        held,
+        captured.window.total_bytes,
+        captured.window.output.len(),
+        &RetainedBody {
+            artifact_path: "raw-body.html",
+            media_type: "text/html",
+            capture: None,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------

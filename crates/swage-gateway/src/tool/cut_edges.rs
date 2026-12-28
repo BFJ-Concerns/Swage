@@ -200,26 +200,30 @@ fn move_follow_up(result: &mut Value, earlier: &str, later: &str) {
 }
 
 fn settle_stream(output: &mut String, cut: StreamCut, values: &[String]) -> Option<()> {
-    let Range { start, mut end } = cut.shown;
-    let rest = cut.middle.as_ref().map_or(start, |middle| middle.note.end);
+    let Range { start, end } = cut.shown;
+    let mut from = start;
+    if let Some(middle) = &cut.middle {
+        // With what was left out before it, since a value that began there
+        // can go on to the end, whole or broken off.
+        let rest = output.get(middle.note.end..end)?;
+        let text = [&middle.before_rest, rest].concat();
+        let at = middle.before_rest.len();
+        let inside = value_across(&text, at, cut.broken_off, values);
+        from = middle.note.end + inside.map_or(0, |value| value.end - at);
+    }
     if cut.broken_off {
-        let kept = clear_end(output.get(rest..end)?, values);
-        output.replace_range(rest + kept..end, "");
-        end = rest + kept;
+        let kept = clear_end(output.get(from..end)?, values);
+        output.replace_range(from + kept..end, "");
     }
     let Some(middle) = cut.middle else {
         return Some(());
     };
-    let text = format!("{}{}", middle.before_rest, output.get(rest..end)?);
-    let at = middle.before_rest.len();
-    let skipped =
-        value_across(&text, at, false, values).map_or(0, |value| value.end.min(text.len()) - at);
     let head = output.get(start..middle.note.start)?;
     let kept = clear_end(head, values);
-    let dropped = head.len() - kept;
+    let dropped = head.len() - kept + from - middle.note.end;
     output.replace_range(
-        start + kept..rest + skipped,
-        &left_out_note(&middle.stream, middle.bytes + skipped + dropped, middle.of),
+        start + kept..from,
+        &left_out_note(&middle.stream, middle.bytes + dropped, middle.of),
     );
     Some(())
 }

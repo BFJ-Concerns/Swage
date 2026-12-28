@@ -203,6 +203,68 @@ async fn both_streams_of_a_command_are_cut_clear_of_values() {
     }
 }
 
+/// Prints what it is given on both streams, kept as a command's are, and is
+/// then stopped.
+struct StoppedCommand {
+    text: Vec<u8>,
+    limit: usize,
+}
+
+#[async_trait::async_trait]
+impl Tool for StoppedCommand {
+    fn name(&self) -> &str {
+        "stopped"
+    }
+    fn description(&self) -> &str {
+        "Prints and is stopped."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        let mut out = Capture::sharing(self.limit, "out.txt");
+        let mut errors = Capture::sharing(self.limit, "errors.txt");
+        out.read(ctx, self.text.as_slice()).await.unwrap();
+        errors.read(ctx, self.text.as_slice()).await.unwrap();
+        let mut result = json!({"partial": true});
+        crate::tool::program_output::report_streams(ctx, out, errors, self.limit, &mut result)
+            .await;
+        Ok(result)
+    }
+}
+
+/// The second cut and the end can both fall inside one value, or each inside
+/// one of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_output_stopped_in_a_value_shows_none_of_it() {
+    let machine = Machine::holding(&[WORD, LINES]);
+    for value in [WORD, LINES] {
+        for said in 1..value.len() {
+            for before in ["", value, "b b b "] {
+                let text = format!("{}{before}{}", "a ".repeat(40), &value[..said]);
+                for limit in (8..100).step_by(4) {
+                    let result = machine
+                        .call(
+                            &StoppedCommand {
+                                text: text.clone().into_bytes(),
+                                limit,
+                            },
+                            json!({}),
+                        )
+                        .await;
+                    let output = result["output"].as_str().unwrap();
+                    nothing_of_a_value(output);
+                    assert!(output.starts_with('a'), "{output}");
+                    assert_eq!(output.matches(" cut here: ").count(), 2, "{output}");
+                }
+            }
+        }
+    }
+}
+
 /// A command stopped as it prints a value has printed a part of it. One that
 /// ends by itself said what it said.
 #[tokio::test(flavor = "multi_thread")]
@@ -218,6 +280,18 @@ async fn a_value_a_command_was_stopped_in_is_not_shown() {
     let output = stopped["output"].as_str().unwrap();
     nothing_of_a_value(output);
     assert!(output.starts_with("said "), "{output}");
+
+    let stopped = machine
+        .call(
+            &shell(20),
+            json!({
+                "command": format!("printf '{}QZJKVWXYJQKZW'; sleep 30", "a".repeat(50)),
+                "timeout_secs": 1,
+            }),
+        )
+        .await;
+    assert_eq!(stopped["timed_out"], true, "{stopped}");
+    nothing_of_a_value(stopped["output"].as_str().unwrap());
 
     let ended = machine
         .call(&shell(1_000), json!({"command": "printf 'plan Q'"}))
@@ -304,5 +378,45 @@ async fn search_results_read_page_by_page_say_all_but_the_value() {
             )
             .await;
         assert_eq!(pages.concat(), whole, "{limit}");
+    }
+}
+
+/// A page is made into text from as much of its body as one result can hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetched_page_whose_body_was_cut_in_a_value_shows_none_of_it() {
+    struct Fetched(Value);
+
+    #[async_trait::async_trait]
+    impl Tool for Fetched {
+        fn name(&self) -> &str {
+            "fetched"
+        }
+        fn description(&self) -> &str {
+            "Answers with a fetched page."
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn requires_device_execution(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let machine = Machine::holding(&[WORD]);
+    let body = format!("<p>the key is {WORD} and more</p>");
+    let begins = body.find(WORD).unwrap();
+    for held in begins + 1..begins + WORD.len() {
+        let page = crate::tool::url_fetch::html_page_cut_at(&body, held);
+        assert!(page["output"].as_str().unwrap().contains('Q'), "{page}");
+        let result = machine.call(&Fetched(page), json!({})).await;
+        assert_eq!(
+            result["output"].as_str().unwrap().trim(),
+            "the key is",
+            "{held}"
+        );
+        assert_eq!(result["truncated"], true);
     }
 }
