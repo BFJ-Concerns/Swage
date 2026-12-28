@@ -373,7 +373,7 @@ const SHIPPED_STEPS: &[(&str, &str)] = &[
     ),
     (
         "0.3.0",
-        "f4690c6aa8f3679acced1431cd481a3953c4f19b8c2df09687a18de46318bb2ccda2a7dfbc9d855094604090b4002c8b",
+        "16dbbbd0f1b3d600b7a6fd0506e8abdb301d8f41122f58275bea3599da1e24ed71534c22f16cf570a79fbc599ee76318",
     ),
 ];
 

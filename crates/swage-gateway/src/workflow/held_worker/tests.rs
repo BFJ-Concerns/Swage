@@ -146,7 +146,7 @@ async fn run_held_worker_run(
         ("elements/aside.md", "Left out of the briefing."),
         (
             "assemblies/focused.js",
-            "for (const element of elements) add(typeof element.render === 'function' ? element.render() : element);",
+            "add([{role: 'system', text: 'focused-assembly-42'}]); for (const element of elements) add(typeof element.render === 'function' ? element.render() : element);",
         ),
     ] {
         let path = swage_home.path().join(path);
@@ -1245,3 +1245,163 @@ async fn a_worker_whose_call_failed_is_done() {
         Some(serde_json::json!({ "atOnce": false, "failed": true, "done": true }))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_owns_its_briefing_from_the_moment_the_script_asks_for_it() {
+    let source = r#"
+        const options = {elements: ["owner"], variables: {owner: "Ada"}, assembly: "focused"};
+        const opening = session(options);
+        options.variables.owner = "Grace";
+        const w = await opening;
+        options.elements.push("aside");
+        w.creation.variables.owner = "Eve";
+        w.creation.assembly = null;
+        await send(w, "first");
+        return w.creation.variables.owner;
+    "#;
+    let (_, run, provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![scripted_text_output("done")],
+        held_worker_route_config(None),
+    )
+    .await;
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(briefings(&provider), [(true, false)]);
+    assert_eq!(run.final_output, Some(Value::from("Ada")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_start_and_every_continuation_share_the_worker_and_its_assembly() {
+    let source = r#"
+        const w = await session({agent: "worker", elements: ["owner"],
+            variables: {owner: "Ada", year: "1843"}, assembly: "focused"});
+        const first = agentStart("first", {worker: w.workerId});
+        await first.result;
+        await agent("second", {session: first.session});
+        await agent("third", {worker: w.workerId, variables: {year: "1843", owner: "Ada"}});
+        await send(w, "fourth");
+        return [w.turns, w.session.session_id === first.session.session_id];
+    "#;
+    let (_, run, provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![scripted_text_output("done"); 4],
+        held_worker_route_config(None),
+    )
+    .await;
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(run.final_output, Some(serde_json::json!([4, true])));
+    assert_eq!(briefings(&provider), [(true, false); 4]);
+    for request in provider.requests.lock().expect("requests").iter() {
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.text_content().contains("focused-assembly-42"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_turn_holds_the_worker_until_it_settles_and_close_ends_the_session() {
+    let source = r#"
+        const w = await session();
+        await send(w, "first");
+        const saved = w.session;
+        const second = agentStart("second", {session: saved, effort: w.creation.effort});
+        const busy = w.busy;
+        let closeRefused = false;
+        try { await close(w); } catch (error) { closeRefused = error.name === "HeldWorkerError"; }
+        await second.result;
+        await close(w);
+        let closed = false;
+        try { await agent("third", {session: saved, effort: w.creation.effort}); }
+        catch (error) { closed = error.name === "HeldWorkerError"; }
+        return [busy, closeRefused, closed, w.busy, w.closed];
+    "#;
+    let (_, run, provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![scripted_text_output("done"); 3],
+        held_worker_route_config(None),
+    )
+    .await;
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!([true, true, true, false, true]))
+    );
+    assert_eq!(provider.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_turn_compares_named_variables_and_keeps_element_order() {
+    let source = r#"
+        const options = {elements: ["owner", "aside"], variables: {owner: "Ada", year: "1843"}};
+        const w = await session(options);
+        await send(w, "first");
+        const repeat = {...options, session: w.session};
+        const refused = [];
+        for (const change of [{elements: ["aside", "owner"]}, {variables: {owner: "Grace", year: "1843"}}, {assembly: "focused"}]) {
+            try { await agent("changed", {...repeat, ...change}); }
+            catch (error) { refused.push(error.name); }
+        }
+        await agent("same", {...repeat, variables: {year: "1843", owner: "Ada"}});
+        return refused;
+    "#;
+    let (_, run, provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![scripted_text_output("done"); 2],
+        held_worker_route_config(None),
+    )
+    .await;
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!([
+            "HeldWorkerError",
+            "HeldWorkerError",
+            "HeldWorkerError"
+        ]))
+    );
+    assert_eq!(provider.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_direct_turn_releases_the_worker_for_another_call() {
+    let source = r#"
+        const w = await session();
+        const invalid = agentStart("invalid", {worker: w.workerId, schema: {type: 7}});
+        try { await invalid.result; } catch (error) {
+            if (error.name !== "InvalidAgentSchemaError") throw error;
+        }
+        const ready = invalid.done && !w.busy;
+        const turn = agent("first", {worker: w.workerId});
+        let refused;
+        try { await send(w, "overlap"); } catch (error) { refused = error.name; }
+        await turn;
+        const closing = close(w);
+        let late;
+        try { await agent("late", {session: w.session}); } catch (error) { late = error.name; }
+        await closing;
+        return [ready, refused, late, w.turns, w.closed];
+    "#;
+    let (_, run, provider, _home) = run_held_worker_script_with_config(
+        source,
+        vec![scripted_text_output("done")],
+        held_worker_route_config(None),
+    )
+    .await;
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!([
+            true,
+            "HeldWorkerError",
+            "HeldWorkerError",
+            1,
+            true
+        ]))
+    );
+    assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+}
+
+mod upgrade;

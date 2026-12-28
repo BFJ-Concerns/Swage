@@ -17,7 +17,7 @@ use swage_storage::{AuditEvent, AuditEventFilter};
 use uuid::Uuid;
 
 use crate::plugin::provider_wrapper::{
-    REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, bytes_of, call_bytes,
+    REPLY_COMPARED_EVENT, REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, bytes_of, call_bytes,
 };
 use crate::plugin::slot::InboundRewrite;
 use crate::state::AppState;
@@ -42,6 +42,7 @@ pub(crate) async fn turn_changes(
         "tool_call_rewritten",
         REWRITTEN_EVENT,
         REPLY_REWRITTEN_EVENT,
+        REPLY_COMPARED_EVENT,
     ] {
         let mut page = state
             .storage
@@ -74,8 +75,24 @@ pub(crate) async fn turn_changes(
         .map(|attempt| (attempt.id.as_str(), attempt))
         .collect();
 
+    // Place the entire reply at its first rewrite. The comparison is
+    // written later, sometimes after a stopped turn has already ended.
+    let mut replies = HashMap::<&str, StreamedReply>::new();
+    for event in &events {
+        let Some(call) = event.metadata["call_id"].as_str() else {
+            continue;
+        };
+        match event.event_kind.as_str() {
+            REPLY_REWRITTEN_EVENT => replies.entry(call).or_default().parts.push(event),
+            REPLY_COMPARED_EVENT => {
+                replies.entry(call).or_default().comparison =
+                    event.metadata["changes"].as_array().map(Vec::as_slice)
+            }
+            _ => {}
+        }
+    }
+    let secrets = state.storage.registered_secret_values().current();
     let mut changes = Vec::new();
-    let mut replies: Vec<StreamedReply> = Vec::new();
     for event in &events {
         let attempt = event.metadata["attempt_id"]
             .as_str()
@@ -90,42 +107,20 @@ pub(crate) async fn turn_changes(
                 changes.extend(hook_change(event, "tool_call", Part::ToolCall));
             }
             REWRITTEN_EVENT => changes.extend(request_change(event, round)),
-            // A streamed reply is recorded as it is passed on, piece by
-            // piece: its pieces are one change.
-            _ => match replies.iter_mut().find(|reply| reply.is_of(event)) {
-                Some(reply) => reply.add(event),
-                None => {
-                    let arriving = running
-                        && attempt.is_none_or(|attempt| {
-                            attempt.outcome == ProviderAttemptOutcome::Outstanding
-                        });
-                    replies.push(StreamedReply::new(event, changes.len(), arriving));
-                    changes.push(TurnChange {
-                        by: wrapper_maker(event),
-                        changed: Part::Reply,
-                        step: None,
-                        round,
-                        call_id: None,
-                        tool: None,
-                        before: Value::Null,
-                        after: Value::Null,
+            REPLY_REWRITTEN_EVENT => {
+                let Some(reply) = event.metadata["call_id"]
+                    .as_str()
+                    .and_then(|call| replies.remove(call))
+                else {
+                    continue;
+                };
+                let arriving = running
+                    && attempt.is_none_or(|attempt| {
+                        attempt.outcome == ProviderAttemptOutcome::Outstanding
                     });
-                }
-            },
-        }
-    }
-    let secrets = state.storage.registered_secret_values().current();
-    // From the last, so each place still holds once a later one is taken out.
-    for reply in replies.into_iter().rev() {
-        let at = reply.at;
-        match reply.change(&secrets) {
-            Some((before, after)) => {
-                changes[at].before = before;
-                changes[at].after = after;
+                changes.extend(reply.changes(&secrets, arriving, round));
             }
-            None => {
-                changes.remove(at);
-            }
+            _ => {}
         }
     }
     for change in &mut changes {
@@ -165,18 +160,19 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         (_, true) => Part::SummaryRequest,
         (_, false) => Part::Summary,
     };
-    let (before, after) = if changed == Part::SummaryRequest {
-        // The step answers with the messages alone: its request records the
-        // model under the name it was given, and its result under the
-        // provider's own.
-        let (before, after) = what_changed(
-            &metadata["input"]["messages"],
-            &metadata["result"]["messages"],
-        )?;
-        (json!({ "messages": before }), json!({ "messages": after }))
-    } else {
-        what_changed(&metadata["input"], &metadata["result"])?
-    };
+    let (before, after) =
+        if changed == Part::SummaryRequest || (changed == Part::Context && !before_site) {
+            // Only the messages pass on. An after-assembly step may omit
+            // the report, and a summary request names the model differently
+            // from its result.
+            let (before, after) = what_changed(
+                &metadata["input"]["messages"],
+                &metadata["result"]["messages"],
+            )?;
+            (json!({ "messages": before }), json!({ "messages": after }))
+        } else {
+            what_changed(&metadata["input"], &metadata["result"])?
+        };
     // Where a trial can put one plugin in another's place, the record gives
     // the location, which stands for whichever was drawn. A record that does
     // not say whether one could is read as though it could.
@@ -253,45 +249,77 @@ fn wrapper_maker(event: &AuditEvent) -> TurnChangeMaker {
     }
 }
 
-/// One wrapper's rewrites of one attempt's reply, gathered.
+/// All wrappers of one call. The reader nearest the provider is first,
+/// regardless of which part each wrapper changed.
+#[derive(Default)]
 struct StreamedReply<'a> {
-    plugin: &'a str,
-    wrapper: &'a Value,
-    call: &'a Value,
-    /// Where its change stands among the turn's.
-    at: usize,
-    /// The reply may still be on its way.
-    arriving: bool,
-    handed: Vec<u8>,
-    passed: Vec<u8>,
+    parts: Vec<&'a AuditEvent>,
+    comparison: Option<&'a [Value]>,
 }
 
-impl<'a> StreamedReply<'a> {
-    fn new(event: &'a AuditEvent, at: usize, arriving: bool) -> Self {
-        let mut reply = Self {
-            plugin: &event.entity_id,
-            wrapper: &event.metadata["wrapper"],
-            call: &event.metadata["call_id"],
-            at,
-            arriving,
-            handed: Vec::new(),
-            passed: Vec::new(),
-        };
-        reply.add(event);
-        reply
+impl StreamedReply<'_> {
+    fn changes(
+        mut self,
+        secrets: &[String],
+        arriving: bool,
+        round: Option<usize>,
+    ) -> Vec<TurnChange> {
+        let order = |event: &AuditEvent| event.metadata["reply_order"].as_u64();
+        self.parts.sort_by_key(|event| order(event));
+        let mut changes = Vec::new();
+        while let Some(&first) = self.parts.first() {
+            let mut pieces = Vec::new();
+            self.parts.retain(|event| {
+                if event.entity_id == first.entity_id
+                    && event.metadata["wrapper"] == first.metadata["wrapper"]
+                    && order(event) == order(first)
+                {
+                    pieces.push(*event);
+                    false
+                } else {
+                    true
+                }
+            });
+            let difference = match (self.comparison, order(first)) {
+                (Some(comparison), Some(index)) => {
+                    comparison.get(index as usize).and_then(|change| {
+                        Some((change.get("before")?.clone(), change.get("after")?.clone()))
+                    })
+                }
+                (None, Some(_)) if arriving => None,
+                _ => joined_change(&pieces, secrets, arriving),
+            };
+            if let Some((before, after)) = difference {
+                changes.push(TurnChange {
+                    by: wrapper_maker(first),
+                    changed: Part::Reply,
+                    step: None,
+                    round,
+                    call_id: None,
+                    tool: None,
+                    before,
+                    after,
+                });
+            }
+        }
+        changes
     }
+}
 
-    fn is_of(&self, event: &AuditEvent) -> bool {
-        self.plugin == event.entity_id
-            && *self.wrapper == event.metadata["wrapper"]
-            && *self.call == event.metadata["call_id"]
-    }
-
-    fn add(&mut self, event: &AuditEvent) {
+/// Older calls and a gateway killed before it could record the comparison
+/// have only the individually masked rewrites to go by.
+fn joined_change(
+    pieces: &[&AuditEvent],
+    secrets: &[String],
+    arriving: bool,
+) -> Option<(Value, Value)> {
+    let mut handed = Vec::new();
+    let mut passed = Vec::new();
+    for event in pieces {
         for part in event.metadata["parts"].as_array().into_iter().flatten() {
             for (side, bytes) in [
-                (&mut self.handed, &part["handed"]),
-                (&mut self.passed, &part["passed"]),
+                (&mut handed, &part["handed"]),
+                (&mut passed, &part["passed"]),
             ] {
                 if let Some(bytes) = serde_json::from_value(bytes.clone())
                     .ok()
@@ -302,25 +330,17 @@ impl<'a> StreamedReply<'a> {
             }
         }
     }
-
-    /// The reply as it was handed over and as it was passed on, or `None`
-    /// where the wrapper passed it on as it came, however it cut the pieces,
-    /// or is so far only holding the rest of it.
-    fn change(self, secrets: &[String]) -> Option<(Value, Value)> {
-        if self.arriving && self.handed.starts_with(&self.passed) {
-            return None;
-        }
-        // Each piece was masked on its own; a secret the pieces split is
-        // whole only here.
-        let shown = |bytes: &[u8]| match call_bytes(bytes) {
-            CallBytes::Text(mut text) => {
-                swage_core::secret_masking::mask_record_text(&mut text, secrets);
-                text
-            }
-            CallBytes::Base64(encoded) => encoded,
-        };
-        what_changed(&json!(shown(&self.handed)), &json!(shown(&self.passed)))
+    if arriving && handed.starts_with(&passed) {
+        return None;
     }
+    let shown = |bytes: &[u8]| match call_bytes(bytes) {
+        CallBytes::Text(mut text) => {
+            swage_core::secret_masking::mask_record_text(&mut text, secrets);
+            text
+        }
+        CallBytes::Base64(encoded) => encoded,
+    };
+    what_changed(&json!(shown(&handed)), &json!(shown(&passed)))
 }
 
 /// Mask registered secret values in what `change` shows, for a value

@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 use swage_config::{PlacedWrapper, ProviderCallPlacement, ResolvedConfig};
@@ -111,6 +111,9 @@ const LEAVING_EVENT: &str = "provider_call_leaving";
 
 /// The audit event kind of a provider reply a placed wrapper rewrote.
 pub(crate) const REPLY_REWRITTEN_EVENT: &str = "provider_call_reply_rewritten";
+
+/// One completed or interrupted reply, in the order its wrappers read it.
+pub(crate) const REPLY_COMPARED_EVENT: &str = "provider_call_reply_compared";
 
 /// The audit event kind of a reply rewrite that never reached the adapter:
 /// a wrapper further on, or the transport, stopped the call first.
@@ -793,8 +796,8 @@ impl CallWrapper for InstallCallWrapper {
                     wrapper: wrapper.clone(),
                     entered: Arc::clone(&entered),
                     open: true,
-                    rewrites: Vec::new(),
-                    held: 0,
+                    pending: Vec::new(),
+                    stream: ReplyBytes::default(),
                 });
             }
             let decision = wrapper
@@ -1205,19 +1208,102 @@ struct PluginReplyReader {
     /// Whether the wrapper is still to be told the call is over: it has not
     /// been handed the end, stopped the reply itself, or lost its program.
     open: bool,
-    /// The parts this wrapper has rewritten and not yet recorded.
-    rewrites: Vec<RewrittenPart>,
-    /// How many more bytes this wrapper has been handed than it has passed
-    /// on. While it is not zero, a part passed on as it came lands elsewhere
-    /// in the reply than it stood, so it is recorded with the rewrites.
-    held: i64,
+    /// A later wrapper or the transport can still refuse these parts.
+    pending: Vec<ReadPart>,
+    stream: ReplyBytes,
 }
 
-/// One part of a reply a wrapper rewrote, or moved past another.
-struct RewrittenPart {
+struct ReadPart {
     kind: ReplyPartKind,
     handed: Option<Bytes>,
     passed: Bytes,
+}
+
+impl ReadPart {
+    fn changed(&self) -> bool {
+        self.handed.as_deref().unwrap_or_default() != self.passed
+    }
+}
+
+/// The two byte streams from their first difference, independent of how
+/// either side divided them into parts. Keep just enough shared context
+/// to recognise a character or secret spanning the first difference.
+#[derive(Default)]
+struct ReplyBytes {
+    context: Vec<u8>,
+    handed: BytesMut,
+    passed: BytesMut,
+    rewritten: bool,
+}
+
+impl ReplyBytes {
+    fn accept(&mut self, part: &ReadPart, longest_secret: usize) {
+        let remember = |context: &mut Vec<u8>, common: &[u8]| {
+            // A UTF-8 character can share up to three leading bytes.
+            let limit = longest_secret.saturating_sub(1).max(3);
+            let keep = limit.saturating_sub(common.len());
+            context.drain(..context.len().saturating_sub(keep));
+            context.extend_from_slice(&common[common.len().saturating_sub(limit)..]);
+        };
+        if self.handed.is_empty() && self.passed.is_empty() && !part.changed() {
+            remember(&mut self.context, &part.passed);
+            return;
+        }
+        self.rewritten = true;
+        self.handed
+            .extend_from_slice(part.handed.as_deref().unwrap_or_default());
+        self.passed.extend_from_slice(&part.passed);
+        let common = self
+            .handed
+            .iter()
+            .zip(&self.passed)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common != 0 {
+            remember(&mut self.context, &self.handed[..common]);
+        }
+        for side in [&mut self.handed, &mut self.passed] {
+            if common == side.len() {
+                *side = BytesMut::new();
+            } else {
+                side.advance(common);
+            }
+        }
+    }
+
+    /// At Stop a strict prefix may just mean the wrapper was waiting for
+    /// more. Otherwise compare before masking, even for two secret values
+    /// that will look identical in the record.
+    fn change(self, stopped: bool, secrets: &[String]) -> Option<serde_json::Value> {
+        if self.passed.is_empty() && (stopped || self.handed.is_empty()) {
+            return None;
+        }
+        let suffix = self
+            .handed
+            .iter()
+            .rev()
+            .zip(self.passed.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let shown = |bytes: BytesMut| {
+            let whole = [self.context.as_slice(), bytes.as_ref()].concat();
+            let mut start = self.context.len();
+            let mut end = whole.len() - suffix;
+            // The retained context itself can start in the middle of a
+            // character. Only inspect the two cuts, not the whole buffer.
+            while start > 0 && matches!(whole.get(start), Some(0x80..=0xbf)) {
+                start -= 1;
+            }
+            while matches!(whole.get(end), Some(0x80..=0xbf)) {
+                end += 1;
+            }
+            let masked = mask_reply_span(&whole, start..end, secrets);
+            match call_bytes(&masked) {
+                CallBytes::Text(text) | CallBytes::Base64(text) => text,
+            }
+        };
+        Some(json!({"before": shown(self.handed), "after": shown(self.passed)}))
+    }
 }
 
 /// Why a reader gave no bytes for a part: the reason the call is stopped
@@ -1265,52 +1351,17 @@ impl PluginReplyReader {
                 Some(host),
             )
             .await;
-        match decision {
-            Ok(ReplyDecision::Continue) => {
-                if kind == ReplyPartKind::End {
-                    self.open = false;
-                }
-                let passed = handed.unwrap_or_default();
-                if self.held != 0 && !passed.is_empty() {
-                    self.rewrites.push(RewrittenPart {
-                        kind,
-                        handed: Some(passed.clone()),
-                        passed: passed.clone(),
-                    });
-                }
-                Ok(passed)
-            }
-            Ok(ReplyDecision::Rewrite { bytes }) => match bytes_of(&bytes) {
-                Some(passed) => {
-                    if kind == ReplyPartKind::End {
-                        self.open = false;
-                    }
-                    self.held += handed.as_ref().map_or(0, Bytes::len) as i64;
-                    self.held -= passed.len() as i64;
-                    self.rewrites.push(RewrittenPart {
-                        kind,
-                        handed,
-                        passed: passed.clone(),
-                    });
-                    Ok(passed)
-                }
-                None => {
-                    // The handler had its terminal part; it is owed no other.
-                    if kind == ReplyPartKind::End {
-                        self.open = false;
-                    }
-                    Err(failed(answered(
-                        &self.wrapper,
-                        "a reply that is not valid base64",
-                    )))
-                }
-            },
+        let passed = match decision {
+            Ok(ReplyDecision::Continue) => handed.clone().unwrap_or_default(),
+            Ok(ReplyDecision::Rewrite { bytes }) => bytes_of(&bytes).ok_or_else(|| {
+                failed(answered(&self.wrapper, "a reply that is not valid base64"))
+            })?,
             Ok(ReplyDecision::Veto { reason }) => {
                 self.open = kind != ReplyPartKind::End;
-                Err(ReadFailure {
+                return Err(ReadFailure {
                     chosen: true,
                     ..failed(reason)
-                })
+                });
             }
             Err(error) => {
                 // A handler that failed ended its program, and with it all
@@ -1319,24 +1370,44 @@ impl PluginReplyReader {
                     matches!(error, PluginError::UnreadableResult(_)) && kind != ReplyPartKind::End;
                 let (reason, termination) =
                     handler_failed(record, &self.wrapper, "read the reply", error);
-                Err(ReadFailure {
+                return Err(ReadFailure {
                     reason,
                     termination: termination.map(Box::new),
                     chosen: false,
-                })
+                });
             }
-        }
+        };
+        self.pending.push(ReadPart {
+            kind,
+            handed,
+            passed: passed.clone(),
+        });
+        Ok(passed)
     }
 
-    /// The record of the parts rewritten since the last one, if any were.
-    fn take_rewrites(&mut self, record: &CallRecord) -> Option<NewAuditEvent> {
-        if self.rewrites.is_empty() {
+    fn take_rewrites(
+        &mut self,
+        record: &CallRecord,
+        secrets: &[String],
+        accepted: bool,
+        order: usize,
+    ) -> Option<NewAuditEvent> {
+        let mut parts = std::mem::take(&mut self.pending);
+        if accepted {
+            for part in &parts {
+                self.stream
+                    .accept(part, secrets.first().map_or(0, String::len));
+            }
+        }
+        parts.retain(ReadPart::changed);
+        if parts.is_empty() {
             return None;
         }
         let mut event = record
             .of(&self.wrapper.placed)
-            .reply_rewritten(std::mem::take(&mut self.rewrites), &record.secret_values());
+            .reply_rewritten(parts, secrets);
         event.metadata["location"] = json!(self.wrapper.function);
+        event.metadata["reply_order"] = json!(order);
         Some(event)
     }
 }
@@ -1454,17 +1525,52 @@ impl WrappedCallState {
         }
     }
 
-    fn take_rewrites(&mut self) -> Vec<NewAuditEvent> {
-        let record = Arc::clone(&self.record);
+    fn take_rewrites(&mut self, accepted: bool) -> Vec<NewAuditEvent> {
+        let secrets = self.record.secret_values();
         self.readers
             .iter_mut()
-            .filter_map(|reader| reader.take_rewrites(&record))
+            .enumerate()
+            .filter_map(|(order, reader)| {
+                reader.take_rewrites(&self.record, &secrets, accepted, order)
+            })
             .collect()
+    }
+
+    /// One entry per reader, including a null for unchanged replies.
+    /// Taking the streams here leaves nothing for Drop to report twice.
+    fn finish_reply(&mut self, stopped: bool) -> Option<NewAuditEvent> {
+        if !self.readers.iter().any(|reader| reader.stream.rewritten) {
+            return None;
+        }
+        let secrets = self.record.secret_values();
+        let changes: Vec<_> = self
+            .readers
+            .iter_mut()
+            .map(|reader| std::mem::take(&mut reader.stream).change(stopped, &secrets))
+            .collect();
+        let scope = &self.record.scope;
+        let mut metadata = json!({
+            "turn_id": scope.turn_id,
+            "call_id": scope.call_id,
+            "attempt_id": scope.attempt_id,
+            "stopped": stopped,
+            "changes": changes,
+        });
+        swage_core::secret_masking::mask_json_strings(&mut metadata, &secrets);
+        Some(NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: scope.session_id,
+            entity_kind: "provider_call".to_owned(),
+            entity_id: scope.call_id.to_string(),
+            event_kind: REPLY_COMPARED_EVENT.to_owned(),
+            summary: "Compared the reply each wrapper received with what it passed on".to_owned(),
+            metadata,
+        })
     }
 
     /// The rewrites handed on that no acceptance followed, as proposals.
     fn take_proposed_rewrites(&mut self) -> Vec<NewAuditEvent> {
-        let mut events = self.take_rewrites();
+        let mut events = self.take_rewrites(false);
         for event in &mut events {
             event.event_kind = REPLY_PROPOSED_EVENT.to_owned();
             event.summary = format!(
@@ -1481,6 +1587,7 @@ impl Drop for WrappedCallState {
         let mut events = std::mem::take(&mut self.decided);
         // A rewrite a caller went away before accepting was never passed on.
         events.extend(self.take_proposed_rewrites());
+        events.extend(self.finish_reply(true));
         let record = Arc::clone(&self.record);
         let deciding = self.deciding.take();
         if let Some((ref placed, ref entered)) = deciding
@@ -1639,7 +1746,10 @@ impl ReplyReader for WrappedCallState {
     }
 
     async fn part_accepted(&mut self) -> Result<(), CallStopped> {
-        let rewrites = self.take_rewrites();
+        let mut rewrites = self.take_rewrites(true);
+        if self.readers.iter().all(|reader| !reader.open) {
+            rewrites.extend(self.finish_reply(false));
+        }
         if self.record.write(rewrites).await {
             Ok(())
         } else {
@@ -1744,12 +1854,7 @@ fn text_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Strin
         .collect()
 }
 
-/// `parts` as the record keeps them: every value in `values` masked as
-/// though the parts were one run of bytes, so a value cut across two parts
-/// is masked too. A value is replaced where it begins, and the rest of it is
-/// left out of each part it runs on into. `values` are held longest first.
-fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
-    let whole = parts.concat();
+fn secret_ranges(whole: &[u8], values: &[String]) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < whole.len() {
@@ -1765,6 +1870,16 @@ fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
             None => at += 1,
         }
     }
+    found
+}
+
+/// `parts` as the record keeps them: every value in `values` masked as
+/// though the parts were one run of bytes, so a value cut across two parts
+/// is masked too. A value is replaced where it begins, and the rest of it is
+/// left out of each part it runs on into. `values` are held longest first.
+fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
+    let whole = parts.concat();
+    let found = secret_ranges(&whole, values);
     let mut masked = Vec::with_capacity(parts.len());
     let mut found = found.into_iter().peekable();
     let mut start = 0;
@@ -1803,14 +1918,21 @@ fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
 }
 
 fn mask_reply_part(part: &Bytes, values: &[String]) -> Vec<u8> {
+    mask_reply_span(part, 0..part.len(), values)
+}
+
+/// A reply may start or finish partway through a secret, even on normal
+/// completion if a wrapper shortened it. Check the available bytes before
+/// cropping so the edges of the displayed edit are not mistaken for cuts
+/// in the stream.
+fn mask_reply_span(part: &[u8], shown: std::ops::Range<usize>, values: &[String]) -> Vec<u8> {
+    if shown.is_empty() {
+        return Vec::new();
+    }
     let mut prefix = 0;
     let mut suffix = 0;
     for value in values.iter().map(String::as_bytes) {
-        if !part.is_empty()
-            && value
-                .windows(part.len())
-                .any(|window| window == part.as_ref())
-        {
+        if value.windows(part.len()).any(|window| window == part) {
             return swage_core::secret_masking::REDACTED_SECRET
                 .as_bytes()
                 .to_vec();
@@ -1829,18 +1951,32 @@ fn mask_reply_part(part: &Bytes, values: &[String]) -> Vec<u8> {
             suffix = length;
         }
     }
-    // One or both boundaries may cover the entire part.
-    let end = (part.len() - suffix).max(prefix);
-    let masked = masked_run(&[part.slice(prefix..end)], values);
-    let marker = swage_core::secret_masking::REDACTED_SECRET.as_bytes();
-    let mut output = Vec::new();
+    // A boundary fragment can overlap a complete secret. Include both
+    // matches so neither can leave the other partly visible.
+    let mut ranges = secret_ranges(part, values);
     if prefix != 0 {
-        output.extend_from_slice(marker);
+        ranges.push(0..prefix);
     }
-    output.extend_from_slice(&masked[0]);
-    if suffix != 0 && end == part.len() - suffix {
-        output.extend_from_slice(marker);
+    if suffix != 0 {
+        ranges.push(part.len() - suffix..part.len());
     }
+    if prefix != 0 || suffix != 0 {
+        ranges.sort_unstable_by_key(|range| range.start);
+    }
+
+    let mut output = Vec::new();
+    let mut at = shown.start;
+    for secret in ranges {
+        if secret.start >= shown.end || at == shown.end {
+            break;
+        }
+        if secret.end > at {
+            output.extend_from_slice(&part[at..secret.start.max(at)]);
+            output.extend_from_slice(swage_core::secret_masking::REDACTED_SECRET.as_bytes());
+            at = secret.end.min(shown.end);
+        }
+    }
+    output.extend_from_slice(&part[at..shown.end]);
     output
 }
 
@@ -1952,34 +2088,17 @@ impl WrappedCall<'_> {
 
     /// One transport part's rewrites, with credential fragments masked
     /// independently at each boundary before the part can be passed on.
-    fn reply_rewritten(
-        &self,
-        parts: Vec<RewrittenPart>,
-        secret_values: &[String],
-    ) -> NewAuditEvent {
-        let handed: Vec<Bytes> = parts
-            .iter()
-            .filter_map(|part| part.handed.clone())
-            .collect();
-        let passed: Vec<Bytes> = parts.iter().map(|part| part.passed.clone()).collect();
-        let redact = |parts: Vec<Bytes>| {
-            parts
-                .iter()
-                .map(|part| mask_reply_part(part, secret_values))
-                .collect::<Vec<_>>()
-        };
-        let mut handed = redact(handed).into_iter();
-        let passed = redact(passed);
+    fn reply_rewritten(&self, parts: Vec<ReadPart>, secret_values: &[String]) -> NewAuditEvent {
+        let masked = |bytes: &Bytes| call_bytes(&mask_reply_part(bytes, secret_values));
         let parts: Vec<_> = parts
             .iter()
-            .zip(passed)
-            .map(|(part, passed)| {
-                let mut recorded =
-                    json!({ "part": part.kind.name(), "passed": call_bytes(&passed) });
-                if part.handed.is_some()
-                    && let Some(handed) = handed.next()
-                {
-                    recorded["handed"] = json!(call_bytes(&handed));
+            .map(|part| {
+                let mut recorded = json!({
+                    "part": part.kind.name(),
+                    "passed": masked(&part.passed),
+                });
+                if let Some(handed) = &part.handed {
+                    recorded["handed"] = json!(masked(handed));
                 }
                 recorded
             })
