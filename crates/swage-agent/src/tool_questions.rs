@@ -93,7 +93,7 @@ impl Agent {
                 None,
                 question.prompt,
                 question.context,
-                QuestionClock::new(timer, question.under_way),
+                QuestionClock::new(timer, question.under_way).until(question.gone),
                 event_tx,
                 cancel_token,
                 scope,
@@ -102,6 +102,7 @@ impl Agent {
         let result = match outcome {
             ApprovalGateOutcome::Approved { scope, login_marks } => Ok((scope, login_marks)),
             ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
+            ApprovalGateOutcome::Expired { gone: true, .. } => Err(QuestionError::Gone),
             ApprovalGateOutcome::Expired { .. } => Err(QuestionError::Expired),
             ApprovalGateOutcome::TimedOut => {
                 // The turn ends here, but the asker hears that nobody

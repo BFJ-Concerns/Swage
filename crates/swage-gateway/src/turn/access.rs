@@ -361,12 +361,15 @@ impl TurnAccess {
                 timeout_secs: None,
                 timeout_policy: None,
                 under_way: None,
+                gone: None,
             })
             .await;
         match answer {
             Ok((scope, marks)) => Decision::Allowed(scope, marks),
             Err(QuestionError::Rejected) => Decision::Refused(Some(RefusedBecause::Declined)),
-            Err(QuestionError::Expired) => Decision::Refused(Some(RefusedBecause::Unanswered)),
+            Err(QuestionError::Expired | QuestionError::Gone) => {
+                Decision::Refused(Some(RefusedBecause::Unanswered))
+            }
             Err(QuestionError::Unavailable | QuestionError::UnsupportedSubject) => {
                 Decision::Refused(Some(RefusedBecause::NobodyToAsk))
             }

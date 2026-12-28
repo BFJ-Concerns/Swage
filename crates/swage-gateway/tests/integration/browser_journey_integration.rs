@@ -4108,14 +4108,17 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
-    for replace in [false, true] {
+    for killed in [false, true] {
         let site = SignInSite::spawn().await;
         let temp = TempDir::new().unwrap();
         let mut config = swage_config::ResolvedConfig::default();
         config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        // A turn ends where a question's time runs out, which it does not here.
+        config.runtime.hitl.timeout = Some(3600);
+        config.runtime.hitl.timeout_policy = swage_core::ApprovalTimeoutPolicy::Interrupt;
         let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
         let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
-        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let (finish, finish_round) = tokio::sync::mpsc::channel(4);
         let state = browser_tool_state(
             temp.path(),
             ChannelProvider::new(
@@ -4137,34 +4140,9 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        if replace {
+        if killed {
             let pid = host.browser_pid_for_tests().await.expect("a browser");
             unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let (status, replacement) = send_json(
-                &router,
-                "/api/browser-pages",
-                json!({"session_id": conversation, "address": site.url("/fields")}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{replacement}");
-            let (status, body) = send_json(
-                &router,
-                &format!(
-                    "/api/browser-pages/{}/close",
-                    replacement["id"].as_str().unwrap()
-                ),
-                json!({"finished": true}),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let (_, waiting) = http(&router, "GET", "/api/approvals").await;
-            assert!(
-                waiting
-                    .to_string()
-                    .contains(asked["approval_id"].as_str().unwrap()),
-                "{waiting}"
-            );
         } else {
             host.shutdown().await;
             let (status, _) = http(
@@ -4175,18 +4153,6 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
             .await;
             assert_ne!(status, StatusCode::OK);
         }
-        swage_gateway::handlers::browser_pages::close_unseen_pages(
-            &state,
-            std::time::Instant::now(),
-        )
-        .await;
-        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
-        assert!(
-            !waiting
-                .to_string()
-                .contains(asked["approval_id"].as_str().unwrap()),
-            "{waiting}"
-        );
         let result = soon(
             "the sign-in call",
             ws_recv_until(&mut ws_read, |event| {
@@ -4195,8 +4161,92 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
         )
         .await;
         assert_ne!(result["status"], "success");
+        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+        assert!(
+            !waiting
+                .to_string()
+                .contains(asked["approval_id"].as_str().unwrap()),
+            "{waiting}"
+        );
+        // The agent goes on from there.
+        for chunk in [
+            StreamChunk::Delta {
+                content: "The browser stopped.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ] {
+            finish.send(chunk).await.expect("the turn goes on");
+        }
+        soon(
+            "the reply",
+            ws_recv_until(&mut ws_read, |event| {
+                event.to_string().contains("The browser stopped.")
+            }),
+        )
+        .await;
         host.shutdown().await;
     }
+}
+
+/// A call that waits for the person's answer about a site keeps its own page,
+/// and holds up neither the closing of pages left lying nor what comes after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_left_lying_closes_though_another_sessions_question_waits() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let mut asks_first = config.runtime.tools.browser.clone();
+    asks_first.allow_hosts.clear();
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let state = browser_tool_state(
+        temp.path(),
+        ChannelProvider::new(
+            "browser-channel-model",
+            vec![navigate_round, hand_over_round],
+        ),
+        config,
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    );
+    let (router, addr, host) = serve_browser_tools(state.clone()).await;
+    let (conversation, _kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
+    ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    // Another call of the same session's is on the page, asking about its
+    // site.
+    let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = host.hold_sites(&conversation, asker, true, unrestricted());
+    let reading = BrowserTurn::new(host.clone(), conversation, &asks_first);
+    let _reading = AbortOnDropHandle::new(tokio::spawn(async move { reading.snapshot().await }));
+    let _unanswered = soon("the site question", requests.recv()).await;
+
+    for _ in 0..2 {
+        let (_, left) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"address": site.url("/fields")}),
+        )
+        .await;
+        let left = left["id"].as_str().expect("page id").to_owned();
+        soon(
+            "the pages left lying",
+            swage_gateway::handlers::browser_pages::close_unseen_pages(
+                &state,
+                std::time::Instant::now() + std::time::Duration::from_secs(31 * 60),
+            ),
+        )
+        .await;
+        let (_, open) = http(&router, "GET", "/api/browser-pages").await;
+        assert!(!open.to_string().contains(&left), "{open}");
+    }
+    host.shutdown().await;
 }
 
 /// An agent that needs nobody's leave still cannot sign in for the person, so
@@ -7310,6 +7360,72 @@ async fn a_page_slow_to_draw_takes_a_touch_where_its_picture_shows_it() {
     pages.host.shutdown().await;
 }
 
+/// A page taken again while it is still being handed back is the person's
+/// from then on, and nobody else's page waits for it meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_taken_again_as_it_goes_back_stays_with_the_person() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let other = pages.open("/fields").await;
+    view_until(&pages.router, &other, |view| fields(view).count() > 0).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let address = pages.site.url("/busy-in-a-moment");
+    agent.navigate(&address).await.expect("open");
+    let take = json!({"session_id": session, "address": pages.site.url("/fields")});
+    let (_, first) = send_json(&pages.router, "/api/browser-pages", take.clone()).await;
+    let first = first["id"].as_str().expect("page id").to_owned();
+    let shown = view_until(&pages.router, &first, |view| fields(view).count() == 1).await;
+    act(
+        &pages.router,
+        &first,
+        json!([{"kind": "text", "text": SITE_PASSWORD, "into": reference(&shown, "field", "Password")}]),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let (closed, again, ()) = tokio::join!(
+        close_page(&pages.router, &first, true),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            send_json(&pages.router, "/api/browser-pages", take).await
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            let uri = format!("/api/browser-pages/{other}/view");
+            let looked = http(&pages.router, "GET", &uri);
+            tokio::time::timeout(std::time::Duration::from_secs(2), looked)
+                .await
+                .expect("another page is not kept waiting");
+        }
+    );
+    assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
+    assert_eq!(again.0, StatusCode::OK, "{}", again.1);
+    let again = again.1["id"].as_str().expect("page id").to_owned();
+    assert_ne!(first, again);
+    let kept = view_until(&pages.router, &again, |view| fields(view).count() > 0).await;
+    assert_eq!(
+        kept["address"], address,
+        "the page they had is the one they get"
+    );
+    let turned_away = agent.snapshot().await.expect_err("the person has the page");
+    assert!(
+        turned_away
+            .to_string()
+            .contains("using this session's browser page"),
+        "{turned_away}"
+    );
+    let (status, body) = close_page(&pages.router, &again, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    agent.snapshot().await.expect("the page is back");
+    close_page(&pages.router, &other, false).await;
+    pages.host.shutdown().await;
+}
+
 /// The person opens a site themselves, with no agent asking, and signs in
 /// through a window it opens, as a sign-in with another account does. The
 /// page's question is put to them, and an agent then finds the site signed
@@ -9362,6 +9478,7 @@ impl SignInSite {
             .route("/swaps-fields", get(swaps_fields_page))
             .route("/long-field", get(long_field_page))
             .route("/busy", get(busy_page))
+            .route("/busy-in-a-moment", get(busy_in_a_moment_page))
             .route("/around-boxes", get(|| around_own_frame("/framed-boxes")))
             .route("/framed-boxes", get(framed_boxes_page))
             .route(
@@ -9911,6 +10028,22 @@ async fn busy_page() -> Html<&'static str> {
             const until = Date.now() + 7000;
             while (Date.now() < until);
         }, { once: true });
+        </script>"#,
+    )
+}
+
+/// Answers nothing for a while, soon after something is typed.
+async fn busy_in_a_moment_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Busy in a moment</title>
+        <h1>Busy in a moment</h1>
+        <label>Password <input type="password"></label>
+        <script>
+        addEventListener("input", () => setTimeout(() => {
+            const until = Date.now() + 3000;
+            while (Date.now() < until);
+        }, 300), { once: true });
         </script>"#,
     )
 }

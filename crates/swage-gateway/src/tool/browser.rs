@@ -225,6 +225,7 @@ async fn reach_site(
                 timeout_secs: None,
                 timeout_policy: None,
                 under_way: None,
+                gone: None,
             },
         ))),
         Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
@@ -332,7 +333,7 @@ async fn with_site_decisions<T>(
             let answering = tokio::spawn(async move {
                 match person.ask(*question).await {
                     Ok(_) => request.answer(Ok(())),
-                    Err(QuestionError::Expired) => request.unanswered(),
+                    Err(QuestionError::Expired | QuestionError::Gone) => request.unanswered(),
                     // Nothing is left to answer: the turn was stopped.
                     Err(QuestionError::Unavailable) => drop(request),
                     Err(error) => request.answer(Err(error.to_string())),
@@ -641,11 +642,12 @@ impl Tool for BrowserHandOverTool {
             timeout_secs: None,
             timeout_policy: None,
             under_way: Some(page.with_person.clone()),
+            gone: Some(page.gone()),
         };
         person.ask(question).await.map_err(|error| {
             refused(match error {
                 QuestionError::Rejected => hand_over_definition::NOT_DONE,
-                QuestionError::Expired => hand_over_definition::UNANSWERED,
+                QuestionError::Expired | QuestionError::Gone => hand_over_definition::UNANSWERED,
                 QuestionError::Unavailable | QuestionError::UnsupportedSubject => {
                     hand_over_definition::NOBODY_THERE
                 }

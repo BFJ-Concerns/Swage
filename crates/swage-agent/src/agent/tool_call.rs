@@ -278,7 +278,7 @@ impl Agent {
                                 ApprovalGateOutcome::Rejected { feedback } => {
                                     (feedback, true, "rejected".to_string()).into()
                                 }
-                                ApprovalGateOutcome::Expired { feedback } => {
+                                ApprovalGateOutcome::Expired { feedback, .. } => {
                                     (feedback, true, "expired".to_string()).into()
                                 }
                                 ApprovalGateOutcome::TimedOut => {

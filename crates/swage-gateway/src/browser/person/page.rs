@@ -276,6 +276,9 @@ pub(crate) struct ClosedPage {
     pub(crate) ending: Ending,
     pub(crate) agent_pictures_withheld: bool,
     pub(crate) open_for: Duration,
+    /// Held until whoever asked the person to use the page has heard what
+    /// came of it, so that they do not hear that it is gone instead.
+    pub(crate) _leaving: OwnedMutexGuard<()>,
 }
 
 /// What became of a page the person used.
@@ -1784,6 +1787,7 @@ impl PersonPage {
         idle: Duration,
         give: impl FnOnce(Uuid, String),
     ) -> ClosedPage {
+        let told_first = self.slot.leave().await;
         if leaving != Leaving::Finished {
             self.closed.cancel();
         }
@@ -1866,6 +1870,7 @@ impl PersonPage {
             ending,
             agent_pictures_withheld,
             open_for: self.opened.elapsed(),
+            _leaving: told_first,
         }
     }
 

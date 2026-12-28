@@ -2492,7 +2492,9 @@ given it, and is told that nobody said the step was done. That counts as no
 answer. **Hand back to agent** tells the agent you have finished. If the page
 stops responding during handover, it closes and the agent hears that you
 finished but the page could not be read. If you have set a time limit on
-questions, it does not run while you have the page open.
+questions, it does not run while you have the page open. If the browser stops
+before you hand the page back, the agent hears that at once and goes on
+without the step.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you

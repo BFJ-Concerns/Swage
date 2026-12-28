@@ -35,7 +35,7 @@ impl From<PersonPageError> for ApiError {
             PersonPageError::NothingOpen | PersonPageError::Refused(_) => {
                 ErrorCode::ValidationError
             }
-            PersonPageError::AgentBusy => ErrorCode::Conflict,
+            PersonPageError::AgentBusy | PersonPageError::StillClosing => ErrorCode::Conflict,
             PersonPageError::NotStarted(_) => ErrorCode::RuntimeError,
         };
         ApiError::new(code, error.to_string())
@@ -131,9 +131,9 @@ pub async fn close_browser_page(
 ) -> Result<Json<CloseBrowserPageResponse>, ApiError> {
     to_its_end(async move {
         let browser = browser(&state).await?;
-        let _settling = browser.settling_page(id, &state.browser_runtime).await?;
+        let asked = pending_sign_ins(&state).await;
         let closed = browser.close_person_page(id, request.finished).await?;
-        settle_closed(&state, &closed).await;
+        settle_closed(&state, &closed, &asked).await;
         if closed.ending == Ending::NotReturned {
             return Err(ApiError::new(ErrorCode::NotFound, NOT_RETURNED));
         }
@@ -155,66 +155,43 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
     let Some(browser) = state.browser_runtime.host().await else {
         return;
     };
+    let asked = pending_sign_ins(state).await;
     for closed in browser.close_unseen_pages(now).await {
-        settle_closed(state, &closed).await;
-    }
-    // A browser that stopped can no longer return its pages. A view may
-    // already have noticed that, or the person may never have opened one.
-    if state
-        .approval_channels
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
-    {
-        return;
-    }
-    let pending = pending_sign_ins(state).await;
-    // Look up the current host after the questions. Settings may have
-    // replaced the whole browser while the sweep was running.
-    let Some(browser) = state.browser_runtime.host().await else {
-        return;
-    };
-    for (session_id, question) in pending {
-        let present = match sign_in_page(&question) {
-            // Check for a concurrent close after observing the empty slot.
-            Some(id) => {
-                browser.has_sign_in_page(session_id, id).await
-                    || state.browser_runtime.is_settling(id)
-            }
-            None => false,
-        };
-        if !present
-            && let Err(error) = crate::approval_scope::leave_unanswered(
-                state,
-                &question,
-                "the browser stopped before the page was handed back",
-            )
-            .await
-        {
-            warn!(%error, "the agent could not be told that the browser stopped");
-        }
+        settle_closed(state, &closed, &asked).await;
     }
 }
 
 /// Record a closed page and tell the agent that waits for it. The page is
 /// back where the agent finds it before the agent goes on.
-async fn settle_closed(state: &AppState, closed: &ClosedPage) {
+///
+/// `asked` is what waited for an answer as the page began to close. The agent
+/// may ask for the page again as soon as it is back, and that is a new request
+/// for the person to answer.
+async fn settle_closed(state: &AppState, closed: &ClosedPage, asked: &[SignInAsked]) {
     record_closed(state.storage.as_ref(), closed).await;
     if let Some(session_id) = closed.session_id {
-        answer_the_agent(state, session_id, closed.page_id, closed.ending).await;
+        answer_the_agent(state, session_id, closed.page_id, closed.ending, asked).await;
     }
 }
 
-/// Answer the question in which `session_id`'s agent asked the person to use
-/// its page, where one is waiting. The page is closed whatever comes of this,
-/// so a question that cannot be answered here is left on the conversation,
-/// where the person can still answer it.
-async fn answer_the_agent(state: &AppState, session_id: Uuid, page_id: Uuid, ending: Ending) {
-    for (asker, question) in pending_sign_ins(state).await {
-        if asker != session_id || sign_in_page(&question) != Some(page_id) {
+/// A question in which an agent asked the person to use its page, with the
+/// session it was asked in.
+type SignInAsked = (Uuid, swage_storage::ApprovalRequest);
+
+/// Answer those of `asked` in which `session_id`'s agent asked the person to
+/// use its page. The page is closed whatever comes of this.
+async fn answer_the_agent(
+    state: &AppState,
+    session_id: Uuid,
+    page_id: Uuid,
+    ending: Ending,
+    asked: &[SignInAsked],
+) {
+    for (asker, question) in asked {
+        if *asker != session_id || sign_in_page(question) != Some(page_id) {
             continue;
         }
-        if let Err(error) = crate::approval_scope::end_sign_in(state, &question, ending).await {
+        if let Err(error) = crate::approval_scope::end_sign_in(state, question, ending).await {
             warn!(%error, "the agent could not be told that the person is done with its page");
         }
     }
@@ -227,7 +204,16 @@ fn sign_in_page(question: &swage_storage::ApprovalRequest) -> Option<Uuid> {
     detail.get("browser_page_id")?.as_str()?.parse().ok()
 }
 
-async fn pending_sign_ins(state: &AppState) -> Vec<(Uuid, swage_storage::ApprovalRequest)> {
+async fn pending_sign_ins(state: &AppState) -> Vec<SignInAsked> {
+    // No agent waits for an answer.
+    if state
+        .approval_channels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return Vec::new();
+    }
     match state.storage.list_all_pending().await {
         Ok(pending) => pending
             .into_iter()

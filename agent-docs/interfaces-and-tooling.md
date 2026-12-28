@@ -3881,7 +3881,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   (`approval_scope::decide_approval`).
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
-  `timeout_at` is null meanwhile. It runs on if the browser stops.
+  `timeout_at` is null meanwhile.
+- Where the browser stops, or the page is gone some other way before it is
+  handed back, the question is taken back at once (`ToolQuestion::gone`,
+  `PageUse::gone`): it expires with that reason, `approval_expired` carries
+  the policy `reject`, and the call fails while its turn goes on, whatever
+  the timeout policy. An ending the person gave the page first is told before
+  that. A page closed by the person answers only the questions that waited
+  as it began to close.
 - What the agent is kept from is decided by the field typed in
   (`person/field_kind.js`), asked before and after the typing, in Swage's
   isolated world of the document, which the page's scripts can neither see nor

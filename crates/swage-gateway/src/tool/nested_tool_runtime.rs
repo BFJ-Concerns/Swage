@@ -831,6 +831,7 @@ impl NestedToolRuntime {
                                 timeout_secs,
                                 timeout_policy,
                                 under_way: None,
+                                gone: None,
                             })
                             .await
                             .map_err(swage_core::ToolError::before_execution)?;
@@ -987,6 +988,7 @@ impl NestedToolRuntime {
                         timeout_secs,
                         timeout_policy,
                         under_way: None,
+                        gone: None,
                     })
                     .await?;
                 Ok(Some(std::path::PathBuf::from(path)))

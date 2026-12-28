@@ -140,15 +140,17 @@ async fn only_a_websites_address_is_opened_and_never_swages_own() {
     }
 }
 
+/// What the person did with a page answers whoever had asked for it by then:
+/// not a request for another page, nor one made once this page was back.
 #[tokio::test]
-async fn a_sweep_preserves_the_answer_to_a_reply_buttons_sign_in_question() {
+async fn a_closed_page_answers_the_reply_button_that_had_asked_for_it() {
     use super::Ending;
     for ending in [Ending::LeftUnused, Ending::NotFinished, Ending::NotReturned] {
-        sweep_during_close(ending).await;
+        answered_by_closing(ending).await;
     }
 }
 
-async fn sweep_during_close(ending: super::Ending) {
+async fn answered_by_closing(ending: super::Ending) {
     use swage_protocol::client::question::{
         AnswerScope, QuestionOwner, QuestionSubject, ReplyActionRef,
     };
@@ -165,55 +167,55 @@ async fn sweep_during_close(ending: super::Ending) {
     );
     let session_id = Uuid::new_v4();
     let page_id = Uuid::new_v4();
-    let question = state
-        .storage
-        .create_approval(NewApprovalRequest {
-            owner: QuestionOwner::ReplyAction(ReplyActionRef {
-                message_id: Uuid::new_v4(),
-                invocation_id: Uuid::new_v4(),
-            }),
-            subject: QuestionSubject::SignIn {
-                site: "https://example.org".into(),
-                session_id,
-            },
-            agent_id: "assistant".into(),
-            offered: vec![AnswerScope::Once],
-            tool_name: Some("browser_hand_over".into()),
-            tool_arguments: None,
-            hook_name: None,
-            prompt: "Sign in".into(),
-            context: Some(json!({"tool_question":{"browser_page_id":page_id}})),
-            timeout_at: None,
-            timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
-        })
-        .await
-        .unwrap();
-    let (send, mut answer) = tokio::sync::oneshot::channel();
-    state
-        .approval_channels
-        .lock()
-        .unwrap()
-        .insert(question.id, send.into());
+    let sign_in = || NewApprovalRequest {
+        owner: QuestionOwner::ReplyAction(ReplyActionRef {
+            message_id: Uuid::new_v4(),
+            invocation_id: Uuid::new_v4(),
+        }),
+        subject: QuestionSubject::SignIn {
+            site: "https://example.org".into(),
+            session_id,
+        },
+        agent_id: "assistant".into(),
+        offered: vec![AnswerScope::Once],
+        tool_name: Some("browser_hand_over".into()),
+        tool_arguments: None,
+        hook_name: None,
+        prompt: "Sign in".into(),
+        context: Some(json!({"tool_question":{"browser_page_id":page_id}})),
+        timeout_at: None,
+        timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+    };
+    let ask = async || {
+        let question = state.storage.create_approval(sign_in()).await.unwrap();
+        let (send, answer) = tokio::sync::oneshot::channel();
+        state
+            .approval_channels
+            .lock()
+            .unwrap()
+            .insert(question.id, send.into());
+        (question, answer)
+    };
+    let (question, mut answer) = ask().await;
+    let asked = super::pending_sign_ins(&state).await;
     super::answer_the_agent(
         &state,
         session_id,
         Uuid::new_v4(),
         super::Ending::HandedBack,
+        &asked,
     )
     .await;
     assert!(matches!(
         answer.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
-    // The slot has gone, but the close still has its answer to deliver.
-    let settling = state.browser_runtime.settling_page(page_id);
-    super::close_unseen_pages(&state, std::time::Instant::now()).await;
+    let (_, mut asked_again) = ask().await;
+    super::answer_the_agent(&state, session_id, page_id, ending, &asked).await;
     assert!(matches!(
-        answer.try_recv(),
+        asked_again.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
-    super::answer_the_agent(&state, session_id, page_id, ending).await;
-    drop(settling);
     let stored = state
         .storage
         .get_approval(question.id)

@@ -96,7 +96,8 @@ pub(crate) enum ApprovalGateOutcome {
         login_marks: Option<u32>,
     },
     /// Approval timed out — deliver the existing timeout feedback with an expired status.
-    Expired { feedback: String },
+    /// `gone` where what it was about went first, and no time ran out.
+    Expired { feedback: String, gone: bool },
     /// Human rejected — deliver this
     /// feedback string as the tool result.
     Rejected { feedback: String },
