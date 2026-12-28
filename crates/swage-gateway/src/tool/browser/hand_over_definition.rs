@@ -61,11 +61,10 @@ pub(crate) const NO_PAGE: &str = "This session's browser has no website open, so
 
 /// The website's own address holds a stored secret, so the question cannot say
 /// where the person would be going.
-pub(crate) const SECRET_ADDRESS: &str = "The website's address contains a stored secret, so the person could not be shown where \
-     they would be going, and they were not asked. If the website can be reached at an address \
-     without the secret, open that with `browser_navigate` and call this again. Otherwise \
-     carry on without the step and tell the person what is left undone, without repeating the \
-     address.";
+pub(crate) const SECRET_ADDRESS: &str = "The website's address contains a stored secret, so the person was not shown it and was not \
+     asked. If an address without the secret reaches the website, open that with \
+     `browser_navigate` and call this again. Otherwise carry on without the step and tell the \
+     person what is left undone, without repeating the address.";
 
 /// The turn runs with nobody there to ask.
 pub(super) const NOBODY_THERE: &str = "Nobody is there to ask while this work runs, so the person was not asked. Do what you \
@@ -74,10 +73,10 @@ pub(super) const NOBODY_THERE: &str = "Nobody is there to ask while this work ru
      then be signed in the next time this work runs.";
 
 /// The person chose not to, or closed the page without finishing.
-pub(super) const NOT_DONE: &str = "The person was asked and the step was not taken: they chose not to, or closed the page \
+pub(super) const NOT_DONE: &str = "The person was asked and the step was not taken: they declined, or closed the page \
      without finishing. If they had opened the page, it is now closed and `browser_navigate` \
      opens the website again; otherwise it is as you left it. Do not ask again straight away. \
-     Carry on without the step, or say what is left undone without it.";
+     Carry on without the step, or say what is left undone.";
 
 /// The question's time ran out, or the person opened the page and left it.
 pub(super) const UNANSWERED: &str = "The person was asked, and the time for an answer ran out before they said the step was \
@@ -87,20 +86,17 @@ pub(super) const UNANSWERED: &str = "The person was asked, and the time for an a
 
 /// The page went before the person handed it back, mostly because the browser
 /// stopped. How far they had got is not known.
-pub(super) const PAGE_GONE: &str = "The page closed before the person handed it back, through no choice of theirs, most \
-     likely because the browser stopped. Whether they had taken the step is not known. Open \
-     the website again with `browser_navigate` and look: what they did there, such as signing \
-     in, may still hold. If the step is still needed, go to it and call this again. If the \
-     website cannot be opened, carry on without the step, or say what is left undone without \
-     it.";
+pub(super) const PAGE_GONE: &str = "The page closed by itself before the person handed it back; the browser probably stopped. \
+     They may have finished. Reopen the website with `browser_navigate` and look: a sign-in may \
+     still hold. If the step is still needed, go to it and call this again. If the website \
+     won't open, do without or say what is left undone.";
 
 /// Any browser call, this tool's included, while the person has the page:
 /// because an agent asked, or because they took it unasked.
-pub(crate) const PAGE_WITH_PERSON: &str = "The person is using this session's browser page themselves, so this call did nothing. \
-     Nothing is wrong with the page, and every browser call is turned away until they hand it \
-     back, which can take many minutes. Do other work meanwhile. Once nothing is left that \
-     can be done without the page, end your turn, saying that you are waiting for them to \
-     finish with it.";
+pub(crate) const PAGE_WITH_PERSON: &str = "The person is using this session's browser page themselves, so this call did nothing. The \
+     page is fine, but every browser call is refused until they hand it back, which can take \
+     many minutes. Meanwhile do all you can without the page, then end your turn, saying that \
+     you are waiting for them to finish with it.";
 
 pub(super) fn parameters() -> Value {
     json!({
