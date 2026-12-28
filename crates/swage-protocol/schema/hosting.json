@@ -5527,7 +5527,11 @@
               "type": "null"
             }
           ],
-          "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+          "description": "The login of the same name the person already has, which does not settle\nthe request: the agent that asked may not use it, or it is not what the\nagent asked for."
+        },
+        "already_stored_fits": {
+          "description": "Whether `already_stored` is of the kind asked for and can be used where\nthe agent needs it. `allow_stored_login` then lets the agent use it.\nWhere it is false, the login the person enters needs another name.",
+          "type": "boolean"
         },
         "created_at": {
           "format": "date-time",
@@ -5600,7 +5604,8 @@
         "purpose",
         "material_kind",
         "state",
-        "created_at"
+        "created_at",
+        "already_stored_fits"
       ],
       "type": "object"
     }
