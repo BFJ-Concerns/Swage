@@ -5454,6 +5454,77 @@ async fn typing_on_the_picture_follows_a_code_along_its_parts() {
     pages.host.shutdown().await;
 }
 
+/// A digit too many for one number is not typed in the next field, which
+/// takes another number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_too_long_for_its_field_goes_into_no_other() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/pin-and-account").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "PIN").is_some()
+    })
+    .await;
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": "12345", "into": reference(&shown, "field", "PIN")}]),
+    )
+    .await;
+    assert_eq!(
+        (&got["done"], &got["typed"]),
+        (&json!(0), &json!(4)),
+        "{got}"
+    );
+    assert!(got["stopped"].is_string(), "{got}");
+    let after = view_until(&pages.router, &page, |view| {
+        part(view, "field", "PIN").is_some_and(|pin| pin["value"] == "1234")
+    })
+    .await;
+    assert_eq!(
+        part(&after, "field", "Account number").unwrap()["value"],
+        "",
+        "{after}"
+    );
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// A secret is known again by itself, though the site moved the cursor to the
+/// field where the next was typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_is_masked_by_itself_where_the_site_moved_on_to_the_next() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let read = pages
+        .used(
+            "/password-and-answer",
+            &[
+                &|view| {
+                    json!([
+                        {"kind": "text", "text": "hunter22", "into": reference(view, "field", "Password")},
+                    ])
+                },
+                &|view| {
+                    json!([
+                        {"kind": "text", "text": "swordfish", "into": reference(view, "field", "Answer")},
+                    ])
+                },
+            ],
+        )
+        .await
+        .read;
+    assert!(read.contains("Your password was"), "{read}");
+    assert!(!read.contains("hunter22"), "{read}");
+    pages.host.shutdown().await;
+}
+
 /// The first box of a code often has room for all of it, for a phone to fill
 /// in. Typing goes along such a row, on from a digit taken back too, and the
 /// agent reads none of it.
@@ -9217,6 +9288,8 @@ impl SignInSite {
             .route("/touch", get(touch_page))
             .route("/touch-once-free", get(touch_once_free_page))
             .route("/touch-at-work", get(touch_at_work_page))
+            .route("/pin-and-account", get(pin_and_account_page))
+            .route("/password-and-answer", get(password_and_answer_page))
             .route("/opens-touch", get(|| async {
                 Html(r#"<title>Opens a window</title>
                     <button onclick="open('/touch', '_blank', 'width=300,height=300')">Open</button>
@@ -9861,6 +9934,37 @@ async fn touch_once_free_page() -> Html<String> {
         }, { once: true });
         </script>"#,
     ))
+}
+
+/// Two numbers of different lengths, which are no one code though the page
+/// moves the cursor from the first to the second.
+async fn pin_and_account_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>PIN and account</title>
+        <label>PIN <input id="pin" maxlength="4" inputmode="numeric"></label>
+        <label>Account number <input id="account" maxlength="8" inputmode="numeric"></label>
+        <script>
+        pin.addEventListener("input", () => { if (pin.value.length === 4) account.focus(); });
+        </script>"#,
+    )
+}
+
+/// Two secrets, the cursor moved on from the first once it is whole, and the
+/// first said again by the page.
+async fn password_and_answer_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Password and answer</title>
+        <h1>Two secrets</h1>
+        <label>Password <input id="first" type="password"></label>
+        <label>Answer <input id="second" type="password"></label>
+        <p id="told"></p>
+        <script>
+        first.addEventListener("input", () => { if (first.value.length === 8) second.focus(); });
+        second.addEventListener("input", () => { told.textContent = "Your password was " + first.value; });
+        </script>"#,
+    )
 }
 
 /// Fields and controls that answer being used with a message, once each.
