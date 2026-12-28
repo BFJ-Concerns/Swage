@@ -2660,6 +2660,82 @@ async fn an_expired_page_closes_the_window_it_opened() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_taken_without_a_view_closes_its_window_when_discarded() {
+    use std::time::{Duration, Instant};
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().unwrap();
+    let browser = browser_config(&binary, temp.path(), fixture.host());
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.browser = browser.clone();
+    let state = browser_tool_state(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        config,
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    );
+    let (router, _, host) = serve_browser_tools(state.clone()).await;
+    #[derive(Debug)]
+    enum End {
+        Expire,
+        Discard,
+        Replace,
+    }
+    for end in [End::Expire, End::Discard, End::Replace] {
+        let (_, body) = http(&router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap();
+        let turn = BrowserTurn::new(host.clone(), session.into(), &browser);
+        let page = turn.navigate(&fixture.url("/opens-unsent")).await.unwrap();
+        click_on(&turn, &page.output, "Open form").await;
+        let (status, taken) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{taken}");
+        let calls = || STILL_OPEN.load(Ordering::SeqCst);
+        let before = calls();
+        soon("the inherited window", async {
+            while calls() == before {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let id = taken["id"].as_str().unwrap();
+        match end {
+            End::Expire => {
+                swage_gateway::handlers::browser_pages::close_unseen_pages(
+                    &state,
+                    Instant::now() + Duration::from_secs(1800),
+                )
+                .await;
+            }
+            End::Discard => {
+                let (status, body) = close_page(&router, id, false).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            End::Replace => {
+                let address = fixture.url("/help");
+                act(&router, id, json!([{"kind":"open","address":address}])).await;
+                view_until(&router, id, |view| {
+                    view["address"] == address && view["popup"] == false
+                })
+                .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let closed = calls();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(calls(), closed, "window survived {end:?}");
+    }
+    host.shutdown().await;
+}
+
 /// A box that opens between two calls turns away whatever does not answer
 /// it, and reading the page shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

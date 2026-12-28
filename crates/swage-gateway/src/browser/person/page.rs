@@ -452,7 +452,7 @@ impl PersonPage {
                         focused.map(drop)
                     })
                     .await;
-                if taken.is_some() || person.has_closed(&page).await {
+                if taken.is_some() || person.has_closed(page.target_id()).await {
                     break;
                 }
                 let boxes = Arc::clone(&person.boxes);
@@ -563,7 +563,7 @@ impl PersonPage {
         tokio::select! {
             answered = self.answer(command) => {
                 if answered.is_some() || self.boxes.now().is_some()
-                    || (popup && self.has_closed(page).await)
+                    || (popup && self.has_closed(page.target_id()).await)
                 {
                     Ok(())
                 } else {
@@ -633,7 +633,7 @@ impl PersonPage {
                 // A window that has closed since it was listed.
                 Ok(Err(_))
                     if page.target_id() != self.page.target_id()
-                        && self.has_closed(&page).await => {}
+                        && self.has_closed(page.target_id()).await => {}
                 Ok(Err(error)) => return Err(not_answering(error)),
             }
         };
@@ -976,7 +976,9 @@ impl PersonPage {
                     .await?;
             }
             BrowserPageInput::ClosePopup => {
-                if page.target_id() != self.page.target_id() && !self.close_target(&page).await {
+                if page.target_id() != self.page.target_id()
+                    && !self.close_target(page.target_id()).await
+                {
                     return Err(refused(WINDOW_STAYS).into());
                 }
             }
@@ -1296,7 +1298,7 @@ impl PersonPage {
         match found {
             Next::Type => Ok(()),
             Next::Message => Err(refused(MESSAGE_FIRST)),
-            _ if self.has_closed(page).await => Err(refused(WINDOW_CLOSED)),
+            _ if self.has_closed(page.target_id()).await => Err(refused(WINDOW_CLOSED)),
             _ => Err(refused(CURSOR_MOVED)),
         }
     }
@@ -1358,7 +1360,7 @@ impl PersonPage {
                     Ok(Ok(())) => None,
                     error => {
                         debug!(?error, "a page did not take what was typed");
-                        Some(if self.has_closed(page).await { WINDOW_CLOSED } else { NOT_TAKEN })
+                        Some(if self.has_closed(page.target_id()).await { WINDOW_CLOSED } else { NOT_TAKEN })
                     }
                 },
                 // The page took it, and answered with a message.
@@ -1396,21 +1398,21 @@ impl PersonPage {
     async fn closes(&self, page: &Page) {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if self.has_closed(page).await {
+            if self.has_closed(page.target_id()).await {
                 return;
             }
         }
     }
 
     /// Whether `page` is no longer among those the browser has open.
-    async fn has_closed(&self, page: &Page) -> bool {
+    async fn has_closed(&self, page: &TargetId) -> bool {
         self.process
             .browser
             .read()
             .await
             .pages()
             .await
-            .is_ok_and(|open| open.iter().all(|one| one.target_id() != page.target_id()))
+            .is_ok_and(|open| open.iter().all(|one| one.target_id() != page))
     }
 
     /// The field that has the cursor of `page`, or why the page cannot tell.
@@ -1513,15 +1515,12 @@ impl PersonPage {
     /// Set the page off to `url`, in place of any address still opening. The
     /// person watches it load, so nothing waits for it.
     pub(super) async fn open(self: &Arc<Self>, url: Url) {
-        let popups = {
+        {
             let mut now = self.now();
             now.problem = None;
             now.opening = None;
-            now.windows()
-        };
-        for popup in popups {
-            self.close_target(&popup).await;
         }
+        self.close_windows().await;
         if let Some(session) = self.session.lock().await.as_ref() {
             session.release_unfinished_navigation().await;
         }
@@ -1616,10 +1615,29 @@ impl PersonPage {
         }
     }
 
+    /// A page can be discarded or replaced before the person has seen it.
+    /// Include windows inherited from the agent and those still starting up,
+    /// as well as any the view found through their opener.
+    async fn close_windows(&self) {
+        let mut targets = self.process.listened_pages.targets(&self.boxes);
+        {
+            let now = self.now();
+            for popup in &now.popups {
+                let id = popup.page.target_id();
+                if !targets.contains(id) {
+                    targets.push(id.clone());
+                }
+            }
+            targets.retain(|id| id != self.page.target_id() && !now.closed.contains(id));
+        }
+        for target in targets {
+            self.close_target(&target).await;
+        }
+    }
+
     /// Close `page` whatever it would say to being left. Gives whether it
     /// closed: one that has not is still the person's to see and to close.
-    async fn close_target(&self, page: &Page) -> bool {
-        let target = page.target_id().clone();
+    async fn close_target(&self, target: &TargetId) -> bool {
         // Goes on though it takes longer than anyone waits.
         let closing = tokio::spawn({
             let (process, target) = (Arc::clone(&self.process), target.clone());
@@ -1630,14 +1648,14 @@ impl PersonPage {
             Ok(Ok(Ok(()))) => {}
             failed => {
                 debug!(?failed, "a page the person used did not close");
-                if !self.has_closed(page).await {
+                if !self.has_closed(target).await {
                     return false;
                 }
             }
         }
         let mut now = self.now();
         now.closed.push(target.clone());
-        now.popups.retain(|popup| *popup.page.target_id() != target);
+        now.popups.retain(|popup| popup.page.target_id() != target);
         true
     }
 
@@ -1695,15 +1713,12 @@ impl PersonPage {
         if finished && let Ok(page) = self.on_top().await {
             self.leave_off_typing(&page).await;
         }
-        let popups = {
+        {
             let mut now = self.now();
             now.opening = None;
             now.setting_up = None;
-            now.windows()
-        };
-        for popup in popups {
-            self.close_target(&popup).await;
         }
+        self.close_windows().await;
         let session = self.session.lock().await.take();
         let handed_back = match session {
             Some(mut session) if finished && self.session_id.is_some() => {
@@ -1732,7 +1747,7 @@ impl PersonPage {
                 Some(session)
             }
             None => {
-                self.close_target(&self.page).await;
+                self.close_target(self.page.target_id()).await;
                 None
             }
         };
