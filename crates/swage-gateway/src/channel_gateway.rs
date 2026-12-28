@@ -911,6 +911,15 @@ pub(crate) fn reason_words(error: &GatewayError) -> String {
     }
 }
 
+/// A gateway got an invalid response from upstream or stopped waiting for
+/// it. Neither status says whether the destination took the message.
+pub(crate) fn missing_upstream_answer(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
 /// Why a message was not known to have been delivered.
 pub(crate) struct DeliveryFailure {
     pub error: GatewayError,
@@ -1048,11 +1057,10 @@ pub(crate) async fn deliver_to_target(
                     }
                 })?;
 
-            // Something in front of the address stopped waiting for it.
-            if response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT {
+            if missing_upstream_answer(response.status()) {
                 return Err(DeliveryFailure {
                     error: GatewayError::DeliveryFailed(format!(
-                        "the web address {origin} did not answer in time (status {})",
+                        "the web address {origin} gave no answer through its gateway (status {})",
                         response.status()
                     )),
                     unanswered: true,

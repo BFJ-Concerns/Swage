@@ -202,8 +202,7 @@ impl TelegramClient {
             429 if method == "sendMessage" => Err(self.failed(format_args!(
                 "refused the message because the bot has sent too much for now (HTTP {status})"
             ))),
-            // Something between here and Telegram stopped waiting for it.
-            504 => Err(TelegramError {
+            _ if crate::channel_gateway::missing_upstream_answer(status) => Err(TelegramError {
                 unanswered: true,
                 ..self.failed(format_args!("gave no answer to {method} (HTTP {status})"))
             }),

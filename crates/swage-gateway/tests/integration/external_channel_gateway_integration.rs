@@ -290,6 +290,7 @@ async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
         (1, StatusCode::TOO_MANY_REQUESTS),
         (2, StatusCode::FORBIDDEN),
         (1, StatusCode::GATEWAY_TIMEOUT),
+        (1, StatusCode::BAD_GATEWAY),
         (0, StatusCode::TOO_MANY_REQUESTS),
         (1, StatusCode::OK),
     ] {
@@ -375,11 +376,16 @@ async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
                 "{notice}"
             );
             assert!(
-                notice.contains(if status == StatusCode::GATEWAY_TIMEOUT {
-                    "may also have arrived"
-                } else {
-                    "not delivered"
-                }),
+                notice.contains(
+                    if matches!(
+                        status,
+                        StatusCode::GATEWAY_TIMEOUT | StatusCode::BAD_GATEWAY
+                    ) {
+                        "may also have arrived"
+                    } else {
+                        "not delivered"
+                    }
+                ),
                 "{notice}"
             );
             assert!(
@@ -405,6 +411,7 @@ async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
 #[tokio::test(flavor = "multi_thread")]
 async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
     check_inbound_delivery(StatusCode::GATEWAY_TIMEOUT, "uncertain").await;
+    check_inbound_delivery(StatusCode::BAD_GATEWAY, "uncertain").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
