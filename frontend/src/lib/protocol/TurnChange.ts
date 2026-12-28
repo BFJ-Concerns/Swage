@@ -11,13 +11,17 @@ export type TurnChange = { by: TurnChangeMaker, changed: TurnChangePart,
  */
 step?: string | null,
 /**
- * The round whose provider call was changed, where that is recorded.
+ * The round in which the change was made, where recorded.
  */
 round?: number | null,
 /**
- * The tool call changed, and the tool the model named in it.
+ * The identifier of the affected tool call.
  */
-call_id?: string | null, tool?: string | null,
+call_id?: string | null,
+/**
+ * The tool the hook or step received, or the tool that produced the result.
+ */
+tool?: string | null,
 /**
  * The parts that differ, as they were and as they were made, with
  * registered secret values masked.

@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use super::ActiveGraph;
 use super::execution::StepInvocation;
-use super::steps::{StepRunner, StepTurn};
+use super::steps::{StepRunner, StepSource, StepTurn};
 use crate::state::AppState;
 
 pub(crate) struct ModelCallSite {
@@ -134,7 +134,7 @@ impl ModelCallSite {
 
 #[async_trait]
 impl ModelCallSteps for ModelCallSite {
-    async fn before(&self, _round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    async fn before(&self, round: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
         for step in self
             .graph
             .graph
@@ -149,6 +149,7 @@ impl ModelCallSteps for ModelCallSite {
                         graph_revision: self.graph.revision,
                         step,
                     },
+                    Some(StepSource::Round(round)),
                     input,
                     async |mut value, mut recorded| {
                         let accepted = accept_request_value(value.clone())?;
@@ -187,7 +188,7 @@ impl ModelCallSteps for ModelCallSite {
         self.serves_after
     }
 
-    async fn after(&self, _round: usize, mut reply: ModelReply, calls: ReplyCalls) -> ModelReply {
+    async fn after(&self, round: usize, mut reply: ModelReply, calls: ReplyCalls) -> ModelReply {
         let model = reply.clone();
         for step in self
             .graph
@@ -203,6 +204,7 @@ impl ModelCallSteps for ModelCallSite {
                         graph_revision: self.graph.revision,
                         step,
                     },
+                    Some(StepSource::Round(round)),
                     input,
                     |value| {
                         let returned: ModelReply =

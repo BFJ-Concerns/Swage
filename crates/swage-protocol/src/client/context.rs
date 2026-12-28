@@ -411,12 +411,13 @@ pub struct TurnChange {
     /// The turn graph step that made the change, where a step did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
-    /// The round whose provider call was changed, where that is recorded.
+    /// The round in which the change was made, where recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<usize>,
-    /// The tool call changed, and the tool the model named in it.
+    /// The identifier of the affected tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// The tool the hook or step received, or the tool that produced the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     /// The parts that differ, as they were and as they were made, with
@@ -461,6 +462,7 @@ pub enum TurnChangePart {
     /// What the model answered.
     Reply,
     ToolCall,
+    ToolRefusal,
     ToolResult,
 }
 

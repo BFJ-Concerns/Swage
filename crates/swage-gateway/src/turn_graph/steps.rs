@@ -36,8 +36,17 @@ use super::{ActiveGraph, execution::StepInvocation};
 use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
 
+/// Which visit this was to a site entered repeatedly in one turn.
+/// Tool records carry the round as well as the tool the model named.
+#[derive(Clone, Copy)]
+pub(crate) enum StepSource {
+    Round(usize),
+    ToolCall(Uuid),
+}
+
 /// What one step's record says beside its invocation.
 pub(crate) struct StepRecord<'a> {
+    pub source: Option<StepSource>,
     pub session_id: Uuid,
     pub turn_id: Uuid,
     /// The kernel site the step ran at, as its slot names it.
@@ -192,6 +201,11 @@ pub(crate) async fn record_step(
         "notice": notice,
         "result": result,
     });
+    match record.source {
+        Some(StepSource::Round(round)) => metadata["round"] = json!(round),
+        Some(StepSource::ToolCall(id)) => metadata["tool_call_record_id"] = json!(id),
+        None => {}
+    }
     match secrets {
         Ok(values) => {
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
@@ -582,10 +596,11 @@ impl StepRunner {
     pub(crate) async fn transform<T>(
         &self,
         call: StepInvocation<'_>,
+        source: Option<StepSource>,
         input: Value,
         decode: impl FnOnce(Value) -> Result<T, String>,
     ) -> Result<T, StepFailure> {
-        self.transform_with_record(call, input, async move |value, recorded| {
+        self.transform_with_record(call, source, input, async move |value, recorded| {
             decode(value).map(|decoded| (decoded, recorded))
         })
         .await
@@ -597,6 +612,7 @@ impl StepRunner {
     pub(crate) async fn transform_with_record<T>(
         &self,
         call: StepInvocation<'_>,
+        source: Option<StepSource>,
         input: Value,
         decode: impl AsyncFnOnce(Value, Value) -> Result<(T, Value), String>,
     ) -> Result<T, StepFailure> {
@@ -679,6 +695,7 @@ impl StepRunner {
         // leave things behind (an image saved among the call's output); a
         // turn stopped before the record is written still writes it.
         let mut pending = PendingStepRecord(Some(OwnedStepRecord {
+            source,
             state: self.state.clone(),
             graph_revision: call.graph_revision,
             step: call.step.clone(),
@@ -744,6 +761,7 @@ impl StepRunner {
 struct PendingStepRecord(Option<OwnedStepRecord>);
 
 struct OwnedStepRecord {
+    source: Option<StepSource>,
     state: AppState,
     graph_revision: u32,
     step: swage_protocol::client::turn_graph::TurnStep,
@@ -784,6 +802,7 @@ impl OwnedStepRecord {
                 step: &self.step,
             },
             StepRecord {
+                source: self.source,
                 session_id: self.session_id,
                 turn_id: self.turn_id,
                 site: self.site,
@@ -835,6 +854,7 @@ mod tests {
                 },
             },
             StepRecord {
+                source: None,
                 session_id: Uuid::new_v4(),
                 turn_id,
                 site: "tool_dispatch",
@@ -896,6 +916,7 @@ mod tests {
                     step: &step,
                 },
                 StepRecord {
+                    source: None,
                     session_id: Uuid::new_v4(),
                     turn_id: Uuid::new_v4(),
                     site: "model_call",
@@ -995,6 +1016,7 @@ mod tests {
                 graph_revision: 1,
                 step: &step,
             },
+            None,
             json!({ "call_id": "call-1", "content": "found", "is_error": false }),
             async |_, _| -> Result<((), Value), String> {
                 let _ = taking.send(());
@@ -1142,6 +1164,7 @@ mod tests {
                 graph_revision: 1,
                 step: &step,
             },
+            None,
             json!({ "call_id": "call-1", "content": "found", "is_error": false }),
             Ok::<_, String>,
         );

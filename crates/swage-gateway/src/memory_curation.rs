@@ -899,6 +899,7 @@ async fn record_body_visit(
             step,
         },
         crate::turn_graph::steps::StepRecord {
+            source: None,
             session_id: pass.session_id,
             turn_id: pass.turn_id,
             site: TurnSlot::Curator.as_str(),
@@ -1283,7 +1284,7 @@ impl CuratorSteps {
             let input = serde_json::to_value(CuratorInput { brief }).expect("curator input");
             brief = self
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let input: CuratorInput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     if input.brief.trim().is_empty() {
@@ -1318,7 +1319,7 @@ impl CuratorSteps {
             .expect("curator output");
             let edited = self
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let output: CuratorOutput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     if output.curator_session_id != pass.curator_session_id

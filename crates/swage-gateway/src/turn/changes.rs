@@ -35,41 +35,62 @@ pub(crate) async fn turn_changes(
     attempts: &[ProviderAttemptRecord],
     running: bool,
 ) -> Result<Vec<TurnChange>, GatewayError> {
-    let mut events = Vec::new();
-    for kind in [
-        InboundRewrite::EVENT_KIND,
-        "turn_graph_step",
-        "tool_call_rewritten",
-        REWRITTEN_EVENT,
-        REPLY_REWRITTEN_EVENT,
-        REPLY_COMPARED_EVENT,
-    ] {
-        let mut page = state
-            .storage
-            .list_audit_events_filtered(AuditEventFilter {
-                turn_id: Some(turn_id),
-                event_kind: Some(kind.to_owned()),
-                limit: usize::MAX,
-                ..Default::default()
-            })
-            .await
-            .map_err(GatewayError::Storage)?;
-        page.reverse();
-        events.extend(page);
-    }
+    // Read the kinds together. The store breaks timestamp ties by insertion
+    // order, including between a hook and the step that used its answer.
+    let mut events = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            turn_id: Some(turn_id),
+            event_kinds: vec![
+                InboundRewrite::EVENT_KIND,
+                "turn_graph_step",
+                "tool_call_rewritten",
+                "tool_call_refused",
+                REWRITTEN_EVENT,
+                REPLY_REWRITTEN_EVENT,
+                REPLY_COMPARED_EVENT,
+            ],
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await
+        .map_err(GatewayError::Storage)?;
     if events.is_empty() {
         return Ok(Vec::new());
     }
-    // Stable, so events of one kind stamped alike stay as they were written.
-    events.sort_by_key(|event| event.created_at);
-    let tools: HashMap<String, String> = state
+    events.reverse();
+    // An API request retains its reserved id when admission is cancelled
+    // and the message goes back in the queue. Its next turn has a new
+    // creation time. Keep the abandoned rewrites in the audit trail alone.
+    if events
+        .iter()
+        .any(|event| event.event_kind == InboundRewrite::EVENT_KIND)
+        && let Some(turn) = state
+            .storage
+            .get_turn(turn_id)
+            .await
+            .map_err(GatewayError::Storage)?
+    {
+        events.retain(|event| {
+            event.event_kind != InboundRewrite::EVENT_KIND || event.created_at >= turn.created_at
+        });
+    }
+    let calls = state
         .storage
         .list_tool_calls_by_turn(turn_id)
         .await
-        .map_err(GatewayError::Storage)?
-        .into_iter()
-        .map(|call| (call.call_id, call.tool))
-        .collect();
+        .map_err(GatewayError::Storage)?;
+    let mut tools = HashMap::new();
+    let mut unique = HashMap::new();
+    for (index, call) in calls.iter().enumerate() {
+        tools.insert(call.id.to_string(), index);
+        // Older records have only the provider's id. Never guess between
+        // two calls that share it.
+        unique
+            .entry(call.call_id.as_str())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(index));
+    }
     let attempts: HashMap<&str, &ProviderAttemptRecord> = attempts
         .iter()
         .map(|attempt| (attempt.id.as_str(), attempt))
@@ -98,6 +119,7 @@ pub(crate) async fn turn_changes(
             .as_str()
             .and_then(|id| attempts.get(id));
         let round = attempt.map(|attempt| attempt.round);
+        let start = changes.len();
         match event.event_kind.as_str() {
             "turn_graph_step" => changes.extend(step_change(event)),
             InboundRewrite::EVENT_KIND => {
@@ -105,6 +127,9 @@ pub(crate) async fn turn_changes(
             }
             "tool_call_rewritten" => {
                 changes.extend(hook_change(event, "tool_call", Part::ToolCall));
+            }
+            "tool_call_refused" => {
+                changes.extend(hook_change(event, "tool_call", Part::ToolRefusal));
             }
             REWRITTEN_EVENT => changes.extend(request_change(event, round)),
             REPLY_REWRITTEN_EVENT => {
@@ -122,12 +147,35 @@ pub(crate) async fn turn_changes(
             }
             _ => {}
         }
+        for change in &mut changes[start..] {
+            let Some(id) = change.call_id.as_deref() else {
+                continue;
+            };
+            let call = match event.metadata.get("tool_call_record_id") {
+                Some(record) => record.as_str().and_then(|key| tools.get(key).copied()),
+                None => unique.get(id).copied().flatten(),
+            };
+            if let Some(index) = call {
+                let call = &calls[index];
+                // Each hook and before-step saw its own input. A result
+                // belongs to the invocation admitted after all rewrites.
+                if change.changed == Part::ToolResult {
+                    change.tool = call
+                        .admitted_as
+                        .as_ref()
+                        .map(|invocation| invocation.tool.clone());
+                }
+                change.tool.get_or_insert_with(|| call.tool.clone());
+                // Nested calls have their own position counter. Their round
+                // belongs to the outer call, as in the conversation view.
+                let outer = &calls[swage_storage::model::outermost_call(&calls, index)];
+                if outer.parent_call_id.is_none() {
+                    change.round = usize::try_from(outer.provider_round).ok();
+                }
+            }
+        }
     }
     for change in &mut changes {
-        change.tool = change
-            .call_id
-            .as_ref()
-            .and_then(|call_id| tools.get(call_id).cloned());
         shorten(&mut change.before);
         shorten(&mut change.after);
     }
@@ -190,9 +238,12 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         by,
         changed,
         step: Some(step.id),
-        round: None,
+        round: metadata["round"].as_u64().and_then(|n| n.try_into().ok()),
         call_id: metadata["input"]["call_id"].as_str().map(str::to_owned),
-        tool: None,
+        tool: match changed {
+            Part::ToolCall => metadata["input"]["name"].as_str().map(str::to_owned),
+            _ => None,
+        },
         before,
         after,
     })
@@ -201,7 +252,14 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
 /// What a hook at `point` changed in the `changed` part it was handed.
 fn hook_change(event: &AuditEvent, point: &str, changed: Part) -> Option<TurnChange> {
     let metadata = &event.metadata;
-    let (before, after) = what_changed(&metadata["from"], &metadata["to"])?;
+    let (before, after) = if changed == Part::ToolRefusal {
+        (
+            json!({"name": metadata["name"]}),
+            json!({"reason": metadata["reason"]}),
+        )
+    } else {
+        what_changed(&metadata["from"], &metadata["to"])?
+    };
     let by = match metadata["location"].as_str() {
         Some(location) if location != point => TurnChangeMaker::Location {
             location: location.to_owned(),
@@ -216,7 +274,12 @@ fn hook_change(event: &AuditEvent, point: &str, changed: Part) -> Option<TurnCha
         step: None,
         round: None,
         call_id: metadata["call_id"].as_str().map(str::to_owned),
-        tool: None,
+        tool: match changed {
+            Part::ToolCall => metadata["from"]["name"].as_str(),
+            Part::ToolRefusal => metadata["name"].as_str(),
+            _ => None,
+        }
+        .map(str::to_owned),
         before,
         after,
     })

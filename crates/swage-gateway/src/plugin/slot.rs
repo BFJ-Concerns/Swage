@@ -670,7 +670,8 @@ impl PluginSlot {
     /// was given. A plugin's own
     /// report selects which supplied elements it carried and what it
     /// declared left out (an element it was not supplied is dropped), and
-    /// adds its warnings and errors. Token totals, remaining budget and
+    /// adds its warnings and errors. Without a report, match the returned
+    /// messages against the supplied ones. Token totals, remaining budget and
     /// elapsed duration are host-computed.
     pub async fn context_program(
         &self,
@@ -755,10 +756,7 @@ impl PluginSlot {
         {
             report = named.report;
         } else {
-            let mut supplied: Vec<_> = descriptors
-                .into_iter()
-                .map(|element| (element.report, element.rendered_messages))
-                .collect();
+            let mut supplied = descriptors;
             // A history compaction is applied when the composition carries
             // what it answered in place of what it was given; the element it
             // was asked of then carries the compacted text.
@@ -770,16 +768,17 @@ impl PluginSlot {
                 {
                     continue;
                 }
-                if let Some((element, _)) =
-                    supplied.iter_mut().find(|(_, rendered)| *rendered == input)
+                if let Some(element) = supplied
+                    .iter_mut()
+                    .find(|element| element.rendered_messages == input)
                 {
-                    element.token_count = tokeniser.count_messages(&compaction.output);
-                    element.full_text =
+                    element.rendered_messages = output;
+                    element.report.token_count = tokeniser.count_messages(&compaction.output);
+                    element.report.full_text =
                         Some(swage_context::report::element_full_text(&compaction.output));
                 }
                 report.compaction_applied.push(compaction.record.clone());
             }
-            let supplied: Vec<_> = supplied.into_iter().map(|(element, _)| element).collect();
             match output.report {
                 Some(account) => {
                     report.elements = account
@@ -789,7 +788,7 @@ impl PluginSlot {
                             supplied
                                 .iter()
                                 .find(|element| element.name == claimed.name)
-                                .cloned()
+                                .map(|element| element.report.clone())
                         })
                         .collect();
                     report.declared_omissions = account
@@ -804,7 +803,50 @@ impl PluginSlot {
                     report.warnings = account.warnings;
                     report.errors = account.errors;
                 }
-                None => report.elements = supplied,
+                None => {
+                    for element in &supplied {
+                        if contains_run(&composed, &element.rendered_messages) {
+                            report.elements.push(element.report.clone());
+                            continue;
+                        }
+                        // A composer can use unrendered messages or keep only
+                        // part of an element, such as the end of the history.
+                        let kept: Vec<_> = messages
+                            .iter()
+                            .zip(&composed)
+                            .filter(|(_, value)| {
+                                element.rendered_messages.contains(value)
+                                    || element.messages.contains(value)
+                            })
+                            .map(|(message, _)| message.clone())
+                            .collect();
+                        if !kept.is_empty() {
+                            let mut row = element.report.clone();
+                            row.full_text = Some(swage_context::report::element_full_text(&kept));
+                            row.token_count = tokeniser.count_messages(&kept);
+                            report.elements.push(row);
+                        }
+                    }
+                }
+            }
+            for element in supplied {
+                if !element.rendered_messages.is_empty()
+                    && !report.elements.iter().any(|row| row.name == element.name)
+                    && !report
+                        .declared_omissions
+                        .iter()
+                        .any(|row| row.element == element.name)
+                {
+                    report
+                        .declared_omissions
+                        .push(swage_context::report::DeclaredOmission {
+                            element: element.name,
+                            reason: format!(
+                                "Left out by {}. No reason was given.",
+                                self.served_as()
+                            ),
+                        });
+                }
             }
         }
         // What the plugin wrote itself came from no element, so it has a row
@@ -1269,7 +1311,8 @@ fn contains_run(messages: &[Value], run: &[Value]) -> bool {
 /// keyed to the call the model raised, so the call record (the model's
 /// call, with the result of what ran) and this record together reconstruct
 /// the turn.
-pub type CallHookRecorder = Arc<dyn Fn(CallHookRecord) + Send + Sync>;
+pub type CallHookRecorder =
+    Arc<dyn Fn(CallHookRecord) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// What a `tool_call` hook did to a call, beyond letting it go on.
 #[derive(Debug, Clone)]
@@ -1282,6 +1325,7 @@ pub enum CallHookRecord {
 /// registered secret values masked.
 #[derive(Debug, Clone)]
 pub struct RewrittenCall {
+    pub tool_call_record_id: Option<Uuid>,
     pub call_id: Option<String>,
     pub turn_id: Option<Uuid>,
     pub plugin: String,
@@ -1296,6 +1340,8 @@ pub struct RewrittenCall {
 /// the location it is attached at, apart from the reason the model reads.
 #[derive(Debug, Clone)]
 pub struct RefusedCall {
+    pub tool_call_record_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
     pub call_id: Option<String>,
     pub plugin: String,
     pub location: String,
@@ -1331,9 +1377,9 @@ impl PluginCallHook {
         }
     }
 
-    fn record(&self, record: CallHookRecord) {
+    async fn record(&self, record: CallHookRecord) {
         if let Some(recorder) = &self.recorder {
-            recorder(record);
+            recorder(record).await;
         }
     }
 }
@@ -1364,6 +1410,7 @@ impl ToolCallHook for PluginCallHook {
                         &self.secrets.current(),
                     );
                     self.record(CallHookRecord::Rewritten(RewrittenCall {
+                        tool_call_record_id: ctx.tool_call_record_id(),
                         call_id: ctx.call_id().map(str::to_owned),
                         turn_id: ctx.turn_id(),
                         plugin: slot.plugin.clone(),
@@ -1372,20 +1419,27 @@ impl ToolCallHook for PluginCallHook {
                         from_arguments: event.masked()["arguments"].clone(),
                         to_name: to_name.clone(),
                         to_arguments: recorded,
-                    }));
+                    }))
+                    .await;
                     params = event.restore_calls(rewritten)["arguments"].take();
                     name = to_name;
                 }
                 // The model is told the plugin's reason and nothing of the
                 // hook that gave it; the record names the hook.
-                HookAction::Veto(reason) => {
+                HookAction::Veto(mut reason) => {
+                    if let Some(text) = &mut reason {
+                        swage_core::secret_masking::mask_record_text(text, &self.secrets.current());
+                    }
                     self.record(CallHookRecord::Refused(RefusedCall {
+                        tool_call_record_id: ctx.tool_call_record_id(),
                         call_id: ctx.call_id().map(str::to_owned),
                         plugin: slot.plugin.clone(),
                         location: slot.hook_label("tool_call").to_owned(),
+                        turn_id: ctx.turn_id(),
                         name,
                         reason: reason.clone(),
-                    }));
+                    }))
+                    .await;
                     return CallHookDecision::Veto(reason);
                 }
             }
@@ -1416,6 +1470,7 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                     rewrite.plugin, rewrite.from_name, rewrite.to_name
                 ),
                 metadata: json!({
+                    "tool_call_record_id": rewrite.tool_call_record_id,
                     "call_id": rewrite.call_id,
                     "turn_id": rewrite.turn_id,
                     "location": rewrite.location,
@@ -1434,6 +1489,8 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                     refusal.plugin, refusal.location, refusal.name
                 ),
                 metadata: json!({
+                    "turn_id": refusal.turn_id,
+                    "tool_call_record_id": refusal.tool_call_record_id,
                     "call_id": refusal.call_id,
                     "location": refusal.location,
                     "name": refusal.name,
@@ -1441,11 +1498,18 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                 }),
             },
         };
-        tokio::spawn(async move {
+        // Record the decision before the next hook or step consumes it.
+        // A Stop can drop the wait without abandoning the write.
+        let write = state.record_writes.spawn(async move {
             if let Err(error) = storage.create_audit_event(event).await {
                 tracing::warn!(%error, "what a hook did to a tool call could not be recorded");
             }
         });
+        Box::pin(async move {
+            if let Err(error) = write.await {
+                tracing::warn!(%error, "the tool hook record could not be joined");
+            }
+        })
     })
 }
 
@@ -2540,6 +2604,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_composer_that_returns_only_history_leaves_the_other_elements_out() {
+        let composer = context_report_slot(
+            r#"swage.provide.slot("context_program", input => ({ messages: input.elements[1].messages }));"#,
+        ).await;
+        let tokeniser = swage_context::tokeniser::TiktokenTokeniser::new("gpt-4o");
+        let output = composer
+            .context_program(
+                &[
+                    Box::new(Element("prompts", "be brief")),
+                    Box::new(History(vec![ChatMessage::new(Role::User, "hello")])),
+                ],
+                &Default::default(),
+                &tokeniser,
+                "default",
+                &Default::default(),
+                || panic!("no named assembly requested"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            output
+                .report
+                .elements
+                .iter()
+                .map(|element| element.name.as_str())
+                .collect::<Vec<_>>(),
+            ["history"]
+        );
+        assert_eq!(output.report.declared_omissions[0].element, "prompts");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn context_report_retains_host_compactions_without_a_plugin_report() {
         let composer = context_report_slot(
             r#"swage.provide.slot("context_program", async (input) => {
@@ -2890,6 +2986,7 @@ mod tests {
         let recorded = Arc::clone(&records);
         let recorder: CallHookRecorder = Arc::new(move |record: CallHookRecord| {
             recorded.lock().unwrap().push(record);
+            Box::pin(std::future::ready(()))
         });
         let dispatcher_for = |hooks: Vec<(HookMode, PluginSlot)>| {
             let mut registry = ToolRegistry::new();
@@ -3019,6 +3116,7 @@ mod tests {
         let recorded = Arc::clone(&records);
         let recorder: CallHookRecorder = Arc::new(move |record: CallHookRecord| {
             recorded.lock().unwrap().push(record);
+            Box::pin(std::future::ready(()))
         });
         let dispatcher = ToolDispatcher::new(
             Arc::new(registry),

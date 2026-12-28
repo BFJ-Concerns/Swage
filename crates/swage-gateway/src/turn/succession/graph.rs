@@ -329,6 +329,7 @@ impl SummaryVisit {
             &self.state,
             call,
             StepRecord {
+                source: None,
                 session_id: self.session_id,
                 turn_id: self.turn_id,
                 site: self.site.as_str(),

@@ -178,7 +178,7 @@ impl ContextProgram<'_> {
             };
             let edited = after
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let composed: swage_protocol::plugin::ContextProgramOutput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     let messages = composed
@@ -298,7 +298,7 @@ impl ContextProgram<'_> {
             };
             let returned = steps
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let returned: ContextProgramInput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     accept_input(held, &given, returned, settings.tokeniser, &step.id)

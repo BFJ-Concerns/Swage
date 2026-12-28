@@ -17200,7 +17200,7 @@
           "$ref": "#/$defs/TurnChangeMaker"
         },
         "call_id": {
-          "description": "The tool call changed, and the tool the model named in it.",
+          "description": "The identifier of the affected tool call.",
           "type": [
             "string",
             "null"
@@ -17210,7 +17210,7 @@
           "$ref": "#/$defs/TurnChangePart"
         },
         "round": {
-          "description": "The round whose provider call was changed, where that is recorded.",
+          "description": "The round in which the change was made, where recorded.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -17226,6 +17226,7 @@
           ]
         },
         "tool": {
+          "description": "The tool the hook or step received, or the tool that produced the result.",
           "type": [
             "string",
             "null"
@@ -17302,6 +17303,7 @@
           "enum": [
             "summary",
             "tool_call",
+            "tool_refusal",
             "tool_result"
           ],
           "type": "string"
