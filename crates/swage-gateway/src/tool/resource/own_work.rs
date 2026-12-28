@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     OPERATION, ResourceRoutes, conversation_turn::CONVERSATION_TURN,
-    pending_question::PENDING_QUESTION, workflow_question::WORKFLOW_QUESTION,
+    workflow_question::WORKFLOW_QUESTION,
 };
 use crate::{
     config_change::{AgentCaller, RouteCaller},
@@ -21,12 +21,11 @@ use crate::{
     state::AppState,
 };
 
-const STAND_INS: [&ResourceRoutes; 3] = [&CONVERSATION_TURN, &PENDING_QUESTION, &WORKFLOW_QUESTION];
+const STAND_INS: [&ResourceRoutes; 2] = [&CONVERSATION_TURN, &WORKFLOW_QUESTION];
 
 /// What a call would act on in the person's place.
 enum ActedOn {
     Run(Uuid),
-    Question(Uuid),
     Conversation(Uuid),
 }
 
@@ -36,7 +35,6 @@ fn acted_on(operation: &str, params: &Value) -> Option<ActedOn> {
         "answer_workflow_run_hold" | "post_workflow_run_event" => {
             id(&params["path"]["id"]).map(ActedOn::Run)
         }
-        "answer_pending_question" => id(&params["path"]["id"]).map(ActedOn::Question),
         "submit_turn" => id(&params["body"]["conversation_id"]).map(ActedOn::Conversation),
         "invoke_offered_reply_control" | "invoke_reply_control" => {
             id(&params["path"]["id"]).map(ActedOn::Conversation)
@@ -79,10 +77,6 @@ pub(crate) async fn refuse_own_work(
             Some(run) => stand_in::refuse_own_run(state, &caller, &run).await,
             None => Ok(()),
         },
-        ActedOn::Question(id) => match state.storage.get_approval(id).await.map_err(failed)? {
-            Some(question) => stand_in::refuse_own_work(state, &caller, question.session_id).await,
-            None => Ok(()),
-        },
         ActedOn::Conversation(id) => stand_in::refuse_sending_to_own_work(state, &caller, id).await,
     };
     refusal.map_err(|error| crate::tool::configuration_call_error(kind, error))
@@ -106,6 +100,6 @@ mod tests {
             }
         }
         let kinds = STAND_INS.map(|resource| resource.resource);
-        assert_eq!(kinds, swage_tool::configuration::STAND_INS);
+        assert_eq!(&kinds, swage_tool::configuration::STAND_INS);
     }
 }

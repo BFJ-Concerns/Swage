@@ -78,6 +78,7 @@ tokio-tungstenite = "0.30"
 jsonschema = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 swage-outbound-tls = { path = "../swage-outbound-tls", features = ["test-fixtures"] }
 swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 swage-gateway = { path = ".", features = ["test-fixtures"] }

@@ -152,8 +152,8 @@ fn an_agent() -> RouteCaller {
         tool: "schedule",
         session_id: Uuid::new_v4(),
         agent_id: "gateway".into(),
-        policy: None,
         turn_id: None,
+        access: None,
         reply_control: None,
     })
 }

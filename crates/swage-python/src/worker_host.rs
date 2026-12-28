@@ -2280,7 +2280,9 @@ print([name for name in dir(swage) if name.startswith("memory_")])
                 assert_eq!(name, "shell");
                 assert_eq!(
                     arguments,
-                    serde_json::json!({"command": "echo waiting", "timeout_secs": 600})
+                    serde_json::json!({
+                        "command": "echo waiting", "timeout_secs": 600, "needs": ["login:mail"],
+                    })
                 );
                 tokio::time::sleep(Duration::from_millis(2500)).await;
                 Ok(serde_json::json!({ "output": "answered" }))
@@ -2293,7 +2295,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         let execution = runtime
             .execute_python(
                 &mut worker,
-                "print(swage.shell('echo waiting', timeout_secs=600)['output'])",
+                "print(swage.shell('echo waiting', timeout_secs=600, needs=['login:mail'])['output'])",
                 directory.path(),
                 &SlowToolHost,
             )

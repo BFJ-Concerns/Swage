@@ -133,6 +133,7 @@ async fn remove_ended_following(
             }
             ended = &mut sweep => {
                 follow_sweep(ended);
+                announce_logins_changed(&state);
                 finished = true;
             }
             () = tokio::time::sleep(interval) => {}
@@ -153,6 +154,13 @@ fn follow_sweep(ended: Result<(), tokio::task::JoinError>) {
     if let Err(error) = ended {
         tracing::error!(%error, "removing logins that have reached their end broke off");
     }
+}
+
+/// Tell every page that shows logins, or waits for one, to read them again.
+pub(crate) fn announce_logins_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::LoginsChanged);
 }
 
 /// `record` as an agent names it and the person is asked about it.
@@ -184,6 +192,27 @@ pub(crate) fn add_to(access: &mut RunAccess, logins: &[SecretRecord], agent_id: 
             continue;
         };
         list.push(resource(login));
+    }
+}
+
+/// Hold `access`, the account another run handed its work on with, to what the
+/// person has decided about each of `logins` since: one they keep from an agent
+/// the work came through is ruled out, and one marked since it was handed on
+/// waits for a new yes.
+pub(crate) fn hold_to(access: &mut RunAccess, logins: &[SecretRecord]) {
+    for login in logins {
+        let resource = resource(login);
+        if access.agents.iter().any(|agent| !admits(login, agent)) {
+            access.refused.push(resource);
+            continue;
+        }
+        if access.login_marks.get(&login.id) == Some(&login.times_marked) {
+            continue;
+        }
+        access.held.retain(|held| !held.covers(&resource));
+        if login.details.waits_for_yes {
+            access.asks.push(resource);
+        }
     }
 }
 
@@ -330,13 +359,7 @@ mod tests {
         ] {
             let mut access = RunAccess {
                 preset,
-                refused: Vec::new(),
-                asks: Vec::new(),
-                workspaces: Vec::new(),
-                held: Vec::new(),
-                own: Vec::new(),
-                logins_unread: false,
-                handed_on: None,
+                ..RunAccess::default()
             };
             add_to(&mut access, &logins, "post");
             let standings = logins

@@ -192,7 +192,9 @@ mod tests {
         .concat();
         let (_directory, store) = carried("0.2.0", &rows);
 
-        let held_by = json!([{ "session": "reads", "preset": "read_only" }]);
+        let held_by = json!([
+            { "session": "reads", "preset": "workspace", "ask_before_changes": true }
+        ]);
         let added: Vec<(String, String, String)> = store
             .prepare(
                 "SELECT entity_kind, entity_id, metadata_json FROM audit_events
@@ -286,10 +288,11 @@ mod tests {
         .concat();
         let (_directory, store) = carried("0.2.0", &rows);
 
-        let added: Vec<(String, String, String, bool)> = store
+        let added: Vec<(String, String, String, Option<bool>, bool)> = store
             .prepare(
                 "SELECT entity_id, json_extract(metadata_json, '$.held_by[0].session'),
                         json_extract(metadata_json, '$.held_by[0].preset'),
+                        json_extract(metadata_json, '$.held_by[0].ask_before_changes'),
                         json_extract(metadata_json, '$.whole')
                  FROM audit_events
                  WHERE event_kind = 'work_behind' AND created_at <> 'then' AND session_id IS NULL
@@ -297,7 +300,13 @@ mod tests {
             )
             .unwrap()
             .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })
             .unwrap()
             .collect::<Result<_, _>>()
@@ -305,15 +314,16 @@ mod tests {
         assert_eq!(
             added,
             [
-                ("kept", "reads", "read_only", true),
-                ("old", "reads", "read_only", true),
-                ("old", "works", "workspace", true),
-                ("run", "reads", "read_only", false),
+                ("kept", "reads", "workspace", Some(true), true),
+                ("old", "reads", "workspace", Some(true), true),
+                ("old", "works", "workspace", None, true),
+                ("run", "reads", "workspace", Some(true), false),
             ]
-            .map(|(id, session, preset, whole)| (
+            .map(|(id, session, preset, asks, whole)| (
                 id.to_owned(),
                 session.to_owned(),
                 preset.to_owned(),
+                asks,
                 whole
             ))
         );

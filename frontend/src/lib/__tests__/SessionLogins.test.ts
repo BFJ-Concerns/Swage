@@ -5,6 +5,7 @@ import { fromStore, writable } from "svelte/store";
 import SessionLogins from "../components/SessionLogins.svelte";
 import { createSeparateLogin, fetchScheduleRuns, listSchedules } from "../api/operator";
 import { makeSchedule } from "./fixtures/schedules";
+import { loginDrafts } from "../login-drafts.svelte";
 import * as generated from "../protocol/client";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
 import type { ServerEvent } from "../types";
@@ -30,7 +31,13 @@ beforeEach(() => {
   vi.mocked(listSchedules).mockResolvedValue({ schedules: [] });
   vi.mocked(fetchScheduleRuns).mockResolvedValue({ runs: [] });
 });
-afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.clearAllMocks(); });
+afterEach(() => {
+  unmount(component);
+  document.body.innerHTML = "";
+  vi.clearAllMocks();
+  // As a reload of the page does.
+  for (const key of Object.keys(loginDrafts)) delete loginDrafts[key];
+});
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
@@ -103,7 +110,7 @@ it("offers the login the person has of that name, or to enter another", async ()
   const already_stored = {
     id: "l1", name: "Mail", material_kind: "password", scope_kind: "global", details: { username: "ada", agents: ["diary"] },
   };
-  asks(request({ already_stored }));
+  asks(request({ already_stored, already_stored_fits: true }));
   vi.mocked(generated.allowStoredLogin).mockResolvedValue(request({ state: "stored" }) as never);
   await show();
   const box = document.querySelector("[role=dialog]")!;
@@ -164,10 +171,9 @@ it("adds a separate login while a request and its draft wait", async () => {
   name.value = " MAIL ";
   name.dispatchEvent(new Event("input", { bubbles: true }));
   type("separate value");
+  vi.mocked(createSeparateLogin).mockRejectedValueOnce(new Error("An agent is waiting for a login with that name. Give this login a different name or answer the request."));
   button("Store login").click();
   await settle();
-  expect(createSeparateLogin).not.toHaveBeenCalled();
-  expect(generated.listLoginRequests).toHaveBeenLastCalledWith();
   expect(document.querySelector("[role=alert]")?.textContent).toContain("different name");
   name.value = "backups";
   name.dispatchEvent(new Event("input", { bubbles: true }));
@@ -175,7 +181,7 @@ it("adds a separate login while a request and its draft wait", async () => {
   choose("Schedule", "schedule-1");
   button("Store login").click();
   await settle();
-  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({
+  expect(createSeparateLogin).toHaveBeenLastCalledWith(expect.objectContaining({
     name: "backups", value: "separate value",
     details: expect.objectContaining({ agents: ["writer"], kept_until: { kind: "schedule", schedule_id: "schedule-1" } }),
   }));
@@ -228,7 +234,7 @@ it("keeps what is typed when a login of that name turns up, and when the request
     id: "l1", name: "mail", material_kind: "password", scope_kind: "global", scope_id: null,
     details: { agents: ["tidier"] }, status: "active",
   };
-  asks(request({ already_stored: stored }));
+  asks(request({ already_stored: stored, already_stored_fits: true }));
   signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
   await settle();
   expect(value()!.value).toBe("s3cret");
@@ -356,7 +362,7 @@ it("shows an error from letting an agent use a login with that request alone", a
   await show();
   type("s3cret");
   await settle();
-  asks(request({ already_stored }), second);
+  asks(request({ already_stored, already_stored_fits: true }), second);
   signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
   await settle();
   vi.mocked(generated.allowStoredLogin).mockRejectedValue(new Error("The login has changed."));
@@ -368,4 +374,79 @@ it("shows an error from letting an agent use a login with that request alone", a
   await settle();
   expect(document.querySelector("[role=dialog]")!.textContent).toContain("bank");
   expect(document.querySelector("[role=alert]")).toBeNull();
+});
+
+it("has what was typed when the person comes back from Settings", async () => {
+  asks(request());
+  await show();
+  type("half a passw");
+  await settle();
+  unmount(component);
+  await show();
+  expect(value()!.value).toBe("half a passw");
+
+  // Whatever was typed for a request that is answered meanwhile is dropped.
+  unmount(component);
+  asks();
+  await show();
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+  expect(loginDrafts).toEqual({});
+});
+
+it("follows an agent that puts right what it asks for, and keeps the password", async () => {
+  asks(request({ username: "ada" }));
+  await show();
+  type("s3cret");
+  asks(request({ id: "r2", username: "grace", site: "https://mail.example.org" }));
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  expect(document.querySelectorAll("[role=dialog]")).toHaveLength(1);
+  expect(value()!.value).toBe("s3cret");
+  expect(document.body.textContent).toContain("Writer has changed what it asks for");
+  expect(document.body.textContent).not.toContain("answered since");
+  vi.mocked(generated.storeRequestedLogin).mockResolvedValue(request({ state: "stored" }) as never);
+  button("Store login").click();
+  await settle();
+  expect(generated.storeRequestedLogin).toHaveBeenCalledWith("r2", expect.objectContaining({
+    value: "s3cret", site: "https://mail.example.org", details: expect.objectContaining({ username: "grace" }),
+  }));
+});
+
+it("goes on with what was typed when the same thing is asked for again", async () => {
+  asks(request());
+  await show();
+  type("s3cret");
+  asks(request({ id: "r2" }));
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  expect(value()!.value).toBe("s3cret");
+  expect(document.querySelector("[role=dialog] [role=status]")).toBeNull();
+});
+
+it("notices a login of that name stored elsewhere, and asks for another name where it will not do", async () => {
+  asks(request());
+  await show();
+  const already_stored = {
+    id: "l1", name: "mail", material_kind: "password", scope_kind: "site", scope_id: "https://example.com", details: {},
+  };
+  asks(request({ already_stored, already_stored_fits: false }));
+  signal({ type: "logins_changed" });
+  await settle();
+  const box = document.querySelector("[role=dialog]")!;
+  expect(box.textContent).toContain("for https://example.com only");
+  expect(box.textContent).toContain("another name");
+  expect(button("Let Writer use mail")).toBeUndefined();
+  expect(value()).not.toBeNull();
+});
+
+it("says that the requests could not be read, and tries again", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.mocked(generated.listLoginRequests).mockRejectedValue(new Error("503"));
+  await show();
+  expect(document.querySelector("[role=alert]")!.textContent).toContain("Could not check whether an agent is waiting");
+  asks(request());
+  button("Try again").click();
+  await settle();
+  expect(document.querySelector("[role=alert]")).toBeNull();
+  expect(document.querySelector("[role=dialog]")!.textContent).toContain("mail");
 });

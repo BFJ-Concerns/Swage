@@ -25,7 +25,7 @@ use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
 use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
 use super::requests::{
-    ActionKind, Asked, COMMAND_TOOL, EDIT_TOOL, OwnAction, READ_TOOL, WRITE_TOOL,
+    ActionKind, Asked, COMMAND_TOOL, EDIT_TOOL, OwnAction, OwnSandbox, READ_TOOL, WRITE_TOOL,
 };
 
 /// The program's folder of settings for turns run here, beside its others.
@@ -437,6 +437,7 @@ impl Work<'_> {
         let asked = self.task.asks.send(Asked::Action {
             action: OwnAction {
                 parts: vec![self.action(call)],
+                id: call["toolCallId"].as_str().unwrap_or_default().to_owned(),
                 request: call.clone(),
             },
             answer: sender,
@@ -444,7 +445,7 @@ impl Work<'_> {
         if asked.is_ok() {
             let call = own_call(call);
             self.answers.push(Box::pin(async move {
-                let allowed = decided.await.ok()?;
+                let allowed = decided.await.ok()?.allowed;
                 Some(Reply {
                     message: answer(allowed),
                     lets: (allowed && may_allow).then_some(call),
@@ -483,8 +484,12 @@ impl Work<'_> {
         match (call["name"].as_str(), call["kind"].as_str()) {
             (Some("run_command"), _) => ActionKind::Command {
                 shown: json!({ "command": input["CommandLine"] }),
-                directory: None,
-                confined: input["BypassSandbox"] != true,
+                sandbox: if input["BypassSandbox"] == true {
+                    OwnSandbox::Open
+                } else {
+                    OwnSandbox::Roots
+                },
+                named: None,
             },
             (Some("read_file"), _) => ActionKind::Read {
                 paths: touched(call),

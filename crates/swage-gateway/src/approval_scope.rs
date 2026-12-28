@@ -95,6 +95,44 @@ fn restore_approval_waiter(
     }
 }
 
+/// How long an answer waits for whatever has a question in hand to be done
+/// with it: another answer being stored, or the turn letting go of it.
+const IN_HAND_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `approval` as it stands now. A page can have read it before the turn that
+/// asked let go of it, and an answer is given to whoever has it now, so one
+/// that is changing hands is waited for.
+async fn as_it_stands(
+    state: &AppState,
+    approval: &ApprovalRequest,
+) -> Result<ApprovalRequest, ApiError> {
+    let give_up = tokio::time::Instant::now() + IN_HAND_FOR;
+    loop {
+        // Read before the question is, since whoever has it in hand lets go
+        // only once the store says what became of it.
+        let in_hand = state
+            .approval_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&approval.id)
+            .is_some_and(|slot| slot.sender.is_none());
+        let now = state
+            .storage
+            .get_approval(approval.id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .ok_or_else(|| ApiError::not_found("approval", approval.id))?;
+        if !in_hand
+            || now.state != swage_storage::ApprovalState::Pending
+            || now.owner != approval.owner
+            || tokio::time::Instant::now() >= give_up
+        {
+            return Ok(now);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Said to whoever answers yes to a question that only handing the page back
 /// answers.
 const HAND_THE_PAGE_BACK: &str = "Opening the page and handing it back is what answers this. Open \
@@ -123,7 +161,7 @@ pub(crate) async fn end_sign_in(
         reason: (ending == Ending::NotReturned)
             .then(|| "The person finished, but the page stopped answering and closed.".into()),
     };
-    settle(state, question, decision, &[]).await
+    settle(state, question, decision).await
 }
 
 /// End a sign-in question without attributing an answer to the person.
@@ -159,37 +197,41 @@ pub(crate) async fn leave_unanswered(
     Ok(())
 }
 
-/// Answer a question as the person, or an agent in their place, decides.
+/// Answer a question as the person decides, or as an agent refuses it.
 /// No yes answers one that asks the person to use an agent's page: that they
 /// have done so is told by their handing it back ([`end_sign_in`]).
 pub(crate) async fn decide_approval(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
-    leaves_out: &[uuid::Uuid],
 ) -> Result<(), ApiError> {
     if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
         return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
     }
-    settle(state, approval, decision, leaves_out).await
+    settle(state, approval, decision).await
 }
 
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
 ///
-/// `leaves_out` is the work an allowing answer does not apply to where it
-/// is remembered: empty for the person's own answer, and the answering
-/// agent's lineage where an agent answers in their place
-/// ([`crate::stand_in::work_left_out`]).
+/// An allowing answer reaches here only from the person: an agent may refuse
+/// a question and never allow one (`crate::handlers::approvals`).
 async fn settle(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
-    leaves_out: &[uuid::Uuid],
 ) -> Result<(), ApiError> {
     use swage_storage::ApprovalState;
 
-    if approval.state != ApprovalState::Pending {
+    // Allowing after all is a choice made on a question seen refused. One seen
+    // open and closed meanwhile has had its answer.
+    let seen_settled = approval.state != ApprovalState::Pending;
+    let approval = &as_it_stands(state, approval).await?;
+    if approval.state != ApprovalState::Pending
+        && !(seen_settled
+            && decision.is_approved()
+            && crate::question::waiting::allowable_after_all(approval))
+    {
         return Err(ApiError::conflict(format!(
             "approval request is {}; retry the operation",
             approval.state
@@ -199,13 +241,22 @@ async fn settle(
     let refused_scope = || {
         ApiError::validation("this question does not offer an answer with that scope".to_string())
     };
+    if approval.state != ApprovalState::Pending {
+        return crate::question::waiting::decide(state, approval, decision).await;
+    }
     let waiting_turn = match approval.owner {
         QuestionOwner::Turn(id) => Some(id),
         QuestionOwner::ReplyAction(_) => None,
         // A session's question has no live waiter: the answer itself makes
         // the change it asked about, or records its refusal.
+        QuestionOwner::Session(_)
+            if approval.subject
+                != swage_protocol::client::question::QuestionSubject::Unrestricted =>
+        {
+            return crate::question::waiting::decide(state, approval, decision).await;
+        }
         QuestionOwner::Session(_) => {
-            return crate::permission_preset::decide(state, approval, decision, leaves_out).await;
+            return crate::permission_preset::decide(state, approval, decision).await;
         }
     };
     // The waiter is claimed first, so that an answer to a question whose
@@ -222,7 +273,7 @@ async fn settle(
     // Count at the answer, before writing anything. The same count travels
     // with the waiting call and guards any longer-lived grant.
     let login = if decision.is_approved() {
-        match login_at_answer(state, &approval.subject).await {
+        match crate::question::login_at_answer(state, &approval.subject).await {
             Ok(login) => login,
             Err(error) => {
                 restore_approval_waiter(state, approval, sender);
@@ -239,8 +290,9 @@ async fn settle(
     // An answer that cannot be kept still settles the question it was given
     // to, for the one call that waits.
     let (keep, unkept) = if decision.is_approved() {
-        match crate::question::answer_to_keep(state, approval, decision.scope, leaves_out).await {
-            Ok(keep) => (keep, None),
+        match crate::question::answers_to_remember(state, approval, decision.scope).await {
+            // A turn waits on one thing at a time.
+            Ok(mut keep) => (keep.pop(), None),
             Err(error) => (None, Some(error)),
         }
     } else {
@@ -278,6 +330,10 @@ async fn settle(
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
             .ok_or_else(|| ApiError::not_found("approval", approval.id))?;
+        // The gateway is stopping, and has left the question open for later.
+        if current.state == ApprovalState::Pending && current.owner != approval.owner {
+            return crate::question::waiting::decide(state, &current, decision).await;
+        }
         return Err(ApiError::conflict(format!(
             "approval request is {}; retry the operation",
             current.state
@@ -310,30 +366,6 @@ async fn settle(
         ));
     }
     Ok(())
-}
-
-async fn login_at_answer(
-    state: &AppState,
-    subject: &swage_protocol::client::question::QuestionSubject,
-) -> Result<Option<(uuid::Uuid, u32)>, ApiError> {
-    use swage_protocol::client::question::QuestionSubject;
-    use swage_protocol::client::resource::ResourceItem;
-
-    let id = match subject {
-        QuestionSubject::Secret { secret_id, .. } => *secret_id,
-        QuestionSubject::Resource { resource } => match resource.item {
-            ResourceItem::Login { id: Some(id), .. } => id,
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    let record = state
-        .storage
-        .get_secret(id)
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .ok_or_else(|| ApiError::not_found("login", id))?;
-    Ok(Some((id, record.times_marked)))
 }
 
 /// Unactionable gates may expire only a pending row.

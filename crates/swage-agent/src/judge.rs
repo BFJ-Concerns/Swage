@@ -8,8 +8,8 @@
 //! unattended session nobody is watching, so without a yes — a refusal or an
 //! unreadable verdict — the request fails closed and the model is told why.
 //! The judge is off unless the operator switches it on; while it is off, an
-//! attended request goes straight to the person, an unattended one is
-//! refused, and neither leaves a judgement in the record.
+//! attended request goes straight to the person, an unattended one is left
+//! with them, and neither leaves a judgement in the record.
 //!
 //! The agent runtime owns the seam and the fail-closed rule; what judges, and
 //! how, is the caller's: the gateway supplies a [`RequestJudge`] backed by its
@@ -160,7 +160,8 @@ pub trait RequestJudge: Send + Sync {
 
     /// Whether the operator has switched this judge on. One that is off
     /// answers nothing and leaves nothing in the record: an attended
-    /// request goes straight to the person, an unattended one is refused.
+    /// request goes straight to the person, and an unattended one is left
+    /// with them.
     fn is_configured(&self) -> bool {
         true
     }
@@ -219,27 +220,6 @@ pub(crate) fn refused_feedback(
             judgement.reason
         ),
     }
-}
-
-/// What the model reads when an unattended turn asks for a location
-/// beyond its grants and no judge is switched on to answer for it.
-pub(crate) fn unanswered_location_feedback(tool_name: &str, path: &str, access: &str) -> String {
-    format!(
-        "Tool error: `{tool_name}` may not {access} `{path}`: the location lies outside this \
-         session's granted locations, and in this turn nobody is asked to allow a request beyond \
-         them. The call did not run. Work within the session's granted locations; if the task cannot be done \
-         without this location, say so in your reply, naming the location and why it is needed."
-    )
-}
-
-/// What the model reads when a read-only session refuses a location nobody
-/// has answered for.
-pub(crate) fn read_only_location_feedback(tool_name: &str, path: &str, access: &str) -> String {
-    format!(
-        "Tool error: `{tool_name}` may not {access} `{path}`: the location lies outside this \
-         read-only session's granted locations, and a read-only session asks nobody to allow \
-         more. The call did not run."
-    )
 }
 
 /// What the model reads above a result the judge let through.

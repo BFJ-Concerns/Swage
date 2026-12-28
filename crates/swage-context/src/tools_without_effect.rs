@@ -32,9 +32,8 @@ fn why_and_where(reason: ToolWithoutEffectReason) -> String {
     let setting = |field: &str| SETTINGS_DOCUMENT.label(&["tools", field]);
     match reason {
         ToolWithoutEffectReason::NotAllowed => format!(
-            "not granted by the installation's {}, under {TOOL_SETTINGS}. A tool is granted \
-             by naming it in those rules, or a bundle that holds it; a `*` there leaves some \
-             tools out.",
+            "not granted by the installation's {}, under {TOOL_SETTINGS}. Those rules give \
+             the agent its starting tools by name or bundle, with `*` covering every tool.",
             setting("allow")
         ),
         ToolWithoutEffectReason::Denied => format!(
@@ -50,9 +49,8 @@ fn why_and_where(reason: ToolWithoutEffectReason) -> String {
         ToolWithoutEffectReason::WithheldByFile => "withheld by the tool rules in the \
              `config.toml` of the topic or of the agent, under `[tools]`, which is where \
              this is changed whatever the installation's rules grant. An `allow` list in \
-             that file stands in place of the installation's and grants only what it names, \
-             with a `*` leaving some tools out; a `deny` list in that file withholds every \
-             tool a rule in it matches."
+             that file replaces the installation's list of starting tools, with `*` covering \
+             every tool. A `deny` list in that file withholds every tool its rules match."
             .to_owned(),
         ToolWithoutEffectReason::InstallationBundle => format!(
             "the name of one of the installation's {}, under {TOOL_SETTINGS}. An agent \

@@ -253,6 +253,39 @@
         }
       ]
     },
+    "LeftOutMiddle": {
+      "description": "The middle of a stream, with a note in its place.",
+      "properties": {
+        "before_rest": {
+          "description": "The end of what was left out.",
+          "type": "string"
+        },
+        "bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "$ref": "#/$defs/Range_of_uint"
+        },
+        "of": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stream": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stream",
+        "note",
+        "before_rest",
+        "bytes",
+        "of"
+      ],
+      "type": "object"
+    },
     "PythonExecuteToolConfig": {
       "additionalProperties": false,
       "description": "Child-process Python execution, shared by python-backed features.",
@@ -321,6 +354,25 @@
         "bundled_then_system"
       ],
       "type": "string"
+    },
+    "Range_of_uint": {
+      "properties": {
+        "end": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
     },
     "RequireApprovalEntry": {
       "anyOf": [
@@ -518,6 +570,97 @@
       ],
       "type": "object"
     },
+    "TextAroundCuts": {
+      "description": "What the output of a tool that returns text in part holds beside its own\nfields.",
+      "properties": {
+        "text_around_cuts": {
+          "items": {
+            "$ref": "#/$defs/TextCut"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "text_around_cuts"
+      ],
+      "type": "object"
+    },
+    "TextCut": {
+      "description": "One text cut from a longer one. Places are byte offsets in the `output`\nfield beside it.",
+      "oneOf": [
+        {
+          "description": "The beginning of a text, or all of one that was broken off. A\n`follow_up` that carries on from its end does so from the start of a\nvalue the end was inside.",
+          "properties": {
+            "kind": {
+              "const": "leading",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A page from anywhere in a text. A value its edges are inside is part\nof it as the marker, and the next page begins behind that value.",
+          "properties": {
+            "after": {
+              "type": "string"
+            },
+            "before": {
+              "type": "string"
+            },
+            "goes_on": {
+              "description": "Whether the text goes on behind `after`.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "page",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "before",
+            "after",
+            "goes_on"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One of a command's streams.",
+          "properties": {
+            "broken_off": {
+              "description": "Whether the stream was broken off where it ends here.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "stream",
+              "type": "string"
+            },
+            "middle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftOutMiddle"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "shown": {
+              "$ref": "#/$defs/Range_of_uint"
+            }
+          },
+          "required": [
+            "kind",
+            "shown",
+            "broken_off"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ToolConfig": {
       "additionalProperties": false,
       "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nfields without a label have no Settings control, and a general save\ncarries them unchanged.",
@@ -635,10 +778,15 @@
     "launch_policy": {
       "$ref": "#/$defs/SandboxPolicy",
       "description": "Value decoded from the launch environment."
+    },
+    "tool_output": {
+      "$ref": "#/$defs/TextAroundCuts",
+      "description": "Fields the `output` of a tool call's result can hold."
     }
   },
   "required": [
     "ipc_message",
+    "tool_output",
     "launch_policy"
   ],
   "title": "SandboxSurface",

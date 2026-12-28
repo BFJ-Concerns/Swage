@@ -298,7 +298,14 @@ pub(super) async fn project_agent_events<T>(
         if let AgentEvent::Token { content } = &event {
             state.turn_followers.token(prepared_turn_id, content);
         }
+        let asked = match &event {
+            AgentEvent::ApprovalRequired { approval_id, .. } => Some(*approval_id),
+            _ => None,
+        };
         let unshown = live.show(turn_id.unwrap_or(prepared_turn_id), event);
+        if let Some(question) = asked {
+            crate::question::chats::tell_of(state, question);
+        }
         if asks_or_answers {
             // A request waiting on the person, or its answer, changes what
             // views of running work show for the session.

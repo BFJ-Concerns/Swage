@@ -243,6 +243,8 @@ pub(super) struct RuntimeLaunch<'a> {
     /// What the session's commands may reach on this machine, or none where
     /// a remote device runs them.
     pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
+    /// What the turn may use, for the work it hands on.
+    pub(super) access: Arc<super::TurnAccess>,
     pub(super) report_json: &'a mut serde_json::Value,
     pub(super) ws_tx: &'a mpsc::UnboundedSender<ServerEvent>,
     pub(super) user_message: String,
@@ -288,6 +290,7 @@ pub(super) async fn launch_turn_runtime(
         agent_call_scope,
         sandbox_guard,
         reach,
+        access,
         report_json,
         ws_tx,
         user_message,
@@ -326,7 +329,8 @@ pub(super) async fn launch_turn_runtime(
             state.clone(),
         )))
         .delegation_handler(Arc::new(
-            GatewayDelegationHandler::new(state.clone()).with_stop(admission.authority_stop()),
+            GatewayDelegationHandler::new(state.clone(), access)
+                .with_stop(admission.authority_stop()),
         ))
         .failure_explanation(Arc::new(failure_wording.clone()))
         .interruption(Arc::clone(&state.turn_interruption))

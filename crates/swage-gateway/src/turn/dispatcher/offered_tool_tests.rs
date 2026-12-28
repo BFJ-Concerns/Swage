@@ -118,8 +118,9 @@ swage.provide.tool("whole_demo", () => null);
     let place = QuestionPlace {
         session_id: session.id,
         topic_id: Some(topic.id),
+        ..Default::default()
     };
-    let answers = crate::question::SessionAnswers::applying(
+    let answers = crate::question::SessionAnswers::applying_now(
         ["scoped_demo", "whole_demo"].map(|name| {
             swage_protocol::client::question::RememberedAnswer {
                 subject: tool_question(name),

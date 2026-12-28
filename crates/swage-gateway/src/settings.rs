@@ -403,6 +403,40 @@ struct SettingsAudit<'a> {
 }
 
 impl SettingsAudit<'_> {
+    async fn record_changes(
+        &self,
+        state: &AppState,
+        entity: SettingsEntity<'_>,
+    ) -> Result<(), ApiError> {
+        let mut changed = self.record(state, entity).await?;
+        // Moving the default model can also change the provider that lost it.
+        let addressed = match entity {
+            SettingsEntity::Document => None,
+            SettingsEntity::ModelProvider(id) => Some(id),
+        };
+        let providers: std::collections::BTreeSet<_> = [self.before, self.after]
+            .into_iter()
+            .flat_map(|settings| {
+                settings
+                    .providers
+                    .keys()
+                    .chain(settings.models.values().map(|model| &model.provider_id))
+            })
+            .filter(|id| Some(id.as_str()) != addressed)
+            .collect();
+        for id in providers {
+            changed |= self
+                .record(state, SettingsEntity::ModelProvider(id))
+                .await?;
+        }
+        if changed {
+            let _ = state
+                .broadcast
+                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        }
+        Ok(())
+    }
+
     async fn record(&self, state: &AppState, entity: SettingsEntity<'_>) -> Result<bool, ApiError> {
         let default_provider = self
             .after
@@ -938,7 +972,7 @@ pub async fn save_settings(
         state,
         ConfigChangeCaller::OPERATOR_HTTP,
         &[],
-        |document, prior| {
+        |document, _, prior| {
             let mut request = request;
             if let Some(baseline) = request.runtime_baseline.take() {
                 request.runtime = apply_runtime_edits(
@@ -1080,59 +1114,114 @@ pub async fn apply_settings_change_expecting(
             .map(|(setting, _)| setting)
             .collect(),
     };
-    let named: Vec<String> = change.keys().cloned().collect();
-    change_settings_adopting(state, caller, &adopting, |document, _| {
-        let mut base = serde_json::to_value(&*document)
-            .map_err(|error| ApiError::validation(error.to_string()))?;
-        let config = state.active_config();
-        let running = serde_json::to_value(&config.runtime)
-            .map_err(|error| ApiError::validation(error.to_string()))?;
-        refuse_what_a_change_cannot_carry(&config, &base, &running, &change)?;
-        let general = swage_protocol::client::runtime_settings::general_save_fields();
-        for section in named
-            .iter()
-            .chain(expecting.iter().flat_map(|read| read.keys()))
-        {
-            if let Some(fields) = general.get(section) {
-                let values: serde_json::Map<String, Value> = fields
-                    .iter()
-                    .filter_map(|field| {
-                        running[section.as_str()]
-                            .get(field)
-                            .map(|value| (field.clone(), value.clone()))
-                    })
-                    .collect();
-                base[section.as_str()] = Value::Object(values);
-            }
-        }
-        if let Some(read) = &expecting
-            && let Some(setting) = held_otherwise(&base, read)
-        {
-            return Err(ApiError::conflict(format!(
-                "Nothing was changed. `{}` has been changed since it was read, and this change \
-                 was made for what it held then. Read the settings again to see what it holds \
-                 now.",
-                setting.join(".")
-            )));
-        }
-        let mut changed = base.clone();
-        swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
-        if made_by == ChangeMadeBy::Agent {
-            refuse_what_an_agent_may_not_reach(&base, &changed, &change)?;
-        }
-        *document = serde_json::from_value(changed).map_err(|error| {
-            ApiError::validation(format!(
-                "The change does not fit the Settings document: {error}."
-            ))
-        })?;
-        clear_what_a_save_would_keep(document, &change)?;
-        settle_the_named_default(document, &change)?;
-        Ok(SettingsEdit {
-            action: "change_settings",
-            summary: format!("changed {}", named.join(", ")),
-        })
+    change_settings_adopting(state, caller, &adopting, |document, listings, _| {
+        lay_change_over(
+            state,
+            document,
+            listings,
+            made_by,
+            &change,
+            expecting.as_ref(),
+        )
     })
     .await
+}
+
+/// Put settings back that an agent changed. `still_to_go_back` is asked under
+/// the configuration write lock for the change that does it, so a value
+/// somebody saves meanwhile is seen and left; where it names none, nothing is
+/// saved. Returns whether anything was.
+pub(crate) async fn put_settings_back(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    still_to_go_back: impl FnOnce() -> serde_json::Map<String, Value>,
+) -> Result<bool, ApiError> {
+    let mut nothing_left = false;
+    let saved = change_settings_adopting(state, caller, &[], |document, listings, _| {
+        let change = still_to_go_back();
+        if change.is_empty() {
+            nothing_left = true;
+            return Err(ApiError::validation(
+                "Nothing is left of the change to put back.".to_owned(),
+            ));
+        }
+        lay_change_over(
+            state,
+            document,
+            listings,
+            ChangeMadeBy::Person,
+            &change,
+            None,
+        )
+    })
+    .await;
+    match saved {
+        Ok(_) => Ok(true),
+        Err(_) if nothing_left => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Lay `change` over the document a save starts from, unless the document
+/// holds a setting `expecting` names otherwise than it says.
+fn lay_change_over(
+    state: &AppState,
+    document: &mut SaveSettingsRequest,
+    listings: &mut swage_config::ModelListings,
+    made_by: ChangeMadeBy,
+    change: &serde_json::Map<String, Value>,
+    expecting: Option<&serde_json::Map<String, Value>>,
+) -> Result<SettingsEdit, ApiError> {
+    let named: Vec<String> = change.keys().cloned().collect();
+    let mut base = serde_json::to_value(&*document)
+        .map_err(|error| ApiError::validation(error.to_string()))?;
+    let config = state.active_config();
+    let running = serde_json::to_value(&config.runtime)
+        .map_err(|error| ApiError::validation(error.to_string()))?;
+    refuse_what_a_change_cannot_carry(&config, &base, &running, change)?;
+    let general = swage_protocol::client::runtime_settings::general_save_fields();
+    for section in named
+        .iter()
+        .chain(expecting.iter().flat_map(|read| read.keys()))
+    {
+        if let Some(fields) = general.get(section) {
+            let values: serde_json::Map<String, Value> = fields
+                .iter()
+                .filter_map(|field| {
+                    running[section.as_str()]
+                        .get(field)
+                        .map(|value| (field.clone(), value.clone()))
+                })
+                .collect();
+            base[section.as_str()] = Value::Object(values);
+        }
+    }
+    if let Some(read) = expecting
+        && let Some(setting) = held_otherwise(&base, read)
+    {
+        return Err(ApiError::conflict(format!(
+            "Nothing was changed. `{}` has been changed since it was read, and this change \
+             was made for what it held then. Read the settings again to see what it holds \
+             now.",
+            setting.join(".")
+        )));
+    }
+    let mut changed = base.clone();
+    swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
+    if made_by == ChangeMadeBy::Agent {
+        refuse_what_an_agent_may_not_reach(&base, &changed, change)?;
+    }
+    *document = serde_json::from_value(changed).map_err(|error| {
+        ApiError::validation(format!(
+            "The change does not fit the Settings document: {error}."
+        ))
+    })?;
+    clear_what_a_save_would_keep(document, change)?;
+    settle_the_named_default(document, listings, change)?;
+    Ok(SettingsEdit {
+        action: "change_settings",
+        summary: format!("changed {}", named.join(", ")),
+    })
 }
 
 /// The path of the first setting `document` holds otherwise than `read`
@@ -1308,9 +1397,11 @@ fn clear_what_a_save_would_keep(
 /// Finish the choice of a default model that `change` names, as the
 /// Settings page does when the person picks one: it is a choice, though it
 /// names the model Swage had chosen, and the default provider is the one
-/// serving it.
+/// serving it. A change that says outright that the choice is Swage's leaves
+/// it Swage's, so a default an agent took over can be handed back.
 fn settle_the_named_default(
     document: &mut SaveSettingsRequest,
+    listings: &mut swage_config::ModelListings,
     change: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
     let Some(named) = change
@@ -1324,6 +1415,7 @@ fn settle_the_named_default(
         document.default_model_automatic = false;
     }
     if document.default_model_automatic {
+        listings.settled_default = Some(named.to_owned());
         return Ok(());
     }
     // A name no row has is refused where the save is validated.
@@ -1397,11 +1489,26 @@ fn refuse_what_an_agent_may_not_reach(
                 .cloned()
         };
         if held_in(document) != held_in(changed) {
-            return Err(ApiError::validation(format!(
-                "An agent cannot change `{}`: it lets the gateway act on its own host past what \
-                 holds a turn back. The person sets it in the gateway's `config.toml`.",
-                path.join(".")
-            )));
+            let setting = path.join(".");
+            return Err(ApiError::validation(
+                if setting == "tools.browser.allow_hosts" {
+                    // A security check, so the grant that changes it is the one
+                    // that changes the others.
+                    format!(
+                        "Nothing was saved, because this change would alter `{setting}`, the sites \
+                         the browser opens without asking. That list is changed with the \
+                         `security_settings` tool, as `browser_hosts`. If you do not have that \
+                         tool, tell the person which site they want added or removed: they can do \
+                         it in Settings, under Security, or give you the tool."
+                    )
+                } else {
+                    format!(
+                        "An agent cannot change `{setting}`: it lets the gateway act on its own host \
+                     past what holds a turn back. The person sets it in the gateway's \
+                     `config.toml`."
+                    )
+                },
+            ));
         }
     }
     refuse_credentials_an_agent_does_not_hold(document, change)
@@ -1464,13 +1571,6 @@ fn refuse_credentials_an_agent_does_not_hold(
                 "An agent cannot set `{field}` on provider '{id}': it names a credential or a \
                  program this install already holds. Give the provider's key itself as \
                  `api_key`, or {the_person}."
-            )));
-        }
-        let chosen = |provider: &Value| provider["program_setup"].as_bool().unwrap_or_default();
-        if entry.contains_key("program_setup") && chosen(&json!(entry)) != chosen(held) {
-            return Err(ApiError::validation(format!(
-                "An agent cannot change `program_setup` on provider '{id}': it decides what the \
-                 program's turns are billed to. Ask the person to choose it on the Providers page."
             )));
         }
         let holds_a_credential = HELD_CREDENTIAL_FIELDS
@@ -1848,7 +1948,11 @@ async fn change_settings_adopting(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
     adopting: &[String],
-    edit: impl FnOnce(&mut SaveSettingsRequest, &SettingsResponse) -> Result<SettingsEdit, ApiError>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+        &SettingsResponse,
+    ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     Box::pin(change_catalogue_on_publish(
@@ -1857,7 +1961,7 @@ async fn change_settings_adopting(
         caller,
         SettingsEntity::Document,
         adopting,
-        |document, _, prior| edit(document, prior),
+        edit,
         || {},
     ))
     .await
@@ -1923,7 +2027,8 @@ async fn change_catalogue_locked(
     let SettingsEdit { action, summary } = edit(&mut request, &mut listings, &prior_settings)?;
     let automatic = request.default_model_automatic
         && (request.default_model.is_empty()
-            || request.default_model == prior_settings.default_model);
+            || request.default_model == prior_settings.default_model
+            || listings.settled_default.as_ref() == Some(&request.default_model));
     if automatic && !request.providers.contains_key(&request.default_provider) {
         request.default_provider.clear();
     }
@@ -2376,6 +2481,10 @@ async fn change_catalogue_locked(
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
+    let confirmation = caller.agent.and_then(|agent| {
+        crate::question::keep_change::settings_change(&previous_config, &runtime_config)
+            .map(|change| (agent.clone(), change))
+    });
     let requesting = crate::work_behind::requesting_change(&state, &caller).await;
     // The caller still owns the save through the last check, including
     // any wait for an installation to release the plugin catalogue.
@@ -2453,7 +2562,7 @@ async fn change_catalogue_locked(
     let changes = state.committed_changes.clone();
     changes.spawn(
         async move {
-            let _config_update = config_update;
+            let writer = config_update;
             let state = &state;
             let keys = &keys;
             let entity = entity_id
@@ -2618,34 +2727,12 @@ async fn change_catalogue_locked(
                 session_id,
                 rotations: &rotations,
             };
-            let mut changed = audit.record(state, entity).await?;
-            // Every other provider the edit changed has its own record too: a
-            // page save can touch any of them, and moving the default model from
-            // one provider to another changes the provider that lost it.
-            let addressed = match entity {
-                SettingsEntity::Document => None,
-                SettingsEntity::ModelProvider(id) => Some(id),
-            };
-            let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
-            .into_iter()
-            .flat_map(|settings| {
-                settings
-                    .providers
-                    .keys()
-                    .chain(settings.models.values().map(|model| &model.provider_id))
-            })
-            .filter(|id| Some(id.as_str()) != addressed)
-            .collect();
-        for id in providers {
-            changed |= audit
-                .record(state, SettingsEntity::ModelProvider(id))
-                .await?;
-        }
-        if changed {
-            let _ = state
-                .broadcast
-                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
-        }
+            let recorded = audit.record_changes(state, entity).await;
+            // Even an audit or cleanup failure leaves the new model or voice live.
+            if let Some((agent, change)) = confirmation {
+                crate::question::keep_change::ask(state, &agent, change, writer).await?;
+            }
+            recorded?;
             cleanup.map_err(|error| ApiError::internal(format!(
                 "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
             )))?;
@@ -6538,6 +6625,68 @@ max_tokens = 256
         );
     }
 
+    /// The sites the browser opens without asking are changed under Security.
+    /// A Tools page that was open meanwhile holds the list as it was, and its
+    /// own save does not bring a removed site back.
+    #[tokio::test]
+    async fn a_stale_tools_page_brings_no_removed_browser_site_back() {
+        use swage_protocol::client::security_settings::{
+            SaveSecuritySettingsRequest, SettingsScope,
+        };
+
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let list = async |hosts: &[&str]| {
+            crate::security_settings::save_security_settings(
+                &state,
+                SettingsScope::Install,
+                SaveSecuritySettingsRequest {
+                    browser_hosts: Some(Some(hosts.iter().map(|host| host.to_string()).collect())),
+                    ..Default::default()
+                },
+                ConfigChangeCaller::OPERATOR_HTTP,
+            )
+            .await
+            .expect("the security save");
+        };
+        save_settings(&state, succession_settings_request(None))
+            .await
+            .expect("the catalogue is saved");
+        list(&["wiki.test", "bank.test"]).await;
+        let read = load_settings(&state).await.unwrap();
+        let mut read_tools = serde_json::to_value(&read.runtime).unwrap()["tools"].take();
+        read_tools
+            .as_object_mut()
+            .unwrap()
+            .remove("require_approval");
+
+        list(&["wiki.test"]).await;
+
+        let mut request = serde_json::to_value(saved_document(&read)).unwrap();
+        request["tools"] = read_tools.clone();
+        request["tools"]["max_identical_failures"] = json!(5);
+        request["runtime_baseline"] = json!({ "tools": read_tools });
+        let saved = save_settings(&state, serde_json::from_value(request).unwrap())
+            .await
+            .expect("the page's edit is saved");
+
+        assert_eq!(saved.runtime.tools.max_identical_failures, 5);
+        assert_eq!(saved.runtime.tools.browser.allow_hosts, ["wiki.test"]);
+        let running = state.active_config().runtime.tools.browser.allow_hosts;
+        assert_eq!(running, ["wiki.test"]);
+        let kept = swage_config::load_running_config_from(home.path()).expect("the file loads");
+        assert_eq!(kept.runtime.tools.browser.allow_hosts, ["wiki.test"]);
+    }
+
     /// A yes to an address holds for the address the person was shown: a
     /// page that read an older address than the gateway now holds changes
     /// nothing, and one that read the address held is taken.
@@ -6654,6 +6803,47 @@ max_tokens = 256
             held_otherwise(&document, &read(json!({"voice": null}))),
             None
         );
+    }
+
+    /// A Tools page read before a site was taken off the browser's list,
+    /// under Security, saves what was changed on it and no more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tools_page_left_open_brings_back_no_site_removed_under_security() {
+        use crate::security_settings::save_security_settings;
+        use swage_protocol::client::security_settings::{
+            SaveSecuritySettingsRequest, SettingsScope,
+        };
+
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(
+            &home,
+            "[tools.browser]\nallow_hosts = ['wiki.example.org', 'bank.example.org']\n",
+        );
+        let read = state.active_config().runtime.tools;
+        let kept: SaveSecuritySettingsRequest =
+            serde_json::from_value(json!({ "browser_hosts": ["wiki.example.org"] })).unwrap();
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            kept,
+            ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+
+        let mut edited = read.clone();
+        edited.shell_timeout_secs += 1;
+        let mut request = succession_settings_request(None);
+        request.runtime_baseline =
+            Some(serde_json::from_value(json!({ "tools": tools_update(read) })).unwrap());
+        request.runtime.tools = Some(tools_save(edited.clone()));
+        save_settings(&state, request).await.unwrap();
+
+        let restarted = swage_config::load_running_config_from(home.path()).unwrap();
+        for tools in [state.active_config().runtime.tools, restarted.runtime.tools] {
+            assert_eq!(tools.browser.allow_hosts, ["wiki.example.org"]);
+            assert_eq!(tools.shell_timeout_secs, edited.shell_timeout_secs);
+        }
     }
 
     #[test]

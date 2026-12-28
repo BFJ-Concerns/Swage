@@ -178,6 +178,27 @@ describe("ModelCalls", () => {
     expect(cells(rows()[1])[1]).toContain("Researcher");
   });
 
+  it("tells the workers of two runs of one workflow apart, by their work and what each run was given", async () => {
+    const worker = (id: string, given: string, label: string | null) => ({
+      id, agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+      origin: { kind: "workflow_worker" as const, run_id: `run-${id}` },
+      workflow_worker: { run_id: `run-${id}`, run_name: "survey", run_given: given, label },
+    });
+    const [asked] = page().sessions;
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({
+      calls: [call({ id: "call-a", session_id: "worker-a" }), call({ id: "call-b", session_id: "worker-b" })],
+      sessions: [asked, worker("worker-a", "Bath", "Read the sources"), worker("worker-b", "Wells", null)],
+    }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    const [first, second] = rows().map((row) => cells(row)[1]);
+    expect(first).toContain("Read the sources");
+    expect(first).toContain("survey: Bath");
+    expect(second).toContain("survey: Wells");
+    expect(document.body.textContent).not.toContain("__workflow_ephemeral__");
+  });
+
   it("says a call was not sent rather than that it was free", async () => {
     vi.mocked(fetchModelCalls).mockResolvedValue(page({
       calls: [call({ sent: false, outcome: "failed", input_tokens: null, output_tokens: null, cost_microcents: 0 })],

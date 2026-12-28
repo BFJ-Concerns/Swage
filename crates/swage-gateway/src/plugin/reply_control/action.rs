@@ -10,7 +10,9 @@ use swage_config::QuestionTimers;
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
     conversation::{ToolExecution, ToolInvocation, ToolOutcome},
-    question::{AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
+    question::{
+        AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef,
+    },
 };
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 
@@ -38,6 +40,8 @@ pub(crate) struct ReplyAction {
     /// The session's question timers and policies, for the questions the
     /// action asks.
     hitl: swage_config::HitlConfig,
+    /// The limits of the agent that runs the control, where one does.
+    handed_on: Option<crate::turn::HandedOn>,
     calls: Mutex<Vec<RecordedCall>>,
 }
 
@@ -137,6 +141,7 @@ impl ReplyAction {
         label: &str,
         place: QuestionPlace,
         hitl: swage_config::HitlConfig,
+        handed_on: Option<crate::turn::HandedOn>,
     ) -> Self {
         Self {
             reference: ReplyActionRef {
@@ -149,6 +154,7 @@ impl ReplyAction {
             label: label.to_owned(),
             lifetime,
             hitl,
+            handed_on,
             calls: Mutex::default(),
         }
     }
@@ -564,6 +570,9 @@ pub(crate) struct ActionQuestion<'a> {
     pub tool_arguments: Option<Value>,
     pub prompt: String,
     pub context: Option<Value>,
+    /// Whether it is answered for this once, whatever was answered before
+    /// (`ToolDispatcher::asks_each_time`).
+    pub each_time: bool,
     /// How long the question waits, and what its running out means; `None`
     /// where it waits until answered.
     pub clock: QuestionClock,
@@ -572,6 +581,8 @@ pub(crate) struct ActionQuestion<'a> {
 /// What the person answered a reply action's question.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActionAnswer {
+    /// By an answer remembered from an earlier question.
+    AllowedBefore,
     Allowed(AnswerScope, Option<u32>),
     Refused(String),
     Expired(String),
@@ -617,7 +628,7 @@ impl ReplyAction {
                 )
                 .await
             };
-            let (subject, prompt, timeout_secs, timeout_policy) = match dispatched {
+            let (subject, prompt, tells, timeout_secs, timeout_policy) = match dispatched {
                 Err(swage_core::ToolError::RequiresApproval { call }) if !tool_allowed => {
                     let swage_core::PausedCall {
                         name: gated_name,
@@ -625,6 +636,7 @@ impl ReplyAction {
                         subject,
                         timeout_secs,
                         timeout_policy,
+                        ..
                     } = *call;
                     // The approval is of the call as the gates saw it, and
                     // is asked about the subject they gave it.
@@ -636,7 +648,10 @@ impl ReplyAction {
                         prompt.push_str("\n\n");
                         prompt.push_str(&note);
                     }
-                    (subject, prompt, timeout_secs, timeout_policy)
+                    let tells = dispatcher
+                        .question_context(&name, &arguments, None, &context)
+                        .await;
+                    (subject, prompt, tells, timeout_secs, timeout_policy)
                 }
                 Err(swage_core::ToolError::RequiresLocationApproval { request })
                     if !locations_asked.contains(&request.path) =>
@@ -665,9 +680,11 @@ impl ReplyAction {
                     if let Some(root) = crate::question::remembered_location_root(
                         state,
                         self.place.session_id,
+                        Some(&self.place),
                         std::path::Path::new(&path),
                         access,
                         within_private.as_deref().map(std::path::Path::new),
+                        self.handed_on.as_ref(),
                     )
                     .await
                     {
@@ -702,15 +719,11 @@ impl ReplyAction {
                         Reach::AllowAndRecord(root, subject) => {
                             let recorded = crate::question::record_unanswered_reach(
                                 state.storage.as_ref(),
-                                crate::question::UnansweredReach {
-                                    session_id: Some(self.place.session_id),
-                                    owner: QuestionOwner::ReplyAction(self.reference),
-                                    tool: &name,
-                                    parent_call_id,
-                                    subject: &subject,
-                                    reached: format!("{access} {path}"),
-                                    policy: &policy.session,
-                                },
+                                Some(self.place.session_id),
+                                QuestionOwner::ReplyAction(self.reference),
+                                (&name, parent_call_id),
+                                &subject,
+                                policy.session.permission_choice(),
                             )
                             .await;
                             if !recorded {
@@ -729,7 +742,7 @@ impl ReplyAction {
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }
-                    (subject, prompt, timeout_secs, timeout_policy)
+                    (subject, prompt, None, timeout_secs, timeout_policy)
                 }
                 other => break other,
             };
@@ -739,6 +752,7 @@ impl ReplyAction {
                 _ => None,
             };
             let agent_id = context.agent_id().to_owned();
+            let each_time = dispatcher.asks_each_time(&subject, &name, &arguments);
             let answer = self
                 .ask(
                     state,
@@ -748,7 +762,8 @@ impl ReplyAction {
                         tool_name: Some(name.clone()),
                         tool_arguments: Some(arguments.clone()),
                         prompt,
-                        context: None,
+                        context: tells,
+                        each_time,
                         clock: timer.into(),
                     },
                 )
@@ -767,6 +782,9 @@ impl ReplyAction {
                     ),
                 })?;
             match answer {
+                // The person was asked nothing now, so nothing beside the
+                // tool is opened by it.
+                ActionAnswer::AllowedBefore => tool_allowed = true,
                 ActionAnswer::Allowed(_, login_marks) => match location {
                     Some(path) => context = context.with_allowed_path(path),
                     None => {
@@ -813,24 +831,28 @@ impl ReplyAction {
     /// never the answer. An answer the person has already remembered for
     /// this conversation, its topic or everywhere is taken without asking,
     /// save for a location, whose remembered answers the caller has
-    /// already weighed.
+    /// already weighed, and for a question answered each time.
     pub(crate) async fn ask(
         &self,
         state: &crate::state::AppState,
         question: ActionQuestion<'_>,
     ) -> Result<ActionAnswer, HostCallFailure> {
-        let session_id = self.place.session_id;
         // A location's remembered answers are the shared filesystem
         // authority's to weigh (`dispatch_asking`): an answer for a place
         // covers it here without knowing which protected places it holds.
-        let remembered = !matches!(question.subject, QuestionSubject::Location { .. })
-            && crate::question::SessionAnswers::load(state, Some(session_id), self.place.topic_id)
+        let remembered = !question.each_time
+            && !matches!(question.subject, QuestionSubject::Location { .. })
+            && crate::question::SessionAnswers::load_at(state, &self.place)
                 .await
+                .within(self.handed_on.as_ref())
                 .cover(&question.subject);
         if remembered {
-            return Ok(ActionAnswer::Allowed(AnswerScope::Once, None));
+            return Ok(ActionAnswer::AllowedBefore);
         }
-        let offered = question.subject.offered_scopes(&self.place);
+        let mut offered = question.subject.offered_scopes(&self.place);
+        if question.each_time {
+            offered.retain(AnswerScope::is_once);
+        }
         let timeout_policy = question
             .clock
             .timer
@@ -841,6 +863,8 @@ impl ReplyAction {
         // or stopped action, or a gateway shutting down, ends it and settles
         // the stored question, as the question's answer or timer would.
         let mut context = json!({ "plugin": self.lifetime.plugin });
+        let tells = AlsoOpens::told_in(question.context.as_ref());
+        let prompt = AlsoOpens::said_with(&tells, question.prompt);
         if let Some(detail) = question.context {
             context["tool_question"] = detail;
         }
@@ -849,13 +873,13 @@ impl ReplyAction {
             .effect(QuestionWait {
                 state: state.clone(),
                 owner: self.reference,
-                session_id,
+                place: self.place.clone(),
                 agent_id: question.agent_id.to_owned(),
                 subject: question.subject,
                 offered,
                 tool_name: question.tool_name,
                 tool_arguments: question.tool_arguments,
-                prompt: format!("{} — {}", self.label, question.prompt),
+                prompt: format!("{} — {prompt}", self.label),
                 context,
                 clock: question.clock,
                 open: None,
@@ -927,12 +951,14 @@ impl AskQuestion for ReplyActionQuestions {
                     tool_arguments: Some(question.arguments),
                     prompt: question.prompt,
                     context: question.context,
+                    each_time: false,
                     clock: QuestionClock::new(timer, question.under_way),
                 },
             )
             .await
             .map_err(|_| QuestionError::Unavailable)?
         {
+            ActionAnswer::AllowedBefore => Ok((AnswerScope::Once, None)),
             ActionAnswer::Allowed(scope, marks) => Ok((scope, marks)),
             ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
             ActionAnswer::Expired(_) => Err(QuestionError::Expired),
@@ -951,7 +977,7 @@ enum Waited {
 struct QuestionWait {
     state: crate::state::AppState,
     owner: ReplyActionRef,
-    session_id: Uuid,
+    place: QuestionPlace,
     agent_id: String,
     subject: QuestionSubject,
     offered: Vec<swage_protocol::client::question::AnswerScope>,
@@ -975,7 +1001,7 @@ impl InvocationEffect for QuestionWait {
             message: error.to_string(),
         };
         let state = self.state.clone();
-        let session_id = self.session_id;
+        let session_id = self.place.session_id;
         let timeout_at = self.clock.deadline();
         let timeout_policy = self
             .clock
@@ -1007,6 +1033,7 @@ impl InvocationEffect for QuestionWait {
                     context: Some(self.context.clone()),
                     timeout_at,
                     timeout_policy: timeout_policy.clone(),
+                    place: Some(self.place.clone()),
                 },
             )
             .await
@@ -1031,6 +1058,7 @@ impl InvocationEffect for QuestionWait {
             )
             .await;
         crate::service::announce_session_updated(&state.broadcast, session_id);
+        crate::question::chats::tell_of(&state, approval.id);
 
         let mut decision_rx = decision_rx;
         let decision = loop {
@@ -1123,14 +1151,14 @@ impl InvocationEffect for QuestionWait {
         }
         state
             .send_to_session(
-                self.session_id,
+                self.place.session_id,
                 &ServerEvent::ApprovalExpired {
                     approval_id,
                     timeout_policy,
                 },
             )
             .await;
-        crate::service::announce_session_updated(&state.broadcast, self.session_id);
+        crate::service::announce_session_updated(&state.broadcast, self.place.session_id);
         Ok(())
     }
 }

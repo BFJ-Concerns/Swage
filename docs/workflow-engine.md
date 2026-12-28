@@ -19,8 +19,10 @@ message where the call gave none. Open a worker to read its reasoning, calls
 and text as it writes them.
 
 A run that has asked a question is under *Waiting on you*, with what it asks
-and a way to its page to answer it. It stays there until somebody answers or
-the run ends. A run parked on anything else, such as a timer, is under
+and a way to its page to answer it. Where it has asked several, they are
+listed first asked first. The row names the agent that started the run, and
+links to the run it is inside where another run started it. It stays there
+until somebody answers or the run ends. A run parked on anything else, such as a timer, is under
 *Waiting workflows*, and so is one the gateway stopped under that has not
 resumed yet, marked *Interrupted*.
 
@@ -36,6 +38,10 @@ beside it to end the run too. If the agent goes on without waiting for the run
 to finish, a message with a link to the run appears when it ends, even while
 the agent is still replying. It does not start another reply. The run page
 names the model that answered each worker call where Swage recorded one.
+
+While a run is still going, its page lists its workers under *Workers so
+far*, each with what it has returned, so that you can read a worker's
+findings before you answer a question about them.
 
 ## Run lifecycle
 
@@ -477,13 +483,17 @@ the recorded kind. Keep those calls in the same positions on replay.
 
 ### Completion-order preservation
 
-Concurrent host calls (agent calls, workflow calls, gate evaluations, waits
-for an event and decision holds) can complete in any order. Replay hands the results of calls that succeeded to
-the script in the order they completed on the original run, so a script
-that branches on which call finished first takes the same branch on replay.
-A call recorded as failed is not held to that order: replay returns its
-error as soon as the script reaches it, so a script that branches on the
-moment a call failed can take a different branch on replay.
+Concurrent host calls can finish in any order. When a run is taken up again,
+its script hears what the journal holds one answer at a time, in the order the
+calls finished on the original run: results and errors, and timers that won
+their `wait()`. Nothing new reaches it before the last of them. So a script
+that branches on which call finished first, or on when one failed, takes the
+same branch again. An answer waiting its turn takes no place among the
+`max_concurrent_agent_calls`, so a run gets past any number of finished calls.
+
+A script that takes another way than it first did may never ask for something
+the journal holds. The run does not wait for that for ever: once the script has
+asked for nothing for 30 seconds, whatever else it is waiting for reaches it.
 
 ### Timer journal entries
 
@@ -803,7 +813,8 @@ distinct strings; a hold with fewer is refused when it is raised.
 
 To answer one yourself, open the run's page. Under **Decisions** it shows the
 question with a button for each verdict and a place for a note, and once the
-hold is answered it shows the verdict, the note and who gave them. The card
+hold is answered it shows the verdict, the note and who gave them: a person,
+or the agent by the name you know it by. The card
 for the run in the conversation that started it reads *Waiting for a
 decision* while one is open, and **Activity** lists the run under *Waiting on
 you* with the question.
@@ -811,6 +822,15 @@ you* with the question.
 Where somebody else answers first, or the run ends, the page says that what you
 were writing was not sent, or that the answer you gave did not count, and keeps
 your note there until you discard it.
+
+An answer can be taken though nothing comes back to say so: the connection
+drops, or the gateway meets a fault after recording it. The page then says
+that it could not tell whether the run took your answer, and reads the run
+again. If the run did take it, the page shows it as answered and does not
+call it uncounted. Anything you wrote after pressing is kept and said not to
+have been sent. If the question is still open, answer again. An answer the
+gateway refused, such as one that came too late, is still said plainly to
+have been refused.
 
 The same answer can be sent over HTTP, with the hold's ID and one of its
 verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
@@ -828,8 +848,13 @@ An agent can answer with one of two tools:
   (`action: "list"`) and answers one (`action: "answer"` with the `hold_id`
   and a `verdict`). It answers as itself, not for you.
 - `workflow_question` answers one in your place, in any topic, except on a run
-  the agent's own work started. A wildcard never grants it: see [Tools a
-  wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
+  the agent's own work started. See [Tools outside the
+  bundle](agents-and-permissions.md#tools-outside-the-bundle).
+  Where you are asked to allow such a call, the question names the run and
+  says what the run asks. For an event, it says that only where the run
+  would take the event as the answer. Otherwise it says whether the run is
+  waiting for an event of that kind, since one it is not waiting for is kept
+  and may be taken later.
 
 Both tools accept an optional text `note` with the verdict.
 The script does not choose who answers, and an agent's answer is recorded with
@@ -872,8 +897,11 @@ host call, and halts the work it has in flight. A cancellation is accepted
 for as long as anything of the run is still working: one that arrives after
 the script has returned or thrown, while its workers are still finishing,
 halts them and leaves the run's ending the script's own; the audit trail
-records it as a Stop during the drain, not as a cancellation. Finalisation records
-the ending and settles open journal entries as cut short.
+records it as a Stop during the drain, not as a cancellation. A run that has
+come to no ending of its own, because it is still being launched, is parking or
+was halted by the gateway stopping, always ends as cancelled. Finalisation
+records the ending, settles open journal entries as cut short and closes their
+workers' open provider rounds, all in one write.
 
 A parked run, or one a gateway stop interrupted and that has not resumed yet,
 has no engine to signal. The gateway ends it in its record: it writes the
@@ -887,17 +915,19 @@ own, possibly after the parent: the parent's ending does not wait for it,
 and where the child's record of the Stop cannot be written, the child
 carries the parent's Stop until its ending can be written with it.
 
+A run whose start returned an error never runs: it ends as failed.
+
 A run whose ending fails to write keeps the outcome its script reached and
 writes it again until it succeeds; meanwhile the run stays `running`, with
-nothing of its ending visible, and open views are told it changed. The
-gateway also records that outcome on its own, so a gateway that stops
-before the ending is written writes that same ending the next time the run
-is taken up, and the script never runs again. Only if neither could be
-written is the run treated as after a crash: a cancelled run is still ended
-as cancelled, and any other is replayed from its journal. A composed child
-whose parent has been stopped, has ended, has reached an ending not yet
-written, or can never resume because its script is no longer there is ended
-rather than woken or resumed.
+nothing of its ending visible, and open views are told it changed. The gateway
+also records that outcome on its own, so a gateway that stops before the
+ending is written writes that same ending the next time the run is taken up,
+and the script never runs again. Only if neither could be written is the run
+treated as after a crash: one a cancellation was accepted for, even while its
+last work drained, is ended as cancelled, and any other is replayed from its
+journal. A composed child whose parent has been stopped, has ended, has
+reached an ending not yet written, or can never resume because its script is
+no longer there is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
 *Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page.
