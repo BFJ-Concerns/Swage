@@ -1216,9 +1216,10 @@ struct PluginReplyReader {
 struct ReplyComparison {
     input: BytesMut,
     output: BytesMut,
-    /// A discrepancy in this group is already recorded. Passing later
-    /// parts through need not record the same offset over and over.
-    edited: bool,
+    /// Keep one part as evidence of a move if the wrapper later
+    /// releases bytes after passing this part ahead of them. A deletion
+    /// must not make us buffer the entire rest of a stream.
+    crossed: Option<Bytes>,
 }
 
 /// The audit keeps the transport part itself. The comparison beside it
@@ -1229,9 +1230,40 @@ struct RewrittenPart {
     passed: Bytes,
     edit: Option<(Bytes, Bytes)>,
     replaces_ahead: bool,
+    holding: bool,
+    released: bool,
 }
 
 impl ReplyComparison {
+    /// A pass can also be the release of the front of the buffer
+    /// followed by an equal-sized hold. Advance only on an exact match.
+    fn advance_matching(buffer: &mut BytesMut, bytes: &Bytes) -> bool {
+        if !buffer
+            .iter()
+            .chain(bytes.iter())
+            .take(bytes.len())
+            .eq(bytes.iter())
+        {
+            return false;
+        }
+        buffer.extend_from_slice(bytes);
+        buffer.advance(bytes.len());
+        true
+    }
+
+    fn pass(&mut self, bytes: &Bytes) {
+        if !self.input.is_empty()
+            && self.crossed.is_none()
+            && !Self::advance_matching(&mut self.input, bytes)
+        {
+            self.crossed = Some(bytes.clone());
+        }
+        if !self.output.is_empty() && !Self::advance_matching(&mut self.output, bytes) {
+            // The earlier insertion stands on its own.
+            self.output.clear();
+        }
+    }
+
     fn observe(
         &mut self,
         kind: ReplyPartKind,
@@ -1239,8 +1271,8 @@ impl ReplyComparison {
         passed: &Bytes,
     ) -> Option<RewrittenPart> {
         let input = handed.as_deref().unwrap_or_default();
-        let unchanged = input == passed;
-        if unchanged && self.edited && kind != ReplyPartKind::End {
+        if input == passed && (kind != ReplyPartKind::End || self.input.is_empty()) {
+            self.pass(passed);
             return None;
         }
 
@@ -1250,28 +1282,28 @@ impl ReplyComparison {
         if input[..overlap] != self.output[..overlap] {
             self.output.clear();
         }
-        if unchanged && self.input.is_empty() {
-            if !self.output.is_empty() && !input.is_empty() {
-                self.output.extend_from_slice(input);
-                if self.output.starts_with(input) {
-                    self.output.advance(input.len());
-                } else {
-                    self.output.clear();
-                }
-            }
-            return None;
-        }
-
         let replaces_ahead = !self.output.is_empty();
+        let mut output = passed.as_ref();
+        let mut released = false;
+        if !self.input.is_empty() && output.starts_with(&self.input) {
+            if let Some(crossed) = self.crossed.take() {
+                // Only now do we know the held bytes moved past this part.
+                self.input.extend_from_slice(&crossed);
+                self.output.extend_from_slice(&crossed);
+            } else {
+                // A fresh edit in the same part belongs to this part,
+                // even when it follows the return of an earlier hold.
+                output = &output[self.input.len()..];
+                self.input.clear();
+                released = true;
+            }
+        }
         self.input.extend_from_slice(input);
-        self.output.extend_from_slice(passed);
+        self.output.extend_from_slice(output);
         let paired = self.input.len().min(self.output.len());
         let edit = if self.input[..paired] == self.output[..paired] {
             self.input.advance(paired);
             self.output.advance(paired);
-            if unchanged && kind != ReplyPartKind::End {
-                return None;
-            }
             if !self.output.is_empty() {
                 // Already sent, but later input may account for these bytes.
                 Some((Bytes::new(), Bytes::copy_from_slice(&self.output)))
@@ -1293,13 +1325,17 @@ impl ReplyComparison {
                 self.output.split().freeze(),
             ))
         };
-        self.edited = !self.input.is_empty() && edit.is_some();
+        if self.input.is_empty() {
+            self.crossed = None;
+        }
         Some(RewrittenPart {
             kind,
             handed,
             passed: passed.clone(),
             edit,
             replaces_ahead,
+            holding: !self.input.is_empty(),
+            released,
         })
     }
 }
@@ -2021,6 +2057,12 @@ impl WrappedCall<'_> {
                 });
                 if let Some(handed) = &part.handed {
                     recorded["handed"] = json!(masked(handed));
+                }
+                if part.holding {
+                    recorded["holding"] = json!(true);
+                }
+                if part.released {
+                    recorded["released"] = json!(true);
                 }
                 if part.replaces_ahead {
                     recorded["replaces_ahead"] = json!(true);

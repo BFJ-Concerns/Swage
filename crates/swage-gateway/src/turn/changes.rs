@@ -263,6 +263,8 @@ struct StreamedReply<'a> {
     plugin: &'a str,
     wrapper: &'a Value,
     call: &'a Value,
+    /// A hold only gets a position if it turns out to be a change.
+    held_since: Option<usize>,
     /// An edit and the event where it first appears.
     edits: Vec<(usize, &'a Value)>,
 }
@@ -273,6 +275,7 @@ impl<'a> StreamedReply<'a> {
             plugin: &event.entity_id,
             wrapper: &event.metadata["wrapper"],
             call: &event.metadata["call_id"],
+            held_since: None,
             edits: Vec::new(),
         }
     }
@@ -288,9 +291,17 @@ impl<'a> StreamedReply<'a> {
             if part["replaces_ahead"] == true {
                 self.edits.pop();
             }
+            if part["released"] == true {
+                self.held_since = None;
+            }
             // Records without a comparison are compared after joining.
             if part["changed"] != false {
-                self.edits.push((index, part));
+                self.edits.push((self.held_since.unwrap_or(index), part));
+            }
+            if part["holding"] == true {
+                self.held_since.get_or_insert(index);
+            } else {
+                self.held_since = None;
             }
         }
     }

@@ -4134,3 +4134,98 @@ async fn a_forward_boundary_can_cross_an_encoded_part_and_reverse_direction() {
     assert_eq!(reply, "abcdef");
     assert!(changes.is_empty(), "{changes:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suffix_left_out_does_not_claim_the_following_passes() {
+    let decision = r#"
+        if (part.kind === "body" && part.bytes.text === "hello tail")
+            return {action:"rewrite", bytes:{text:"hello"}};
+        if (part.kind === "body" && part.bytes.text === "again")
+            return {action:"rewrite", bytes:part.bytes};
+    "#;
+    for stop in [false, true] {
+        let (reply, changes, writes) =
+            wrapped_reply_changes(decision, None, &["hello tail", "world", "again"], stop).await;
+        assert_eq!(reply, "helloworldagain");
+        if stop {
+            assert!(changes.is_empty(), "{changes:?}");
+            assert_eq!(writes, 1);
+        } else {
+            assert_eq!(writes, 2);
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].before, " tail");
+            assert_eq!(changes[0].after, "");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_deletion_precedes_the_edit_of_what_was_left() {
+    let inner = r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"hello"}};"#;
+    let outer = r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"HELLO"}};"#;
+    let (reply, changes, _) =
+        wrapped_reply_changes(inner, Some(outer), &["hello tail"], false).await;
+    assert_eq!(reply, "HELLO");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].before, " tail");
+    assert_eq!(changes[0].after, "");
+    assert_eq!(changes[1].before, "hello");
+    assert_eq!(changes[1].after, "HELLO");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matching_pass_can_release_held_bytes_after_an_edit() {
+    for (middle, release) in [("a", "bcaz"), ("ab", "cabz"), ("abc", "abcz")] {
+        let decision = format!(
+            r#"
+            if (part.kind === "body" && part.bytes.text === "hello\nabc")
+                return {{action:"rewrite", bytes:{{text:"HELLO\n"}}}};
+            if (part.kind === "body" && part.bytes.text === "z")
+                return {{action:"rewrite", bytes:{{text:"{release}"}}}};
+        "#
+        );
+        let (reply, changes, writes) =
+            wrapped_reply_changes(&decision, None, &["hello\nabc", middle, "z"], false).await;
+        assert_eq!(reply, format!("HELLO\nabc{middle}z"));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before, "hello\n");
+        assert_eq!(changes[0].after, "HELLO\n");
+        assert_eq!(writes, 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn releasing_a_hold_and_editing_in_one_part_uses_the_later_position() {
+    let inner = r#"
+        if (part.kind === "body") return {action:"rewrite", bytes:{text:
+            part.bytes.text === "hello tail" ? "hello" : " tailWORLD"}};
+    "#;
+    let outer = r#"
+        if (part.kind === "body" && part.bytes.text === "hello")
+            return {action:"rewrite", bytes:{text:"HELLO"}};
+    "#;
+    let (reply, changes, _) =
+        wrapped_reply_changes(inner, Some(outer), &["hello tail", "world"], false).await;
+    assert_eq!(reply, "HELLO tailWORLD");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].before, "hello");
+    assert_eq!(changes[0].after, "HELLO");
+    assert_eq!(changes[1].before, "world");
+    assert_eq!(changes[1].after, "WORLD");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matching_passes_can_release_a_hold_in_stages_without_an_edit() {
+    let decision = r#"
+        if (part.kind === "body" && part.bytes.text === "hello abc")
+            return {action:"rewrite", bytes:{text:"hello "}};
+        if (part.kind === "body" && part.bytes.text === "b")
+            return {action:"rewrite", bytes:{base64:"Yg=="}};
+        if (part.kind === "end") return {action:"rewrite", bytes:{text:"cab"}};
+    "#;
+    let (reply, changes, writes) =
+        wrapped_reply_changes(decision, None, &["hello abc", "a", "b"], false).await;
+    assert_eq!(reply, "hello abcab");
+    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(writes, 2);
+}
