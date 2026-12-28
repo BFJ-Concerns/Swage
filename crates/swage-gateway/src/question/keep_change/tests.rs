@@ -606,3 +606,112 @@ async fn stopping_a_model_choice_still_queued_leaves_the_conversation_alone() {
     assert_eq!(chosen_model(&gateway).await, None);
     assert!(gateway.waiting().await.is_empty());
 }
+
+/// Settle the first question while its undo is still waiting for the
+/// second writer. Neither change should survive two refusals.
+async fn change_again_before_undo(conversation: bool, expired: bool) {
+    let gateway = started().await;
+    let change = async |model: &str| {
+        if conversation {
+            choose(&gateway, gateway.agent("conversation"), model).await;
+        } else {
+            change_settings(
+                &gateway,
+                gateway.agent("settings"),
+                json!({"default_model": model, "voice": {"speech_model": model}}),
+            )
+            .await;
+        }
+    };
+    change("local:second").await;
+    let [first] = gateway.waiting().await.try_into().unwrap();
+    let storage = &gateway.state.storage;
+    if expired {
+        gateway
+            .runs_out_at(first.id, chrono::Utc::now() - Duration::seconds(1))
+            .await;
+        storage
+            .refresh_session_question(gateway.session_id, first.id)
+            .await
+            .unwrap();
+    } else {
+        storage
+            .decide_session_question(
+                gateway.session_id,
+                first.id,
+                SessionQuestionDecision::Reject { reason: None },
+            )
+            .await
+            .unwrap();
+    }
+    change("local:third").await;
+    waiting::follow_up(&gateway.state, first.id).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:third"));
+    runs_out(&gateway).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:first"));
+    assert_eq!(chosen_model(&gateway).await, None);
+    assert_eq!(
+        gateway.state.active_config().runtime.voice.speech_model,
+        None
+    );
+    assert!(gateway.waiting().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_again_before_undo_does_not_restore_a_rejected_model_or_voice() {
+    change_again_before_undo(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_again_before_undo_does_not_restore_an_expired_conversation_model() {
+    change_again_before_undo(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_model_choice_offers_no_refused_voice_and_respects_a_kept_model() {
+    for keep in [false, true] {
+        let gateway = started().await;
+        change_settings(
+            &gateway,
+            gateway.agent("settings"),
+            json!({"default_model": "local:second", "voice": {"speech_model": "new-voice"}}),
+        )
+        .await;
+        let [first] = gateway.waiting().await.try_into().unwrap();
+        let decision = if keep {
+            SessionQuestionDecision::Allow {
+                scope: swage_protocol::client::question::AnswerScope::Once,
+                remember: Vec::new(),
+                reason: None,
+            }
+        } else {
+            SessionQuestionDecision::Reject { reason: None }
+        };
+        gateway
+            .state
+            .storage
+            .decide_session_question(gateway.session_id, first.id, decision)
+            .await
+            .unwrap();
+
+        change_settings(
+            &gateway,
+            gateway.agent("settings"),
+            json!({"default_model": "local:third"}),
+        )
+        .await;
+        waiting::follow_up(&gateway.state, first.id).await;
+        let [later] = gateway.waiting().await.try_into().unwrap();
+        assert!(!later.prompt.contains("new-voice"), "{}", later.prompt);
+        runs_out(&gateway).await;
+        let now = gateway.state.active_config();
+        assert_eq!(
+            now.models.default,
+            if keep { "local:second" } else { "local:first" }
+        );
+        assert_eq!(
+            now.runtime.voice.speech_model.as_deref(),
+            keep.then_some("new-voice")
+        );
+    }
+}

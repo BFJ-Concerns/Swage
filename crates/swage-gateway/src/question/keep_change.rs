@@ -167,16 +167,18 @@ async fn put_question(
     loop {
         let mut earlier = Vec::new();
         let mut whole = Some(changed.clone());
-        for question in state.storage.list_all_pending().await? {
-            let (QuestionOwner::Session(asked_in), Some(before_it)) =
-                (question.owner, changed_by(&question))
-            else {
-                continue;
-            };
+        let mut combined = false;
+        for (asked_in, question, before_it) in changes_not_kept(state).await? {
             if changed.is_of_the_same_as(&before_it) {
-                whole = whole
-                    .and_then(|whole| whole.since(before_it, &ways_in(&state.active_config())));
-                earlier.push((asked_in, question));
+                combined = true;
+                whole = whole.and_then(|whole| {
+                    whole.since(before_it, &ways_in(&state.active_config()), &question.state)
+                });
+                // A refusal has its own undo waiting for the writer lock.
+                // Only an open question needs replacing.
+                if question.state == ApprovalState::Pending {
+                    earlier.push((asked_in, question));
+                }
             }
         }
         // An answer given since they were read leaves nothing replaced, and
@@ -210,7 +212,7 @@ async fn put_question(
                 close_on_every_view(state, &earlier).await;
                 // The same model answers as before the agent changed it, and
                 // is chosen as it was, with the effort it had.
-                if let Some(whole) = whole.filter(|_| !earlier.is_empty()) {
+                if let Some(whole) = whole.filter(|_| combined) {
                     put_back(state, &whole)
                         .await
                         .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
@@ -297,7 +299,12 @@ impl Changed {
     /// together changed nothing. `now` is [`ways_in`] with both made. What
     /// was changed between them was the person's own choice, and this change
     /// goes back to that.
-    fn since(self, earlier: Self, now: &Map<String, Value>) -> Option<Self> {
+    fn since(
+        self,
+        earlier: Self,
+        now: &Map<String, Value>,
+        decision: &ApprovalState,
+    ) -> Option<Self> {
         match (self, earlier) {
             (
                 Self::Settings { before, .. },
@@ -309,8 +316,16 @@ impl Changed {
                 let mut was = now.clone();
                 take(&mut was, before);
                 let stood = still_there(&first, &made, &was);
+                // A refused change still goes back wherever this save left
+                // it alone. Leave those values out of the new question.
+                // For instance, changing the model again must not offer to
+                // keep a voice the person has already refused.
+                let mut stays = now.clone();
+                if *decision != ApprovalState::Pending {
+                    take(&mut stays, still_there(&stood, &made, now));
+                }
                 take(&mut was, stood);
-                settings_changed(&was, now)
+                settings_changed(&was, &stays)
             }
             (
                 Self::ConversationModel {
@@ -449,29 +464,45 @@ pub(crate) async fn could_not_undo(
     Ok(())
 }
 
+/// Read open questions first so a refusal during the read cannot go
+/// missing. Prefer the decision where a question was seen twice.
+/// Work backwards from the latest change to the original.
+async fn changes_not_kept(
+    state: &AppState,
+) -> Result<Vec<(Uuid, ApprovalRequest, Changed)>, GatewayError> {
+    let pending = state.storage.list_all_pending().await?;
+    let mut asked = state.storage.questions_to_follow_up().await?;
+    asked.extend(pending);
+    asked.sort_by_key(|q| std::cmp::Reverse((q.created_at, q.id)));
+    asked.dedup_by_key(|q| q.id);
+    Ok(asked
+        .into_iter()
+        .filter_map(|question| {
+            let QuestionOwner::Session(session) = question.owner else {
+                return None;
+            };
+            if question.state == ApprovalState::Approved {
+                return None;
+            }
+            let changed = changed_by(&question)?;
+            Some((session, question, changed))
+        })
+        .collect())
+}
+
 /// Undo every change nobody has said to keep in `sessions`, which are about
 /// to be deleted with their questions.
 pub(crate) async fn undo_unanswered_in(
     state: &AppState,
     sessions: &[Uuid],
 ) -> Result<(), GatewayError> {
-    let mut asked = state.storage.list_all_pending().await?;
-    asked.extend(state.storage.questions_to_follow_up().await?);
-    for question in asked {
-        let (QuestionOwner::Session(asked_in), Some(changed)) =
-            (question.owner, changed_by(&question))
-        else {
-            continue;
-        };
+    for (asked_in, question, changed) in changes_not_kept(state).await? {
         // The model of a conversation that is going goes with it.
         let goes_with_it = matches!(
             &changed,
             Changed::ConversationModel { session_id, .. } if sessions.contains(session_id)
         );
-        if !sessions.contains(&asked_in)
-            || question.state == ApprovalState::Approved
-            || goes_with_it
-        {
+        if !sessions.contains(&asked_in) || goes_with_it {
             continue;
         }
         put_back(state, &changed)
