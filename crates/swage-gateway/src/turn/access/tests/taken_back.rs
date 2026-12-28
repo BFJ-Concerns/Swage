@@ -1,6 +1,8 @@
-//! What the person takes back while a turn runs is shut to everything the turn
-//! uses from then on, whichever way it comes at it.
+//! What the person takes back, or has wait for their yes, while a turn runs
+//! is shut to everything the turn uses from then on, whichever way it comes
+//! at it.
 
+use super::listed::{put_on_the_list, take_off_the_list};
 use super::*;
 
 const FOR_THE_CONVERSATION: fn() -> Result<AnswerScope, QuestionError> =
@@ -62,5 +64,27 @@ async fn a_folder_whose_yes_is_forgotten_is_shut_to_the_file_tools_too() {
     let after = turn.call("file_write", write("after")).await;
     assert!(after.is_err(), "{after:?}");
     assert!(!turn.notes.join("after").exists());
+    turn.end().await;
+}
+
+/// What was put on the list and taken off it again waits for nobody. A yes it
+/// ended stays ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thing_taken_off_the_list_at_once_is_asked_about_no_longer() {
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let name = turn.notes_name();
+    let needs = Some(std::slice::from_ref(&name));
+    turn.write("taken", needs).await.unwrap();
+    put_on_the_list(&turn.state, &name).await;
+    turn.write("listed", needs).await.unwrap_err();
+    take_off_the_list(&turn.state, &name).await;
+    assert_eq!(turn.write("ended", None).await.unwrap()["success"], false);
+    assert_eq!(turn.write("named", needs).await.unwrap()["success"], true);
+
+    let turn = turn.next().await;
+    let needs = Some(std::slice::from_ref(&name));
+    assert_eq!(turn.write("later", needs).await.unwrap()["success"], true);
     turn.end().await;
 }
