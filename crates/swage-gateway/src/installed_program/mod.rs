@@ -438,7 +438,15 @@ pub(crate) async fn run_turn(
             }
         }
         AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut => {
-            TurnEnding::Interrupted(error.to_string())
+            // The program has just been waited on to stop, and a Stop can
+            // have been accepted meanwhile.
+            match ownership
+                .conclude(request.turn_id(), TurnState::Interrupted)
+                .await
+            {
+                TurnState::Cancelled => TurnEnding::Cancelled,
+                _ => TurnEnding::Interrupted(error.to_string()),
+            }
         }
         _ => {
             let event = told.unwrap_or_else(|| AgentEvent::Error {

@@ -141,6 +141,8 @@ struct Scripted {
     stops_at_an_open_question: bool,
     /// Stop the turn this long after it began.
     stops_after: Option<std::time::Duration>,
+    /// The person's own Stop is accepted this long after the turn began.
+    person_stops_after: Option<std::time::Duration>,
     /// Whether it is the gateway shutting down that stops it: it settles how
     /// the turn ends, and stops it before it has said why.
     shuts_down: bool,
@@ -247,6 +249,7 @@ impl Scripted {
             answers: Vec::new(),
             stops_at_an_open_question: false,
             stops_after: None,
+            person_stops_after: None,
             shuts_down: false,
             refuses_writes: false,
             grants_change_at_a_question: false,
@@ -426,6 +429,14 @@ impl Scripted {
             tokio::spawn(async move {
                 tokio::time::sleep(after).await;
                 stop().await;
+            });
+        }
+        if let Some(after) = self.person_stops_after {
+            let session = state.turn_ownership.session(session_id);
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                let stopped = session.stop("Stopped".into(), async |_| {}).await;
+                assert!(stopped.is_some(), "the Stop is accepted");
             });
         }
         let grants_change = self.grants_change_at_a_question;
@@ -2984,6 +2995,37 @@ async fn a_question_whose_timer_ends_the_turn_interrupts_codex() {
     assert_eq!(ran.turn().await.state, TurnState::Interrupted);
 }
 
+/// A Stop the person is told was taken, while a turn whose question ran out
+/// of time still waits for Codex to stop, is how the turn ends.
+#[tokio::test]
+async fn a_stop_taken_as_a_timed_out_question_ends_the_turn_ends_it_as_stopped() {
+    let mut permissions = asked_about();
+    permissions.require_approval[0].timeout_secs = Some(0);
+    permissions.require_approval[0].timeout_policy =
+        Some(swage_core::ApprovalTimeoutPolicy::Interrupt);
+    let ran = Scripted {
+        dispatcher: attended_workspace(permissions),
+        person_stops_after: Some(std::time::Duration::from_millis(400)),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([command_request("command", "make")]),
+            {"anyOrder":[
+                saying_first([json!({"wait_ms":900})], interrupted()),
+                commands_stopped("fake-thread"),
+                commands_stopped("fake-thread"),
+            ]},
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(
+        matches!(ran.result, Err(AgentError::Cancelled)),
+        "{:?}",
+        ran.result
+    );
+    assert_eq!(ran.turn().await.state, TurnState::Cancelled);
+}
+
 /// What other turns send on the same server or the same thread is not
 /// this turn's: not their text, nor their ending.
 #[tokio::test]
@@ -4102,9 +4144,9 @@ async fn a_stopped_turn_is_not_given_the_tokens_of_the_turn_before() {
     assert_eq!((turn.input_tokens, turn.output_tokens), (None, None));
 }
 
-/// A gateway that shuts down may be gone before Codex says that it began the
-/// turn it was asked for. What it has told of one by then is that turn's, and
-/// the record says that it may go on.
+/// A gateway that shuts down may be gone before Codex answers for the turn it
+/// was asked for. What it has told of one by then is that turn's, and the
+/// record says that it may go on.
 #[tokio::test]
 async fn a_turn_codex_was_slow_to_say_it_began_is_on_the_record_of_a_shutdown() {
     let started =
@@ -4137,7 +4179,7 @@ async fn a_turn_codex_was_slow_to_say_it_began_is_on_the_record_of_a_shutdown() 
     let (call, _) = one_command(&ran).await;
     assert!(call.result.unwrap().contains("may still be running"));
     let kept = ran.recorded("installed_program_not_stopped").await;
-    assert_eq!(kept[0]["may_have_started_a_turn"], true, "{kept:?}");
+    assert_eq!(kept[0]["turns"], json!(["late-turn"]), "{kept:?}");
 }
 
 /// Codex may say that it began a turn, and what that turn started, only once
@@ -4213,6 +4255,8 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         said_cut_off: false,
     };
     drop(turns.start(&client, "fake-thread", json!({})));
+    // Codex is sent the request before the Stop, which would take it back.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let goes_on = stop_all(&turns, Some(&mut thread), &mut drop::<Heard>).await;
     assert!(goes_on.may_have_started);
 
@@ -4533,6 +4577,88 @@ async fn tokens_counted_before_codex_says_it_began_the_turn_are_kept() {
     let turn = ran.turn().await;
     assert_eq!(turn.state, TurnState::Cancelled);
     assert_eq!((turn.input_tokens, turn.output_tokens), (Some(70), Some(8)));
+}
+
+/// Codex says that it began a turn before it answers the request for it, and
+/// may never answer. A Stop reaches the turn, the agent it started and their
+/// commands by what Codex has said.
+#[tokio::test]
+async fn a_stop_reaches_a_turn_codex_announced_and_never_answered_for() {
+    let started = |thread: &str, turn: Value| json!({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":thread,"turn":turn}});
+    let mut command = started_command("make");
+    command["params"]["turnId"] = "fake-turn".into();
+    let interrupt = |thread: &str, turn: &str| {
+        json!({
+            "receive":{"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}},
+            "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+        })
+    };
+    let asked_to_stop = std::time::Duration::from_millis(200);
+    let began = std::time::Instant::now();
+    let ran = Scripted {
+        stops_after: Some(asked_to_stop),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            {"receive":{"method":"turn/start"},"send":[
+                started("fake-thread", json!({"id":"fake-turn"})),
+                command,
+                started("agent-thread", json!({"id":"agent-turn","rootTurnId":"fake-turn"})),
+            ]},
+            {"anyOrder":[
+                interrupt("fake-thread", "fake-turn"),
+                interrupt("agent-thread", "agent-turn"),
+                commands_stopped("fake-thread"),
+                commands_stopped("fake-thread"),
+                commands_stopped("agent-thread"),
+                commands_stopped("agent-thread"),
+            ]},
+        ]}))
+    }
+    .run()
+    .await;
+    // An answer is waited on for two seconds.
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
+    assert_eq!(ran.turn().await.state, TurnState::Cancelled);
+    let (call, _) = one_command(&ran).await;
+    assert_eq!(
+        call.status.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+    let not_stopped = ran.recorded("installed_program_not_stopped").await;
+    assert!(not_stopped.is_empty(), "{not_stopped:?}");
+}
+
+/// Where Codex goes before it has said that it stopped, or whether it began,
+/// nothing says that its work ended, and the record says it may go on.
+#[tokio::test]
+async fn work_codex_had_not_confirmed_as_it_went_is_on_the_record() {
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(200)),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([started_command("make")]),
+            {"receive":{"method":"turn/interrupt"},"close":true},
+        ]}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.turn().await.state, TurnState::Cancelled);
+    let kept = ran.recorded("installed_program_not_stopped").await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["turns"], json!(["fake-turn"]));
+    assert_eq!(kept[0]["commands_on_threads"], json!(["fake-thread"]));
+
+    let ran = Scripted::new(json!({"steps":[
+        opening(),
+        {"receive":{"method":"turn/start"},"close":true},
+    ]}))
+    .run()
+    .await;
+    assert_eq!(ran.turn().await.state, TurnState::Failed);
+    let kept = ran.recorded("installed_program_not_stopped").await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0]["may_have_started_a_turn"], true);
 }
 
 /// A gateway that shuts down may be gone before Codex answers that it stopped

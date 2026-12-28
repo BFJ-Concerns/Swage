@@ -1615,8 +1615,15 @@ with, or null: Codex keeps the last effort it was given, and answers
   refusal is taken for the end of the turn only once `turn/started` has been
   read; before, the interrupt is sent again until Codex takes it, for as long as
   one request may take.
-- What Codex still did not stop is recorded as `installed_program_not_stopped`,
-  with its `turns`, `commands_on_threads` and `may_have_started_a_turn`; where
+- `turn/started` on the turn's thread names the turn that was asked for as well
+  as the answer to `turn/start` does, and a Stop goes by whichever comes first:
+  it does not wait for the answer for a turn that Codex has said it began. A
+  `turn/start` that Codex has yet to be sent is withdrawn by a Stop, and is
+  never sent (`swage_codex::Withdrawal`).
+- What Codex did not say that it stopped is recorded as
+  `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
+  `may_have_started_a_turn`. That includes what was going on when Codex itself
+  went, since a command can outlive it. Where
   it is all stopped after that, `installed_program_stopped` says so. Codex tells
   of a command it ended in the words of one that failed, so what failed from the
   moment Codex was asked to stop, as what was cut off, is recorded as cancelled
@@ -1638,8 +1645,9 @@ with, or null: Codex keeps the last effort it was given, and answers
   the record as it is heard. A gateway that is shutting down does not
   wait: where Codex has not stopped within a moment of the shutdown, what it
   has told by then and `installed_program_not_stopped` are recorded before the
-  gateway is gone. Where it has yet to answer `turn/start`, what it has told of
-  a turn on the thread is taken for that turn's.
+  gateway is gone.
+- A question that runs out of time ends the turn as interrupted, unless a Stop
+  was accepted while Codex was stopping: the turn is then cancelled.
 - Codex's error output goes to the gateway's debug log with stored secrets
   masked. Of a line on its output that is no JSON, only the length is logged.
 
