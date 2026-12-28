@@ -910,8 +910,9 @@ through the matches and Enter takes the one marked.
 
 A list also takes what no tool is called. Type it and choose the entry that
 adds it as typed, or leave the field. Both lists take bundle names.
-Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
-**Tool deny rules**. An entry that names no
+In **Tool allow rules**, `*` includes every tool, even those that change
+settings or act on your behalf. **Tool deny rules** take patterns such as
+`browser_*` and take precedence over `*`. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
@@ -968,33 +969,29 @@ checks permissions in this order:
 
 1. **Deny list.** A tool name, bundle or glob pattern in `deny` rejects every
    matching call.
-2. **Allow gate.** The tool must appear in `allow`, either by direct name,
-   the `"*"` wildcard, or through a named bundle that expands to include it.
-   If no match is found, the call is rejected.
-3. **Approval check.** If the tool matches a `require_approval` entry, or a
-   hook asks for a review, or the call needs something that [waits for your
-   yes](#what-waits-for-your-yes), it does not run before you allow it. An
-   attended session pauses for your answer. Work nobody attends leaves the
-   question with you, and a no holds there as it does anywhere.
-   A request beyond the turn's location grants is decided before it runs:
-   an attended session asks the person unless a configured judge is
-   confident, and an unattended one leaves the question with the person, or
-   with the judge where there is one
-   (see [Requests beyond the grants](#requests-beyond-the-grants)).
+2. **Starting tools.** A tool in `allow`, directly, through a bundle or
+   through `*`, is available from the start. For other tools, the
+   [permission preset](#permission-presets) decides what the agent can
+   have by naming it and what needs your permission.
+3. **Approval.** Where the session asks about a tool, a hook requests a
+   review or the call needs something that [waits for your
+   yes](#what-waits-for-your-yes), the call waits for permission. Work
+   nobody attends leaves the question with you.
 4. **Allowed.** The call proceeds.
 
-Because the allow gate precedes the approval check, `require_approval`
-entries never grant access on their own. They only gate tools that are already in the
-allow set. An approval entry for a tool that is not allowed is inert — the
-tool is rejected at step 2 before the approval check at step 3 is reached.
+An approval rule tells Swage when to ask. It never overrides a denial.
 
 ### What happens when an agent restricts its allow list
 
-When an agent definition sets a narrow allow list — say `allow:
-["knowledge_search", "knowledge_orient"]` — the overlay intersects it with the
-config's default `["*"]`. Since `*` on the config side defers to the overlay,
-the effective allow becomes just those two tools. Setting `allow: []` yields zero permitted tools — a fully
-locked-down agent.
+With the default installation rule `*`, an agent with
+`allow: ["knowledge_search", "knowledge_orient"]` starts with just those
+two tools. With `allow: []` it starts with none. It can still name another
+tool. Under **No limits** or with [questions skipped](#skipping-questions)
+it can use that tool without asking.
+
+To keep a tool from an agent however it runs, add it to the agent's
+`deny` list. To withhold it from all agents, add it to **Settings → Tools →
+Tool deny rules**.
 
 ## Dispatch-bound grant intersection
 
