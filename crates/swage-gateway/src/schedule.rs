@@ -3119,7 +3119,7 @@ async fn read_gate_inputs(
             .await?;
         more_ended_workflow_runs = ended.len() > GATE_DIGEST_RUNS;
         for run in open {
-            if crate::tool::workflow_run_status::is_terminal_run_state(&run.state)
+            if crate::tool::workflow_run_status::never_goes_on(&run)
                 || ended.iter().any(|ending| ending.id == run.id)
             {
                 continue;
@@ -3131,7 +3131,7 @@ async fn read_gate_inputs(
             let Some(current) = storage.get_workflow_run(run.id).await? else {
                 continue;
             };
-            if crate::tool::workflow_run_status::is_terminal_run_state(&current.state) {
+            if crate::tool::workflow_run_status::never_goes_on(&current) {
                 more_ended_workflow_runs = true;
                 continue;
             }
@@ -4430,6 +4430,78 @@ mod tests {
             count, 1,
             "a run completing between digest reads must appear exactly once"
         );
+    }
+
+    /// A run that was interrupted and can never go on is told of as ended, and
+    /// not as open work with a question waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_can_never_go_on_is_not_shown_open() {
+        use swage_storage::{ScheduleStore, SqliteStorage, TopicStore, WorkflowStore};
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let stranded = storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+            .await
+            .unwrap();
+        let resumable = storage
+            .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+            .await
+            .unwrap();
+        for run in [&stranded, &resumable] {
+            storage
+                .update_workflow_run_state(run.id, "interrupted", None, None, None)
+                .await
+                .unwrap();
+        }
+        storage
+            .set_workflow_run_terminal_account(
+                stranded.id,
+                serde_json::json!({"ending": {"ending": "interrupted_without_resume"}}),
+            )
+            .await
+            .unwrap();
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "Handle finished workflows".into(),
+                status: ScheduleStatus::Active,
+                kind: ScheduleKind::Interval,
+                expression: "every 5 minutes".into(),
+                session_policy: SessionPolicy::Fresh {
+                    topic_id: Some(topic.id),
+                    agent_id: "gateway".into(),
+                },
+                creator: ScheduleCreator::User,
+                delivery_routing: serde_json::to_value(DeliveryRoutingRequest::local_only())
+                    .unwrap(),
+                gate: Some(GateConfig {
+                    model: "small".into(),
+                    criteria: None,
+                    observations: Vec::new(),
+                }),
+                script: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let storage: Arc<dyn Storage> = storage;
+        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
+        let open: Vec<_> = digest
+            .open_workflow_runs
+            .iter()
+            .map(|run| run.run_id)
+            .collect();
+        let ended: Vec<_> = digest
+            .ended_workflow_runs
+            .iter()
+            .map(|run| run.run_id)
+            .collect();
+        assert_eq!((open, ended), (vec![resumable.id], vec![stranded.id]));
+
+        let next = read_gate_state_digest(&storage, &schedule).await.unwrap();
+        assert!(next.ended_workflow_runs.is_empty(), "it is told of once");
     }
 
     #[tokio::test(flavor = "multi_thread")]

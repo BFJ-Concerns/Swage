@@ -875,9 +875,10 @@ gets no account.
 
 Only a run that cannot be resumed at all (its source or script version is
 gone) gets an `interrupted_without_resume` account. It keeps the state
-`interrupted`, and is asked and shown no open question or hold; setting it
-`running` again clears the account; a pass that fails on a read or a write
-tries again on the next.
+`interrupted`, is shown with no open question or hold, and is listed to agents
+and scheduled checks among the endings rather than the open runs. Setting it
+`running` again clears the account and who had acknowledged that ending. A pass
+that fails on a read or a write tries again on the next.
 
 ### Timer replay on wake
 

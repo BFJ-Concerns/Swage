@@ -442,9 +442,9 @@ impl WorkflowStore for SqliteStorage {
         let consumer = consumer.to_owned();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs
-                WHERE topic_id=?1 AND state IN ('completed','failed','cancelled')
+                WHERE id IN (SELECT r.id FROM workflow_runs r WHERE r.topic_id=?1 AND {NEVER_GOES_ON})
                 AND NOT EXISTS (SELECT 1 FROM workflow_run_acknowledgements a WHERE a.run_id=workflow_runs.id AND a.consumer=?2)
-                ORDER BY completed_at, id LIMIT ?3"))?;
+                ORDER BY COALESCE(completed_at, json_extract(terminal_account_json,'$.settled_at')), id LIMIT ?3"))?;
             stmt.query_map(params![topic_id.to_string(), consumer, limit.min(101) as i64], run_row)?.collect()
         }).await
     }
@@ -464,9 +464,9 @@ impl WorkflowStore for SqliteStorage {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             for id in run_ids {
-                tx.execute("INSERT INTO workflow_run_acknowledgements (run_id, consumer, acknowledged_at)
-                    SELECT id, ?2, ?3 FROM workflow_runs WHERE id=?1 AND topic_id=?4 AND state IN ('completed','failed','cancelled')
-                    ON CONFLICT (consumer, run_id) DO NOTHING",
+                tx.execute(&format!("INSERT INTO workflow_run_acknowledgements (run_id, consumer, acknowledged_at)
+                    SELECT r.id, ?2, ?3 FROM workflow_runs r WHERE r.id=?1 AND r.topic_id=?4 AND {NEVER_GOES_ON}
+                    ON CONFLICT (consumer, run_id) DO NOTHING"),
                     params![id.to_string(), consumer, Utc::now().to_rfc3339(), topic_id.to_string()])?;
             }
             tx.commit()?;
@@ -855,8 +855,10 @@ impl WorkflowStore for SqliteStorage {
             // A terminal target stamps its completion here rather than in a
             // second write, so a claimed cancellation needs no follow-up to
             // be a finished run. A run set going again leaves behind the
-            // account of having stopped for good.
-            let count = conn.execute(
+            // account of having stopped for good, and who had read of it:
+            // the ending it comes to is news.
+            let tx = conn.unchecked_transaction()?;
+            let count = tx.execute(
                 "UPDATE workflow_runs SET state=?3, wake_at=NULL, timer_wake_at=NULL, \
                  terminal_account_json=CASE WHEN ?3='running' THEN NULL \
                      ELSE terminal_account_json END, \
@@ -865,6 +867,13 @@ impl WorkflowStore for SqliteStorage {
                  WHERE id=?1 AND state=?2",
                 params![id.to_string(), from, to, now],
             )?;
+            if count > 0 && to == "running" {
+                tx.execute(
+                    "DELETE FROM workflow_run_acknowledgements WHERE run_id=?1",
+                    [id.to_string()],
+                )?;
+            }
+            tx.commit()?;
             Ok(count > 0)
         })
         .await

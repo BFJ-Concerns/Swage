@@ -25,7 +25,7 @@ pub fn is_terminal_run_state(state: &str) -> bool {
 
 /// Whether nothing will run `run` again: it has ended, or it was interrupted
 /// and its account says it cannot resume.
-fn never_goes_on(run: &WorkflowRunRecord) -> bool {
+pub(crate) fn never_goes_on(run: &WorkflowRunRecord) -> bool {
     is_terminal_run_state(&run.state)
         || (run.state == "interrupted" && run.terminal_account.is_some())
 }
@@ -306,7 +306,7 @@ pub async fn status_for_session(
             .await
             .map_err(|error| error.to_string())?
             .into_iter()
-            .filter(|record| !is_terminal_run_state(&record.state))
+            .filter(|record| !never_goes_on(record))
             .collect(),
     };
 
@@ -911,13 +911,16 @@ mod tests {
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        let status = async || {
-            status_for_session(&state, session_id, &WorkflowRunStatusRequest::default())
+        let status = async |run_id| {
+            let request = WorkflowRunStatusRequest {
+                run_id,
+                ..Default::default()
+            };
+            status_for_session(&state, session_id, &request)
                 .await
-                .expect("status")["runs"][0]
-                .clone()
+                .expect("status")
         };
-        let resumable = status().await;
+        let resumable = status(None).await["runs"][0].clone();
         assert_eq!(resumable["ended"], false);
         assert!(!resumable["latest_decision_seq"].is_null());
 
@@ -928,11 +931,37 @@ mod tests {
             )
             .await
             .expect("the run cannot resume");
-        let stranded = status().await;
+        // It is told of among the endings, not listed as open, and can still
+        // be read by name.
+        let listing = status(None).await;
+        assert_eq!(listing["runs"], json!([]));
+        assert_eq!(listing["ended_runs"][0]["run_id"], json!(run_id));
+        assert_eq!(listing["ended_runs"][0]["state"], "interrupted");
+        let stranded = status(Some(run_id)).await["runs"][0].clone();
         assert_eq!(stranded["state"], "interrupted");
         assert_eq!(stranded["ended"], true);
         assert!(stranded["latest_decision_seq"].is_null());
         assert_eq!(stranded["pending_events"], json!([]));
+
+        // Dealt with, it is told of no more, until it is set going again and
+        // comes to an ending of its own.
+        let consumer = format!("lead:{session_id}");
+        storage
+            .acknowledge_workflow_runs(topic.id, &consumer, &[run_id])
+            .await
+            .expect("acknowledge");
+        assert_eq!(status(None).await["ended_runs"], json!([]));
+        assert!(
+            storage
+                .try_transition_workflow_run_state(run_id, "interrupted", "running")
+                .await
+                .expect("set going again")
+        );
+        storage
+            .update_workflow_run_state(run_id, "failed", None, None, None)
+            .await
+            .expect("fail");
+        assert_eq!(status(None).await["ended_runs"][0]["state"], "failed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
