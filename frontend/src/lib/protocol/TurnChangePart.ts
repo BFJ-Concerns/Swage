@@ -3,4 +3,4 @@
 /**
  * The part of a turn a change was made to.
  */
-export type TurnChangePart = "message" | "context" | "summary_request" | "summary" | "request" | "reply" | "tool_call" | "tool_result";
+export type TurnChangePart = "message" | "context" | "summary_request" | "summary" | "request" | "reply" | "tool_call" | "tool_refusal" | "tool_result";

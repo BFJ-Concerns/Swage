@@ -16418,7 +16418,7 @@
             "$ref": "#/components/schemas/TurnChangePart"
           },
           "round": {
-            "description": "The round whose provider call was changed, where that is recorded.",
+            "description": "The round in which the change was made, where recorded.",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -16510,6 +16510,7 @@
             "enum": [
               "summary",
               "tool_call",
+              "tool_refusal",
               "tool_result"
             ],
             "type": "string"

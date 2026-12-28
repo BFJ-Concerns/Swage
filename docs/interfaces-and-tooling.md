@@ -567,7 +567,8 @@ Around them, these sections appear when there is something to show:
 - **Changed by plugins** — each change a plugin or saved workflow made to an
   incoming message, the context, a request, a reply, a tool call or its result,
   in the order they were made, with who made it and the parts that differ
-  before and after.
+  before and after. A refused call shows which hook refused it and any
+  reason the hook gave.
   Where variants can stand in for one another, the location is named in place
   of the plugin, and the audit trail says which served. A string longer than
   16,000 characters is cut here and kept whole in the audit trail.
@@ -584,7 +585,8 @@ Around them, these sections appear when there is something to show:
 - **Provider attempts** — each attempt, with its error, endpoint and request.
 - **Turn graph** — the revision, the context programme and succession
   implementations and fallbacks, each added step with what fills it and the
-  plugin that placed it, and hooks that were available or skipped at setup.
+  plugin that placed it, and hooks that were available or skipped at setup
+  with the plugin that placed each one.
 - **Compaction** — each compacted element, the strategy used, the token
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long
@@ -5108,7 +5110,8 @@ gateway's own account: each element as the gateway supplied it, a compaction
 only where the composition carries what the compaction answered, and the named
 assembly's account where the composition carries that assembly. A report the
 plugin returns chooses which supplied elements it carried and what it declared
-left out, and adds its warnings.
+left out, and adds its warnings. Without a report, Swage matches the messages
+the plugin returned to the elements it received and shows what it left out.
 
 #### Calls a hook or step changes
 

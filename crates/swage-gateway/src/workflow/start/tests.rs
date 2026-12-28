@@ -1072,6 +1072,7 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
                 graph_revision: 1,
                 step: &step,
             },
+            None,
             json!({}),
             Ok,
         ),
@@ -1302,6 +1303,7 @@ async fn a_workflow_step_that_throws_is_told_in_its_own_words() {
                 graph_revision: 1,
                 step: &step,
             },
+            None,
             json!({ "call_id": "a", "name": "file_read", "arguments": {} }),
             Ok,
         )

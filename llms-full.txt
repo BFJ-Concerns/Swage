@@ -2962,7 +2962,7 @@ The inspector panel displays:
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count; then the tools' definitions, with each tool's count from `tool_definitions` |
 | Changed by plugins | `changes` is non-empty | Each `TurnChange`: who made it (`by`), the part `changed`, its step, round or tool, and the differing parts `before` and `after` |
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
-| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, added steps (`steps`) with `placed_by`, hooks available or skipped at setup, and branches |
+| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, added steps (`steps`) with `placed_by`, hooks available or skipped at setup with their placement, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
 | Omitted from context | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
@@ -2971,7 +2971,7 @@ The inspector panel displays:
 `changes` is read from the audit trail each time (`turn::changes`): completed
 `turn_graph_step` events at added steps, `inbound_message_rewritten` (one for
 each hook that changed a message: `turn_id`, `location`, and the text `from`
-and `to`), `tool_call_rewritten`,
+and `to`), `tool_call_rewritten`, `tool_call_refused`,
 `provider_call_rewritten` (its `change`) and `provider_call_reply_rewritten`,
 found by `metadata.turn_id` (`AuditEventFilter::turn_id`). One wrapper's
 rewrites of one streamed reply are one change. `by` is a `plugin`, a
@@ -2979,8 +2979,8 @@ rewrites of one streamed reply are one change. `by` is a `plugin`, a
 are shown without the items both sides begin and end with, and a string is cut
 at 16,000 characters. A field only one side has is a change whatever it holds.
 A streamed reply passed on byte for byte is none, and one a wrapper is still
-holding while the turn runs is left out until more of it is known. A hook's refusal of a call is not a change: see
-`tool_call_refused`.
+holding while the turn runs is left out until more of it is known. A hook's
+refusal appears as `tool_refusal` with the call name and reason.
 
 A context a plugin composes reports the messages it wrote itself as an element
 named `plugin <name>`.
@@ -5638,10 +5638,10 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   turn's `ModelChoices`, and `call_hook_for` wraps the hooks and dispatch
   steps in `ModelChoiceGuard`, which masks a call that ends on another tool
   than `ModelChoices::chosen` gives. Through `audit_call_hook_recorder`, a
-  rewrite is `tool_call_rewritten` (`call_id`, `turn_id`, `location`, `from`
-  and `to`, each `{name, arguments}` masked) and a veto is `tool_call_refused` (`call_id`,
-  `location`, `name`, `reason`), both under the hook's plugin; the model is
-  told the reason alone. `PluginRuntime::invoke_hook` answers a
+  rewrite is `tool_call_rewritten` (`from` and `to`, each `{name, arguments}`
+  masked) and a veto is `tool_call_refused` (`name`, `reason`). Both record
+  `call_id`, `turn_id`, `tool_call_record_id` and `location` under the hook's
+  plugin. The model is told the reason alone. `PluginRuntime::invoke_hook` answers a
   `HookInvocation` whose `handler_ran` is set as the isolate enters the
   handler, after any reload. `PluginSlot::hook` records each hook's outcome,
   except that a directly attached hook whose plugin was switched off for the

@@ -5318,6 +5318,8 @@ impl swage_storage::store::AuditStore for MockStorage {
                     .event_kind
                     .as_deref()
                     .is_none_or(|kind| event.event_kind == kind)
+                    && (filter.event_kinds.is_empty()
+                        || filter.event_kinds.contains(&event.event_kind.as_str()))
             })
             .filter(|event| {
                 filter.before.as_ref().is_none_or(|before| {

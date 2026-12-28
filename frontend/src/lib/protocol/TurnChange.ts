@@ -11,7 +11,7 @@ export type TurnChange = { by: TurnChangeMaker, changed: TurnChangePart,
  */
 step?: string | null,
 /**
- * The round whose provider call was changed, where that is recorded.
+ * The round in which the change was made, where recorded.
  */
 round?: number | null,
 /**

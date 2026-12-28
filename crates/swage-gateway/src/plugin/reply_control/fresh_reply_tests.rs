@@ -1125,6 +1125,7 @@ async fn step_failure_notice_masks_secrets_and_uses_a_generic_reason_for_host_fa
                 step,
             },
             StepRecord {
+                source: None,
                 session_id: conversation.session_id,
                 turn_id: turn.id,
                 site: "model_call",

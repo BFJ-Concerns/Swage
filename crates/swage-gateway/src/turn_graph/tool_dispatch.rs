@@ -112,14 +112,20 @@ impl ToolCallHook for ToolDispatchSite {
             let input = serde_json::to_value(&input).expect("a tool call serialises");
             let decoded = self
                 .runner
-                .transform(self.invocation(step), input, |value| {
-                    let call: ToolCall =
-                        serde_json::from_value(value).map_err(|error| error.to_string())?;
-                    if call.call_id != call_id {
-                        return Err("the step changed the call's id".into());
-                    }
-                    Ok(call)
-                })
+                .transform(
+                    self.invocation(step),
+                    ctx.tool_call_record_id()
+                        .map(super::steps::StepSource::ToolCall),
+                    input,
+                    |value| {
+                        let call: ToolCall =
+                            serde_json::from_value(value).map_err(|error| error.to_string())?;
+                        if call.call_id != call_id {
+                            return Err("the step changed the call's id".into());
+                        }
+                        Ok(call)
+                    },
+                )
                 .await;
             match decoded {
                 Ok(call) => {
@@ -182,26 +188,34 @@ impl ToolCallHook for ToolDispatchSite {
             .expect("a tool result serialises");
             let decoded = self
                 .runner
-                .transform_with_record(self.invocation(step), input, async |value, mut recorded| {
-                    let mut result: ToolResult =
-                        serde_json::from_value(value).map_err(|error| error.to_string())?;
-                    if result.call_id != call_id || result.is_error != is_error {
-                        return Err("the step changed the call's id or whether it failed".into());
-                    }
-                    if let Some(strategy) = strategy
-                        && let Ok(mut content) = serde_json::from_str::<Value>(&result.content)
-                        && content
-                            .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
-                            .is_some_and(Value::is_array)
-                    {
-                        strategy
-                            .settle_hooked_result(&mut content, ctx, Some(uuid::Uuid::new_v4()))
-                            .await;
-                        result.content = content.to_string();
-                        recorded["content"] = Value::String(result.content.clone());
-                    }
-                    Ok((result.content, recorded))
-                })
+                .transform_with_record(
+                    self.invocation(step),
+                    ctx.tool_call_record_id()
+                        .map(super::steps::StepSource::ToolCall),
+                    input,
+                    async |value, mut recorded| {
+                        let mut result: ToolResult =
+                            serde_json::from_value(value).map_err(|error| error.to_string())?;
+                        if result.call_id != call_id || result.is_error != is_error {
+                            return Err(
+                                "the step changed the call's id or whether it failed".into()
+                            );
+                        }
+                        if let Some(strategy) = strategy
+                            && let Ok(mut content) = serde_json::from_str::<Value>(&result.content)
+                            && content
+                                .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+                                .is_some_and(Value::is_array)
+                        {
+                            strategy
+                                .settle_hooked_result(&mut content, ctx, Some(uuid::Uuid::new_v4()))
+                                .await;
+                            result.content = content.to_string();
+                            recorded["content"] = Value::String(result.content.clone());
+                        }
+                        Ok((result.content, recorded))
+                    },
+                )
                 .await;
             if self.runner.stopped().is_some() {
                 break;

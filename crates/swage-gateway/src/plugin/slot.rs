@@ -1300,7 +1300,8 @@ fn contains_run(messages: &[Value], run: &[Value]) -> bool {
 /// keyed to the call the model raised, so the call record (the model's
 /// call, with the result of what ran) and this record together reconstruct
 /// the turn.
-pub type CallHookRecorder = Arc<dyn Fn(CallHookRecord) + Send + Sync>;
+pub type CallHookRecorder =
+    Arc<dyn Fn(CallHookRecord) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// What a `tool_call` hook did to a call, beyond letting it go on.
 #[derive(Debug, Clone)]
@@ -1313,6 +1314,7 @@ pub enum CallHookRecord {
 /// registered secret values masked.
 #[derive(Debug, Clone)]
 pub struct RewrittenCall {
+    pub tool_call_record_id: Option<Uuid>,
     pub call_id: Option<String>,
     pub turn_id: Option<Uuid>,
     pub plugin: String,
@@ -1327,6 +1329,8 @@ pub struct RewrittenCall {
 /// the location it is attached at, apart from the reason the model reads.
 #[derive(Debug, Clone)]
 pub struct RefusedCall {
+    pub tool_call_record_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
     pub call_id: Option<String>,
     pub plugin: String,
     pub location: String,
@@ -1362,9 +1366,9 @@ impl PluginCallHook {
         }
     }
 
-    fn record(&self, record: CallHookRecord) {
+    async fn record(&self, record: CallHookRecord) {
         if let Some(recorder) = &self.recorder {
-            recorder(record);
+            recorder(record).await;
         }
     }
 }
@@ -1395,6 +1399,7 @@ impl ToolCallHook for PluginCallHook {
                         &self.secrets.current(),
                     );
                     self.record(CallHookRecord::Rewritten(RewrittenCall {
+                        tool_call_record_id: ctx.tool_call_record_id(),
                         call_id: ctx.call_id().map(str::to_owned),
                         turn_id: ctx.turn_id(),
                         plugin: slot.plugin.clone(),
@@ -1403,20 +1408,27 @@ impl ToolCallHook for PluginCallHook {
                         from_arguments: event.masked()["arguments"].clone(),
                         to_name: to_name.clone(),
                         to_arguments: recorded,
-                    }));
+                    }))
+                    .await;
                     params = event.restore_calls(rewritten)["arguments"].take();
                     name = to_name;
                 }
                 // The model is told the plugin's reason and nothing of the
                 // hook that gave it; the record names the hook.
-                HookAction::Veto(reason) => {
+                HookAction::Veto(mut reason) => {
+                    if let Some(text) = &mut reason {
+                        swage_core::secret_masking::mask_record_text(text, &self.secrets.current());
+                    }
                     self.record(CallHookRecord::Refused(RefusedCall {
+                        tool_call_record_id: ctx.tool_call_record_id(),
                         call_id: ctx.call_id().map(str::to_owned),
                         plugin: slot.plugin.clone(),
                         location: slot.hook_label("tool_call").to_owned(),
+                        turn_id: ctx.turn_id(),
                         name,
                         reason: reason.clone(),
-                    }));
+                    }))
+                    .await;
                     return CallHookDecision::Veto(reason);
                 }
             }
@@ -1447,6 +1459,7 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                     rewrite.plugin, rewrite.from_name, rewrite.to_name
                 ),
                 metadata: json!({
+                    "tool_call_record_id": rewrite.tool_call_record_id,
                     "call_id": rewrite.call_id,
                     "turn_id": rewrite.turn_id,
                     "location": rewrite.location,
@@ -1465,6 +1478,8 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                     refusal.plugin, refusal.location, refusal.name
                 ),
                 metadata: json!({
+                    "turn_id": refusal.turn_id,
+                    "tool_call_record_id": refusal.tool_call_record_id,
                     "call_id": refusal.call_id,
                     "location": refusal.location,
                     "name": refusal.name,
@@ -1472,11 +1487,18 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                 }),
             },
         };
-        tokio::spawn(async move {
+        // Record the decision before the next hook or step consumes it.
+        // A Stop can drop the wait without abandoning the write.
+        let write = state.record_writes.spawn(async move {
             if let Err(error) = storage.create_audit_event(event).await {
                 tracing::warn!(%error, "what a hook did to a tool call could not be recorded");
             }
         });
+        Box::pin(async move {
+            if let Err(error) = write.await {
+                tracing::warn!(%error, "the tool hook record could not be joined");
+            }
+        })
     })
 }
 
@@ -2898,6 +2920,7 @@ mod tests {
         let recorded = Arc::clone(&records);
         let recorder: CallHookRecorder = Arc::new(move |record: CallHookRecord| {
             recorded.lock().unwrap().push(record);
+            Box::pin(std::future::ready(()))
         });
         let dispatcher_for = |hooks: Vec<(HookMode, PluginSlot)>| {
             let mut registry = ToolRegistry::new();
@@ -3027,6 +3050,7 @@ mod tests {
         let recorded = Arc::clone(&records);
         let recorder: CallHookRecorder = Arc::new(move |record: CallHookRecord| {
             recorded.lock().unwrap().push(record);
+            Box::pin(std::future::ready(()))
         });
         let dispatcher = ToolDispatcher::new(
             Arc::new(registry),

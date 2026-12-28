@@ -40,6 +40,18 @@ async fn changes_while(
     for event in events {
         state.storage.create_audit_event(event).await.unwrap();
     }
+    // Hooks and steps can share a clock tick. They must still appear in
+    // the order in which they passed their values on.
+    storage
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE audit_events SET created_at = '2026-01-01T00:00:00Z'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     turn_changes(&state, turn_id, &[], running).await.unwrap()
 }
 

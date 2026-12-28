@@ -747,6 +747,10 @@ impl AuditStore for SqliteStorage {
                 predicates.push("event_kind = ?");
                 values.push(Box::new(event_kind));
             }
+            if !filter.event_kinds.is_empty() {
+                predicates.push("event_kind IN (SELECT value FROM json_each(?))");
+                values.push(Box::new(serde_json::json!(filter.event_kinds).to_string()));
+            }
             if let Some(before) = filter.before {
                 // Break timestamp ties by insertion order. The cursor names
                 // the last event, whose rowid determines the next page. Rows are

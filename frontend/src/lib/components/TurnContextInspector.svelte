@@ -271,6 +271,7 @@
     request: "the request to the model",
     reply: "the model’s reply",
     tool_call: "a tool call",
+    tool_refusal: "a tool call",
     tool_result: "a tool’s result",
   };
 
@@ -286,10 +287,11 @@
   }
 
   function changeLabel(change: TurnChange): string {
-    const part = change.tool && change.changed === "tool_call" ? `the call to ${change.tool}`
+    const refused = change.changed === "tool_refusal";
+    const part = change.tool && (change.changed === "tool_call" || refused) ? `the call to ${change.tool}`
       : change.tool && change.changed === "tool_result" ? `the result of ${change.tool}`
       : changedParts[change.changed];
-    return `changed ${part}${change.round != null ? ` in round ${change.round}` : ""}${change.step ? ` · step ${change.step}` : ""}`;
+    return `${refused ? "refused" : "changed"} ${part}${change.round != null ? ` in round ${change.round}` : ""}${change.step ? ` · step ${change.step}` : ""}`;
   }
 
   function changedText(value: unknown): string {

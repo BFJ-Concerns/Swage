@@ -670,6 +670,8 @@ pub struct AuditEventFilter {
     /// Literal, case-sensitive prefix, for every location in a namespace.
     pub entity_id_prefix: Option<String>,
     pub event_kind: Option<String>,
+    /// Restrict the page to these kinds, in their joint order. Empty matches all.
+    pub event_kinds: Vec<&'static str>,
     pub before: Option<AuditCursor>,
     pub limit: usize,
 }
@@ -684,6 +686,7 @@ impl Default for AuditEventFilter {
             entity_id: None,
             entity_id_prefix: None,
             event_kind: None,
+            event_kinds: Vec::new(),
             before: None,
             limit: 100,
         }

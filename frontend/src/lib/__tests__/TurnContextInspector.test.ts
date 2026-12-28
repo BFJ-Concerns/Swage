@@ -639,6 +639,8 @@ it("names the plugin behind the context, each added step and each change, with t
         before: { arguments: { command: "ls" } }, after: { arguments: { command: "ls -a" } },
       },
       { by: { kind: "location", location: "wrapper.soften" }, changed: "reply", round: 2, before: "No.", after: "Perhaps." },
+      { by: { kind: "location", location: "hooks.tool_call.check" }, changed: "tool_refusal", tool: "shell", round: 2,
+        before: { name: "shell" }, after: { reason: "Unavailable" } },
     ],
   });
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "changed", onClose: () => {} } });
@@ -650,13 +652,15 @@ it("names the plugin behind the context, each added step and each change, with t
   // Another plugin may stand where the tidier is attached, so neither is named.
   expect(document.querySelector(".turn-graph")?.textContent).toContain(
     "hooks: guard at tool_call (veto), the plugin serving hooks.message_inbound.tidy at message_inbound (rewrite), placed by plugin arranger");
-  const [message, call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
+  const [message, call, reply, refusal] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
   expect(message.textContent).toContain("Plugin tidier changed an incoming message");
   expect([...message.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual([" hello ", "hello"]);
   expect(call.textContent).toContain("Plugin guard changed the call to shell · step guard_calls");
   expect([...call.querySelectorAll("pre")].map((shown) => JSON.parse(shown.textContent!))).toEqual([
     { arguments: { command: "ls" } }, { arguments: { command: "ls -a" } },
   ]);
+  expect(refusal.textContent).toContain("The plugin serving hooks.tool_call.check refused the call to shell in round 2");
+  expect(refusal.textContent).toContain("Unavailable");
   expect(reply.textContent).toContain("The plugin serving wrapper.soften changed the model’s reply in round 2");
   expect([...reply.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual(["No.", "Perhaps."]);
 });
