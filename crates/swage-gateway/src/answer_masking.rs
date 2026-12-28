@@ -246,7 +246,7 @@ pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, se
 pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secrets: &[String]) {
     for entry in &mut response.entries {
         let source_session = match &mut entry.source {
-            RecentSessionsSource::Conversation { session } => Some(session),
+            RecentSessionsSource::Conversation { session } => Some(&mut **session),
             RecentSessionsSource::Schedule { message, .. } => {
                 mask_record_text(message, secrets);
                 None
@@ -260,6 +260,12 @@ pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secret
         };
         for session in source_session.into_iter().chain(&mut entry.automated) {
             mask_record_text(&mut session.topic_name, secrets);
+            mask_record_text(&mut session.agent_display_name, secrets);
+            if let Some(worker) = &mut session.workflow_worker {
+                mask_record_text(&mut worker.run_name, secrets);
+                mask_optional_text(&mut worker.run_given, secrets);
+                mask_optional_text(&mut worker.label, secrets);
+            }
             for text in session
                 .message_preview
                 .iter_mut()

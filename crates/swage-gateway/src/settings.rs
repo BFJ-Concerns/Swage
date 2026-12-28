@@ -524,6 +524,7 @@ pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest
     SaveSettingsRequest {
         model_baseline: None,
         runtime_baseline: None,
+        renamed_bundles: None,
         default_provider: settings.default_provider.clone(),
         providers: settings
             .providers
@@ -942,6 +943,7 @@ pub async fn save_settings(
                     &state.active_config().runtime,
                     &baseline,
                     &request.runtime,
+                    request.renamed_bundles.as_ref(),
                 )?;
             }
             if let Some(baseline) = request.model_baseline.take() {
@@ -1187,10 +1189,10 @@ fn refuse_what_a_change_cannot_carry(
             )
         });
     }
-    for baseline in ["model_baseline", "runtime_baseline"] {
-        if change.contains_key(baseline) {
+    for field in ["model_baseline", "runtime_baseline", "renamed_bundles"] {
+        if change.contains_key(field) {
             return refuse(format!(
-                "`{baseline}` belongs to a save of the whole document. A change names only what \
+                "`{field}` belongs to a save of the whole document. A change names only what \
                  it changes."
             ));
         }
@@ -1539,6 +1541,7 @@ fn apply_runtime_edits(
     running: &swage_protocol::client::runtime_settings::RuntimeSettings,
     baseline: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
     draft: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
+    said: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<swage_protocol::client::runtime_settings::RuntimeSettingsUpdate, ApiError> {
     fn value(of: &impl Serialize) -> Result<Value, ApiError> {
         serde_json::to_value(of).map_err(|error| ApiError::validation(error.to_string()))
@@ -1548,6 +1551,7 @@ fn apply_runtime_edits(
             &read.permissions.bundles,
             &edit.permissions.bundles,
             &running.tools.permissions.bundles,
+            said,
         )?;
     }
     let (running, baseline) = (value(running)?, value(baseline)?);
@@ -1888,6 +1892,7 @@ async fn change_catalogue_locked(
     let SaveSettingsRequest {
         model_baseline: _,
         runtime_baseline: _,
+        renamed_bundles,
         default_provider,
         providers: requested_providers,
         default_model,
@@ -2137,6 +2142,7 @@ async fn change_catalogue_locked(
         state,
         &previous_config.runtime.tools.permissions.bundles,
         &next_runtime.tools.permissions.bundles,
+        renamed_bundles.as_ref(),
     )
     .await?;
     renames.follow(&mut next_runtime.tools.permissions.allow);
@@ -2361,6 +2367,7 @@ async fn change_catalogue_locked(
                 &runtime_config.runtime.tools.permissions,
                 &prior_file.runtime.tools.permissions,
                 &written.runtime.tools.permissions,
+                renamed_bundles.as_ref(),
             )
             .await?;
             let refused = scope_files::refusals(
@@ -4989,6 +4996,54 @@ model_id = "two"
         }
     }
 
+    /// Each scope checks a diagnosis model against its own rows, so choosing
+    /// one can stop a scope that ran before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_diagnosis_model_a_scope_switched_off_is_refused() {
+        for (field, pending) in [
+            ("diagnosis_reader_model", false),
+            ("diagnosis_synthesis_model", false),
+            ("diagnosis_reader_model", true),
+        ] {
+            let home = SwageHomeGuard::new();
+            let state = state_from_file(&home, CATALOGUE);
+            let path = global_config_path(home.path());
+            if pending {
+                let waiting =
+                    "\n[models.entries.extra]\nprovider_id = 'local'\nmodel_id = 'three'\n";
+                std::fs::write(&path, format!("{CATALOGUE}{waiting}")).unwrap();
+            }
+            let held = std::fs::read_to_string(&path).unwrap();
+            for file in [
+                "topics/orchard/config.toml",
+                "general/agents/scribe/config.toml",
+            ] {
+                let file = home.path().join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &file,
+                    "[models.entries.second]\nprovider_id = 'local'\nmodel_id = 'two'\noffered = false\n",
+                )
+                .unwrap();
+                let mut request = saved_document(&load_settings(&state).await.unwrap());
+                let mut context = state.active_config().runtime.context;
+                match field {
+                    "diagnosis_reader_model" => &mut context.diagnosis_reader_model,
+                    _ => &mut context.diagnosis_synthesis_model,
+                }
+                .replace("second".into());
+                request.runtime.context = Some(context);
+                let error = save_settings(&state, request).await.unwrap_err();
+                assert!(
+                    error.message().contains(&file.display().to_string()),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), held);
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_settles_an_automatic_default_when_the_running_choice_is_absent() {
         let home = SwageHomeGuard::new();
@@ -7205,6 +7260,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -7511,6 +7567,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -7845,6 +7902,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "unset".to_string(),
             providers,
             default_model: String::new(),
@@ -7924,6 +7982,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -8095,6 +8154,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -8176,6 +8236,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: String::new(),
@@ -8299,6 +8360,7 @@ max_tokens = 256
             light_model: None,
             model_baseline: None,
             runtime_baseline: None,
+            renamed_bundles: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: "fast".to_string(),

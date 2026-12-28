@@ -1992,6 +1992,10 @@ and `{position}`. Position 0 is first and a position past the end moves
 it to the end. The response is the reordered surface. Use
 `DELETE /api/surfaces/{surface_id}/modules/{module_id}` to remove a module
 and its notes. The response gives `deleted` and `annotations_removed`.
+`POST /api/surfaces/{surface_id}/modules/{module_id}/restore`, without a body,
+puts a removed module back with its notes, under the same ids and in its old
+place among the modules that remain, from the `surface_module_deleted` audit
+event. It returns the surface, and does nothing to a module that is there.
 
 ### The shared library
 
@@ -2099,8 +2103,11 @@ The working view hides resolved notes.
 
 `DELETE /api/surface-annotations/{annotation_id}` removes the live
 annotation and returns `{deleted: true}`. The
-`surface_annotation_deleted` audit event retains `prior_body` and
-`prior_tags`.
+`surface_annotation_deleted` audit event retains `prior_body`, `prior_tags`
+and the whole note as `removed`, from which
+`POST /api/surfaces/{surface_id}/annotations/{annotation_id}/restore` puts it
+back while its module is there. It takes no body and returns the
+`SurfaceAnnotationView`.
 
 ### Surface addresses
 

@@ -50,7 +50,10 @@ or assistant message. It excludes `memory_curation` sessions without an
 `attended_session_id`. Each preview shows the latest user or assistant message
 (tool and system messages never replace the preview). Automated sessions are
 grouped beneath their source (`entries[].automated` under a `conversation`,
-`schedule` or `workflow_run` source). `?topic_id=` narrows the list to a
+`schedule` or `workflow_run` source). A session carries `agent_display_name`,
+and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
+and `run_given`, and the `label` the run gave its current or last work.
+`?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
 session unarchives it). An archived conversation stays in the default list, as
@@ -160,11 +163,10 @@ default in its place.
 Attaching a folder trusts it: the file tools can work in it from the agent's
 next call, a running turn included, and its workspace guidance applies from
 the next turn. An untrusted attachment grants no file access and contributes
-no `AGENTS.md`. Revoking trust applies from the next turn: a turn already
-running keeps the folder for its file tools until it ends, while its sandboxed
-commands lose it at once. A read-only attachment still blocks writes where it
-governs the path: by the file tools under every preset, and by a command only
-while the turn is sandboxed (not under `unrestricted`, nor with
+no `AGENTS.md`. Revocation takes effect for file tools and sandboxed commands
+at their next call, including in a running turn. A read-only attachment still
+blocks writes where it governs the path: by the file tools under every
+preset, and by a command only while the turn is sandboxed (not under `unrestricted`, nor with
 `sandbox.enabled` false). A deeper trusted writable attachment can grant
 writes inside its own root. The nearest attachment decides for a delegated
 worker's `cwd` too, at every further hand-over
@@ -172,8 +174,8 @@ worker's `cwd` too, at every further hand-over
 the access mode and attachment. Detach clears active references to it. Later
 turns use the remaining default attachment if eligible, or session scratch if
 none is eligible. A running turn whose working attachment is revoked or
-detached has its next sandboxed command refused. Its file tools keep a
-detached folder, as they keep a revoked one, until the turn ends.
+detached has its next sandboxed command refused. File tools need fresh permission
+to reach the folder unless a separate grant still covers it.
 
 ## Start a conversation with a chosen agent
 

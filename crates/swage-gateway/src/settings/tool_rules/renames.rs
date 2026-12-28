@@ -19,10 +19,10 @@ use crate::error::ApiError;
 use crate::settings::choices;
 use crate::state::AppState;
 
-/// The bundles a save gives a new name: one name gone, and one new name with
-/// exactly its tools. Only the resulting lists are sent, so this can take a
-/// removal and an addition for a rename. The rules cover the same tools
-/// either way.
+/// The bundles a save gives a new name. A caller can say which they are.
+/// Where one sends the resulting lists alone, a rename is one name gone and
+/// one new name with exactly its tools. That can take a removal and an
+/// addition for a rename, and the rules cover the same tools either way.
 pub(in crate::settings) struct Renames {
     names: BTreeMap<String, String>,
     tools: BTreeSet<String>,
@@ -39,18 +39,36 @@ impl Renames {
         state: &AppState,
         before: &Bundles,
         after: &Bundles,
+        said: Option<&BTreeMap<String, String>>,
     ) -> Result<Self, ApiError> {
         let held = |members: &[String]| members.iter().cloned().collect::<BTreeSet<_>>();
         let gone = || before.iter().filter(|(name, _)| !after.contains_key(*name));
         let new = || after.iter().filter(|(name, _)| !before.contains_key(*name));
-        let names: BTreeMap<_, _> = gone()
-            .filter_map(|(from, members)| {
-                let alike = |entry: &(&String, &Vec<String>)| held(entry.1) == held(members);
-                let (to, _) = new().find(alike)?;
-                (new().filter(alike).count() == 1 && gone().filter(alike).count() == 1)
-                    .then(|| (from.clone(), to.clone()))
-            })
-            .collect();
+        let names: BTreeMap<_, _> = if let Some(said) = said {
+            let mut taken = BTreeSet::new();
+            for (from, to) in said {
+                if !before.contains_key(from) || !after.contains_key(to) || !taken.insert(to) {
+                    return Err(ApiError::validation(format!(
+                        "This save says bundle '{from}' was renamed to '{to}', but its bundles do not show that. Nothing was saved."
+                    )));
+                }
+            }
+            // A name in use on both sides stands for two bundles, and a rule
+            // that holds it does not say which it was written for.
+            said.iter()
+                .filter(|(from, to)| !after.contains_key(*from) && !before.contains_key(*to))
+                .map(|(from, to)| (from.clone(), to.clone()))
+                .collect()
+        } else {
+            gone()
+                .filter_map(|(from, members)| {
+                    let alike = |entry: &(&String, &Vec<String>)| held(entry.1) == held(members);
+                    let (to, _) = new().find(alike)?;
+                    (new().filter(alike).count() == 1 && gone().filter(alike).count() == 1)
+                        .then(|| (from.clone(), to.clone()))
+                })
+                .collect()
+        };
         let tools = if names.is_empty() {
             BTreeSet::new()
         } else {

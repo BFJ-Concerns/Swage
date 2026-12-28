@@ -128,9 +128,10 @@ the whole prior and new state; expand **Full state before and after** to read
 them.
 
 **API.** `POST /api/operator/agent-definitions` and `PUT
-/api/operator/agent-definitions/{agent_id}` each save a whole definition,
-creating it or replacing the one with that id at that scope without a refusal;
-an optional field left out is cleared. `DELETE
+/api/operator/agent-definitions/{agent_id}` each save a whole definition; an
+optional field left out is cleared. `POST` creates one, and answers 409 where
+the scope already has a definition of that id, changing nothing. `PUT`
+replaces the one with that id at that scope, or creates it. `DELETE
 /api/operator/agent-definitions/{agent_id}` (`topic_id` in the query for a
 topic's) deletes one and answers with `schedules_without_agent`. A complete
 `POST` body:
@@ -203,7 +204,7 @@ parameters and body schema and runs nothing.
 | `recovery_export` (not in the bundle) | Route-made (`tool/resource/recovery_export.rs`): `list_recovery_exports`, `create_recovery_export` | `POST /api/recovery/exports` captures an export and answers `RecoveryExportSummary` alone (`onboarding::capture_gateway_recovery_export`); Settings → Recovery's **Export now** calls it too. The export carries the value of every `managed` secret, and an `env` or `file` secret by its reference alone, so `GET /api/recovery/exports/{id}` and `POST /api/recovery/import` are in no manifest and no agent's reach. |
 | `conversation_turn` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/conversation_turn.rs`): `submit_turn`, `get_turn`, `list_reply_controls`, `invoke_offered_reply_control`, `invoke_reply_control`: see [Acting in another conversation](#acting-in-another-conversation) | `POST /api/turns` and the reply-control routes, in a conversation outside the calling agent's own work, or one the agent opened |
 | `pending_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/pending_question.rs`): `list_pending_questions`, `answer_pending_question` | The questions in Activity's *Waiting on you*. See [Answering another conversation's question](#answering-another-conversations-question) |
-| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
+| `surface` (not in the bundle) | Route-made (`tool/resource/surface.rs`): `list_surfaces`, `get_surface`, `create_surface`, `rename_surface`, `write_surface_module`, `delete_surface_module`, `restore_surface_module`, `move_surface_module`, `create_surface_annotation`, `update_surface_annotation`, `delete_surface_annotation`, `restore_surface_annotation`, `resolve_surface_annotation`, `save_surface_to_library`, `list_library`, `get_library_entry`, `update_library_entry`, `delete_library_entry` | Any session's surfaces and the library as the surface panel and the library change them. The handlers take the author from `RouteCaller::author`: `user` for a person, the calling agent's id for an agent, so a note an agent leaves or edits is the agent's. `surface_read`, `surface_write` and `surface_library` stay the calling session's own surface tools. |
 | `workflow` (not in the bundle) | Route-made (`tool/resource/workflow.rs`): `list_workflow_scripts`, `get_workflow_script`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `resume_workflow_run` | A topic's saved workflows, read only: `GET /api/workflow-scripts/{id}` returns `WorkflowScriptDetail`, the script with its `source`, so a change through `workflow_save` can start from what is saved. Runs as Activity shows them; a Stop through the tool records `WorkflowRunCancellation` with `source` `agent request`, the calling agent's id as `actor` and the calling session. Answering a run is `workflow_hold`'s and `run_event_post`'s in the agent's own topic, and `workflow_question`'s in any. |
 | `workflow_question` (stand-in; not in the bundle, outside `*`) | Route-made (`tool/resource/workflow_question.rs`): `answer_workflow_run_hold`, `post_workflow_run_event` | What a workflow run in any topic waits for. See [Answering a workflow run](#answering-a-workflow-run) |
 | `turn_graph` | Route-made (`tool/resource/turn_graph.rs`): `get_turn_graph`, `get_turn_graph_revision`, `diff_turn_graph`, `propose_turn_graph`, `activate_turn_graph_revision` | The install's turn graph as **Settings → Turn graph** changes it. A proposal carries the whole graph. It is recorded as the next revision whether or not it validates; a valid one serves at once, an invalid one leaves the earlier revision serving. `admits` is empty, so neither change is asked about for widening reach. A change is recorded as `turn_graph_revision_activated` or `turn_graph_revision_failed` against the calling session. See [Turn graph](interfaces-and-tooling.md#turn-graph) |
@@ -406,7 +407,9 @@ Effort menu has the same action with source `operator_http`.
 `conversation_turn` changes nothing in the calling agent's own work: any
 session that shares a lineage with it answers 409, except a conversation the
 agent only opened with `conversation`, which it may send to
-(`stand_in::refuse_sending_to_own_work`). A session that reviews
+(`stand_in::refuse_sending_to_own_work`). It is refused before the person is
+asked about it, as every stand-in's call on the agent's own work is
+(`tool/resource/own_work.rs`). A session that reviews
 actions reviews every change it makes, sandboxed or not. Each is recorded in
 the conversation acted in as `agent_stood_in`: a message once it is accepted,
 naming the `turn`; a control before its script runs, naming the reply's
@@ -1202,6 +1205,15 @@ the policy. Attaching or detaching a topic's folder, relinking it and
 changing its trust are such changes. A turn keeps the isolation it started
 at: a policy the sandbox cannot be started under again, or that cannot be
 recorded, fails the call.
+
+A file tool runs in the gateway, so it reads the session's folders at each
+call instead (`turn::session_folders`, kept on `GatewayToolContext::folders`):
+the attached and trusted ones, or a placed worker's directory where
+`reauthorise_session_worker_placement` still allows it. The turn's
+configuration names those of its `allowed_paths` that can be taken away
+(`AgentConfig::withdrawable_paths`), and a call's own context carries only the
+others, so a location the person allowed keeps its place among them when an
+attachment at the same path goes.
 
 #### Refusing what acts as the person
 
@@ -2164,7 +2176,10 @@ or assistant message. It excludes `memory_curation` sessions without an
 `attended_session_id`. Each preview shows the latest user or assistant message
 (tool and system messages never replace the preview). Automated sessions are
 grouped beneath their source (`entries[].automated` under a `conversation`,
-`schedule` or `workflow_run` source). `?topic_id=` narrows the list to a
+`schedule` or `workflow_run` source). A session carries `agent_display_name`,
+and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
+and `run_given`, and the `label` the run gave its current or last work.
+`?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
 session unarchives it). An archived conversation stays in the default list, as
@@ -2274,11 +2289,10 @@ default in its place.
 Attaching a folder trusts it: the file tools can work in it from the agent's
 next call, a running turn included, and its workspace guidance applies from
 the next turn. An untrusted attachment grants no file access and contributes
-no `AGENTS.md`. Revoking trust applies from the next turn: a turn already
-running keeps the folder for its file tools until it ends, while its sandboxed
-commands lose it at once. A read-only attachment still blocks writes where it
-governs the path: by the file tools under every preset, and by a command only
-while the turn is sandboxed (not under `unrestricted`, nor with
+no `AGENTS.md`. Revocation takes effect for file tools and sandboxed commands
+at their next call, including in a running turn. A read-only attachment still
+blocks writes where it governs the path: by the file tools under every
+preset, and by a command only while the turn is sandboxed (not under `unrestricted`, nor with
 `sandbox.enabled` false). A deeper trusted writable attachment can grant
 writes inside its own root. The nearest attachment decides for a delegated
 worker's `cwd` too, at every further hand-over
@@ -2286,8 +2300,8 @@ worker's `cwd` too, at every further hand-over
 the access mode and attachment. Detach clears active references to it. Later
 turns use the remaining default attachment if eligible, or session scratch if
 none is eligible. A running turn whose working attachment is revoked or
-detached has its next sandboxed command refused. Its file tools keep a
-detached folder, as they keep a revoked one, until the turn ends.
+detached has its next sandboxed command refused. File tools need fresh permission
+to reach the folder unless a separate grant still covers it.
 
 ## Start a conversation with a chosen agent
 
@@ -4300,6 +4314,10 @@ and `{position}`. Position 0 is first and a position past the end moves
 it to the end. The response is the reordered surface. Use
 `DELETE /api/surfaces/{surface_id}/modules/{module_id}` to remove a module
 and its notes. The response gives `deleted` and `annotations_removed`.
+`POST /api/surfaces/{surface_id}/modules/{module_id}/restore`, without a body,
+puts a removed module back with its notes, under the same ids and in its old
+place among the modules that remain, from the `surface_module_deleted` audit
+event. It returns the surface, and does nothing to a module that is there.
 
 ### The shared library
 
@@ -4407,8 +4425,11 @@ The working view hides resolved notes.
 
 `DELETE /api/surface-annotations/{annotation_id}` removes the live
 annotation and returns `{deleted: true}`. The
-`surface_annotation_deleted` audit event retains `prior_body` and
-`prior_tags`.
+`surface_annotation_deleted` audit event retains `prior_body`, `prior_tags`
+and the whole note as `removed`, from which
+`POST /api/surfaces/{surface_id}/annotations/{annotation_id}/restore` puts it
+back while its module is there. It takes no body and returns the
+`SurfaceAnnotationView`.
 
 ### Surface addresses
 
@@ -7243,18 +7264,31 @@ the roles are not set up on two families.
 A script may open with `export const defaults = { ... };` before its body.
 These are merged into every `agent()` / `agentStart()` call — call-site values
 override, but `undefined` at the call site falls back to the default; `null`
-clears it. `session()` takes the header's creation options, and every `send()`
-its `schema`, `maxAttempts`, `timeoutMs`, `phase`, `identity` and `minEffort`.
-The last three reach a held worker's turns from the header alone: as an option
-of `send()` itself each is refused with `HeldWorkerError`.
+clears it.
+
+What the header gives a worker is settled as the worker opens:
+
+- `session()` takes the header's creation options, `null` leaving one out, and
+  every `send()` is sent what the worker was opened with, whatever the header
+  sets. From the header a `send()` takes only `schema`, `maxAttempts`,
+  `timeoutMs`, `phase`, `identity` and `minEffort`. The last three reach a held
+  worker's turns from the header alone: as an option of `send()` itself each is
+  refused with `HeldWorkerError`.
+- A call that continues an earlier one (`session`) keeps the `agent`, `task`,
+  `tools`, `skills`, `model` and placement its worker started with. The
+  header's values for those are not asked of it. Its `effort`, `minEffort`,
+  `fallbackModel`, `elements`, `variables` and `assembly` are chosen call by
+  call, so the header gives them as it does to any call. Under a header `role`
+  the call counts as the work of the role its worker was opened for, and of
+  none where the worker was opened on a model of its own.
 
 ### Global API
 
 | Function | Returns | Notes |
 |---|---|---|
 | `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
-| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. On success it sets `.done` and updates the continuation token, the host-resolved working directory and who answered (*Role work*) from the response. Accepts the same options as `agent()`. |
-| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
+| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. `.done` turns true when the call ends, answered or failed. An answer also updates the continuation token, the host-resolved working directory and who answered (*Role work*). Accepts the same options as `agent()`. |
+| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `elements`, `variables`, `assembly`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
@@ -7409,7 +7443,7 @@ await close(reviewer);
 ```
 
 `session()` fixes `agent`, `tools`, `skills`, `model` or `role`, `effort`,
-`cwd`, and `isolation` at creation. The host resolves an omitted model and
+`cwd`, `isolation`, `elements`, `variables` and `assembly` at creation. The host resolves an omitted model and
 effort at that point, so later configuration changes do not move the worker to
 a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
@@ -7972,7 +8006,9 @@ A `land` that asks for fixes has them made and reviewed, and then asks again.
 ### Run-ending notices
 
 A run that `workflow_run` started adds a message with a link to the run, its
-`workflow_run_id`, to the conversation that started it:
+`workflow_run_id`, to the conversation that started it. The message names the
+run by its workflow and what it was given (`workflow/run_naming.rs`); the
+agent there also reads the run's id beneath it. It is added:
 
 - when the reply is stopped and the run goes on;
 - when the run ends after the tool had returned a progress update, even while
@@ -8062,8 +8098,9 @@ the next `agent()` or `agentStart()` call; that call continues the worker's
 session and thread. The session must have been created by this run; any other
 is refused with `AgentCallError`, as is a continued call that names a `model`
 or `role`, or `tools` or `skills` other than the worker's. One with `cwd` or
-`isolation` is refused with `WorkerPlacementError`. Values from `defaults`
-count; `null` on the call clears them. It holds through parking and replay.
+`isolation` is refused with `WorkerPlacementError`. What `defaults` gives a new
+worker is not asked of one already open (*Defaults header*). It holds through
+parking and replay.
 
 ## Cancellation
 

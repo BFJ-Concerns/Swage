@@ -2071,16 +2071,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         if let Some(placement) = placement.as_ref() {
-            tool_root = ResolvedToolRoot::worker_placement(placement.path.clone());
-            target_agent_config = target_agent_config.with_tool_root(
-                &tool_root.path,
-                vec![tool_root.path.clone()],
-                tool_root.source,
-            );
-            // A placed worker's directory is its whole filesystem authority.
-            target_agent_config.remembered_answers.retain(|subject| {
-                subject.kind() != swage_protocol::client::question::QuestionKind::Location
-            });
+            (target_agent_config, tool_root) =
+                super::configuration::place_worker(target_agent_config, placement.path.clone());
         }
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved
@@ -2120,8 +2112,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                 conversation_position: None,
             },
             "delegated turn",
-            // The child executes without a session; its build's audit belongs
-            // to the sender's.
+            // The child's session binds after this build, so the build's
+            // audit belongs to the sender.
             BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await

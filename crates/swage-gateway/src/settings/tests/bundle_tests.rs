@@ -1237,6 +1237,133 @@ deny=['reading']",
     }
 }
 
+/// A caller that says which bundles it renames has the rest taken for the
+/// ordinary edits they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn membership_edits_are_no_rename_where_the_save_says_so() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(
+        &home,
+        "[tools.bundles]\nreading=['file_read','shell']\nwriting=['file_read']\n",
+    );
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(topic.join("config.toml"), "[tools]\ndeny=['reading']").unwrap();
+    let mut edit = bundle_draft(
+        &state,
+        &[
+            ("reading", &["file_read"]),
+            ("writing", &["file_read", "file_edit"]),
+        ],
+    );
+    edit.renamed_bundles = Some(Default::default());
+    let saved = save_settings(&state, edit).await.unwrap();
+    let bundles = saved.runtime.tools.permissions.bundles;
+    assert_eq!(bundles["reading"], ["file_read"]);
+    assert_eq!(bundles["writing"], ["file_read", "file_edit"]);
+}
+
+/// Two bundles that hold the same tools can take new names in one save,
+/// each with its own rules, and can take on a tool as they do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundles_alike_are_renamed_together_where_the_save_says_which_is_which() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(
+        &home,
+        "[tools.bundles]\nreading=['file_read']\nlooking=['file_read']\n",
+    );
+    for (topic, bundle) in [("orchard", "reading"), ("meadow", "looking")] {
+        let dir = home.path().join("topics").join(topic);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("[tools]\ndeny=['{bundle}']\n"),
+        )
+        .unwrap();
+    }
+    let draft = || {
+        bundle_draft(
+            &state,
+            &[("a", &["file_read"]), ("b", &["file_read", "file_edit"])],
+        )
+    };
+    let alike = bundle_draft(&state, &[("a", &["file_read"]), ("b", &["file_read"])]);
+    let message = refused(&state, alike, "tools.deny", "reading").await;
+    assert!(message.contains("'looking' and 'reading'"), "{message}");
+
+    let mut wrong = draft();
+    wrong.renamed_bundles = Some([("reading".into(), "elsewhere".into())].into());
+    refused(&state, wrong, "reading", "elsewhere").await;
+
+    let mut edit = draft();
+    edit.renamed_bundles = Some(
+        [
+            ("reading".into(), "a".into()),
+            ("looking".into(), "b".into()),
+        ]
+        .into(),
+    );
+    save_settings(&state, edit).await.unwrap();
+    for (topic, edits) in [("orchard", true), ("meadow", false)] {
+        let scope = ScopeLocation::topic(topic);
+        let config =
+            swage_config::load_resolved_config_from(home.path(), &scope, "default").unwrap();
+        let rules = config.runtime.tools.permissions;
+        let denied = |tool: &str| {
+            rules
+                .deny
+                .iter()
+                .any(|name| rules.bundles[name].iter().any(|held| held == tool))
+        };
+        assert!(denied("file_read"), "{topic}");
+        assert_eq!(!denied("file_edit"), edits, "{topic}");
+    }
+}
+
+/// A bundle can take the name of one removed in the same save. A rule that
+/// holds either name could mean either bundle, so it stops the save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundle_said_to_take_a_removed_ones_name_is_saved_where_no_rule_is_in_doubt() {
+    for denied in [None, Some("reading"), Some("writing")] {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(
+            &home,
+            "[tools.bundles]\nreading=['file_read']\nwriting=['file_edit']\n",
+        );
+        if let Some(name) = denied {
+            let topic = home.path().join("topics/orchard");
+            std::fs::create_dir_all(&topic).unwrap();
+            let rule = format!("[tools]\ndeny=['{name}']");
+            std::fs::write(topic.join("config.toml"), rule).unwrap();
+        }
+        let mut edit = bundle_draft(&state, &[("writing", &["file_read"])]);
+        edit.renamed_bundles = Some([("reading".into(), "writing".into())].into());
+        if let Some(name) = denied {
+            let message = refused(&state, edit, "tools.deny", name).await;
+            assert!(message.contains("one at a time"), "{message}");
+            continue;
+        }
+        let saved = save_settings(&state, edit).await.unwrap();
+        let bundles = saved.runtime.tools.permissions.bundles;
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles["writing"], ["file_read"]);
+    }
+}
+
+/// An allow rule waiting under the new name gives nothing yet, so a rename
+/// that would make it give a tool is refused, new tools and all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_bundle_renamed_and_filled_does_not_wake_a_waiting_allow_rule() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, "[tools.bundles]\nreading=[]\n");
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(topic.join("config.toml"), "[tools]\nallow=['looking']").unwrap();
+    let mut edit = bundle_draft(&state, &[("looking", &["file_read"])]);
+    edit.renamed_bundles = Some([("reading".into(), "looking".into())].into());
+    refused(&state, edit, "tools.allow", "looking").await;
+}
+
 /// Nothing is left half renamed where the settings cannot be written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_that_cannot_be_saved_leaves_every_rule_as_it_was() {

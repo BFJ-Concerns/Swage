@@ -1826,11 +1826,17 @@ pub enum ModuleSourceReplacement {
     Stale(SurfaceModule),
 }
 
-/// A module removed from its surface, with the notes that hung on it.
-#[derive(Debug, Clone)]
+/// A module removed from its surface, with the notes that hung on it. The
+/// record of the removal holds it whole, which is what the module is put
+/// back from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemovedSurfaceModule {
+    #[serde(flatten)]
     pub module: SurfaceModule,
     pub annotations: Vec<SurfaceAnnotation>,
+    /// The modules that came after it, in order. It goes back before the
+    /// first of them still there, wherever that has moved since.
+    pub followed_by: Vec<Uuid>,
 }
 
 /// A note hung on one of a surface's modules — the shared reference a user and
@@ -3667,6 +3673,19 @@ pub struct WorkflowRunHoldRecord {
     pub answer_note: Option<String>,
     pub raised_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
+}
+
+/// A question of a run's that nobody has answered yet, whichever way its
+/// script asked it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenWorkflowQuestion {
+    /// The hold to answer, where the question is one.
+    pub hold_id: Option<Uuid>,
+    /// The nonce an answer repeats, where the question was posted as an event.
+    pub nonce: Option<String>,
+    /// The script's own name for where in its work the question arose.
+    pub stage: Option<String>,
+    pub content: serde_json::Value,
 }
 
 #[derive(Clone, Debug)]

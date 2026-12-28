@@ -1428,6 +1428,11 @@
           "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
           "type": "string"
         },
+        "agent_pictures_withheld": {
+          "default": false,
+          "description": "Private input has ruled out pictures for the agent until this page closes.",
+          "type": "boolean"
+        },
         "dialog": {
           "anyOf": [
             {
@@ -2120,6 +2125,19 @@
       },
       "required": [
         "finished"
+      ],
+      "type": "object"
+    },
+    "CloseBrowserPageResponse": {
+      "description": "What the agent can see once the person has finished with the page.",
+      "properties": {
+        "agent_pictures_withheld": {
+          "description": "The page was handed back with pictures withheld until it closes.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent_pictures_withheld"
       ],
       "type": "object"
     },
@@ -3049,6 +3067,10 @@
     },
     "ConversationSummary": {
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "description": "The agent definition the session runs under.",
           "type": "string"
@@ -3108,6 +3130,7 @@
       "required": [
         "id",
         "agent_id",
+        "agent_display_name",
         "created_at",
         "last_activity",
         "has_interrupted_turn"
@@ -4921,6 +4944,25 @@
           "type": "string"
         }
       ]
+    },
+    "ExpectedDelivery": {
+      "description": "The destination and latest attempt shown before sending again.",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "position": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "position",
+        "at"
+      ],
+      "type": "object"
     },
     "ExternalChannelIntegration": {
       "description": "An external channel integration that can receive delivered output.",
@@ -9812,6 +9854,10 @@
     "RecentSession": {
       "description": "One session as the recent-sessions list shows it.",
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -9884,12 +9930,24 @@
         "topic_name": {
           "description": "The topic's display name, including the current name of the default topic.",
           "type": "string"
+        },
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [
         "id",
         "topic_name",
         "agent_id",
+        "agent_display_name",
         "origin",
         "created_at",
         "last_activity",
@@ -10491,7 +10549,7 @@
           "type": "string"
         },
         "next_to_send": {
-          "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+          "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
           "type": "boolean"
         },
         "partly_received": {
@@ -11165,6 +11223,16 @@
             "$ref": "#/$defs/SaveProviderSettings"
           },
           "type": "object"
+        },
+        "renamed_bundles": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The tool bundles this save gives a new name, each old name with the\nnew one, so that the rules naming them follow; empty where it renames\nnone. Absent, a bundle that is gone and a new one with exactly its\ntools are taken for one bundle renamed.",
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "runtime_baseline": {
           "anyOf": [
@@ -12181,6 +12249,17 @@
     "SecuritySettingsResponse": {
       "description": "A scope's security settings as the settings surface reads them.",
       "properties": {
+        "after_restart": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectiveSecurityChecks"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The install's checks as its configuration file has them, where a\nhand edit left it otherwise than `effective`. They take effect when\nthe gateway next starts."
+        },
         "available_tools": {
           "description": "Tools currently registered with the gateway, available to the approval picker.",
           "items": {
@@ -12265,6 +12344,17 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "expected": {
+          "default": null,
+          "description": "The deliveries the person saw selected, in run order. Where given,\nsend nothing if the selection or any of those attempts has changed.",
+          "items": {
+            "$ref": "#/$defs/ExpectedDelivery"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -14002,6 +14092,37 @@
           "type": "object"
         }
       ]
+    },
+    "SessionWorkflowWorker": {
+      "description": "The workflow run a session works for, and what the run has it do.",
+      "properties": {
+        "label": {
+          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_given": {
+          "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_name"
+      ],
+      "type": "object"
     },
     "SessionsConfig": {
       "additionalProperties": false,
@@ -21134,6 +21255,9 @@
     "close_browser_page": {
       "$ref": "#/$defs/CloseBrowserPageRequest"
     },
+    "close_browser_page_response": {
+      "$ref": "#/$defs/CloseBrowserPageResponse"
+    },
     "conversation": {
       "$ref": "#/$defs/ConversationResponse"
     },
@@ -21770,6 +21894,7 @@
     "browser_page_input",
     "browser_page_input_response",
     "close_browser_page",
+    "close_browser_page_response",
     "pending_questions",
     "answer_pending_question",
     "pending_question_answer",

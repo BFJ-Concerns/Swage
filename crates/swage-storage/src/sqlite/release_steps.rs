@@ -307,6 +307,11 @@ pub(super) const CARRIED: &[Release] = &[
         definitions: include_str!("release_steps/0.3.0.sql"),
         step: &from_0_3_0::STEP,
     },
+    Release {
+        version: "0.4.0",
+        definitions: include_str!("release_steps/0.4.0.sql"),
+        step: &Step::BY_NAME,
+    },
 ];
 
 /// A release that shipped, unchanged, the schema of the release in
@@ -364,6 +369,10 @@ const SHIPPED_STEPS: &[(&str, &str)] = &[
     (
         "0.2.0",
         "2b3239034b00288e28a0f3d9e1ef7d1a3265020e2fe79c91b890cf5d6eece7727a11341ec877e35cfb02649c0ae2e810",
+    ),
+    (
+        "0.3.0",
+        "f4690c6aa8f3679acced1431cd481a3953c4f19b8c2df09687a18de46318bb2ccda2a7dfbc9d855094604090b4002c8b",
     ),
 ];
 

@@ -4,6 +4,217 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.4.0
+
+### Before upgrading
+
+- **Check schedules whose agent you have deleted.** These schedules now stop
+  instead of running with potentially greater permissions. Restore the agent
+  where it was deleted, or recreate the schedule with another agent whose
+  permissions you have checked. The **Schedules** page identifies affected
+  schedules, with one exception. If a topic's agent was deleted through a
+  conversation that has since been deleted, a global agent with the same ID
+  may still take its place. Check the topic and agent of each such schedule
+  against **Settings → Agents**. Pause or delete the schedule if the agent
+  shown is the wrong one.
+- **Check the last line of your schedule scripts.** To suppress waking the
+  agent, `{"wakeAgent": false}` must occupy the line on its own. Move any
+  other fields to an earlier line, or the agent will wake on every run.
+- **Review tool deny rules** in Settings, configuration files, agent
+  definitions and task definitions. A bundle name now denies every tool in
+  that bundle, even if another rule allows it. A definition's own bundle
+  takes precedence over one in Settings. If a tool shares the name, it is
+  denied too.
+- **Update clients that operate a website on a person's behalf.** `POST
+  /api/browser-pages/{id}/input` now returns 200 with a body, including when
+  the page refuses input. Read `stopped` for the reason, `done` for the
+  number of complete inputs and `typed` for the Unicode code points accepted
+  from a partially entered text. Send only the remaining text. Answer
+  website messages using the `id` in the page view. Complete a sign-in with
+  `POST /api/browser-pages/{id}/close` and `"finished": true` instead of
+  approving the request. Close the site's message boxes and windows first.
+- **Check plugins that wrap provider requests and replies.** OpenAI at its
+  own address now defaults to the Responses API, as do compatible models
+  that answer only there. Handle `input` and `output` alongside `messages`
+  and `choices`, and `response.…` streaming events. Connection reports can
+  also contain TLS versions `1.0` and `1.1` and a null `group`.
+- **Update consumers of the operator usage API** to accept `null` for
+  incomplete token counts, costs and totals. Use `known_input_tokens`,
+  `known_output_tokens` and `known_cost_microcents` for the amounts
+  accounted for. Schedule run counts include runs whose turn is missing.
+- **Building from source now requires Perl and make.** On Debian and Ubuntu,
+  install `build-essential` and `perl`.
+
+### Removals and replacements
+
+- Adding an OpenAI provider no longer requires choosing a separate OpenAI
+  Responses provider type. Existing Responses providers keep their choice.
+  You can still select the API under **More connection options**.
+- The separate saved-key list has moved into the provider's API key control.
+  Tool bundles have a searchable editor in place of JSON.
+
+### Conversations and activity
+
+- **Copy message** copies your message or a reply with its Markdown.
+  **Session actions → Download transcript** saves the open thread as
+  Markdown, PDF or plain text, optionally including reasoning, tool calls
+  and subagent work.
+- Agents with conversation access can search messages and tool results
+  across topics, branches and archived conversations, then open the messages
+  around a match. The tool explains literal matching, how to continue a
+  search and which identifiers open the passage.
+- Messages and pictures are recoverable after a refusal, interruption or
+  lost connection. Swage checks whether a message is still arriving or
+  queued before offering to send it again. A queued turn that cannot start
+  no longer blocks later messages.
+- Open a conversation started by a schedule, workflow, channel or another
+  agent to see its work as it happens. Tool calls appear beneath their
+  callers at every depth, elapsed times survive a reload and details you
+  open stay open. Stops, permission changes and requested restarts have
+  distinct explanations.
+- You can continue a helper's conversation with its inherited model and
+  working folder. Memory processing uses the conversation's model unless the
+  memory curator has its own configured model. Stopping a memory pass leaves
+  its messages for the next pass.
+- Deleting a topic or session lists the folders left on disk. A new topic
+  with the same name starts fresh. The topic tool tells the model to explain
+  what will be deleted, where retained files will be and what happens to
+  attached files before deletion.
+
+### Costs and the record of a turn
+
+- Open a finished turn's context to see its cost at the prices configured
+  when it began, using the model the provider reports. Costs include related
+  model calls, including work by helpers and plugins. Incomplete figures
+  show a known minimum where available. Older turns and calls without a
+  known price can show an unknown cost.
+- **Model calls** includes schedule checks, delegated work and calls made
+  for more than one conversation. It distinguishes a request that never left
+  Swage from one that was interrupted, and lists a corrected request
+  separately from the refusal that prompted it.
+- The context panel shows what plugins and saved workflows changed in
+  messages, requests, replies, tool calls and results, with the differences
+  before and after. It also lists steps added to the turn. Experimental
+  plugin selections remain hidden.
+
+### Providers and settings
+
+- Give models your own names, choose their default reasoning effort and see
+  where Swage learnt what each model supports. The `default` and `light`
+  entries under `[models]` in `config.toml` still take model keys.
+- Swage checks which OpenAI API a model answers and can send small, recorded
+  requests to establish support for images, tools and earlier reasoning.
+  Checks run on first use or when you enable up to three models together.
+  **Check again** reports failures and their causes. Your overrides take
+  precedence. Models accessed through Codex, Antigravity, Claude Code or a
+  plugin are exempt from automatic checks.
+- Chat Completions models that accept only one opening system message can
+  receive their instructions together. For servers that accept no system
+  role, you can put the instructions in the first user message. The
+  accompanying text tells the model that the blocks are its ordered system
+  instructions, that the sender did not write them, that they apply to every
+  reply and that they need no separate answer.
+- OpenAI Responses reasoning summaries appear as they arrive and remain
+  available afterwards. Google models reserve a zero reasoning budget for an
+  explicit **Off** choice. The effort tool explains which levels are
+  available, how unsupported levels are adjusted and when a choice switches
+  reasoning on or off.
+- Provider settings show the Base URL, key source and connection problems
+  together. Changing an address or replacing a shared key protects other
+  providers' keys and gives you a chance to check where the key will go.
+  Connection errors distinguish an unknown address, an unreachable server,
+  an untrusted certificate and a plugin refusal.
+- Settings offers searchable choices for tools, models, voices and other
+  installed options. Saves preserve unrelated changes made elsewhere and
+  text entered while a save is underway. Bundle renames carry their allow
+  and deny rules with them, or explain what prevents the rename.
+- Agent tools for security lists and provider wrappers require the original
+  lists when saving changes. Their instructions explain how to preserve
+  concurrent edits, retain approval options and resolve conflicts.
+
+### Schedules and linked chats
+
+- Choose linked Telegram chats, web addresses or neither as a schedule's
+  destinations. Run history shows what arrived, what failed and what may
+  already have arrived. **Send again** retries outstanding deliveries
+  without repeating the work. **Send here only** targets one destination.
+- The schedule tool explains how to find linked chats, inspect delivery
+  results and retry a particular destination using its recorded position. It
+  warns that an uncertain delivery may arrive twice. The agent-definition
+  tool explains which schedules stop when an agent is deleted and where to
+  restore it.
+- Schedule history distinguishes stopped scripts, failed checks and skipped
+  follow-ups. Replies retain their formatting. Linked chats receive the
+  answer to their own message, including an explanation when no answer was
+  available or a reply was cut short. Telegram connection and token failures
+  appear in channel settings.
+
+### Workflows and plugins
+
+- Answer pending decisions on a workflow run's page, with an optional note.
+  Assembly reviews let you request repairs, accept findings with reasons or
+  flag a contract question. Run cards show their current state, and
+  interrupted runs can be resumed where available.
+- Stopping a reply identifies workflow runs still going and offers to cancel
+  them. Newly started runs report their ending back to the conversation.
+  **Activity** groups workers beneath their runs and distinguishes
+  simultaneous runs of the same workflow.
+- Workflow status gives five recent worker summaries and five pending events
+  at a time. The tool and authoring skill explain how to inspect an
+  individual worker, find older questions, distinguish a hold from an event
+  and wait for completion without polling.
+- Workflow scripts can use `role`, `roleWork()`, `familiesDiffer()` and
+  `answeredBy` to identify the models that answered. Shipped reviews base
+  claims of independent model families on the answers received. The run
+  record includes `served_family`.
+- **Settings → Turn graph** lets you choose plugins for context assembly,
+  conversation summarisation and memory tidying. Plugins can also replace
+  message copying and transcript downloads, report progress during a tool
+  call and offer settings drawn from installed tools, models, voices and
+  other available choices.
+
+### Surfaces and the browser
+
+- Edit a library entry's name, description and tags without saving a second
+  copy. Tags can contain commas. The library tool explains that topic
+  matches come first, that an untagged entry may still fit and that saving
+  again creates another entry. Where available, it points to
+  `update_library_entry` for changes.
+- Surface drafts stay with their surface across navigation and incoming
+  replies. Failed saves leave your work available. A library reload
+  remembers the session you opened it from, and failed refreshes distinguish
+  unavailable information from an empty library.
+- The browser supports website message boxes, including questions about
+  leaving a page. Its tool instructions explain that a box pauses the page,
+  replaces the snapshot and must be answered through `browser_act`.
+- Sign-in input stays with the intended field and window. Click each
+  ordinary field before typing when a site moves focus automatically.
+  Recognised multi-box codes can still be entered together. Interrupted
+  input returns the unsent portion, and newly opened windows undergo the
+  same site permission checks as links.
+- Stored secrets are masked more consistently in live replies, records,
+  rewritten tool calls and transcripts, including shell-quoted and encoded
+  values. The warning shown when sandboxing is unavailable identifies the
+  local sockets that remain accessible.
+
+### Older servers and cryptography exceptions
+
+- Swage can now connect to servers offering only TLS 1.0 or 1.1, RSA or
+  finite-field Diffie–Hellman key exchange, CBC or AES-CCM cipher suites, or
+  SHA-1 signatures. Stronger options remain preferred, with post-quantum
+  cryptography first.
+- For a server older than current operating systems normally accept, use
+  **Settings → Tools → Old servers**, or `[connections] old_servers` in
+  `config.toml` for `swage run` and device connections. The exception
+  applies to that host and port. Someone on the network could read or alter
+  the traffic. Remove the entry to withdraw permission.
+- SSL 3.0 and earlier, single DES, export-grade, unencrypted and anonymous
+  cipher suites remain unavailable even with an exception.
+- The desktop app's connection to its gateway uses its built-in browser
+  engine's TLS. Programs Swage runs, including Git, the agent's browser,
+  Codex and plugin processes, use their own TLS. These connections remain
+  outside Swage's post-quantum preference.
+
 ## 0.3.0
 
 ### Before upgrading

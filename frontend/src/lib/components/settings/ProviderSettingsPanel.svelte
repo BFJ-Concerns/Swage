@@ -229,7 +229,28 @@
     }
   });
 
+  // What the page holds about a provider goes with it, however it went. A
+  // later provider of the same name starts closed, and is asked for nothing.
+  $effect(() => {
+    const gone = (id: string) => !settings.providers[id];
+    const known = [...openProviders, ...addedOnThisVisit, ...Object.keys(listings), ...Object.keys(signInByProvider)];
+    if (!known.some(gone)) return;
+    openProviders = openProviders.filter(id => !gone(id));
+    addedOnThisVisit = addedOnThisVisit.filter(id => !gone(id));
+    for (const id of known.filter(gone)) {
+      pending.delete(id);
+      signInChecks.delete(id);
+      clearTimeout(signInPolls.get(id));
+      signInPolls.delete(id);
+      delete listings[id];
+      delete signInByProvider[id];
+    }
+  });
+
+  // A sign-in can answer after the page is left, when nothing is watching.
+  let left = false;
   onDestroy(() => {
+    left = true;
     pending.clear();
     for (const poll of signInPolls.values()) clearTimeout(poll);
     signInPolls.clear();
@@ -413,6 +434,7 @@
   // A device code can be used for a quarter of an hour, so that is how long a
   // sign-in is waited for.
   function pollSignInState(id: string, remaining = 450): void {
+    if (left) return;
     clearTimeout(signInPolls.get(id));
     const poll = setTimeout(async () => {
       if (remaining <= 1) signInPolls.delete(id);
@@ -553,13 +575,14 @@
     const { [id]: _dropped, ...drafts } = baseUrlDrafts;
     baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
-      if (settings.models[modelId].provider_id === id) removeModel(modelId);
+      if (settings.models[modelId].provider_id !== id) continue;
+      // Settling a held model can put its saved row back, still under this
+      // provider, and that one goes with the provider too.
+      discardHeld("models", modelId);
+      if (settings.models[modelId]?.provider_id === id) removeModel(modelId);
     }
     delete settings.providers[id];
     if (settings.default_provider === id) settings.default_provider = defaultModel?.provider_id ?? "";
-    selectProvider(id, false);
-    pending.delete(id);
-    delete listings[id];
   }
 
   function addManualModel(providerId: string, value: string): string | null {

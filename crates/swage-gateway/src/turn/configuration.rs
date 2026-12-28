@@ -319,9 +319,11 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     // Work in the topic with no session of its own yet takes what the person
     // allowed for the topic's sessions and for every session.
     let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
+    let withdrawable_paths = withdrawable_paths(&tool_root, &allowed_paths, &answers);
     append_remembered_write_locations(&mut allowed_paths, &answers, None);
     let mut agent_config =
         build_agent_config_with_workspace(agent_id, config, None, &tool_root, allowed_paths);
+    agent_config.withdrawable_paths = withdrawable_paths;
     agent_config.remembered_answers = answers.subjects();
     agent_config.tool_output_directory = Some(scratch);
     (agent_config, tool_root)
@@ -397,6 +399,22 @@ impl ResolvedToolRoot {
             source: ToolRootSource::WorkerPlacement,
         }
     }
+}
+
+/// Replace the topic's folders and location answers together. A worker's
+/// only grant is its placement, which can be withdrawn even when it names
+/// a subdirectory or a separate worktree.
+pub(super) fn place_worker(
+    mut config: AgentConfig,
+    path: PathBuf,
+) -> (AgentConfig, ResolvedToolRoot) {
+    let root = ResolvedToolRoot::worker_placement(path);
+    config = config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
+    config.withdrawable_paths.clone_from(&config.allowed_paths);
+    config.remembered_answers.retain(|subject| {
+        subject.kind() != swage_protocol::client::question::QuestionKind::Location
+    });
+    (config, root)
 }
 
 pub(super) fn resolve_turn_tool_root(
@@ -482,6 +500,36 @@ pub(super) fn agent_workspace_from_policy(
     let (tool_root, allowed_paths) =
         resolve_agent_tool_root_from_policy(config_root, policy, scope, session_id);
     (tool_root.path, allowed_paths)
+}
+
+/// Those of `attached`, the roots a turn starts with before the person's
+/// answers join them, that are the turn's only while their folder stays
+/// attached and trusted. Its scratch folder is Swage's own, and a folder the
+/// person also allowed for writing in answer to a question stays open
+/// whatever becomes of the attachment.
+pub(super) fn withdrawable_paths(
+    tool_root: &ResolvedToolRoot,
+    attached: &[PathBuf],
+    answers: &crate::question::SessionAnswers,
+) -> Vec<PathBuf> {
+    // Its directory is a placed worker's whole authority, and no answer is.
+    if tool_root.source == ToolRootSource::WorkerPlacement {
+        return attached.to_vec();
+    }
+    let answered: Vec<PathBuf> = answers
+        .locations()
+        .into_iter()
+        .filter(|(_, access)| *access == LocationAccess::Write)
+        .map(|(path, _)| path)
+        .collect();
+    let is_scratch = |path: &PathBuf| {
+        tool_root.source == ToolRootSource::ManagedScratch && *path == tool_root.path
+    };
+    attached
+        .iter()
+        .filter(|path| !is_scratch(path) && !answered.contains(path))
+        .cloned()
+        .collect()
 }
 
 /// Add the locations the person has allowed for this session to a turn's

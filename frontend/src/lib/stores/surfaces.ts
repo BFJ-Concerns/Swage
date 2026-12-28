@@ -96,8 +96,11 @@ export interface SurfacesStore {
     source: string,
     expectedRevision: number | null,
   ): Promise<WriteSurfaceModuleResponse>;
-  // Remove a module and the notes on it; both survive in the surface's history.
+  // Remove a module and the notes on it; both survive in the surface's
+  // history, which is where `restoreModule` puts them back from.
   deleteModule(surfaceId: string, moduleId: string): Promise<void>;
+  // Put a deleted module back as it was: its source, its notes, its place.
+  restoreModule(surfaceId: string, moduleId: string): Promise<void>;
   // Place a module at a position among the surface's modules (0 is first).
   moveModule(surfaceId: string, moduleId: string, position: number): Promise<void>;
   // Leave a note on one of the surface's modules — the only anchor there is.
@@ -115,6 +118,8 @@ export interface SurfacesStore {
     tags?: string[],
   ): Promise<void>;
   removeAnnotation(surfaceId: string, annotationId: string): Promise<void>;
+  // Put a removed note back on its module, which must still be there.
+  restoreAnnotation(surfaceId: string, annotationId: string): Promise<void>;
   renameSurface(surfaceId: string, title: string): Promise<void>;
   resolveAnnotation(surfaceId: string, annotationId: string): Promise<void>;
   // Release this store’s subscription to the live channel, and stop trying
@@ -324,6 +329,11 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       await refreshActive(surfaceId);
     },
 
+    async restoreModule(surfaceId: string, moduleId: string): Promise<void> {
+      await surfacesApi.restoreSurfaceModule(surfaceId, moduleId);
+      await refreshActive(surfaceId);
+    },
+
     async moveModule(surfaceId: string, moduleId: string, position: number): Promise<void> {
       await surfacesApi.moveSurfaceModule(surfaceId, moduleId, position);
       await refreshActive(surfaceId);
@@ -360,6 +370,11 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       annotationId: string,
     ): Promise<void> {
       await surfacesApi.deleteSurfaceAnnotation(annotationId);
+      await refreshActive(surfaceId);
+    },
+
+    async restoreAnnotation(surfaceId: string, annotationId: string): Promise<void> {
+      await surfacesApi.restoreSurfaceAnnotation(surfaceId, annotationId);
       await refreshActive(surfaceId);
     },
 

@@ -35,6 +35,7 @@ function makeSummary(id: string, last_activity = "2026-01-01T00:00:00Z") {
   return {
     id,
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     created_at: "2026-01-01T00:00:00Z",
     last_activity,
     message_preview: null,

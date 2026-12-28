@@ -608,7 +608,9 @@ The recent-sessions list covers topics and the general scope, newest message
 first. It omits memory-curation sessions with no attended session. Each
 session is named by the first message a person sent in it. Automated sessions
 are grouped by their source conversation, schedule or workflow run, and show
-their latest message.
+their latest message. A workflow's worker is shown by the name its workflow
+gave the work, where it gave one, and says which run it is part of and what
+that run was given.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
 stays beside the open session. Narrow it to one topic with the **All topics**
@@ -1038,9 +1040,15 @@ tells you what to check.
 
 A save that changes your providers, models or generation presets is refused if
 it would break a topic's or an agent's own `config.toml` that loads today, for
-example by removing a provider it uses or switching off the model it names as
-its default. The refusal names each such file and setting, so you can correct
-them first.
+example by removing a provider it uses, switching off the model it names as
+its default, or choosing a diagnosis model that the file switches off. The
+refusal names each such file and setting, so you can correct them first.
+
+**Settings → Security** shows what is running under **In force now**. If
+`config.toml` holds other checks, because you edited it by hand, the page lists
+what each becomes at the next restart, and the controls below show what the
+file holds. A save that is refused says so beside the button and changes
+nothing in force.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -2282,12 +2290,18 @@ new module, and any of it discarded. All of this is kept in the open page,
 so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes the
-module and its notes from the surface at once, and there is no undo.
+module and its notes from the surface at once. A line where it stood says what
+was deleted, with **Undo**, which puts it back in its place with its notes.
+**Remove** on a note works the same way. The line stays until you undo or
+dismiss it, also while the pane is closed or another surface is open. A reload
+of the page takes it away.
 
 The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
+Until then an agent that has the `surface` tool can put a deleted module or a
+removed note back for you.
 
 ### The shared library
 
