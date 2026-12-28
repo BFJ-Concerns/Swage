@@ -37,13 +37,14 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         to attach on the Providers page, and a key in an environment variable is theirs to name \
         in `config.toml`; a provider holding either keeps its endpoint and its \
         `plaintext_credentials` policy unless they change them. A provider's program and \
-        sign-in directory, the Python interpreter and the browser executable the gateway runs, \
-        and the hosts its browser may reach beyond the defaults, are theirs to set in \
-        `config.toml`: no page sets them, except Claude Code's program, which the Providers \
-        page sets. An address given to a provider or the search backend \
-        is public, or one the person has already given such a service. A change is checked as \
-        the Settings page checks a save, and one that is refused says which setting and \
-        why.\n\n\
+         sign-in directory, and the Python interpreter and the browser executable the gateway \
+         runs, are theirs to set in `config.toml`: no page sets them, except Claude Code's \
+         program, which the Providers page sets. The sites the browser opens \
+        without asking, which `get_settings` shows as `tools.browser.allow_hosts`, are \
+        `security_settings`'s to change, as `browser_hosts`. An address given to a provider or \
+        the search backend is public, or one the person has already given such a service. A \
+        change is checked as the Settings page checks a save, and one that is refused says \
+        which setting and why.\n\n\
         The wrappers around provider calls are a list of their own, outside `get_settings`. A \
         wrapper is a plugin's: every request the gateway sends a model provider passes through \
         each one in the list's order, the reply passes back in reverse, and a wrapper can \
@@ -74,7 +75,10 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         blocks every provider call while in force. A save refuses to add such a wrapper but \
         can keep one already saved. Only switch to an offered revision or remove the wrapper \
         if the person chooses, since removing it lets calls go without what it was there to do.\n\n\
-        Most changes apply to the next turn, and one to `display` at once. One that needs \
+        Most changes apply to the next turn, and one to `display` at once. A change to \
+        `default_model` or `voice` takes effect, but Swage asks the person to keep it and puts \
+        back what was there after ten minutes unless they do, so tell them it is on trial until \
+        they say \"keep it\", and do not report it as settled. One that needs \
         the gateway restarted, as a changed list of wrappers does, says so in \
         `restart_required`, and until the restart the gateway goes on as it was; restart it \
         only when the person agrees, since a restart ends every running turn, this one \
@@ -103,4 +107,30 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
     // A wrapper is a plugin's code, which runs outside the sandbox around
     // every later provider call, whether or not the plugin is enabled.
     admits: &["save_provider_wrappers"],
+    limits: |operation, call| {
+        let change = &call["body"]["change"];
+        operation == "change_settings"
+            && (changes_what_holds_agents(change) || changes_what_turns_are_billed_to(change))
+    },
 };
+
+/// Whether `change` says if a provider's program may work on whatever it is
+/// set up with, such as a key or a cloud account.
+fn changes_what_turns_are_billed_to(change: &serde_json::Value) -> bool {
+    (change["providers"].as_object().into_iter().flatten())
+        .any(|(_, provider)| provider.get("program_setup").is_some())
+}
+
+/// Whether `change` touches the settings that hold agents: which tools they
+/// may call and are asked about, when a question gives up waiting, and what
+/// answers where nobody can be asked.
+fn changes_what_holds_agents(change: &serde_json::Value) -> bool {
+    let touches = |section: &str, fields: &[&str]| {
+        change[section]
+            .as_object()
+            .is_some_and(|given| fields.is_empty() || fields.iter().any(|f| given.contains_key(*f)))
+    };
+    touches("tools", &["allow", "deny", "bundles", "require_approval"])
+        || touches("hitl", &[])
+        || touches("judge", &[])
+}

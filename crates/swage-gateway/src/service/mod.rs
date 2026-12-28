@@ -771,8 +771,8 @@ mod tests {
             .with_config(config, config_root.path().to_path_buf())
             .create_conversation_from_request(CreateConversationRequest {
                 selected_model_id: Some("model-a".to_string()),
-                agent_id: None,
                 effort: Some(swage_protocol::client::settings::Effort::High),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -833,8 +833,7 @@ mod tests {
             .with_config(config, config_root.path().to_path_buf())
             .create_conversation_from_request(CreateConversationRequest {
                 selected_model_id: Some("model-b".to_string()),
-                agent_id: None,
-                effort: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -987,9 +986,8 @@ mod tests {
         let response = svc
             .with_config(config, config_root.path().to_path_buf())
             .create_conversation_from_request(CreateConversationRequest {
-                selected_model_id: None,
                 agent_id: Some("researcher".to_string()),
-                effort: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1011,9 +1009,8 @@ mod tests {
 
         let resp = svc
             .create_conversation_from_request(CreateConversationRequest {
-                selected_model_id: None,
                 agent_id: Some("researcher".to_string()),
-                effort: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1031,9 +1028,8 @@ mod tests {
         // authored rows plus the shipped default.
         let error = svc
             .create_conversation_from_request(CreateConversationRequest {
-                selected_model_id: None,
                 agent_id: Some("synthesist".to_string()),
-                effort: None,
+                ..Default::default()
             })
             .await
             .expect_err("a workflow role name is not a selectable definition");
@@ -1054,9 +1050,8 @@ mod tests {
 
         let error = svc
             .create_conversation_from_request(CreateConversationRequest {
-                selected_model_id: None,
                 agent_id: Some("nonexistent".to_string()),
-                effort: None,
+                ..Default::default()
             })
             .await
             .expect_err("an unbacked selector should be rejected");
@@ -1077,9 +1072,8 @@ mod tests {
             .create_session_in_topic_from_request(
                 topic.id,
                 CreateConversationRequest {
-                    selected_model_id: None,
                     agent_id: Some("triage".to_string()),
-                    effort: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1112,9 +1106,8 @@ mod tests {
             .create_session_in_topic_from_request(
                 topic.id,
                 CreateConversationRequest {
-                    selected_model_id: None,
                     agent_id: Some("triage".to_string()),
-                    effort: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1131,9 +1124,8 @@ mod tests {
             .create_session_in_topic_from_request(
                 Uuid::new_v4(),
                 CreateConversationRequest {
-                    selected_model_id: None,
                     agent_id: Some("nonexistent".to_string()),
-                    effort: None,
+                    ..Default::default()
                 },
             )
             .await

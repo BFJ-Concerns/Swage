@@ -9,6 +9,8 @@ import * as operatorApi from "../api/operator";
 import * as agentDefinitionsApi from "../api/agent-definitions";
 import * as channelsApi from "../api/channels";
 import * as sessionsApi from "../api/sessions";
+import * as generated from "../protocol/client";
+import type { ApprovalSummary } from "../protocol/ApprovalSummary";
 import type { ChannelLinkResponse } from "../protocol/ChannelLinkResponse";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { Schedule } from "../protocol/Schedule";
@@ -46,6 +48,8 @@ vi.mock("../api/operator", () => ({
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
 }));
+
+vi.mock("../protocol/client", () => ({ listPendingQuestions: vi.fn() }));
 
 vi.mock("../api/agent-definitions", () => ({
   listEffectiveAgentDefinitions: vi.fn(),
@@ -173,6 +177,7 @@ describe("SchedulesPage", () => {
 
   beforeEach(() => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
+    vi.mocked(generated.listPendingQuestions).mockResolvedValue({ approvals: [] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [RUN] });
     vi.mocked(operatorApi.triggerSchedule).mockResolvedValue({
       run: { ...RUN, id: "run-2" },
@@ -205,6 +210,28 @@ describe("SchedulesPage", () => {
       props: { topicId: "topic-1", ...props },
     });
   }
+
+  it("offers what a schedule asked for and was refused, on that schedule", async () => {
+    const other = makeSchedule({ id: "schedule-2", message: "Water the plants" });
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE, other] });
+    vi.mocked(generated.listPendingQuestions).mockResolvedValue({
+      approvals: [{
+        id: "q1", session_id: "session-1", agent_id: "gateway",
+        subject: { kind: "location", path: "/srv/photos", access: "write" },
+        offered: ["schedule", "once"], prompt: "Let the assistant read and change /srv/photos?",
+        schedule_id: SCHEDULE.id,
+      } as ApprovalSummary],
+    });
+    render();
+    await flushUi();
+    expect(generated.listPendingQuestions).toHaveBeenCalledWith(null, null, true);
+    const asked = scheduleItem(SCHEDULE.message);
+    expect(asked.textContent).toContain("Read and write /srv/photos");
+    expect(buttonIn(scheduleItem("Water the plants"), "Allow after all")).toBeUndefined();
+    buttonIn(asked, "Allow after all")!.click();
+    await flushUi();
+    expect(asked.textContent).toContain("Let the assistant read and change /srv/photos?");
+  });
 
   it.each([false, true])("hides a paused schedule's next run while retaining an active schedule's (gated: %s)", async (gated) => {
     const nextRun = "2026-01-01T01:00:00Z";
@@ -799,10 +826,16 @@ describe("SchedulesPage", () => {
 
     setFieldValue(fieldLabelled("Script"), "cd inbox\nls");
     setFieldValue(fieldLabelled("Time limit in seconds"), "30");
+    setFieldValue(fieldLabelled("What it needs"), " folder:~/letters\n\nsite:example.org\n");
     buttonContaining("Create schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0]).toMatchObject({
-      script: { command: "cd inbox\nls", then: "wake_agent", timeout_secs: 30 },
+      script: {
+        command: "cd inbox\nls",
+        then: "wake_agent",
+        timeout_secs: 30,
+        needs: ["folder:~/letters", "site:example.org"],
+      },
       gate: { model: "cheap" },
     });
 
@@ -820,7 +853,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Create schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[1]?.[0]).toMatchObject({
-      script: { command: "df -h /", then: "deliver_output", timeout_secs: null },
+      script: { command: "df -h /", then: "deliver_output", timeout_secs: null, needs: [] },
       gate: null,
     });
   });
@@ -843,12 +876,32 @@ describe("SchedulesPage", () => {
     expect(fieldLabelled("Script").value).toBe("login swordfish");
   });
 
-  it("changes a schedule's script, and drops the check when the script becomes the whole job", async () => {
+  it("lists a schedule whose script names one need twice", async () => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
-      schedules: [{ ...SCHEDULE, script: { command: "./check.sh", then: "wake_agent", timeout_secs: 20 } }],
+      schedules: [
+        {
+          ...SCHEDULE,
+          script: { command: "./check.sh", then: "deliver_output", timeout_secs: 20, needs: ["site:example.org", "site:example.org"] },
+        },
+      ],
     });
     render();
     await flushUi();
+    expect(scheduleItem(SCHEDULE.message).textContent).toContain("It needs site:example.org");
+  });
+
+  it("changes a schedule's script, and drops the check when the script becomes the whole job", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        {
+          ...SCHEDULE,
+          script: { command: "./check.sh", then: "wake_agent", timeout_secs: 20, needs: ["folder:~/letters"] },
+        },
+      ],
+    });
+    render();
+    await flushUi();
+    expect(scheduleItem(SCHEDULE.message).textContent).toContain("It needs folder:~/letters.");
     const change = async () => {
       buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
       await flushUi();
@@ -857,6 +910,7 @@ describe("SchedulesPage", () => {
     await change();
     expect(fieldLabelled("Script").value).toBe("./check.sh");
     expect(fieldLabelled("Time limit in seconds").value).toBe("20");
+    expect(fieldLabelled("What it needs").value).toBe("folder:~/letters");
     buttonContaining("Save changes").click();
     await flushUi();
     expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
@@ -868,7 +922,13 @@ describe("SchedulesPage", () => {
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenLastCalledWith(SCHEDULE.id, {
       gate: { action: "clear" },
-      script: { action: "set", command: "./check.sh", then: "deliver_output", timeout_secs: 20 },
+      script: {
+        action: "set",
+        command: "./check.sh",
+        then: "deliver_output",
+        timeout_secs: 20,
+        needs: ["folder:~/letters"],
+      },
     });
 
     await change();

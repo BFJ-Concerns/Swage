@@ -29,6 +29,9 @@ pub struct QueuedInputSettings {
     pub own_turn: bool,
     pub requested_model: Option<String>,
     pub turn_options: Option<crate::model::QueuedTurnOptions>,
+    /// See [`QueuedTurnInput::limits_handed_on`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 impl From<&QueuedTurnInput> for QueuedInputSource {
@@ -46,6 +49,7 @@ impl From<&QueuedTurnInput> for QueuedInputSource {
                 own_turn: input.own_turn,
                 requested_model: input.requested_model.clone(),
                 turn_options: input.turn_options.clone(),
+                limits_handed_on: input.limits_handed_on.clone(),
             }),
             skill_names: input.skill_names.clone(),
         }

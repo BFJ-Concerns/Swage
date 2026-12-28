@@ -13,7 +13,7 @@ use super::resolution::{InlineWorkflowIdentity, resolve_workflow_by_name};
 use super::run_projection::run_wire;
 use super::start::{SessionRunBounds, start_run};
 
-use crate::state::AppState;
+use crate::{state::AppState, turn::Limits};
 
 #[async_trait::async_trait]
 pub trait WorkflowLauncher: Send + Sync {
@@ -40,6 +40,8 @@ pub struct GatewayWorkflowLauncher {
     starting_turn: Option<Uuid>,
     asker: Option<crate::work_behind::Asker>,
     state: AppState,
+    /// The limits of the turn that starts the run.
+    limits: Limits,
     /// How long a call that waits holds for its run to settle.
     wait_limit: std::time::Duration,
 }
@@ -50,8 +52,15 @@ impl GatewayWorkflowLauncher {
             state,
             starting_turn: None,
             asker: None,
+            limits: Limits::NONE,
             wait_limit: std::time::Duration::from_secs(600),
         }
+    }
+
+    /// Start runs held to `limits`, those of the turn that asks for them.
+    pub(crate) fn within(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Start runs for the tool call `ctx` serves.
@@ -89,6 +98,10 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
         let script = resolve_workflow_by_name(&self.state, session.topic_id, name, &skills)
             .await?
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
+        let limits = script
+            .limits(&self.state, session.topic_id)
+            .await
+            .map_err(|error| error.to_string())?;
         self.start_for_session(
             session,
             &skills,
@@ -102,6 +115,7 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             args,
             budget,
             wait,
+            limits,
         )
         .await
     }
@@ -136,6 +150,7 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
             args,
             budget,
             wait,
+            Limits::NONE,
         )
         .await
     }
@@ -187,6 +202,7 @@ impl GatewayWorkflowLauncher {
         args: Value,
         budget: Option<WorkflowBudget>,
         wait: bool,
+        script_limits: Limits,
     ) -> Result<Value, String> {
         let bounds = SessionRunBounds::of(&self.state, &session).await?;
         let models = conversation_run_models(&self.state, &session, None).await?;
@@ -211,6 +227,7 @@ impl GatewayWorkflowLauncher {
             bounds.worker_placement,
             Some(models),
             None,
+            self.limits.clone().within(script_limits),
         )
         .await
         .map_err(|error| error.message().to_owned())?;

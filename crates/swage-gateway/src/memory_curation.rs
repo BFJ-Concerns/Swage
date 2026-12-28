@@ -2753,6 +2753,7 @@ mod tests {
                     delivery_grant: None,
                     captured_sources_grant: false,
                     authoring_session_id: None,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
@@ -3091,6 +3092,7 @@ mod tests {
                     delivery_grant: None,
                     captured_sources_grant: false,
                     authoring_session_id: None,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();

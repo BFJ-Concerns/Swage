@@ -121,6 +121,8 @@ fn typescript_bindings_are_regenerated() {
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
+    client::permission::SetupResponse::export_all(&cfg).expect("export setup");
+    client::permission::AnswerSetupRequest::export_all(&cfg).expect("export setup answer");
     client::resource::ResourceRefusal::export_all(&cfg).expect("export refusal");
     client::conversation::SetConversationEffortRequest::export_all(&cfg)
         .expect("export conversation effort request");
@@ -380,6 +382,7 @@ fn typescript_bindings_are_regenerated() {
     device::DeviceListResponse::export_all(&cfg).expect("export device list");
     device::DeviceFrame::export_all(&cfg).expect("export device frames");
     device::GatewayFrame::export_all(&cfg).expect("export gateway frames");
+    swage_protocol::text_cuts::TextAroundCuts::export_all(&cfg).expect("export text cuts");
     channel::DevDmInboundRequest::export_all(&cfg).expect("export direct-message inbound");
     channel::DevThreadInboundRequest::export_all(&cfg).expect("export thread inbound");
     channel::ChannelInboundResponse::export_all(&cfg).expect("export channel response");

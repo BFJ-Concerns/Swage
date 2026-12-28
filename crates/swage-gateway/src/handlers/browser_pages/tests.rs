@@ -185,6 +185,7 @@ async fn answered_by_closing(ending: super::Ending) {
         context: Some(json!({"tool_question":{"browser_page_id":page_id}})),
         timeout_at: None,
         timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+        place: None,
     };
     let ask = async || {
         let question = state.storage.create_approval(sign_in()).await.unwrap();

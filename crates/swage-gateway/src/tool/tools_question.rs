@@ -1,0 +1,268 @@
+//! How a person hears about a change to limits. A call known to change them
+//! at dispatch is reviewed there. A tool that learns of the change only
+//! from a stored definition checks here. Under No limits the person hears
+//! about a completed change in their conversation.
+
+use crate::{question::wording, state::AppState};
+use serde_json::Value;
+use swage_core::{GatewayError, ToolError};
+use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::{question::QuestionSubject, resource::Resource};
+use swage_tool::context::ToolContext;
+use swage_tool::session_policy::SessionPolicy;
+
+/// Which tools a definition allows: its own list, or, with none, whatever
+/// would be granted without one.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DefinedTools(pub(crate) Option<Value>);
+
+/// Have the person's yes to `changed`, what `tool` called with `params`
+/// would make of the tools. Nothing is asked where they stay as they are, or
+/// where the session skips questions.
+pub(crate) async fn yes_to(
+    changed: Option<&DefinedTools>,
+    tool: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    if changed.is_none()
+        || session(ctx).is_some_and(|policy| !policy.ask_before_changes && !policy.reviews_calls())
+    {
+        return Ok(());
+    }
+    ctx.ask(swage_tool::question::ToolQuestion {
+        subject: QuestionSubject::for_resource(&Resource::the_limits()),
+        tool_name: tool.into(),
+        arguments: params.clone(),
+        prompt: format!("Approval required to execute tool: {tool}"),
+        context: None,
+        timeout_secs: None,
+        timeout_policy: None,
+        hook_name: None,
+        under_way: None,
+        gone: None,
+    })
+    .await
+    .map_err(ToolError::before_execution)?;
+    Ok(())
+}
+
+fn session(ctx: &dyn ToolContext) -> Option<SessionPolicy> {
+    ctx.as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|context| context.call_policy())
+        .map(|policy| policy.session)
+}
+
+/// Use the policy the call runs under, even if the call itself switches it.
+pub(super) fn no_limits(ctx: &dyn ToolContext) -> bool {
+    session(ctx).is_some_and(|policy| policy.preset == PermissionPreset::Unrestricted)
+}
+
+/// Describe the change while the definitions it replaces still exist.
+/// Only a successful write delivers the notice.
+pub(super) async fn notice(
+    state: &AppState,
+    ctx: &dyn ToolContext,
+    changed: bool,
+    tool: &str,
+    params: &Value,
+) -> Option<String> {
+    if !changed || !no_limits(ctx) {
+        return None;
+    }
+    let Ok(session) = ctx.session_id().parse() else {
+        tracing::warn!(%tool, "cannot identify the conversation for a change of permissions");
+        return None;
+    };
+    Some(wording::call_words(state, session, tool, params).await)
+}
+
+/// A failed delivery cannot turn a completed change into a failed call.
+pub(super) async fn tell(state: &AppState, ctx: &dyn ToolContext, notice: Option<String>) {
+    let Some(change) = notice else { return };
+    let sent = async {
+        let session_id = ctx.session_id().parse().map_err(|_| {
+            GatewayError::ValidationError("Missing conversation for a change of permissions".into())
+        })?;
+        let who = wording::agent_name(state, ctx.agent_id(), session_id).await;
+        let (action, details) = change.split_at(change.find('\n').unwrap_or(change.len()));
+        let content =
+            format!("With “No limits” selected, {who} used its access to {action}.{details}");
+        let conversation =
+            crate::question::notice::conversation(state, Some(session_id), None).await?;
+        crate::question::notice::tell(state, conversation, content).await
+    }
+    .await;
+    if let Err(error) = sent {
+        tracing::warn!(%error, "could not tell the person what limits changed");
+    }
+}
+
+/// Refuse a write whose effect on the tools is `now` another one than the
+/// person was `asked` about.
+pub(crate) fn still_as_asked(
+    tool: &str,
+    now: Option<&DefinedTools>,
+    asked: Option<&DefinedTools>,
+) -> Result<(), ToolError> {
+    if now.is_some() && now != asked {
+        return Err(ToolError::InvalidParameters {
+            name: tool.into(),
+            message: "another change to this definition was saved meanwhile, so nothing was done"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+    use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+
+    /// A person who gives every question one answer.
+    pub(crate) struct Person {
+        allows: bool,
+        asked: Mutex<Vec<QuestionSubject>>,
+    }
+
+    impl Person {
+        pub(crate) fn who(allows: bool) -> Arc<Self> {
+            Arc::new(Self {
+                allows,
+                asked: Mutex::default(),
+            })
+        }
+
+        /// What they were asked about, in order.
+        pub(crate) fn asked(&self) -> Vec<QuestionSubject> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AskQuestion for Person {
+        async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            self.asked.lock().unwrap().push(question.subject);
+            if self.allows {
+                Ok(AnswerScope::Once)
+            } else {
+                Err(QuestionError::Rejected)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use swage_protocol::client::permission::PermissionPreset;
+    use swage_tool::session_policy::{TurnAttendance, TurnCallPolicy};
+
+    use super::fixture::Person;
+    use crate::question::fixture::started;
+    use crate::tool::{
+        Tool, agent_definition::AgentDefinitionTool, security_settings::SecuritySettingsTool,
+    };
+
+    fn unrestricted() -> TurnCallPolicy {
+        TurnCallPolicy {
+            session: crate::turn::session_policy(&swage_config::ResolvedConfig {
+                permission_preset: PermissionPreset::Unrestricted,
+                ..Default::default()
+            }),
+            attendance: TurnAttendance::Attended,
+            sandboxed: false,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_limits_reports_a_switch_even_when_it_ends_no_limits() {
+        let gateway = started().await;
+        let ctx = gateway.context().with_call_policy(Some(unrestricted()));
+        gateway
+            .state
+            .storage
+            .set_session_permission_preset(
+                gateway.session_id,
+                PermissionPreset::Unrestricted.into(),
+            )
+            .await
+            .unwrap();
+        let tool = crate::tool::resource::resource_tools()
+            .into_iter()
+            .find(|tool| tool.name() == "conversation")
+            .unwrap();
+        let switch = |preset: &str| {
+            json!({
+                "operation": "switch_permission_preset",
+                "path": {"id": gateway.session_id},
+                "body": {"preset": preset}
+            })
+        };
+        tool.execute(switch("unknown"), &ctx).await.unwrap_err();
+        assert!(gateway.told().await.is_empty());
+        let changed = tool.execute(switch("workspace"), &ctx).await.unwrap();
+        assert_eq!(changed["preset"], "workspace");
+        let told = gateway.told().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains(PermissionPreset::Workspace.describe()),
+            "{told:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_limits_reports_the_saved_list_in_the_conversation() {
+        let gateway = started().await;
+        let ctx = gateway.context().with_call_policy(Some(unrestricted()));
+        let tool = SecuritySettingsTool;
+        let read = json!({"action": "read", "scope": "install"});
+        let before = tool.execute(read.clone(), &ctx).await.unwrap();
+        let list = &before["effective"]["waits_for_yes"];
+        let mut next = list.as_array().unwrap().clone();
+        next.push(json!("folder:/srv/accounts"));
+        let save = json!({
+            "action": "save", "scope": "install",
+            "list_baseline": {"waits_for_yes": list}, "waits_for_yes": next,
+        });
+        tool.execute(save, &ctx).await.unwrap();
+        let now = tool.execute(read, &ctx).await.unwrap();
+        assert_eq!(now["effective"]["waits_for_yes"], json!(next));
+        let told = gateway.told().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("/srv/accounts"), "{told:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_limits_reports_changed_agent_tools_without_asking() {
+        let gateway = started().await;
+        let person = Person::who(false);
+        let ctx = gateway
+            .context()
+            .with_call_policy(Some(unrestricted()))
+            .with_questions(Some(person.clone()));
+        let tool = AgentDefinitionTool;
+        tool.execute(
+            json!({
+                "action": "create", "id": "heron", "display_name": "Heron",
+                "description": "Watches the pond.", "instructions": "Watch the pond.",
+                "tool_permissions": {"allow": ["memory_read"], "deny": [], "bundles": {}}
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        tool.execute(json!({"action": "delete", "id": "heron"}), &ctx)
+            .await
+            .unwrap();
+        assert!(person.asked().is_empty());
+        let told = gateway.told().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].to_lowercase().contains("heron"), "{told:?}");
+    }
+}

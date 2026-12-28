@@ -30,7 +30,8 @@ pub(super) const DESCRIPTION: &str = "Ask the person to take a step themselves o
      all earlier ones, and the page's `url` and `title`, which show where the person ended. \
      The call fails, with the step not taken, when `browser_navigate` has opened no website in \
      this session, when nobody is there to ask, and when the person declines or does not \
-     answer.";
+     answer. It also fails when the page closes before they hand it back, as it does if the \
+     browser stops, and then they may have taken the step already.";
 
 /// The part of [`DESCRIPTION`] that serves only a session with the `login`
 /// tool. Without it, a password the agent lacks is a sign-in to hand over.
@@ -84,6 +85,15 @@ pub(super) const UNANSWERED: &str = "The person was asked, and the time for an a
      website again; otherwise it is as you left it. Carry on without the step, or say what is \
      left undone without it.";
 
+/// The page went before the person handed it back, mostly because the browser
+/// stopped. How far they had got is not known.
+pub(super) const PAGE_GONE: &str = "The page closed before the person handed it back, through no choice of theirs, most \
+     likely because the browser stopped. Whether they had taken the step is not known. Open \
+     the website again with `browser_navigate` and look: what they did there, such as signing \
+     in, may still hold. If the step is still needed, go to it and call this again. If the \
+     website cannot be opened, carry on without the step, or say what is left undone without \
+     it.";
+
 /// Any browser call, this tool's included, while the person has the page:
 /// because an agent asked, or because they took it unasked.
 pub(crate) const PAGE_WITH_PERSON: &str = "The person is using this session's browser page themselves, so this call did nothing. \
@@ -117,6 +127,7 @@ mod tests {
             NOBODY_THERE,
             NOT_DONE,
             UNANSWERED,
+            PAGE_GONE,
             PAGE_WITH_PERSON,
         ] {
             assert!(!text.trim().is_empty());

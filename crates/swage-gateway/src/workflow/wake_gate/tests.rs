@@ -194,7 +194,7 @@ async fn run_with_a_pending_event(
 }
 
 async fn gate_without_a_model(state: &AppState, run_id: uuid::Uuid) {
-    evaluate_run_gate(
+    Box::pin(evaluate_run_gate(
         state,
         run_id,
         &GateRequest {
@@ -202,7 +202,7 @@ async fn gate_without_a_model(state: &AppState, run_id: uuid::Uuid) {
             model: None,
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect("gate verdict");
 }
@@ -223,7 +223,7 @@ async fn gate_without_a_model_runs_on_the_model_its_run_inherited() {
     )
     .await;
 
-    gate_without_a_model(&state, run.id).await;
+    Box::pin(gate_without_a_model(&state, run.id)).await;
 
     assert_eq!(default.calls.load(Ordering::SeqCst), 0);
     assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
@@ -251,7 +251,7 @@ async fn gate_without_a_model_runs_on_its_topics_light_work_model() {
     .expect("topic");
     let run = run_with_a_pending_event(&state, topic.id, Default::default()).await;
 
-    gate_without_a_model(&state, run.id).await;
+    Box::pin(gate_without_a_model(&state, run.id)).await;
 
     assert_eq!(default.calls.load(Ordering::SeqCst), 0);
     assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
@@ -282,7 +282,7 @@ async fn gate_without_a_model_is_refused_where_its_topic_offers_none() {
     .expect("topic");
     let run = run_with_a_pending_event(&state, topic.id, Default::default()).await;
 
-    let refused = evaluate_run_gate(
+    let refused = Box::pin(evaluate_run_gate(
         &state,
         run.id,
         &GateRequest {
@@ -290,7 +290,7 @@ async fn gate_without_a_model_is_refused_where_its_topic_offers_none() {
             model: None,
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect_err("no model is offered");
 
@@ -303,7 +303,7 @@ async fn gate_without_a_model_is_refused_where_its_topic_offers_none() {
 async fn configured_gate_model_sends_the_catalogue_entries_model_id() {
     let (_storage, state, run, _default, selected) = configured_event_gate_fixture().await;
 
-    evaluate_run_gate(
+    Box::pin(evaluate_run_gate(
         &state,
         run.id,
         &GateRequest {
@@ -311,7 +311,7 @@ async fn configured_gate_model_sends_the_catalogue_entries_model_id() {
             model: Some("cheap-gate".into()),
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect("gate verdict");
 
@@ -324,7 +324,7 @@ async fn configured_gate_model_sends_the_catalogue_entries_model_id() {
 async fn configured_gate_model_reaches_its_non_default_provider() {
     let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
 
-    evaluate_run_gate(
+    Box::pin(evaluate_run_gate(
         &state,
         run.id,
         &GateRequest {
@@ -332,7 +332,7 @@ async fn configured_gate_model_reaches_its_non_default_provider() {
             model: Some("gate-alias".into()),
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect("gate verdict");
 
@@ -346,7 +346,7 @@ async fn configured_gate_model_reaches_its_non_default_provider() {
 async fn gate_without_a_model_or_light_work_model_uses_the_default_model_and_provider() {
     let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
 
-    evaluate_run_gate(
+    Box::pin(evaluate_run_gate(
         &state,
         run.id,
         &GateRequest {
@@ -354,7 +354,7 @@ async fn gate_without_a_model_or_light_work_model_uses_the_default_model_and_pro
             model: None,
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect("gate verdict");
 
@@ -371,7 +371,7 @@ async fn gate_without_a_model_runs_on_the_light_work_model() {
     let (_storage, state, run, default, selected) =
         event_gate_fixture_with_light_work("gate-alias").await;
 
-    evaluate_run_gate(
+    Box::pin(evaluate_run_gate(
         &state,
         run.id,
         &GateRequest {
@@ -379,7 +379,7 @@ async fn gate_without_a_model_runs_on_the_light_work_model() {
             model: None,
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect("gate verdict");
 
@@ -393,7 +393,7 @@ async fn gate_without_a_model_runs_on_the_light_work_model() {
 async fn unknown_gate_model_retains_the_catalogue_error() {
     let (_storage, state, run, default, selected) = configured_event_gate_fixture().await;
 
-    let error = evaluate_run_gate(
+    let error = Box::pin(evaluate_run_gate(
         &state,
         run.id,
         &GateRequest {
@@ -401,7 +401,7 @@ async fn unknown_gate_model_retains_the_catalogue_error() {
             model: Some("missing".into()),
         },
         CancellationToken::new(),
-    )
+    ))
     .await
     .expect_err("unknown model");
 
@@ -668,7 +668,7 @@ async fn gate_without_a_model_runs_on_the_starting_conversations_own_light_work_
     )
     .await;
 
-    gate_without_a_model(&state, run.id).await;
+    Box::pin(gate_without_a_model(&state, run.id)).await;
 
     assert_eq!(default.calls.load(Ordering::SeqCst), 0);
     assert_eq!(selected.calls.load(Ordering::SeqCst), 1);
@@ -693,7 +693,7 @@ async fn gate_without_a_model_ignores_the_handing_agents_light_work_model() {
     )
     .await;
 
-    gate_without_a_model(&state, run.id).await;
+    Box::pin(gate_without_a_model(&state, run.id)).await;
 
     assert_eq!(default.calls.load(Ordering::SeqCst), 1);
     assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
@@ -727,7 +727,7 @@ async fn gate_naming(
     run_id: uuid::Uuid,
     model: Option<&str>,
 ) -> Result<Value, String> {
-    evaluate_run_gate(
+    Box::pin(evaluate_run_gate(
         state,
         run_id,
         &GateRequest {
@@ -735,7 +735,7 @@ async fn gate_naming(
             model: model.map(str::to_owned),
         },
         CancellationToken::new(),
-    )
+    ))
     .await
 }
 
@@ -747,7 +747,7 @@ async fn a_gate_naming_a_model_reads_it_in_the_starting_conversations_catalogue(
     let catalogues = SharedKeyCatalogues::new().await;
     let run = conversation_run_with_a_pending_event(&catalogues, None).await;
 
-    let _ = gate_naming(&catalogues.state, run.id, Some("shared")).await;
+    let _ = Box::pin(gate_naming(&catalogues.state, run.id, Some("shared"))).await;
 
     catalogues.assert_only_the_childs_catalogue_served("a gate naming a model");
 }
@@ -761,7 +761,7 @@ async fn a_gate_naming_no_model_runs_on_the_conversations_light_work_or_its_mode
     let catalogues = SharedKeyCatalogues::new().await;
     let run = conversation_run_with_a_pending_event(&catalogues, None).await;
 
-    let _ = gate_naming(&catalogues.state, run.id, None).await;
+    let _ = Box::pin(gate_naming(&catalogues.state, run.id, None)).await;
 
     assert_eq!(
         served_models(&catalogues.root_endpoint),
@@ -789,7 +789,7 @@ async fn a_gate_naming_no_model_runs_on_the_conversations_light_work_or_its_mode
     own.insert_str(0, "[models]\nlight = \"shared\"\n\n");
     catalogues.agent_layer(&catalogues.child.agent_id, &own);
 
-    let _ = gate_naming(&catalogues.state, run.id, None).await;
+    let _ = Box::pin(gate_naming(&catalogues.state, run.id, None)).await;
 
     catalogues.assert_only_the_childs_catalogue_served("a light gate");
 }
@@ -825,7 +825,7 @@ async fn a_gate_naming_no_model_is_refused_once_the_conversations_model_is_withd
                 (run, "shared")
             };
 
-            let refused = gate_naming(&catalogues.state, run.id, None)
+            let refused = Box::pin(gate_naming(&catalogues.state, run.id, None))
                 .await
                 .expect_err("the gate is refused");
 

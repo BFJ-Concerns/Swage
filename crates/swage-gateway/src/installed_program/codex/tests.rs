@@ -10,7 +10,7 @@ use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::{AgentConfig, AgentEvent, OutboundMessage, ProviderRoundOutcome};
 use swage_core::{ChatMessage, Effort, EffortControl, ResolvedEffort, Role, ToolCall};
 use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
-use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 use swage_protocol::client::runtime_settings::CachedInput;
 use swage_protocol::client::turn::TurnServingModel;
 use swage_storage::model::{ProgramConversation, ThreadState, TurnState};
@@ -27,9 +27,11 @@ use super::super::program::Program;
 use super::super::tests::{announce_cost, attempts};
 use super::super::{ATTEMPT_ROUTE, run_turn};
 use super::*;
-use crate::test_support::NamedTool;
+use crate::test_support::{ASKS_BEFORE_CHANGES, NamedTool};
 use swage_protocol::client::conversation::{ToolCompletion, ToolOutcome};
 use swage_tool::dispatch::ToolDispatcher;
+
+mod asking_for_more;
 
 fn permissions(allow: &[&str], approval: &[&str]) -> PermissionConfig {
     PermissionConfig {
@@ -52,14 +54,15 @@ fn own_action_tools() -> [Arc<dyn Tool>; 3] {
     ["shell", "file_edit", "file_write"].map(|name| Arc::new(NamedTool::new(name)) as Arc<dyn Tool>)
 }
 
-/// A dispatcher over `tools` with the grants given, for a session under
-/// `preset` that asks for the sandbox and has it.
+/// A dispatcher over `tools` with the grants given, for a session that
+/// runs as `choice` says, asks for the sandbox and has it.
 fn dispatcher_for(
     tools: impl IntoIterator<Item = Arc<dyn Tool>>,
     permissions: PermissionConfig,
-    preset: PermissionPreset,
+    choice: impl Into<PermissionChoice>,
     attendance: TurnAttendance,
 ) -> ToolDispatcher {
+    let choice = choice.into();
     ToolDispatcher::new(
         Arc::clone(ToolDispatcher::allow_all(tools).registry()),
         permissions,
@@ -70,7 +73,8 @@ fn dispatcher_for(
     )
     .with_call_policy(TurnCallPolicy {
         session: SessionPolicy {
-            preset,
+            preset: choice.preset,
+            ask_before_changes: choice.ask_before_changes,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -103,6 +107,10 @@ struct Granted {
     takes_once_asked: std::time::Duration,
     has_said: std::sync::atomic::AtomicBool,
     asked: Arc<std::sync::atomic::AtomicBool>,
+    /// What stays shut once a folder around it is open.
+    shut_inside: Vec<std::path::PathBuf>,
+    /// What the turn takes is added to either.
+    access: crate::turn::TurnAccess,
 }
 
 #[async_trait::async_trait]
@@ -117,7 +125,20 @@ impl crate::turn::GrantedReach for Granted {
             tokio::time::sleep(self.takes_once_asked).await;
         }
         let once_asked = self.once_asked.as_ref().filter(|_| asked);
-        Ok(once_asked.unwrap_or(&self.reach).clone())
+        let mut reach = once_asked.unwrap_or(&self.reach).clone();
+        let taken = self.access.taken_folders().into_iter();
+        reach.write_paths.extend(taken.map(|(folder, _)| folder));
+        let opened = reach.write_paths.clone();
+        let shut = self.shut_inside.iter();
+        reach.read_only_paths.extend(
+            shut.filter(|place| opened.iter().any(|folder| place.starts_with(folder)))
+                .cloned(),
+        );
+        Ok(reach)
+    }
+
+    fn access(&self) -> &crate::turn::TurnAccess {
+        &self.access
     }
 }
 
@@ -129,11 +150,15 @@ struct Scripted {
     reach: swage_sandbox::SandboxConfig,
     reach_once_asked: Option<swage_sandbox::SandboxConfig>,
     reach_takes_once_asked: std::time::Duration,
+    shut_inside: Vec<std::path::PathBuf>,
     effort: Option<ResolvedEffort>,
-    fail_audit_writes: bool,
+    /// The kind of audit event that cannot be written.
+    fail_audit_writes_of: Option<&'static str>,
     cancellation: CancellationToken,
     model_call_steps: Option<Arc<dyn ModelCallSteps>>,
     step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
+    /// What the turn's work came with.
+    limits: crate::turn::Limits,
     /// What the person answers each question with, in turn. A question
     /// past the last is left open.
     answers: Vec<(ApprovalDecisionValue, AnswerScope)>,
@@ -151,6 +176,9 @@ struct Scripted {
     /// Say that the record's grants changed when a question opens, before
     /// it is answered.
     grants_change_at_a_question: bool,
+    /// A tool the person puts on the list of what waits for their yes, and
+    /// when.
+    lists: Option<(&'static str, Listed)>,
     /// What the turn is given of the conversation.
     context: Vec<ChatMessage>,
     /// The Codex thread that served the turn before this one, and how it was
@@ -169,6 +197,27 @@ struct Scripted {
     /// Swage is gone this long after the turn began, whatever is going on,
     /// and what it had yet to write is not written.
     gone_after: Option<std::time::Duration>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// After the turn read its settings, and before Codex starts on it.
+    BeforeCodexStarts,
+    /// Once Codex has said something in it.
+    WhileCodexWorks,
+}
+
+/// The person has `tool` wait for their yes from now on, everywhere.
+async fn put_on_the_list(state: &AppState, tool: &str) {
+    crate::turn::access::listed::put_on_the_list(
+        state,
+        &swage_protocol::client::security_settings::SettingsScope::Install,
+        Vec::new(),
+        vec![tool.to_owned()],
+        "operator_http",
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool} is listed"));
 }
 
 struct Ran {
@@ -241,11 +290,13 @@ impl Scripted {
             reach: workspace_reach(),
             reach_once_asked: None,
             reach_takes_once_asked: std::time::Duration::ZERO,
+            shut_inside: Vec::new(),
             effort: None,
-            fail_audit_writes: false,
+            fail_audit_writes_of: None,
             cancellation: CancellationToken::new(),
             model_call_steps: None,
             step_failures: None,
+            limits: crate::turn::Limits::NONE,
             answers: Vec::new(),
             stops_at_an_open_question: false,
             stops_after: None,
@@ -253,6 +304,7 @@ impl Scripted {
             shuts_down: false,
             refuses_writes: false,
             grants_change_at_a_question: false,
+            lists: None,
             context: Vec::new(),
             kept_thread: None,
             started_with: Value::Null,
@@ -309,8 +361,8 @@ impl Scripted {
                 .unwrap();
         }
         let turn = new_turn(TurnState::Pending).await.unwrap();
-        if self.fail_audit_writes {
-            storage.fail_audit_writes();
+        if let Some(kind) = self.fail_audit_writes_of {
+            storage.fail_audit_writes_of(kind);
         }
         if self.refuses_writes {
             storage.fail_next_response_write();
@@ -328,6 +380,7 @@ impl Scripted {
         if let Some(codex_thread) = started.filter(|_| self.same_server) {
             client.note_started(&codex_thread, self.started_with);
         }
+        state.replace_tool_dispatcher(ToolDispatcher::allow_all(own_action_tools()));
         state.codex_supervisor = swage_codex::AppServerSupervisor::with_client(
             swage_codex::AppServerConfig::codex("/tmp/swage-codex-scenario".into()),
             client,
@@ -359,6 +412,13 @@ impl Scripted {
         });
         let (event_tx, mut events) = mpsc::unbounded_channel();
         let failure_wording = crate::turn::TurnFailureWording::new("fake-codex", None);
+        let access = crate::turn::TurnAccess::of_test_turn(&state, &self.config).under(self.limits);
+        if let Some((tool, Listed::BeforeCodexStarts)) = self.lists {
+            Box::pin(put_on_the_list(&state, tool)).await;
+        }
+        let mut lists = (self.lists)
+            .filter(|(_, when)| *when == Listed::WhileCodexWorks)
+            .map(|(tool, _)| tool);
         let mut agent = swage_agent::AgentBuilder::new()
             .config(self.config)
             .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
@@ -392,7 +452,9 @@ impl Scripted {
                 once_asked: self.reach_once_asked,
                 takes_once_asked: self.reach_takes_once_asked,
                 has_said: Default::default(),
+                shut_inside: self.shut_inside,
                 asked: Arc::clone(&asked),
+                access,
             })),
             program: Program::Codex,
             command: "codex".to_owned(),
@@ -443,6 +505,11 @@ impl Scripted {
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(event) = events.recv().await {
+                if matches!(event, AgentEvent::Token { .. })
+                    && let Some(tool) = lists.take()
+                {
+                    Box::pin(put_on_the_list(&person_state, tool)).await;
+                }
                 announce_cost(&person_state, &seen, &event).await;
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                     asked.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -464,7 +531,6 @@ impl Scripted {
                                 scope,
                                 reason: None,
                             },
-                            &[],
                         )
                         .await
                         .unwrap_or_else(|_| panic!("the answer is taken"));
@@ -624,11 +690,11 @@ async fn run_scripted_turn_with_schema(
     scenario: Value,
     schema: Value,
 ) -> Result<OutboundMessage, AgentError> {
-    run_scripted_turn_with_config(
+    Box::pin(run_scripted_turn_with_config(
         scenario,
         ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
         workspace_config().with_output_schema(schema, 0),
-    )
+    ))
     .await
     .0
 }
@@ -893,7 +959,7 @@ async fn codex_output_schema_uses_the_last_valid_json_value() {
             ]
         }
     ]});
-    let result = run_scripted_turn_with_schema(
+    let result = Box::pin(run_scripted_turn_with_schema(
         scenario,
         json!({
             "type": "object",
@@ -901,7 +967,7 @@ async fn codex_output_schema_uses_the_last_valid_json_value() {
             "required": ["answer"],
             "additionalProperties": false
         }),
-    )
+    ))
     .await
     .expect("the final schema-valid Codex value should win");
 
@@ -1230,7 +1296,7 @@ async fn scripted_schema_exhaustion_retries_to_the_configured_bound_and_fails_th
     let dispatcher = ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new());
 
     let (result, _, storage, events) =
-        run_scripted_turn_with_config(scenario, dispatcher, config).await;
+        Box::pin(run_scripted_turn_with_config(scenario, dispatcher, config)).await;
 
     assert!(matches!(
         result,
@@ -1326,11 +1392,11 @@ async fn scripted_schema_retry_accumulates_usage_from_each_attempt() {
         .with_workspace("/work", vec!["/work".into()])
         .with_output_schema(json!({"type":"object","required":["result"]}), 1);
 
-    let (result, _, storage, _) = run_scripted_turn_with_config(
+    let (result, _, storage, _) = Box::pin(run_scripted_turn_with_config(
         scenario,
         ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
         config,
-    )
+    ))
     .await;
 
     let output = result.expect("a valid retry completes the turn");
@@ -1681,9 +1747,10 @@ async fn step_failure_interrupts_a_codex_round_without_sending_the_fallback() {
         .unwrap()
         .unwrap()
         .into_policy();
-        let dispatcher =
-            ToolDispatcher::allow_all([Arc::new(NamedTool::echoing("file_read")) as Arc<dyn Tool>])
-                .with_call_hook(Arc::new(StopOnTool(policy.clone())));
+        let dispatcher = ToolDispatcher::allow_all(
+            ["file_read", "shell"].map(|name| Arc::new(NamedTool::echoing(name)) as Arc<dyn Tool>),
+        )
+        .with_call_hook(Arc::new(StopOnTool(policy.clone())));
         let scenario = json!({"steps":[
             {
                 "receive":{"method":"thread/start"},
@@ -1813,7 +1880,8 @@ async fn scripted_schema_retry_records_tool_calls_in_their_provider_round() {
         .with_workspace("/work", vec!["/work".into()])
         .with_output_schema(json!({"type":"object","required":["result"]}), 1);
 
-    let (result, _, storage, _) = run_scripted_turn_with_config(scenario, dispatcher, config).await;
+    let (result, _, storage, _) =
+        Box::pin(run_scripted_turn_with_config(scenario, dispatcher, config)).await;
 
     result.expect("a valid retry completes the turn");
     let calls = storage.db.lock().await.tool_calls.clone();
@@ -1839,7 +1907,8 @@ async fn scripted_approvals_enforce_grants_network_and_unknown_deny() {
             "receive":{"method":"turn/start"},
             "send":[
                 {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                {"jsonrpc":"2.0","id":"in-grant","method":"item/commandExecution/requestApproval","params":{"cwd":"/work"}}
+                called_with("in-grant", "use_default"),
+                {"jsonrpc":"2.0","id":"in-grant","method":"item/commandExecution/requestApproval","params":{"itemId":"item-in-grant","cwd":"/work"}}
             ]
         },
         {
@@ -1850,11 +1919,13 @@ async fn scripted_approvals_enforce_grants_network_and_unknown_deny() {
                 {"jsonrpc":"2.0","id":"out-of-grant","method":"item/fileChange/requestApproval","params":{"itemId":"outside-edit"}}
             ]
         },
+        told(),
         {
             "receiveExact":true,
             "receive":{"jsonrpc":"2.0","id":"out-of-grant","result":{"decision":"decline"}},
             "send":[{"jsonrpc":"2.0","id":"network","method":"item/commandExecution/requestApproval","params":{"cwd":"/work","networkApprovalContext":{"host":"example.test"}}}]
         },
+        told(),
         {
             "receiveExact":true,
             "receive":{"jsonrpc":"2.0","id":"network","result":{"decision":"decline"}},
@@ -1866,16 +1937,32 @@ async fn scripted_approvals_enforce_grants_network_and_unknown_deny() {
             "send":final_notifications
         }
     ]});
-    let dispatcher = ToolDispatcher::allow_all(own_action_tools());
-
-    let (result, _, _, _) = run_scripted_turn(scenario, dispatcher).await;
-    assert_eq!(result.expect("approval scenario succeeds").response, "done");
+    let ran = Scripted {
+        dispatcher: dispatcher_for(
+            own_action_tools(),
+            permissions(&["*"], &[]),
+            PermissionPreset::Workspace,
+            TurnAttendance::Unattended,
+        ),
+        config: AgentConfig {
+            approval_prompts_enabled: false,
+            ..workspace_config()
+        },
+        ..Scripted::new(scenario)
+    }
+    .run()
+    .await;
+    assert_eq!(
+        ran.result.expect("approval scenario succeeds").response,
+        "done"
+    );
 }
 
-/// A read-only session declines every command and file change Codex
-/// asks to make, inside the grants or not.
+/// With nobody attending, a session that asks before changes declines
+/// every command and file change Codex asks to make, inside the grants
+/// or not.
 #[tokio::test]
-async fn a_read_only_session_declines_codex_mutation_approvals() {
+async fn nobody_to_ask_before_changes_declines_codex_mutation_approvals() {
     let final_notifications = successful_turn_notifications();
     let scenario = json!({"keepOpen":true,"steps":[
         {
@@ -1907,11 +1994,12 @@ async fn a_read_only_session_declines_codex_mutation_approvals() {
         dispatcher: dispatcher_for(
             own_action_tools(),
             permissions(&["*"], &[]),
-            PermissionPreset::ReadOnly,
-            TurnAttendance::Attended,
+            ASKS_BEFORE_CHANGES,
+            TurnAttendance::Unattended,
         ),
         config: AgentConfig {
-            permission_preset: PermissionPreset::ReadOnly,
+            ask_before_changes: true,
+            approval_prompts_enabled: false,
             ..workspace_config()
         },
         ..Scripted::new(scenario)
@@ -1920,8 +2008,23 @@ async fn a_read_only_session_declines_codex_mutation_approvals() {
     .await;
     assert!(ran.questions().is_empty(), "nobody is asked");
     assert_eq!(
-        ran.result.expect("read-only scenario succeeds").response,
+        ran.result.as_ref().expect("the turn succeeds").response,
         "done"
+    );
+    let events = ran.storage.list_audit_events().await.unwrap();
+    let refused: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_kind == "resource_decided" && event.metadata["decision"] == "refused"
+        })
+        .map(|event| [&event.metadata["resource"], &event.metadata["because"]])
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ["tool:shell", "nobody_to_ask"],
+            ["tool:file_write", "nobody_to_ask"]
+        ]
     );
 }
 
@@ -1937,7 +2040,8 @@ async fn scripted_approval_denies_when_the_audit_write_fails() {
             "receive":{"method":"turn/start"},
             "send":[
                 {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
-                {"jsonrpc":"2.0","id":"approval","method":"item/commandExecution/requestApproval","params":{"cwd":"/work"}}
+                called_with("approval", "use_default"),
+                {"jsonrpc":"2.0","id":"approval","method":"item/commandExecution/requestApproval","params":{"itemId":"item-approval","cwd":"/work"}}
             ]
         },
         {
@@ -1950,7 +2054,7 @@ async fn scripted_approval_denies_when_the_audit_write_fails() {
 
     let ran = Scripted {
         dispatcher,
-        fail_audit_writes: true,
+        fail_audit_writes_of: Some("installed_program_action"),
         ..Scripted::new(scenario)
     }
     .run()
@@ -1966,19 +2070,21 @@ async fn scripted_approval_denies_when_the_audit_write_fails() {
 async fn hosted_turn(
     tools: impl IntoIterator<Item = Arc<dyn Tool>>,
     permissions: PermissionConfig,
-    preset: PermissionPreset,
+    choice: impl Into<PermissionChoice>,
     attendance: TurnAttendance,
 ) -> HostedTurn {
+    let choice = choice.into();
     let agent = swage_agent::AgentBuilder::new()
         .config(AgentConfig {
-            permission_preset: preset,
+            permission_preset: choice.preset,
+            ask_before_changes: choice.ask_before_changes,
             ..workspace_config()
         })
         .provider(Arc::new(swage_provider::UnsupportedLlmProvider::new(
             "Codex runs the model",
         )))
         .storage(Arc::new(crate::test_support::MockStorage::new()) as Arc<dyn Storage>)
-        .tool_dispatcher(dispatcher_for(tools, permissions, preset, attendance))
+        .tool_dispatcher(dispatcher_for(tools, permissions, choice, attendance))
         .build()
         .expect("the turn's agent");
     HostedTurn::new(
@@ -2000,14 +2106,14 @@ async fn hosted_turn(
 /// A grant for one of the actions is a grant for that one alone.
 #[tokio::test]
 async fn codex_is_confined_and_asks_as_the_session_does() {
-    use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+    use PermissionPreset::{Unrestricted, Workspace};
     use TurnAttendance::{Attended, Unattended};
     const COMMANDS: (bool, &str, &str) = (true, "write", "on-request");
     const COMMANDS_THAT_ONLY_READ: (bool, &str, &str) = (true, "read", "on-request");
     const COMMANDS_ASKED_ABOUT: (bool, &str, &str) = (true, "write", "untrusted");
     const PATCHES_AT_MOST: (bool, &str, &str) = (false, "read", "on-request");
     let every = ["shell", "file_edit", "file_write"];
-    for (granted, asked, preset, attendance, expected) in [
+    for (granted, asked, choice, attendance, expected) in [
         (&["*"][..], &[][..], Workspace, Attended, COMMANDS),
         (&["*"], &[], Workspace, Unattended, COMMANDS),
         (&["*"], &every, Workspace, Attended, COMMANDS_ASKED_ABOUT),
@@ -2025,11 +2131,9 @@ async fn codex_is_confined_and_asks_as_the_session_does() {
             Attended,
             COMMANDS_ASKED_ABOUT,
         ),
-        // Nobody to ask: what would be asked about runs confined.
-        (&["*"], &every, Workspace, Unattended, COMMANDS),
+        // Asked about with nobody there too: the question is left.
+        (&["*"], &every, Workspace, Unattended, COMMANDS_ASKED_ABOUT),
         (&["*"], &every, Unrestricted, Attended, COMMANDS),
-        (&["*"], &every, ReadOnly, Attended, PATCHES_AT_MOST),
-        (&["*"], &[], ReadOnly, Unattended, PATCHES_AT_MOST),
         // One action granted, the others not.
         (&["file_write"], &[], Workspace, Attended, PATCHES_AT_MOST),
         (&["file_write"], &[], Workspace, Unattended, PATCHES_AT_MOST),
@@ -2079,16 +2183,38 @@ async fn codex_is_confined_and_asks_as_the_session_does() {
             Attended,
             PATCHES_AT_MOST,
         ),
-    ] {
-        let case = format!("{granted:?} asking {asked:?} under {preset:?}, {attendance:?}");
+    ]
+    .map(|(granted, asked, preset, attendance, expected)| {
+        (granted, asked, preset.into(), attendance, expected)
+    })
+    .into_iter()
+    .chain([
+        // Every change waits for a yes, and where nobody attends the question
+        // is left with the person.
+        (
+            &["*"][..],
+            &[][..],
+            ASKS_BEFORE_CHANGES,
+            Attended,
+            COMMANDS_ASKED_ABOUT,
+        ),
+        (
+            &["*"],
+            &[],
+            ASKS_BEFORE_CHANGES,
+            Unattended,
+            COMMANDS_ASKED_ABOUT,
+        ),
+    ]) {
+        let case = format!("{granted:?} asking {asked:?} under {choice:?}, {attendance:?}");
         let turn = hosted_turn(
             own_action_tools(),
             permissions(granted, asked),
-            preset,
+            choice,
             attendance,
         )
         .await;
-        let confinement = Confinement::of(&turn, Some(&workspace_reach())).unwrap();
+        let confinement = Confinement::of(&turn, Some(&workspace_reach()), |_| false).unwrap();
         let settings = &confinement.config;
         let profile = &settings["permissions"][PROFILE];
         assert_eq!(
@@ -2116,7 +2242,7 @@ async fn codex_has_no_actions_of_its_own_where_the_session_works_elsewhere() {
         TurnAttendance::Attended,
     )
     .await;
-    let confinement = Confinement::of(&turn, None).unwrap();
+    let confinement = Confinement::of(&turn, None, |_| false).unwrap();
     assert_eq!(confinement.config["features"]["shell_tool"], false);
     assert_eq!(confinement.config["features"]["view_image"], false);
     assert_eq!(
@@ -2147,7 +2273,7 @@ async fn codex_s_sandbox_is_the_session_s_reach() {
         TurnAttendance::Attended,
     )
     .await;
-    let confinement = Confinement::of(&turn, Some(&reach)).unwrap();
+    let confinement = Confinement::of(&turn, Some(&reach), |_| false).unwrap();
     assert_eq!(
         confinement.config["permissions"][PROFILE]["filesystem"],
         json!({
@@ -2210,7 +2336,7 @@ async fn codex_s_sandbox_starts_with_private_places_inside_one_another() {
         TurnAttendance::Attended,
     )
     .await;
-    let confinement = Confinement::of(&turn, Some(&reach)).unwrap();
+    let confinement = Confinement::of(&turn, Some(&reach), |_| false).unwrap();
     let mut expected = json!({
         ":root":"read",
         "/home/me/.aws":"deny",
@@ -2237,7 +2363,7 @@ async fn codex_s_commands_are_not_given_the_gateway_s_environment() {
         TurnAttendance::Attended,
     )
     .await;
-    let confinement = Confinement::of(&turn, Some(&workspace_reach())).unwrap();
+    let confinement = Confinement::of(&turn, Some(&workspace_reach()), |_| false).unwrap();
     let given = confinement.config["shell_environment_policy"]["include_only"]
         .as_array()
         .unwrap();
@@ -2310,6 +2436,35 @@ fn command_request(id: &str, command: &str) -> Value {
     }})
 }
 
+/// Its model called for `command_request(id, _)`, asking for `sandbox`.
+fn called_with(id: &str, sandbox: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"rawResponseItem/completed","params":{"item":{
+        "type":"function_call","name":"exec_command","call_id":format!("item-{id}"),
+        "arguments":json!({"cmd":"a","sandbox_permissions":sandbox}).to_string()
+    }}})
+}
+
+/// Codex asks to run a command its sandbox goes on holding.
+fn asks_to_run(id: &str, command: &str) -> Vec<Value> {
+    vec![called_with(id, "use_default"), command_request(id, command)]
+}
+
+/// Codex asks to run a command outside its sandbox.
+fn asks_to_run_outside(id: &str, command: &str) -> Vec<Value> {
+    vec![
+        called_with(id, "require_escalated"),
+        command_request(id, command),
+    ]
+}
+
+/// Codex is told what its model lacked, on the thread it lacked it.
+fn told() -> Value {
+    json!({
+        "receive":{"method":"thread/inject_items","params":{"threadId":"fake-thread"}},
+        "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+    })
+}
+
 fn answered(id: &str, decision: &str, then: Vec<Value>) -> Value {
     json!({
         "receiveExact":true,
@@ -2353,7 +2508,7 @@ async fn codex_s_command_and_patch_go_on_by_the_person_s_answers() {
                     }},
                     "send":opening()["send"]
                 },
-                under("untrusted", turn_sending([command_request("command", "make")])),
+                under("untrusted", turn_sending(asks_to_run("command", "make"))),
                 answered("command", decision, vec![
                     json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":changes}}}),
                     json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
@@ -2399,8 +2554,8 @@ async fn a_remembered_answer_covers_codex_s_next_command_and_not_its_patch() {
         ],
         ..Scripted::new(json!({"keepOpen":true,"steps":[
             opening(),
-            turn_sending([command_request("first", "ls")]),
-            answered("first", "accept", vec![command_request("second", "make")]),
+            turn_sending(asks_to_run("first", "ls")),
+            answered("first", "accept", asks_to_run("second", "make")),
             answered("second", "accept", vec![
                 json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"patch","type":"fileChange","changes":[{"path":"/work/new","kind":{"type":"add"},"diff":""}]}}}),
                 json!({"jsonrpc":"2.0","id":"change","method":"item/fileChange/requestApproval","params":{"itemId":"patch"}}),
@@ -2419,10 +2574,8 @@ async fn a_remembered_answer_covers_codex_s_next_command_and_not_its_patch() {
 /// the order Codex asked, while its events go on being read.
 #[tokio::test]
 async fn questions_that_arrive_together_are_put_one_at_a_time() {
-    let mut together = vec![
-        command_request("first", "one"),
-        command_request("second", "two"),
-    ];
+    let mut together = asks_to_run("first", "one");
+    together.extend(asks_to_run("second", "two"));
     together.push(
         json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"working, "}}),
     );
@@ -2447,14 +2600,14 @@ async fn questions_that_arrive_together_are_put_one_at_a_time() {
     );
 }
 
-/// Nobody is asked in an unattended turn: Codex works inside its sandbox
-/// on the session's grants, and is refused leave to work outside it.
+/// Nobody answers while an unattended turn runs: Codex works inside its sandbox
+/// on the session's grants, and has no leave to work outside it.
 #[tokio::test]
 async fn an_unattended_turn_refuses_codex_leave_to_work_outside_its_sandbox() {
     let ran = Scripted {
         dispatcher: dispatcher_for(
             own_action_tools(),
-            asked_about(),
+            permissions(&["*"], &[]),
             PermissionPreset::Workspace,
             TurnAttendance::Unattended,
         ),
@@ -2470,7 +2623,8 @@ async fn an_unattended_turn_refuses_codex_leave_to_work_outside_its_sandbox() {
                 }},
                 "send":opening()["send"]
             },
-            under("on-request", turn_sending([command_request("command", "make")])),
+            under("on-request", turn_sending(asks_to_run_outside("command", "make"))),
+            told(),
             answered("command", "decline", successful_turn_notifications()),
         ]}))
     }
@@ -2501,25 +2655,31 @@ async fn a_patch_reaching_where_the_session_may_not_write_is_declined_unasked() 
         ..Scripted::new(json!({"keepOpen":true,"steps":[
             opening(),
             turn_sending(patch("outside", json!({"path":"/elsewhere/a","kind":{"type":"update"}}))),
+            told(),
             answered("outside", "decline", patch("moved", json!({
                 "path":"/work/a","kind":{"type":"update","move_path":"/elsewhere/a"}
             }))),
+            told(),
             answered("moved", "decline", patch("reference", json!({
                 "path":"/work/reference/a","kind":{"type":"update"}
             }))),
+            told(),
             answered("reference", "decline", patch("into-reference", json!({
                 "path":"/work/a","kind":{"type":"update","move_path":"/work/reference/a"}
             }))),
             // A patch is judged whole and as it was last told.
+            told(),
             answered("into-reference", "decline", vec![
                 json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"grown","type":"fileChange","changes":[inside]}}}),
                 json!({"jsonrpc":"2.0","method":"item/fileChange/patchUpdated","params":{"itemId":"grown","changes":[inside, {"path":"/work/reference/a","kind":{"type":"update"}}]}}),
                 json!({"jsonrpc":"2.0","id":"grown","method":"item/fileChange/requestApproval","params":{"itemId":"grown"}}),
             ]),
+            told(),
             answered("grown", "decline", vec![
                 json!({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"root","type":"fileChange","changes":[inside]}}}),
                 json!({"jsonrpc":"2.0","id":"root","method":"item/fileChange/requestApproval","params":{"itemId":"root","grantRoot":"/work/reference"}}),
             ]),
+            told(),
             answered("root", "decline", vec![
                 json!({"jsonrpc":"2.0","id":"unknown","method":"item/fileChange/requestApproval","params":{"itemId":"never-announced"}}),
             ]),
@@ -2543,6 +2703,44 @@ fn patch_answered(changes: &Value, decision: &str) -> Value {
         ]),
         answered("change", decision, successful_turn_notifications()),
     ]})
+}
+
+/// Where the session asks before changes Codex's sandbox may write
+/// nothing in the workspace, and its patch there is the person's to allow.
+#[tokio::test]
+async fn a_patch_waits_for_a_yes_where_the_session_asks_before_changes() {
+    let edit = json!([{"path":"/work/a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+    for (answer, decision) in [
+        (ApprovalDecisionValue::Approved, "accept"),
+        (ApprovalDecisionValue::Rejected, "decline"),
+    ] {
+        let ran = Scripted {
+            dispatcher: dispatcher_for(
+                own_action_tools(),
+                permissions(&["*"], &[]),
+                ASKS_BEFORE_CHANGES,
+                TurnAttendance::Attended,
+            ),
+            config: AgentConfig {
+                ask_before_changes: true,
+                ..workspace_config()
+            },
+            reach: swage_sandbox::SandboxConfig::builder()
+                .working_directory("/work")
+                .read_only_path("/work")
+                .build()
+                .unwrap(),
+            answers: vec![(answer, AnswerScope::Once)],
+            ..Scripted::new(patch_answered(&edit, decision))
+        }
+        .run()
+        .await;
+        assert_eq!(ran.result.as_ref().expect(decision).response, "done");
+        assert_eq!(
+            ran.questions(),
+            [("file_edit".to_owned(), json!({"changes": edit}))]
+        );
+    }
 }
 
 /// Codex applies a patch whole, so one that edits a file and also
@@ -2736,6 +2934,74 @@ async fn a_grant_withdrawn_mid_turn_stops_codex() {
     assert_eq!(ran.result.expect("the turn completes").response, "done");
 }
 
+/// Codex carries out commands and patches with no request, so a turn that
+/// began with leave for one is stopped once the person has it wait for their
+/// yes. The next one asks.
+#[tokio::test]
+async fn a_tool_listed_while_codex_works_unasked_stops_it() {
+    for tool in ["shell", "file_edit", "file_write"] {
+        let ran = Scripted {
+            dispatcher: attended_workspace(permissions(&["*"], &[])),
+            lists: Some((tool, Listed::WhileCodexWorks)),
+            ..Scripted::new(json!({"steps":[
+                opening(),
+                under("on-request", turn_sending([
+                    json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"working"}}),
+                ])),
+                interrupted(),
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(
+            matches!(ran.result, Err(AgentError::AccessWithdrawn)),
+            "{tool}: {:?}",
+            ran.result
+        );
+        assert!(ran.questions().is_empty(), "{tool}");
+    }
+}
+
+/// One that asks about everything it does goes on, and the person is asked
+/// about each request.
+#[tokio::test]
+async fn a_tool_listed_before_codex_starts_is_asked_about_once_for_each_action() {
+    let changes = |kind| json!([{"path":"/work/a","kind":{"type":kind},"diff":"@@"}]);
+    let command = json!({"keepOpen":true,"steps":[
+        opening(),
+        under("untrusted", turn_sending(asks_to_run("command", "make"))),
+        answered("command", "accept", asks_to_run("again", "make")),
+        answered("again", "accept", successful_turn_notifications()),
+    ]});
+    for (tool, scenario, questions) in [
+        ("shell", command, 2),
+        ("file_edit", patch_answered(&changes("update"), "accept"), 1),
+        ("file_write", patch_answered(&changes("add"), "accept"), 1),
+        // What was not listed goes on with nobody asked.
+        (
+            "file_write",
+            patch_answered(&changes("update"), "accept"),
+            0,
+        ),
+    ] {
+        let ran = Scripted {
+            dispatcher: attended_workspace(permissions(&["*"], &[])),
+            lists: Some((tool, Listed::BeforeCodexStarts)),
+            answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once); questions],
+            ..Scripted::new(scenario)
+        }
+        .run()
+        .await;
+        assert_eq!(
+            ran.result.as_ref().expect("completes").response,
+            "done",
+            "{tool}"
+        );
+        assert_eq!(ran.questions().len(), questions, "{tool}");
+        assert!(ran.questions().iter().all(|(asked, _)| asked == tool));
+    }
+}
+
 /// A grant withdrawn just as a reply that has to be asked for again ends
 /// still stops the turn: the thread it would go on in is as open as it
 /// started.
@@ -2757,7 +3023,7 @@ async fn a_grant_withdrawn_as_a_round_ends_stops_the_next_one() {
         reach_takes_once_asked: std::time::Duration::from_millis(200),
         ..Scripted::new(json!({"steps":[
             opening(),
-            turn_sending([command_request("command", "make")]),
+            turn_sending(asks_to_run("command", "make")),
             answered("command", "accept", refused),
             commands_stopped("fake-thread"),
         ]}))
@@ -3153,6 +3419,11 @@ async fn an_agent_codex_starts_asks_through_the_turn_and_ends_with_it() {
             turn_sending([
                 started("fake-thread", "fake-turn"),
                 started("agent-thread", "agent-turn"),
+                json!({"jsonrpc":"2.0","method":"rawResponseItem/completed","params":{
+                    "threadId":"agent-thread","turnId":"agent-turn","item":{
+                        "type":"function_call","name":"exec_command","call_id":"c","arguments":"{\"cmd\":\"make\"}"
+                    }
+                }}),
                 json!({"jsonrpc":"2.0","id":"command","method":"item/commandExecution/requestApproval","params":{
                     "threadId":"agent-thread","turnId":"agent-turn","itemId":"c","command":"make","cwd":"/work"
                 }}),
@@ -4928,6 +5199,7 @@ async fn a_folder_granted_mid_turn_is_open_to_codex_s_next_patch() {
         ..Scripted::new(json!({"keepOpen":true,"steps":[
             opening(),
             turn_sending(patch("before", "/more/a")),
+            told(),
             answered("before", "decline", patch("first", "/work/a")),
             answered("first", "accept", patch("second", "/more/a")),
             answered("second", "accept", successful_turn_notifications()),

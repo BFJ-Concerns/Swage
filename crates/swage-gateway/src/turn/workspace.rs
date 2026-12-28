@@ -4,7 +4,9 @@ use super::{
 };
 use crate::service::WorkspacePlace;
 use crate::turn::managed_scratch_workspace;
-use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::resource::{ResourceItem, WaitsForYes};
 pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
@@ -29,6 +31,10 @@ pub(crate) struct TrustedWorkspacePolicy {
     /// a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
+    /// Whether what the turn would change waits for the person's yes, so
+    /// that nothing opens for writing but its own folders and those a yes
+    /// opened.
+    pub(crate) changes_wait: bool,
 }
 
 /// A trusted attachment whose folder is not at its path.
@@ -237,7 +243,95 @@ pub(crate) async fn session_folders(
     }
 }
 
+/// The folders the person has wait for their yes, for work that begins, less
+/// those it has a yes to.
+#[derive(Debug, Default)]
+pub(crate) struct WaitingFolders {
+    listed: Vec<PathBuf>,
+    given: Vec<PathBuf>,
+}
+
+impl WaitingFolders {
+    /// Those of work under `config` that the person has allowed `answers`.
+    pub(crate) fn of<'a>(
+        config: &swage_config::ResolvedConfig,
+        answers: impl IntoIterator<Item = &'a QuestionSubject>,
+    ) -> Self {
+        // Nothing waits in a conversation without limits.
+        if config.permission_preset == PermissionPreset::Unrestricted {
+            return Self::default();
+        }
+        let listed = (config.waits_for_yes.iter()).filter_map(|listed| match listed {
+            WaitsForYes::Resource(named) => match super::access::placed(named).item {
+                ResourceItem::Folder { path, .. } => Some(path.into()),
+                _ => None,
+            },
+            WaitsForYes::PrivatePlaces => None,
+        });
+        let given = answers.into_iter().filter_map(|subject| match subject {
+            QuestionSubject::Location { path, .. } => Some(path.into()),
+            _ => None,
+        });
+        Self {
+            listed: listed.collect(),
+            given: given.collect(),
+        }
+    }
+
+    /// Those of work at `place`, by what the person has allowed there.
+    pub(crate) async fn at(
+        state: &crate::state::AppState,
+        config: &swage_config::ResolvedConfig,
+        place: &swage_protocol::client::question::QuestionPlace,
+    ) -> Self {
+        let waiting = Self::of(config, []);
+        if waiting.listed.is_empty() {
+            return waiting;
+        }
+        let answers = crate::question::SessionAnswers::load_at(state, place).await;
+        Self::of(config, &answers.subjects())
+    }
+
+    pub(crate) fn holds(&self, folder: &Path) -> bool {
+        if self.listed.is_empty() {
+            return false;
+        }
+        let folder = super::dispatcher::sandbox_path(folder);
+        self.listed.iter().any(|listed| {
+            folder.starts_with(listed)
+                && !(self.given.iter())
+                    .any(|given| folder.starts_with(given) && given.starts_with(listed))
+        })
+    }
+}
+
 impl TrustedWorkspacePolicy {
+    /// This policy less the folders that the run which handed on the work, held
+    /// by `handed_on`, could not read: the work is neither done in one nor
+    /// begun with what is in it.
+    pub(crate) fn within(mut self, handed_on: Option<&super::HandedOn>) -> Self {
+        if let Some(handed_on) = handed_on {
+            self.active_workspace
+                .take_if(|grant| !handed_on.reads(&grant.path));
+            self.attachments
+                .retain(|grant| handed_on.reads(&grant.path));
+            self.missing
+                .retain(|missing| handed_on.reads(&missing.path));
+        }
+        self
+    }
+
+    /// This policy less the folders in `waiting`. The conversation starts
+    /// without them, in Swage's own folder where one was its working folder,
+    /// and its agent asks for each by name.
+    pub(crate) fn less_what_waits(mut self, waiting: &WaitingFolders) -> Self {
+        self.active_workspace
+            .take_if(|grant| waiting.holds(&grant.path));
+        self.attachments.retain(|grant| !waiting.holds(&grant.path));
+        self.missing.retain(|missing| !waiting.holds(&missing.path));
+        self
+    }
+
     pub(super) fn from_attachments(
         attachments: Vec<WorkspaceAttachmentAccess>,
         active_workspace_attachment_id: Option<Uuid>,
@@ -381,9 +475,25 @@ pub(crate) async fn resolve_authorised_worker_directory(
     // A placement is answered for only through the dispatching session's
     // own answers; one dispatched with no session takes none.
     let remembered_locations = match session_id {
-        Some(session_id) => crate::question::SessionAnswers::load(state, Some(session_id), None)
-            .await
-            .locations(),
+        Some(session_id) => {
+            // For a new delegation the context is the dispatching turn.
+            // A recorded placement can name a different session's turn.
+            let turn = state
+                .turn_ownership
+                .session(session_id)
+                .holder()
+                .await
+                .filter(|turn| *turn == context_id);
+            match crate::question::turn_question_place(state, session_id, turn).await {
+                Ok(place) => crate::question::SessionAnswers::load_at(state, &place)
+                    .await
+                    .locations(),
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "cannot read the dispatching turn's location grants");
+                    Vec::new()
+                }
+            }
+        }
         None => Vec::new(),
     };
     // A grant is of the place its path named, so one that leads elsewhere by
@@ -611,18 +721,44 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
     Ok(())
 }
 
+/// The directory the placed worker whose `metadata` this is works in, or none
+/// where the run that handed on its work, held by `handed_on`, could not read
+/// that directory, or it is among those in `waiting`. The work is then done in the folder Swage makes for the
+/// session, which `metadata`, the turn's own copy, says may be written in. A
+/// worktree made for the worker is its own whoever hands it work.
+pub(super) fn worker_placement_within(
+    metadata: Option<&mut serde_json::Value>,
+    handed_on: Option<&super::HandedOn>,
+    waiting: &WaitingFolders,
+) -> Option<PathBuf> {
+    let metadata = metadata?;
+    let path = super::worker_placement_path(Some(metadata))?;
+    let is_worktree = recorded_placement(Some(metadata))
+        .ok()
+        .flatten()
+        .is_some_and(|placement| !path.starts_with(placement.authority_path));
+    if is_worktree
+        || (handed_on.is_none_or(|handed_on| handed_on.reads(&path)) && !waiting.holds(&path))
+    {
+        return Some(path);
+    }
+    metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] = true.into();
+    None
+}
+
 /// The session's preset and the settings that relax its questions, as a
-/// turn under `config` applies them. Skipping permissions, in the turn's
-/// configuration or the gateway's, skips questions and nothing else: the
-/// grants still decide every call.
+/// turn under `config` applies them. Skipping permissions skips questions and
+/// nothing else: what the person ruled out stays ruled out. A session that
+/// asks before changes was chosen to ask, so nothing is skipped in it. Where
+/// it is set for the installation, `load_session_config` has set it in
+/// `config` too.
 pub(crate) fn session_policy(
     config: &swage_config::ResolvedConfig,
-    startup_config: &swage_config::ResolvedConfig,
 ) -> swage_tool::session_policy::SessionPolicy {
-    let skip_questions =
-        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    let skip_questions = config.dangerously_skip_permissions && !config.ask_before_changes;
     swage_tool::session_policy::SessionPolicy {
         preset: config.permission_preset,
+        ask_before_changes: config.ask_before_changes,
         sandbox_enabled: config.sandbox.enabled,
         skip_questions,
         allow_unanswered_unattended: skip_questions,
@@ -643,23 +779,18 @@ pub(super) fn build_permission_config(
     tools: &swage_tool::registry::ToolRegistry,
     tool_names: &std::collections::BTreeSet<String>,
 ) -> PermissionConfig {
-    let policy = session_policy(config, install_config);
+    let policy = session_policy(config);
 
     let mut permissions = expanded_permissions(
         &config.runtime.tools.permissions,
         &install_config.runtime.tools.permissions,
         tool_names,
     );
-    let approvals = std::mem::take(&mut permissions.require_approval);
-    if policy.reviews_calls() {
-        permissions.require_approval = approvals
-            .into_iter()
-            .filter(|entry| {
-                swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
-                    && !answers.cover_every_call_of(&entry.tool_name, tools)
-            })
-            .collect();
-    }
+    // A tool outside the starting list can still be called by name.
+    // Its call needs the same review, with the same subject and timer.
+    permissions.require_approval.retain(|entry| {
+        policy.reviews_calls() && !answers.cover_every_call_of(&entry.tool_name, tools)
+    });
     permissions
 }
 

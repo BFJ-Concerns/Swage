@@ -1,0 +1,1 @@
+- A workflow started by another no longer goes on after the other is cancelled.

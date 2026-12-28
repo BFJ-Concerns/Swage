@@ -304,7 +304,9 @@ impl dyn ToolContext + '_ {
     ///     context: None,
     ///     timeout_secs: None,
     ///     timeout_policy: None,
+    ///     hook_name: None,
     ///     under_way: None,
+    ///     gone: None,
     /// }).await?;
     /// # Ok(())
     /// # }
@@ -326,10 +328,7 @@ impl dyn ToolContext + '_ {
             Some(gate) => gate.ask_with_marks(question).await,
             None => Err(crate::question::QuestionError::Unavailable),
         };
-        answer.map_err(|error| swage_core::ToolError::ExecutionFailed {
-            name,
-            message: error.to_string(),
-        })
+        answer.map_err(|error| error.into_tool_error(name))
     }
 }
 

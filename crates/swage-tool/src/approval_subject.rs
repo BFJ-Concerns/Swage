@@ -79,7 +79,7 @@
 //! declaration is its author's to keep true of its schema.
 
 use serde_json::Value;
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::{question::QuestionSubject, resource::Resource};
 
 use crate::tool::Tool;
 
@@ -93,7 +93,14 @@ use crate::tool::Tool;
 /// other than a listed string, is asked about as the empty action: its schema
 /// decides whether it runs, and an answer to it covers no call that names
 /// an action.
+///
+/// A call that changes what holds an agent ([`Tool::changes_limits`]) is
+/// asked about as that, whichever tool makes it, so that no answer about the
+/// tool allows it.
 pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
+    if tool.changes_limits(params) {
+        return QuestionSubject::for_resource(&Resource::the_limits());
+    }
     let action = tool.approval_action_argument().map(|argument| {
         params
             .get(argument)

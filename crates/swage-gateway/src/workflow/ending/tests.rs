@@ -533,6 +533,7 @@ async fn a_run_the_gateway_could_not_resume_tells_its_conversation_once() {
                 delivery_grant: None,
                 captured_sources_grant: false,
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("script");
@@ -877,6 +878,26 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         cancellation: None,
         events: Vec::new(),
     };
+    // The run is not recorded as ended while its worker's round still reads
+    // as open.
+    storage
+        .with_conn(|connection| {
+            connection.execute_batch(
+                "CREATE TEMP TRIGGER reject_round BEFORE UPDATE ON provider_rounds
+                 BEGIN SELECT RAISE(FAIL, 'injected round failure'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    super::finalise_workflow_run(&state, run.id, &budget, outcome())
+        .await
+        .expect_err("the round could not be ended");
+    let unended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(unended.state, "running");
+    storage
+        .with_conn(|connection| connection.execute_batch("DROP TRIGGER reject_round"))
+        .await
+        .unwrap();
     assert!(
         super::finalise_workflow_run(&state, run.id, &budget, outcome())
             .await

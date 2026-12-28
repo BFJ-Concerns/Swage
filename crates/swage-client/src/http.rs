@@ -671,7 +671,7 @@ impl GatewayClient {
             request = request.json(&CreateConversationRequest {
                 selected_model_id: selected_model_id.map(str::to_owned),
                 agent_id: agent_id.map(str::to_owned),
-                effort: None,
+                ..Default::default()
             });
         }
         let response = request
@@ -713,7 +713,7 @@ impl GatewayClient {
             request = request.json(&CreateConversationRequest {
                 selected_model_id: selected_model_id.map(str::to_owned),
                 agent_id: agent_id.map(str::to_owned),
-                effort: None,
+                ..Default::default()
             });
         }
         let response = request
@@ -1413,6 +1413,7 @@ mod tests {
             "agent_id": "gateway",
             "agent_display_name": "Swage default",
             "permission_preset": "workspace",
+            "ask_before_changes": false,
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
         });
@@ -1486,6 +1487,7 @@ mod tests {
             "agent_id": "gateway",
             "agent_display_name": "Swage default",
             "permission_preset": "workspace",
+            "ask_before_changes": false,
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
             "root_thread_id": root_thread_id,
