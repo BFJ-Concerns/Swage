@@ -495,9 +495,11 @@ it runs. The message itself is stored with origin `user`.
 
 `list_pending_questions` (`GET /api/approvals`) lists every open question, the
 caller's own work included, each with the scopes it takes in `offered`,
-narrowest first. `answer_pending_question` (`POST /api/approvals/{id}`) refuses
-one, at the person's word. Only the person allows: an agent's allowing answer to
-any question is refused with 409 (`handlers/approvals.rs`,
+narrowest first, and with `conversation_id`, the conversation whose work
+asks, whether the question waits on that conversation or on one turn of it.
+`answer_pending_question` (`POST /api/approvals/{id}`) refuses one, at the
+person's word. Only the person allows: an agent's allowing answer to any
+question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
 
 For a question that accepts an answer in words, the person can send “allow”
@@ -2555,7 +2557,11 @@ or assistant message. It excludes `memory_curation` sessions without an
 grouped beneath their source (`entries[].automated` under a `conversation`,
 `schedule` or `workflow_run` source). A session carries `agent_display_name`,
 and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
-and `run_given`, and the `label` the run gave its current or last work.
+and `run_given`, and the `label` the run gave its current or last work. A
+`workflow_run` source carries the run's `label` and, as `given`, what it was
+started with. `GET /api/topics/{id}/sessions` and the sessions of `GET
+/api/operator/model-calls` carry the same `workflow_worker`
+(`workflow/run_naming.rs::ListedNames`).
 `?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
@@ -8803,6 +8809,15 @@ there is a note, text. An optional field given as null is one left out.
 until the script retires it. For a run that has ended it gives no question, and no
 wait of any kind.
 
+`WorkflowStore::open_workflow_questions` lists a run's open holds and event
+questions together, first asked first by the journal entry that asked each,
+with the answers each takes. Activity's *Waiting on you* shows them in that
+order, and the note beneath a held `workflow_question` call
+(`tool/resource/workflow_question.rs::what_is_answered`) is made from them:
+an event is called an answer only where it is a `decision.answer` the script
+would take for an open question, and otherwise the note says whether a started
+`await_event` names its kind.
+
 `dispositions` is for the build and documentation workflows of the Assembly
 skill, which ask what to do about each finding of a review. `finding` is the
 finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
@@ -8868,6 +8883,9 @@ in any topic, for the person's client and for an agent granted
 feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
 verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
 being `null` where none was given; cancelling the run releases its holds. The
+run detail adds `agent_display_name` to each such source that is an agent
+(`ListedNames::name_answerers`), resolved in the topic of the session that
+answered. The
 raise and the answer are journalled (the `hold` entry, settled by the waiting
 run); each refused answer is stored in `workflow_run_hold_rejections` and
 shown in the hold projection's `rejections`; a replayed `hold` returns its

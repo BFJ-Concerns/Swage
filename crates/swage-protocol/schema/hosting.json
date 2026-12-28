@@ -291,6 +291,14 @@
             "null"
           ]
         },
+        "conversation_id": {
+          "description": "The conversation whose work asks, whichever part of it waits for the\nanswer. Absent where that conversation is no longer stored, and in a\nturn's own stream, which is read from its conversation.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -2023,6 +2031,17 @@
         "origin": {
           "$ref": "#/$defs/SessionOrigin",
           "description": "What opened the session: for work the asked-about session set going,\nthe delegation, workflow run or memory pass that led to it."
+        },
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [

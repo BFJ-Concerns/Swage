@@ -52,7 +52,11 @@ or assistant message. It excludes `memory_curation` sessions without an
 grouped beneath their source (`entries[].automated` under a `conversation`,
 `schedule` or `workflow_run` source). A session carries `agent_display_name`,
 and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
-and `run_given`, and the `label` the run gave its current or last work.
+and `run_given`, and the `label` the run gave its current or last work. A
+`workflow_run` source carries the run's `label` and, as `given`, what it was
+started with. `GET /api/topics/{id}/sessions` and the sessions of `GET
+/api/operator/model-calls` carry the same `workflow_worker`
+(`workflow/run_naming.rs::ListedNames`).
 `?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived

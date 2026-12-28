@@ -6,13 +6,16 @@
   A failed run also shows its handover: the call it failed in, with a link to
   the worker's own conversation, and the events that were waiting.
 
-  A run still going says so; the account appears only once the run has ended,
-  because it is the record of an ending rather than a progress reading.
+  A run still going says so, and lists its workers with what each has
+  returned so far; the account appears only once the run has ended, because
+  it is the record of an ending rather than a progress reading.
 
   A decision the run asks for is answered here: a control for each verdict
   it takes and a place for a note, with what was answered shown afterwards.
   Where somebody else's answer comes first, what the person had written or
-  pressed is said not to have counted, and kept until they discard it.
+  pressed is said not to have counted, and kept until they discard it. An
+  answer that may have been taken, though nothing came back to say so, is
+  settled by the run's record, and what the person went on to write is kept.
   A run the gateway stopped under, and could not carry on by itself, is
   resumed here too.
 -->
@@ -40,9 +43,12 @@
     detail: WorkflowRunDetailResponse | null;
     loadState: "loading" | "loaded" | "absent" | "error";
     errorMessage: string;
+    // Read the run again: an answer was sent and nothing came back to say
+    // whether it was taken.
+    onUnconfirmedAnswer?: () => void;
   }
 
-  let { detail, loadState, errorMessage, onNavigate }: Props = $props();
+  let { detail, loadState, errorMessage, onNavigate, onUnconfirmedAnswer }: Props = $props();
 
   let cancellingRunId = $state<string | null>(null);
   let cancelError = $state("");
@@ -115,6 +121,13 @@
     choices[key] = remaining.sort((a, b) => a.finding - b.finding);
   }
 
+  /** What one press sent: the verdict, with the note and each finding's action as they then stood. */
+  interface Submission {
+    verdict: string;
+    note: string;
+    findings: WorkflowFindingDisposition[];
+  }
+
   /** The answer on its way to the gateway, where one is. */
   let answering = $state<{ key: string; verdict: string } | null>(null);
   /** Why the last answer to a question did not go through, by its slot. */
@@ -125,32 +138,69 @@
    * events, which follows the answer by a moment. `event` names the event an
    * answer went as.
    */
-  let sent = $state<Record<string, { verdict: string; note: string; event: string | null }>>({});
-  /** The verdict last pressed for a question whose answer did not go through, by its slot. */
-  let failed = $state<Record<string, { verdict: string; note: string; heard: boolean }>>({});
+  let sent = $state<Record<string, Submission & { event: string | null }>>({});
+  /**
+   * Answers the gateway may have taken, by the question's slot: the reply
+   * never came, or told of a fault in the gateway and not of a refusal. The
+   * run's record settles each.
+   */
+  let unconfirmed = $state<Record<string, Submission[]>>({});
+  /** The verdict last pressed for a question, by its slot, however the press went. */
+  let pressed = $state<Record<string, string>>({});
 
-  /** Whether the answer the run took is the one given on this page. */
-  function answeredHere(decision: RunDecision): boolean {
-    const key = slot(decision);
-    const given = sent[key];
-    if (given) return given.event === null || given.event === decision.answeringEvent;
-    // An answer whose reply was lost on the way back may still have counted.
-    const lost = failed[key];
-    return !!lost && !lost.heard && decision.answeredBy?.surface === "operator" &&
-      decision.verdict === lost.verdict && (decision.note ?? "") === lost.note;
+  /** What the person has written beside a question's findings, as it would be sent. */
+  function drafted(key: string): WorkflowFindingDisposition[] {
+    return (choices[key] ?? []).map(({ finding, disposition, note }) =>
+      ({ finding, disposition, note: note?.trim() || undefined }));
+  }
+
+  function sameFinding(a: WorkflowFindingDisposition, b: WorkflowFindingDisposition): boolean {
+    return a.finding === b.finding && a.disposition === b.disposition &&
+      (a.note?.trim() ?? "") === (b.note?.trim() ?? "");
   }
 
   /**
-   * What the person wrote or pressed for a question that was settled
-   * without it, or null where there is nothing to tell them of.
+   * The answer given on this page that the run took, where it took one of
+   * them. One whose reply was lost is known only by what it said, so it is
+   * held to all of that: the verdict, the note and every finding's action.
+   */
+  function counted(decision: RunDecision): Submission | null {
+    if (decision.state !== "answered") return null;
+    const key = slot(decision);
+    const given = sent[key];
+    if (given && (given.event === null || given.event === decision.answeringEvent)) return given;
+    if (decision.answeredBy?.surface !== "operator") return null;
+    return (unconfirmed[key] ?? []).find((lost) =>
+      decision.verdict === lost.verdict && (decision.note ?? "") === lost.note &&
+      decision.dispositions.length === lost.findings.length &&
+      lost.findings.every((mine) => decision.dispositions.some((theirs) => sameFinding(mine, theirs)))) ?? null;
+  }
+
+  /**
+   * What the person wrote or pressed that the run never had, or null where
+   * there is nothing to tell them of: all of it where the question was
+   * settled without them, and what they went on to write where their own
+   * answer was taken before they knew.
    */
   function leftBehind(decision: RunDecision) {
     const key = slot(decision);
-    if (decision.state === "open" || answering?.key === key || answeredHere(decision)) return null;
-    const pressed = (sent[key] ?? failed[key])?.verdict ?? null;
+    if (decision.state === "open" || answering?.key === key) return null;
     const note = (notes[key] ?? "").trim();
-    const findings = choices[key] ?? [];
-    return pressed !== null || note !== "" || findings.length > 0 ? { pressed, note, findings } : null;
+    const findings = drafted(key);
+    const mine = counted(decision);
+    if (mine) {
+      const later = {
+        pressed: null,
+        afterAnswering: true,
+        note: note === mine.note ? "" : note,
+        findings: findings.filter((written) => !mine.findings.some((went) => sameFinding(written, went))),
+      };
+      return later.note !== "" || later.findings.length > 0 ? later : null;
+    }
+    const verdict = pressed[key] ?? null;
+    return verdict !== null || note !== "" || findings.length > 0
+      ? { pressed: verdict, afterAnswering: false, note, findings }
+      : null;
   }
 
   function discard(decision: RunDecision) {
@@ -158,30 +208,45 @@
     notes = { ...notes, [key]: "" };
     delete choices[key];
     delete sent[key];
-    delete failed[key];
+    delete unconfirmed[key];
+    delete pressed[key];
+  }
+
+  /**
+   * Whether a failed answer may have been taken all the same. A refusal says
+   * it was not. No reply at all, or a fault the gateway met in its own work,
+   * says nothing either way: the gateway records an answer before it does
+   * the rest.
+   */
+  function mayHaveCounted(error: unknown): boolean {
+    return !(error instanceof ApiError) || error.status >= 500 || error.status === 408;
   }
 
   async function answer(decision: RunDecision, verdict: string) {
     if (!run || answering) return;
     const key = slot(decision);
-    const note = notes[key] ?? "";
+    const submission: Submission = { verdict, note: (notes[key] ?? "").trim(), findings: drafted(key) };
     answering = { key, verdict };
     answerErrors = { ...answerErrors, [key]: "" };
-    delete failed[key];
+    pressed[key] = verdict;
     let event: string | null = null;
     try {
-      if (decision.holdId !== null) await answerWorkflowRunHold(run.id, decision.holdId, verdict, note);
+      if (decision.holdId !== null) await answerWorkflowRunHold(run.id, decision.holdId, verdict, submission.note);
       else if (decision.nonce !== null) {
-        const dispositions = choices[key]?.map(({ finding, disposition, note }) =>
-          ({ finding, disposition, note: note?.trim() || undefined }));
-        event = await answerWorkflowRunDecision(run.id, decision.nonce, verdict, note, dispositions);
+        event = await answerWorkflowRunDecision(run.id, decision.nonce, verdict, submission.note, submission.findings);
       }
-      sent = { ...sent, [key]: { verdict, note: note.trim(), event } };
+      sent = { ...sent, [key]: { ...submission, event } };
     } catch (error) {
-      failed[key] = { verdict, note: note.trim(), heard: error instanceof ApiError };
+      const reason = error instanceof Error ? error.message : String(error);
+      if (mayHaveCounted(error)) {
+        unconfirmed[key] = [...(unconfirmed[key] ?? []), submission];
+        onUnconfirmedAnswer?.();
+      }
       answerErrors = {
         ...answerErrors,
-        [key]: error instanceof Error ? error.message : String(error),
+        [key]: mayHaveCounted(error)
+          ? `Swage could not tell whether the run took your answer: ${reason}. If it did, this page will show it. If the question is still here, answer again.`
+          : reason,
       };
     } finally {
       answering = null;
@@ -266,6 +331,9 @@
   const placements = $derived(
     [...new Set(partitions.flatMap(([, workers]) => workers.map((worker) => worker.placement ?? null)))],
   );
+  // The run's calls to its workers, in the order it made them. Once the run
+  // has ended its account sorts them by how each stood.
+  const workersSoFar = $derived((detail?.journal ?? []).filter((entry) => entry.kind === "agent_call"));
   const waits = $derived((detail?.journal ?? []).filter((entry) =>
     entry.status === "started" && entry.kind === "await_event",
   ));
@@ -451,6 +519,39 @@
       {/if}
     {:else}
       {#if run.handover}{@render handoverRecord(run.handover)}{/if}
+      {#if workersSoFar.length > 0}
+        <!-- A question often names a worker's work and leaves out what it
+             wrote, so what has come back is here to read before answering. -->
+        <section class="workers" aria-label="Workers so far">
+          <h3>Workers so far</h3>
+          <ul>
+            {#each workersSoFar as entry (entry.id)}
+              {@const sessionId = workerSession(entry.id)}
+              {@const name = entry.label ?? `worker ${entry.seq}`}
+              <li>
+                <span class="worker">
+                  {#if sessionId}
+                    <a href={conversationPath(sessionId)} onclick={(event) => navigate(event, conversationPath(sessionId))}>{name}</a>
+                  {:else}
+                    {name}
+                  {/if}
+                </span>
+                {#if entry.result?.kind === "agent_call" && entry.result.served_model}
+                  <span class="detail">Model: {entry.result.served_model}</span>
+                {/if}
+                {#if entry.result?.kind === "agent_call"}
+                  <span class="detail">finished</span>
+                  {@render workerOutput(entry.result.output)}
+                {:else if entry.status === "failed"}
+                  <span class="detail">{entry.error_message ?? "failed"}</span>
+                {:else}
+                  <span class="detail">still working</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
       {#if timerWake || shownWaits.length > 0}
         <section class="awaited" aria-label="Awaited work">
           <h3>Waiting for</h3>
@@ -638,7 +739,9 @@
     {@const why = decision.state === "answered" ? "the question was answered first" : "the run ended first"}
     <div class="notice left-behind" role="status">
       <p>
-        {#if left.pressed !== null}
+        {#if left.afterAnswering}
+          What you wrote after answering was not sent: the run had already taken your answer.
+        {:else if left.pressed !== null}
           Your answer, <strong>{left.pressed}</strong>, did not count: {why}.
         {:else}
           What you were writing was not sent: {why}.

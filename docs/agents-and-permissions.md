@@ -1695,7 +1695,8 @@ allow after it began.
 
 Where the call would type a stored secret, the question names the secret and
 the address of the page it would go into. **Waiting on you** in **Activity**
-offers the same answers as the conversation.
+offers the same answers as the conversation, with a link to the conversation
+that asked.
 
 ### A question that waits
 

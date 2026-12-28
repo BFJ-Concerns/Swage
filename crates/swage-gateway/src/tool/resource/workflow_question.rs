@@ -4,6 +4,7 @@
 //! answering one stands in for the person ([`crate::stand_in`]).
 
 use serde_json::Value;
+use swage_storage::OpenWorkflowQuestion;
 use swage_tool::configuration;
 use uuid::Uuid;
 
@@ -53,8 +54,13 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
     limits: |_, _| false,
 };
 
-/// What a person asked to allow an answer is told: which run it goes to, and
-/// what that run asks. The call itself names both only by their ids.
+/// The kind of event that answers a question a script asked by event.
+const DECISION_ANSWER: &str = "decision.answer";
+
+/// What a person asked to allow a call is told: which run it goes to, and
+/// what the run will make of it. The call itself names both only by their
+/// ids, and an event can carry a question's nonce without being an answer
+/// the run takes.
 pub(super) async fn what_is_answered(state: &AppState, params: &Value) -> Option<String> {
     let id = |value: &Value| value.as_str().and_then(|id| Uuid::parse_str(id).ok());
     let run = state
@@ -63,24 +69,83 @@ pub(super) async fn what_is_answered(state: &AppState, params: &Value) -> Option
         .await
         .ok()??;
     let name = RunName::of(state, &run);
+    if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
+        return Some(format!(
+            "This goes to the workflow run “{name}”, which has ended and takes nothing more."
+        ));
+    }
     let body = &params["body"];
-    let hold = id(&body["hold_id"]);
-    let nonce = body["payload"]["nonce"].as_str();
-    let asked = state
-        .storage
-        .open_workflow_questions(run.id)
-        .await
-        .ok()?
-        .into_iter()
-        .find(|question| {
-            question.hold_id.is_some() && question.hold_id == hold
-                || question.nonce.is_some() && question.nonce.as_deref() == nonce
-        })
-        .and_then(|question| question_line(state, &question));
-    Some(match asked {
+    let open = state.storage.open_workflow_questions(run.id).await.ok()?;
+    let answers = |question: &OpenWorkflowQuestion| match question_line(state, question) {
         Some(asked) => format!("This answers the workflow run “{name}”, which asks: {asked}"),
-        None => format!("This goes to the workflow run “{name}”."),
-    })
+        None => format!("This answers a question the workflow run “{name}” is waiting on."),
+    };
+    match params["operation"].as_str()? {
+        "answer_workflow_run_hold" => {
+            let hold = id(&body["hold_id"]);
+            Some(
+                match open
+                    .iter()
+                    .find(|question| question.hold_id.is_some() && question.hold_id == hold)
+                {
+                    Some(question) => answers(question),
+                    None => format!(
+                        "This goes to the workflow run “{name}”, which is not waiting on that \
+                         decision and will not take the answer."
+                    ),
+                },
+            )
+        }
+        "post_workflow_run_event" => {
+            let kind = body["kind"].as_str()?.trim();
+            let payload = &body["payload"];
+            if kind == DECISION_ANSWER
+                && let Some(question) = open.iter().find(|question| takes(question, payload))
+            {
+                return Some(answers(question));
+            }
+            let awaited = state
+                .storage
+                .list_workflow_journal(run.id)
+                .await
+                .ok()?
+                .iter()
+                .any(|entry| {
+                    entry.kind == "await_event"
+                        && entry.status == "started"
+                        && entry.request["kinds"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|awaited| awaited == kind))
+                });
+            Some(match (awaited, kind == DECISION_ANSWER) {
+                (true, true) => format!(
+                    "This sends the workflow run “{name}” the event “{kind}”, which it is \
+                     waiting for. It answers none of the questions the run has open."
+                ),
+                (true, false) => format!(
+                    "This sends the workflow run “{name}” the event “{kind}”, which it is \
+                     waiting for."
+                ),
+                (false, _) => format!(
+                    "This sends the workflow run “{name}” the event “{kind}”, which it is not \
+                     waiting for. The run keeps the event and may take it later."
+                ),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a script that asked `question` by event takes `payload` as its
+/// answer: the question's own nonce, one of the answers it offers, and a
+/// note that is text where there is one.
+fn takes(question: &OpenWorkflowQuestion, payload: &Value) -> bool {
+    question.nonce.is_some()
+        && payload["nonce"].as_str() == question.nonce.as_deref()
+        && payload["verdict"]
+            .as_str()
+            .is_some_and(|verdict| question.verdicts.iter().any(|offered| offered == verdict))
+        && (payload["note"].is_null() || payload["note"].is_string())
 }
 
 #[cfg(test)]

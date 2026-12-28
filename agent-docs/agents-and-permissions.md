@@ -494,9 +494,11 @@ it runs. The message itself is stored with origin `user`.
 
 `list_pending_questions` (`GET /api/approvals`) lists every open question, the
 caller's own work included, each with the scopes it takes in `offered`,
-narrowest first. `answer_pending_question` (`POST /api/approvals/{id}`) refuses
-one, at the person's word. Only the person allows: an agent's allowing answer to
-any question is refused with 409 (`handlers/approvals.rs`,
+narrowest first, and with `conversation_id`, the conversation whose work
+asks, whether the question waits on that conversation or on one turn of it.
+`answer_pending_question` (`POST /api/approvals/{id}`) refuses one, at the
+person's word. Only the person allows: an agent's allowing answer to any
+question is refused with 409 (`handlers/approvals.rs`,
 `ONLY_THE_PERSON_ALLOWS`).
 
 For a question that accepts an answer in words, the person can send “allow”

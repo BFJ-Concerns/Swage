@@ -74,6 +74,7 @@ pub(crate) fn summary(question: ApprovalRequest) -> ApprovalSummary {
             .or_else(|| place.and_then(|place| place.turn_id)),
         schedule_id: place.and_then(|place| place.schedule_id),
         owner: question.owner,
+        conversation_id: question.session_id,
         agent_id: question.agent_id,
         subject: question.subject,
         offered: question.offered,

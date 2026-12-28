@@ -408,6 +408,7 @@ fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
                 // Whoever follows a turn sent it, so no schedule asks here.
                 schedule_id: None,
                 owner,
+                conversation_id: None,
                 agent_id,
                 subject,
                 offered,

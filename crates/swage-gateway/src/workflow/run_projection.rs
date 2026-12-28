@@ -192,10 +192,14 @@ pub async fn get_run(
     // interrupted one actually made.
     #[cfg(test)]
     workflow_test_hook::pause_once(id).await;
-    let journal = journal_with_live_workers(&state, id, entries, true)
+    let mut journal = journal_with_live_workers(&state, id, entries, true)
         .await
         .map_err(internal)?;
-    let holds = run_hold_projections(&state, id).await?;
+    let mut holds = run_hold_projections(&state, id).await?;
+    super::ListedNames::new(&state)
+        .name_answerers(run.topic_id, &mut journal, &mut holds)
+        .await
+        .map_err(internal)?;
     // Hold economics are derived the same way the wake economics are: the
     // hold rows and their rejections are the history, and a stored counter
     // could only drift from them.

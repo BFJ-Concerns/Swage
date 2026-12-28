@@ -64,6 +64,11 @@ pub struct ApprovalSummary {
     /// What is waiting for the answer.
     #[serde(flatten)]
     pub owner: question::QuestionOwner,
+    /// The conversation whose work asks, whichever part of it waits for the
+    /// answer. Absent where that conversation is no longer stored, and in a
+    /// turn's own stream, which is read from its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<Uuid>,
     pub agent_id: String,
     /// What the person is asked to allow.
     pub subject: question::QuestionSubject,
@@ -763,6 +768,8 @@ pub struct ModelCallSession {
     /// What opened the session: for work the asked-about session set going,
     /// the delegation, workflow run or memory pass that led to it.
     pub origin: crate::client::conversation::SessionOrigin,
+    /// The workflow run this session is a worker of, when it is one.
+    pub workflow_worker: Option<crate::client::conversation::SessionWorkflowWorker>,
 }
 
 /// What a set of model calls came to.

@@ -2592,8 +2592,8 @@ pub trait WorkflowStore: Send + Sync {
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
-    /// The questions `workflow_run_standing` counts, its decisions before
-    /// what it asked by event and each in the order asked.
+    /// The questions `workflow_run_standing` counts, first asked first,
+    /// whichever way the script asked each.
     async fn open_workflow_questions(
         &self,
         run_id: Uuid,

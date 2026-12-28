@@ -252,6 +252,35 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
             .any(|entry| matches!(entry.kind, WorkflowJournalEntryKind::Hold)),
         "the raise lands in the journal as its own kind"
     );
+
+    // The run's page names the agent as the list of sessions names it, in
+    // the decision and in the script's own record of it.
+    let listed = crate::recent_sessions::list_recent_sessions(&state, Default::default())
+        .await
+        .expect("the sessions");
+    let known_as = listed
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.source {
+            swage_protocol::client::conversation::RecentSessionsSource::Conversation {
+                session: listed,
+            } if listed.id == session.id => Some(listed.agent_display_name.clone()),
+            _ => None,
+        })
+        .expect("the answering session is listed");
+    assert_eq!(answered_by.agent_display_name, Some(known_as.clone()));
+    let journalled = detail
+        .journal
+        .iter()
+        .find_map(|entry| match &entry.result {
+            Some(swage_protocol::client::workflow::WorkflowJournalResult::Hold {
+                answered_by,
+                ..
+            }) => Some(answered_by),
+            _ => None,
+        })
+        .expect("the script's record of the answer");
+    assert_eq!(journalled.agent_display_name, Some(known_as));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
