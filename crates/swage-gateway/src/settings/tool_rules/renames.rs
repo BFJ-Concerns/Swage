@@ -155,6 +155,7 @@ pub(super) struct RuleFile {
     level: HierarchyLevel,
     pub(super) now: PartialToolPermissionConfig,
     both: PartialToolPermissionConfig,
+    prepared: Option<String>,
     pub(super) next: PartialToolPermissionConfig,
 }
 
@@ -167,6 +168,7 @@ impl RuleFile {
         own: impl Fn(&str) -> bool,
     ) -> Self {
         Self {
+            prepared: None,
             both: renames.in_file(&now, Step::BothNames, &own),
             next: renames.in_file(&now, Step::NewName, &own),
             path,
@@ -271,11 +273,24 @@ impl RuleChanges {
         }
     }
 
+    /// Keep the last read before any write with the caller. Files already
+    /// naming both bundles need no write until the rename is settled.
+    pub(in crate::settings) async fn prepare_first_write(&mut self) -> Result<(), ApiError> {
+        if let Some(file) = self.files.iter_mut().find(|file| file.now != file.both) {
+            file.prepared = Some(edited_lists(file, &file.now, &file.both).await?);
+        }
+        Ok(())
+    }
+
     /// Before the settings are written: name both bundles in every rule. A
     /// failure puts back what had already changed.
     pub(in crate::settings) async fn name_both(&self, state: &AppState) -> Result<(), ApiError> {
         for (at, file) in self.files.iter().enumerate() {
-            if let Err(error) = write_lists(file, &file.now, &file.both).await {
+            let result = match &file.prepared {
+                Some(text) => crate::settings::write_config_atomically(&file.path, text).await,
+                None => write_lists(file, &file.now, &file.both).await,
+            };
+            if let Err(error) = result {
                 put_back(state, &self.files[..at], &[]).await;
                 return Err(error);
             }
@@ -410,11 +425,25 @@ async fn write_lists(
     read: &PartialToolPermissionConfig,
     next: &PartialToolPermissionConfig,
 ) -> Result<(), ApiError> {
+    if read == next {
+        return Ok(());
+    }
+    let edited = edited_lists(file, read, next).await?;
+    crate::settings::write_config_atomically(&file.path, &edited).await
+}
+
+async fn edited_lists(
+    file: &RuleFile,
+    read: &PartialToolPermissionConfig,
+    next: &PartialToolPermissionConfig,
+) -> Result<String, ApiError> {
     use toml_edit::{DocumentMut, Item, Value as Entry};
     let path = &file.path;
     let failed = |error: &dyn std::fmt::Display| {
         ApiError::validation(format!("Could not change {}: {error}", path.display()))
     };
+    #[cfg(test)]
+    crate::settings::config_write_pause::wait(path).await;
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|error| failed(&error))?;
@@ -467,10 +496,7 @@ async fn write_lists(
         }
     }
     let edited = document.to_string();
-    if edited == text {
-        return Ok(());
-    }
     swage_config::validation::parse_and_validate_at_level(&edited, path, &file.level)
         .map_err(crate::scope_config::invalid_file)?;
-    crate::settings::write_config_atomically(path, &edited).await
+    Ok(edited)
 }

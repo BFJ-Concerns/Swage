@@ -925,6 +925,14 @@
       // Replay only the Tools edits we sent. Another window may have
       // changed an unrelated bundle since this save reached the gateway.
       if (section === "tools" && request.tools && before.tools && after.tools) {
+        // Creating a bundle claims its whole membership. Replaying just
+        // the additions would accept extra tools under the same name.
+        for (const [name, tools] of Object.entries(request.tools.bundles)) {
+          if (Object.hasOwn(before.tools.bundles, name)) continue;
+          const sent = new Set(tools);
+          if (!Object.hasOwn(after.tools.bundles, name)
+            || after.tools.bundles[name].some(tool => !sent.has(tool))) return false;
+        }
         return requestKey(adoptFields(request.tools, before.tools, after.tools, "tools")) === requestKey(after.tools);
       }
       if (section !== "providers") return requestKey(request[section]) === requestKey(after[section]);

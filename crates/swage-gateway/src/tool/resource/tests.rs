@@ -331,6 +331,119 @@ pub(super) async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storag
         .collect()
 }
 
+const UNFINISHED: &str = "[[wrappers]]\nplugin = ";
+
+async fn replace_unreadable_wrappers(
+    tool: &dyn Tool,
+    context: &GatewayToolContext,
+    path: &std::path::Path,
+) -> Value {
+    std::fs::write(path, UNFINISHED).unwrap();
+    let read = tool
+        .execute(json!({"operation": "get_provider_wrappers"}), context)
+        .await
+        .unwrap();
+    json!({
+        "operation": "save_provider_wrappers",
+        "body": {"replaces": [], "wrappers": [], "replace_unreadable": read["unreadable_revision"]}
+    })
+}
+
+#[tokio::test]
+async fn stopped_settings_call_after_wrapper_write_is_recorded_before_shutdown() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let request = replace_unreadable_wrappers(tool.as_ref(), &context, &path).await;
+    let (written, resume) = crate::settings::config_write_pause::before_write(path.clone());
+    let mut save = tool.execute(request, &context);
+    tokio::select! {
+        result = &mut save => panic!("save did not pause: {result:?}"),
+        reached = written => reached.unwrap(),
+    }
+    drop(save);
+    let mut events = state.broadcast.subscribe();
+    let mut drain = Box::pin(state.drain_committed_changes());
+    tokio::select! {
+        biased;
+        () = &mut drain => panic!("shutdown left a written change unrecorded"),
+        () = tokio::task::yield_now() => {}
+    }
+    resume.send(()).unwrap();
+    drain.await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+    ));
+    let changes = changes_by(&state, "settings").await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, Some(session_id));
+}
+
+#[tokio::test]
+async fn stopped_settings_call_waiting_for_the_wrapper_lock_writes_nothing() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let request = replace_unreadable_wrappers(tool.as_ref(), &context, &path).await;
+    let lock = state.config_updates.lock().await;
+    let mut save = tool.execute(request, &context);
+    tokio::select! {
+        biased;
+        result = &mut save => panic!("save did not wait: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(save);
+    drop(lock);
+    let _settled = state.config_updates.lock().await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), UNFINISHED);
+    assert!(changes_by(&state, "settings").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_settings_call_waiting_to_check_tools_writes_nothing() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = state.config_root.join("config.toml");
+    let original = std::fs::read(&path).unwrap();
+    let installs = state.plugins.hold_installs().await;
+    let (checking, resume) = crate::settings::config_write_pause::before_write(path.clone());
+    let mut save = tool.execute(
+        json!({
+            "operation": "change_settings",
+            "body": {"change": {"tools": {"bundles": {"reading": ["file_read"]}}}}
+        }),
+        &context,
+    );
+    tokio::select! {
+        result = &mut save => panic!("save did not wait: {result:?}"),
+        reached = checking => reached.unwrap(),
+    }
+    resume.send(()).unwrap();
+    tokio::select! {
+        biased;
+        result = &mut save => panic!("save did not wait for installation: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(save);
+    drop(installs);
+    state.drain_committed_changes().await;
+    assert!(
+        !state
+            .active_config()
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .contains_key("reading")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(changes_by(&state, "settings").await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_can_replace_only_the_unreadable_wrapper_file_it_read() {
     let (state, session_id, _home) = configured_state().await;

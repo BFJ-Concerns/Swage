@@ -2377,6 +2377,75 @@ async fn change_catalogue_locked(
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
     let requesting = crate::work_behind::requesting_change(&state, &caller).await;
+    // The caller still owns the save through the last check, including
+    // any wait for an installation to release the plugin catalogue.
+    // Settle any earlier cleanup failure before admitting a key again.
+    let previous_keys = previous_config.models.keys_with_settings();
+    if runtime_config
+        .models
+        .keys_with_settings()
+        .iter()
+        .any(|key| !previous_keys.contains(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&previous_config.models)
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "Could not discard settings for removed models: {error}"
+                ))
+            })?;
+    }
+    #[cfg(test)]
+    if write_settings {
+        config_write_pause::wait(&path).await;
+    }
+    let (catalogue, mut rule_changes) = tool_rules::check_tool_rules(
+        &state,
+        &previous_config.runtime.tools.permissions,
+        &runtime_config.runtime.tools.permissions,
+        &prior_file.runtime.tools.permissions,
+        &written.runtime.tools.permissions,
+        renamed_bundles.as_ref(),
+    )
+    .await?;
+    let refused = scope_files::refusals(
+        &state.config_root,
+        (&previous_config, &runtime_config),
+        (&prior_file, &written),
+    );
+    if !refused.is_empty() {
+        return Err(ApiError::validation(format!(
+            "invalid settings: {}",
+            scope_files::describe(&refused)
+        )));
+    }
+
+    if (write_settings || !credentials.is_empty())
+        && toml_value(&read_partial_config(&path).await?)? != original
+    {
+        return Err(ApiError::conflict(
+            "config.toml changed while saving. Check the file and try again.".into(),
+        ));
+    }
+    for (provider, write) in &credentials {
+        if let CredentialWrite::Rotate { id, .. } = write
+            && scope_files::may_share_provider_key(&state.config_root, *id)
+        {
+            return Err(ApiError::conflict(format!(
+                "A topic or agent may now share the key for '{provider}'. Nothing was saved. \
+                 Try again to give this provider a separate key."
+            )));
+        }
+    }
+
+    // If the endpoint record goes first, read each rule file only
+    // after that write. Otherwise the first rule read can still stop.
+    if !record_changed {
+        rule_changes.prepare_first_write().await?;
+    }
+
     use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
@@ -2390,67 +2459,6 @@ async fn change_catalogue_locked(
             let entity = entity_id
                 .as_deref()
                 .map_or(SettingsEntity::Document, SettingsEntity::ModelProvider);
-            // Settle any earlier cleanup failure before admitting a key again.
-            let previous_keys = previous_config.models.keys_with_settings();
-            if runtime_config
-                .models
-                .keys_with_settings()
-                .iter()
-                .any(|key| !previous_keys.contains(key))
-            {
-                state
-                    .plugins
-                    .prune_model_settings(&previous_config.models)
-                    .await
-                    .map_err(|error| {
-                        ApiError::internal(format!(
-                            "Could not discard settings for removed models: {error}"
-                        ))
-                    })?;
-            }
-            #[cfg(test)]
-            if write_settings {
-                config_write_pause::wait(&path).await;
-            }
-            let (catalogue, rule_changes) = tool_rules::check_tool_rules(
-                state,
-                &previous_config.runtime.tools.permissions,
-                &runtime_config.runtime.tools.permissions,
-                &prior_file.runtime.tools.permissions,
-                &written.runtime.tools.permissions,
-                renamed_bundles.as_ref(),
-            )
-            .await?;
-            let refused = scope_files::refusals(
-                &state.config_root,
-                (&previous_config, &runtime_config),
-                (&prior_file, &written),
-            );
-            if !refused.is_empty() {
-                return Err(ApiError::validation(format!(
-                    "invalid settings: {}",
-                    scope_files::describe(&refused)
-                )));
-            }
-
-            if (write_settings || !credentials.is_empty())
-                && toml_value(&read_partial_config(&path).await?)? != original
-            {
-                return Err(ApiError::conflict(
-                    "config.toml changed while saving. Check the file and try again.".into(),
-                ));
-            }
-            for (provider, write) in &credentials {
-                if let CredentialWrite::Rotate { id, .. } = write
-                    && scope_files::may_share_provider_key(&state.config_root, *id)
-                {
-                    return Err(ApiError::conflict(format!(
-                        "A topic or agent may now share the key for '{provider}'. Nothing was saved. \
-                         Try again to give this provider a separate key."
-                    )));
-                }
-            }
-
             // A listing belongs to the endpoint that supplied it. Publish the
             // configuration before discarding the old endpoint's listing, so either
             // configuration can still start if the save is interrupted.

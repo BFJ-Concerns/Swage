@@ -1537,13 +1537,18 @@ async fn shutdown_waits_for_a_disconnected_bundle_save() {
         let state = state.clone();
         async move { save_settings(&state, request).await }
     });
+    // Let the checks finish. Disconnect at the config write, once the
+    // agent's rule already names both bundles.
     reached.await.unwrap();
+    let (writing, finish) = config_write_pause::before_write(global_config_path(home.path()));
+    resume.send(()).unwrap();
+    writing.await.unwrap();
     save.abort();
     let mut drain = Box::pin(state.drain_committed_changes());
     let waited = tokio::time::timeout(std::time::Duration::from_millis(50), &mut drain)
         .await
         .is_err();
-    resume.send(()).unwrap();
+    finish.send(()).unwrap();
     assert!(waited, "shutdown finished before the save");
     drain.await;
     assert!(
@@ -1556,4 +1561,67 @@ async fn shutdown_waits_for_a_disconnected_bundle_save() {
             .contains_key("checks")
     );
     assert!(!may_call(&state, &ScopeLocation::General, "joiner", "shell").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_settings_rename_during_a_scope_read_finishes_only_after_a_write() {
+    let denied = "[tools]\ndeny=['review']";
+    let both = "[tools]\ndeny=['review','checks']";
+    for (dir, parent) in [
+        ("topics/orchard", None),
+        ("general/agents/coder", None),
+        ("topics/orchard/agents/coder", None),
+        ("topics/orchard/agents/coder", Some(both)),
+        ("topics/orchard/agents/coder", Some(denied)),
+    ] {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, BUNDLE);
+        let directory = home.path().join(dir);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("config.toml");
+        std::fs::write(&path, denied).unwrap();
+        let topic = home.path().join("topics/orchard/config.toml");
+        if let Some(text) = parent {
+            std::fs::write(&topic, text).unwrap();
+        }
+        let (reading, resume) = config_write_pause::before_write(path.clone());
+        let context =
+            swage_tool::context::MockToolContext::new("gateway", uuid::Uuid::new_v4().to_string());
+        let change = json!({"tools": {"bundles": {"review": null, "checks": ["shell"]}}});
+        let mut save = Box::pin(apply_settings_change(
+            &state,
+            ConfigChangeCaller::from_tool("settings", &context).unwrap(),
+            ChangeMadeBy::Agent,
+            change.as_object().unwrap().clone(),
+        ));
+        tokio::select! {
+            result = &mut save => panic!("rename did not reach {dir}: {result:?}"),
+            reached = reading => reached.unwrap(),
+        }
+        drop(save);
+        let _ = resume.send(());
+        state.drain_committed_changes().await;
+        let rules = state.active_config().runtime.tools.permissions;
+        if parent == Some(denied) {
+            // The topic needed a write before the agent's rule was read.
+            for file in [topic, path] {
+                let text = std::fs::read_to_string(file).unwrap();
+                assert!(
+                    text.contains("checks") && !text.contains("review"),
+                    "{text}"
+                );
+            }
+            assert_eq!(rules.bundles["checks"], ["shell"]);
+        } else {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), denied, "{dir}");
+            if let Some(text) = parent {
+                assert_eq!(std::fs::read_to_string(topic).unwrap(), text);
+            }
+            assert_eq!(
+                std::fs::read_to_string(global_config_path(home.path())).unwrap(),
+                BUNDLE
+            );
+            assert!(rules.bundles.contains_key("review"));
+        }
+    }
 }
