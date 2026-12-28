@@ -102,6 +102,16 @@ pub(super) fn outcome<T>(listing: &Result<T, ApiError>) -> ListingOutcome {
     }
 }
 
+/// A listing not asked for, for `refusal`: its key was refused earlier in
+/// the same piece of work.
+pub(super) fn refused_before(refusal: swage_core::ProviderError) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+        refusal.to_string(),
+    )
+    .caused_by(refusal)
+}
+
 /// Whether `listing` was refused on this machine, its key having been refused
 /// earlier in the same piece of work.
 pub(super) fn held_back<T>(listing: &Result<T, ApiError>) -> bool {
@@ -227,11 +237,7 @@ impl ListingCall {
             .map_err(|error| match error {
                 SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason))
                     .caused_by(call_stopped(&self.provider_id, stopped)),
-                SendError::KeyRefused(refusal) => ApiError::new(
-                    swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
-                    refusal.to_string(),
-                )
-                .caused_by(refusal),
+                SendError::KeyRefused(refusal) => refused_before(refusal),
                 SendError::ReplyStopped(stopped) => listing_failure(self.stopped(&stopped.reason)),
                 SendError::Redirect { status, .. } => listing_failure(format!(
                     "model discovery at {} returned a redirect (HTTP {status})",

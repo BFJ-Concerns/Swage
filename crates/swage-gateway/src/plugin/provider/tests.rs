@@ -1770,3 +1770,41 @@ async fn a_listing_forbidden_to_a_plugins_provider_without_a_key_asks_for_one() 
     }
     server.abort();
 }
+
+/// A key refused to the first listing is not sent again by another the same
+/// piece of work asks for, and that one too is told as a refused key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_held_back_for_a_refused_key_is_called_a_refused_key() {
+    let (url, received) = crate::test_support::spawn_endpoint_refusing_every_key().await;
+    let (state, _, _) = gateway_with_package(&url, MANIFEST, SCRIPT).await;
+    let adapter = state.active_config().providers.entries["catalogue-endpoint"]
+        .adapter
+        .clone();
+    for draft in [
+        json!({ "protocol": "plugin", "adapter": adapter, "base_url": url, "api_key": "a-key" }),
+        json!({ "protocol": "openai", "base_url": url, "api_key": "a-key" }),
+    ] {
+        let before = received.load(std::sync::atomic::Ordering::SeqCst);
+        swage_provider::live_work::LiveWork::default()
+            .within(async {
+                for _ in 0..2 {
+                    let refused = crate::settings::discover_models(
+                        &state,
+                        "draft".into(),
+                        None,
+                        Some(serde_json::from_value(draft.clone()).unwrap()),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(
+                        refused.code(),
+                        swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+                        "{refused}"
+                    );
+                }
+            })
+            .await;
+        let sent = received.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(sent, 1, "{draft}");
+    }
+}

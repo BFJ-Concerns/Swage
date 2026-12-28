@@ -3020,6 +3020,7 @@ fn adapter_listing_failure(error: &swage_core::ProviderError, keyed: bool) -> Ap
                 body: String::new(),
             })
         }
+        ProviderError::KeyRefusedBefore { .. } => listing_call::refused_before(error.clone()),
         ProviderError::Auth { provider, .. } => {
             listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
         }
