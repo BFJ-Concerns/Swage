@@ -63,6 +63,17 @@ fn parked_run(
     )
     .expect("run");
     for (seq, entry) in (0_i64..).zip(journal) {
+        // A continuation checks the session's working directory before
+        // matching the recorded turn. These workers had no placement.
+        if let Some(id) = entry["result"]["session_id"].as_str() {
+            conn.execute(
+                "INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at,
+                                       selected_model_id, origin_kind, origin_source_id)
+                 VALUES (?1, ?2, '__workflow_ephemeral__', ?3, ?3, 'pinned', 'workflow_worker', ?4)",
+                rusqlite::params![id, topic, now, run.to_string()],
+            )
+            .expect("worker session");
+        }
         let status = entry["status"].as_str().expect("status");
         conn.execute(
             "INSERT INTO workflow_journal
