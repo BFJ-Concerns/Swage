@@ -1472,7 +1472,7 @@ mod tests {
             agents: Some(vec!["post".into()]),
             waits_for_yes: true,
             kept_until: Some(KeptUntil::Date {
-                at: "2027-01-01T00:00:00Z".parse().unwrap(),
+                at: Utc::now() + chrono::Duration::days(1),
             }),
         };
         let stored = storage
