@@ -340,3 +340,53 @@ async fn a_summary_request_handed_back_as_it_came_is_no_change() {
         json!({ "messages": [{ "role": "user", "content": "prepared" }] })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_final_comparison_falls_back_to_the_parts_in_reply_order() {
+    let turn = Uuid::new_v4();
+    let parts = || {
+        vec![
+            event(
+                REPLY_REWRITTEN_EVENT,
+                "outer",
+                json!({
+                    "turn_id":turn, "call_id":"one", "wrapper":"outer", "reply_order":1,
+                    "parts":[{"handed":{"text":"a"}, "passed":{"text":"A"}}]
+                }),
+            ),
+            event(
+                REPLY_REWRITTEN_EVENT,
+                "another",
+                json!({
+                    "turn_id":turn, "call_id":"two", "wrapper":"another", "reply_order":0,
+                    "parts":[{"handed":{"text":"x"}, "passed":{"text":"X"}}]
+                }),
+            ),
+            event(
+                REPLY_REWRITTEN_EVENT,
+                "drawn",
+                json!({
+                    "turn_id":turn, "call_id":"one", "wrapper":"inner", "reply_order":0,
+                    "location":"wrapper.clean",
+                    "parts":[{"handed":{"text":"b"}, "passed":{"base64":"Qg=="}}]
+                }),
+            ),
+        ]
+    };
+    assert!(changes_while(turn, parts(), true).await.is_empty());
+    let changes = changes_of(turn, parts()).await;
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change| &change.after)
+            .collect::<Vec<_>>(),
+        [&json!("B"), &json!("A"), &json!("X")]
+    );
+    assert_eq!(
+        changes[0].by,
+        TurnChangeMaker::Location {
+            location: "wrapper.clean".into()
+        }
+    );
+    assert!(!serde_json::to_string(&changes).unwrap().contains("drawn"));
+}
