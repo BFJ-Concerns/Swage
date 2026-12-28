@@ -82,14 +82,14 @@ pub(crate) async fn turn_changes(
         .map_err(GatewayError::Storage)?;
     let mut tools = HashMap::new();
     let mut unique = HashMap::new();
-    for call in &calls {
-        tools.insert(call.id.to_string(), call);
+    for (index, call) in calls.iter().enumerate() {
+        tools.insert(call.id.to_string(), index);
         // Older records have only the provider's id. Never guess between
         // two calls that share it.
         unique
             .entry(call.call_id.as_str())
             .and_modify(|entry| *entry = None)
-            .or_insert(Some(call));
+            .or_insert(Some(index));
     }
     let attempts: HashMap<&str, &ProviderAttemptRecord> = attempts
         .iter()
@@ -155,10 +155,13 @@ pub(crate) async fn turn_changes(
                 Some(record) => record.as_str().and_then(|key| tools.get(key).copied()),
                 None => unique.get(id).copied().flatten(),
             };
-            if let Some(call) = call {
-                change.tool = Some(call.tool.clone());
-                if call.parent_call_id.is_none() {
-                    change.round = usize::try_from(call.provider_round).ok();
+            if let Some(index) = call {
+                change.tool = Some(calls[index].tool.clone());
+                // Nested calls have their own position counter. Their round
+                // belongs to the outer call, as in the conversation view.
+                let outer = &calls[swage_storage::model::outermost_call(&calls, index)];
+                if outer.parent_call_id.is_none() {
+                    change.round = usize::try_from(outer.provider_round).ok();
                 }
             }
         }

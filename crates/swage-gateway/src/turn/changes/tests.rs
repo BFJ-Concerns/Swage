@@ -405,7 +405,62 @@ async fn a_missing_final_comparison_falls_back_to_the_parts_in_reply_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_requeued_request_shows_only_the_rewrites_of_its_current_admission() {
-    use swage_storage::model::{NewQueuedTurnInput, NewThread};
+    use swage_storage::model::NewQueuedTurnInput;
+    let (_root, state, session_id, thread_id) = conversation().await;
+    let db = &state.storage;
+    let request = db
+        .enqueue_turn_input(NewQueuedTurnInput {
+            own_turn: true,
+            requested_model: None,
+            turn_options: None,
+            skill_names: vec![],
+            delivery_targets: vec![],
+            attended: false,
+            client_id: None,
+            session_id,
+            thread_id,
+            origin: swage_storage::MessageOrigin::User,
+            content: "input".into(),
+            attachments: vec![],
+            schedule_run_id: None,
+            channel_message_ids: vec![],
+        })
+        .await
+        .unwrap();
+    for to in ["cancelled", "current"] {
+        let batch = db
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.turn.id, request.id);
+        db.create_audit_event(
+            InboundRewrite {
+                plugin: "tidy".into(),
+                location: "message_inbound".into(),
+                from: "input".into(),
+                to: to.into(),
+            }
+            .into_audit_event(session_id, request.id),
+        )
+        .await
+        .unwrap();
+        if to == "cancelled" {
+            db.restore_unadmitted_queue(request.id)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    let shown = turn_changes(&state, request.id, &[], true).await.unwrap();
+    assert_eq!(
+        shown.iter().map(|change| &change.after).collect::<Vec<_>>(),
+        [&json!("current")]
+    );
+}
+
+async fn conversation() -> (tempfile::TempDir, AppState, Uuid, Uuid) {
+    use swage_storage::model::NewThread;
     use swage_storage::store::ThreadStore;
     let root = tempfile::tempdir().unwrap();
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -433,53 +488,95 @@ async fn a_requeued_request_shows_only_the_rewrites_of_its_current_admission() {
     )
     .await
     .unwrap();
-    let request = db
-        .enqueue_turn_input(NewQueuedTurnInput {
-            own_turn: true,
-            requested_model: None,
-            turn_options: None,
-            skill_names: vec![],
-            delivery_targets: vec![],
-            attended: false,
-            client_id: None,
-            session_id: session.id,
-            thread_id: thread.id,
-            origin: swage_storage::MessageOrigin::User,
-            content: "input".into(),
-            attachments: vec![],
-            schedule_run_id: None,
-            channel_message_ids: vec![],
+    (root, state, session.id, thread.id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_changes_follow_the_outer_round_even_when_the_parent_id_repeats() {
+    use swage_storage::model::{NewToolCall, NewTurn, TurnState};
+    let (_root, state, _, thread_id) = conversation().await;
+    let db = &state.storage;
+    let turn = db
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("work".into()),
+            parent_turn_id: None,
         })
         .await
         .unwrap();
-    for to in ["cancelled", "current"] {
-        let batch = db
-            .drain_queued_turn_inputs(session.id, "gateway")
+    let call = |id: &str, tool: &str, parent: Option<&str>, provider_round, position| NewToolCall {
+        turn_id: turn.id,
+        agent_id: "gateway".into(),
+        call_id: id.into(),
+        tool: tool.into(),
+        arguments: "{}".into(),
+        result: None,
+        model_result: None,
+        execution: None,
+        status: None,
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round,
+        position,
+        parent_call_id: parent.map(str::to_owned),
+        display_summary: None,
+    };
+    for round in [1, 2] {
+        db.create_tool_call(call("python", "python_execute", None, round, round))
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(batch.turn.id, request.id);
-        db.create_audit_event(
-            InboundRewrite {
-                plugin: "tidy".into(),
-                location: "message_inbound".into(),
-                from: "input".into(),
-                to: to.into(),
-            }
-            .into_audit_event(session.id, request.id),
-        )
+        let child = format!("child-{round}");
+        let nested = db
+            .create_tool_call(call(&child, "read", Some("python"), 0, 0))
+            .await
+            .unwrap();
+        for (position, field) in [("before", "arguments"), ("after", "content")] {
+            db.create_audit_event(event(
+                "turn_graph_step",
+                "edit",
+                json!({
+                    "turn_id": turn.id, "site":"tool_dispatch", "outcome":"completed",
+                    "step":{"id":"edit","slot":"tool_dispatch","position":position,
+                        "filler":{"kind":"plugin","name":"house"}},
+                    "tool_call_record_id":nested.id,
+                    "input":{"call_id":child,(field):"original"},
+                    "result":{"call_id":child,(field):"changed"}
+                }),
+            ))
+            .await
+            .unwrap();
+        }
+        let refused = db
+            .create_tool_call(call(&format!("inner-{round}"), "write", Some(&child), 0, 0))
+            .await
+            .unwrap();
+        db.create_audit_event(event(
+            "tool_call_refused",
+            "guard",
+            json!({
+                "turn_id":turn.id,"call_id":refused.call_id,"tool_call_record_id":refused.id,
+                "name":"write","reason":"unavailable","location":"tool_call"
+            }),
+        ))
         .await
         .unwrap();
-        if to == "cancelled" {
-            db.restore_unadmitted_queue(request.id)
-                .await
-                .unwrap()
-                .unwrap();
-        }
     }
-    let shown = turn_changes(&state, request.id, &[], true).await.unwrap();
+    let changes = turn_changes(&state, turn.id, &[], true).await.unwrap();
     assert_eq!(
-        shown.iter().map(|change| &change.after).collect::<Vec<_>>(),
-        [&json!("current")]
+        changes
+            .iter()
+            .map(|c| (c.tool.as_deref(), c.round, c.changed))
+            .collect::<Vec<_>>(),
+        [1, 2]
+            .into_iter()
+            .flat_map(|round| [
+                (Some("read"), Some(round), Part::ToolCall),
+                (Some("read"), Some(round), Part::ToolResult),
+                (Some("write"), Some(round), Part::ToolRefusal),
+            ])
+            .collect::<Vec<_>>()
     );
 }
