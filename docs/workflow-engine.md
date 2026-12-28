@@ -16,8 +16,12 @@ order they started, each with what it was given (its `args`, in a line) and
 when it started, so two runs of one workflow can be told apart. Its workers
 are listed under it, each by the `label` its call gave it, or by its latest
 message where the call gave none. Open a worker to read its reasoning, calls
-and text as it writes them. A parked run, such as one waiting on a decision,
-is under *Waiting workflows* instead.
+and text as it writes them.
+
+A run that has asked a question is under *Waiting on you*, with what it asks
+and a way to its page to answer it. It stays there until somebody answers or
+the run ends. A run parked on anything else, such as a timer, is under
+*Waiting workflows*.
 
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left
@@ -795,7 +799,12 @@ To answer one yourself, open the run's page. Under **Decisions** it shows the
 question with a button for each verdict and a place for a note, and once the
 hold is answered it shows the verdict, the note and who gave them. The card
 for the run in the conversation that started it reads *Waiting for a
-decision* while one is open.
+decision* while one is open, and **Activity** lists the run under *Waiting on
+you* with the question.
+
+Where somebody else answers first, or the run ends, the page says that what you
+were writing was not sent, or that the answer you gave did not count, and keeps
+your note there until you discard it.
 
 The same answer can be sent over HTTP, with the hold's ID and one of its
 verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
@@ -884,7 +893,7 @@ whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
-*Running* or *Waiting workflows*, or on the run's own page. An interrupted run
+*Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page. An interrupted run
 has the button in neither place: send `POST /api/workflow-runs/{id}/cancel`
 with no body, which works for any run. What the request returns depends on the
 run:

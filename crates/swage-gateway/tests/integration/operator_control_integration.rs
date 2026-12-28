@@ -1233,6 +1233,7 @@ async fn operator_tells_two_runs_of_one_workflow_and_their_workers_apart() {
         let listed = row("workflow_runs", run.id);
         assert_eq!(listed["given"], given, "{body}");
         assert_eq!(listed["started_at"], json!(run.created_at), "{body}");
+        assert_eq!(listed["questions"], json!([]), "{body}");
         assert_eq!(
             row("sessions", session_id)["workflow_worker"],
             json!({
@@ -1244,6 +1245,101 @@ async fn operator_tells_two_runs_of_one_workflow_and_their_workers_apart() {
             "{body}"
         );
     }
+}
+
+/// A run stopped on a question says what it asks, whichever way its script
+/// asked, for as long as nobody has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_says_what_a_run_is_waiting_to_be_told() {
+    let state = test_state();
+    let router = build_router(state.clone());
+    let run = operator_run(&state, None).await;
+    let quiet = operator_run(&state, None).await;
+    let entry = async |seq: u64, kind: &str| {
+        state
+            .storage
+            .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+                run_id: run.id,
+                seq,
+                kind: kind.into(),
+                args_hash: seq.to_string(),
+                request: json!({}),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let hold = state
+        .storage
+        .create_workflow_run_hold(swage_storage::NewWorkflowRunHold {
+            run_id: run.id,
+            journal_entry_id: entry(1, "hold").await,
+            content: "Ship the\n**findings**?".into(),
+            verdicts: vec!["ship".into(), "wait".into()],
+        })
+        .await
+        .unwrap();
+    let asked = entry(2, "event").await;
+    state
+        .storage
+        .create_workflow_run_event(swage_storage::NewWorkflowRunEvent {
+            run_id: run.id,
+            journal_entry_id: asked,
+            kind: "decision.needed".into(),
+            payload: json!({
+                "stage": "verify", "nonce": "verify-1",
+                "content": {"change": "Land it?"}, "options": ["land", "park"],
+            }),
+            source_surface: "script".into(),
+            source_agent_id: None,
+            source_session_id: None,
+            source_turn_id: None,
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .complete_workflow_journal_entry(asked, json!({}))
+        .await
+        .unwrap();
+
+    let questions = async |id: Uuid| {
+        let (_, body) = get_json(&router, "/api/operator/overview").await;
+        body["workflow_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap()["questions"]
+            .clone()
+    };
+    let posted = json!({"stage": "verify", "asks": "Land it?"});
+    assert_eq!(
+        questions(run.id).await,
+        json!([{"stage": null, "asks": "Ship the **findings**?"}, posted])
+    );
+    assert_eq!(questions(quiet.id).await, json!([]));
+
+    let (status, _) = post_json(
+        &router,
+        &format!("/api/workflow-runs/{}/holds", run.id),
+        json!({"hold_id": hold.id, "verdict": "ship"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(questions(run.id).await, json!([posted]));
+    let (status, late) = post_json(
+        &router,
+        &format!("/api/workflow-runs/{}/holds", run.id),
+        json!({"hold_id": hold.id, "verdict": "wait"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let told = late["message"].as_str().unwrap();
+    assert!(!told.contains(&hold.id.to_string()), "{told}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

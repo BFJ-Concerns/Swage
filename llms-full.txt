@@ -400,7 +400,9 @@ Effort menu has the same action with source `operator_http`.
 `conversation_turn` changes nothing in the calling agent's own work: any
 session that shares a lineage with it answers 409, except a conversation the
 agent only opened with `conversation`, which it may send to
-(`stand_in::refuse_sending_to_own_work`). A session that reviews
+(`stand_in::refuse_sending_to_own_work`). It is refused before the person is
+asked about it, as every stand-in's call on the agent's own work is
+(`tool/resource/own_work.rs`). A session that reviews
 actions reviews every change it makes, sandboxed or not. Each is recorded in
 the conversation acted in as `agent_stood_in`: a message once it is accepted,
 naming the `turn`; a control before its script runs, naming the reply's
@@ -2156,7 +2158,10 @@ or assistant message. It excludes `memory_curation` sessions without an
 `attended_session_id`. Each preview shows the latest user or assistant message
 (tool and system messages never replace the preview). Automated sessions are
 grouped beneath their source (`entries[].automated` under a `conversation`,
-`schedule` or `workflow_run` source). `?topic_id=` narrows the list to a
+`schedule` or `workflow_run` source). A session carries `agent_display_name`,
+and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
+and `run_given`, and the `label` the run gave its current or last work.
+`?topic_id=` narrows the list to a
 topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
 hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
 session unarchives it). An archived conversation stays in the default list, as
@@ -7947,7 +7952,9 @@ A `land` that asks for fixes has them made and reviewed, and then asks again.
 ### Run-ending notices
 
 A run that `workflow_run` started adds a message with a link to the run, its
-`workflow_run_id`, to the conversation that started it:
+`workflow_run_id`, to the conversation that started it. The message names the
+run by its workflow and what it was given (`workflow/run_naming.rs`); the
+agent there also reads the run's id beneath it. It is added:
 
 - when the reply is stopped and the run goes on;
 - when the run ends after the tool had returned a progress update, even while

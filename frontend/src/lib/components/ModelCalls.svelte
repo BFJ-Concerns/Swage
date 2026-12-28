@@ -10,7 +10,7 @@
   import { untrack } from "svelte";
   import { conversationPath, modelCallsPath } from "../router";
   import { momentWords } from "../schedule-words";
-  import { originLabel } from "../session-origin-label";
+  import { openedWords } from "../session-origin-label";
   import { cachedInputWords, cacheVerdictWords, costWords, programTurnsWords, purposeWords, tokenCount, tokensWords } from "../model-call-words";
   import { fetchAuditEvents, fetchModelCalls } from "../api/operator";
   import { ApiError } from "../api/error";
@@ -246,7 +246,7 @@
                     This session
                   {:else}
                     <a href={conversationPath(call.session_id)} onclick={follow}>
-                      {session ? `${originLabel(session)} · ${session.agent_id}` : call.session_id}
+                      {session ? openedWords(session) : call.session_id}
                     </a>
                   {/if}
                 </td>

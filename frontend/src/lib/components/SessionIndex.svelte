@@ -21,7 +21,7 @@
   import { watchSessionList } from "../gateway-signal-updates";
   import type { WorkSurfaceChannel } from "../api/work-surface";
   import { messagePreview } from "../message-preview";
-  import { originLabel } from "../session-origin-label";
+  import { openedWords, originLabel, workedRun } from "../session-origin-label";
   import { relativeTime } from "../utils/relative-time";
   import type { RecentSession } from "../protocol/RecentSession";
   import type { RecentSessionsEntry } from "../protocol/RecentSessionsEntry";
@@ -170,6 +170,11 @@
     const count = entry.automated.length;
     const noun = entry.source.kind === "schedule" ? "run" : "automated session";
     return `${count} ${noun}${count === 1 ? "" : "s"}`;
+  }
+
+  /** Whether a worker's row has to say which run it is part of: its group is not that run's own. */
+  function runApart(entry: RecentSessionsEntry, { workflow_worker: worker }: RecentSession): boolean {
+    return !!worker && !(entry.source.kind === "workflow_run" && entry.source.id === worker.run_id);
   }
 
   function latestOutcome(entry: RecentSessionsEntry): string {
@@ -338,9 +343,13 @@
                     >
                       <span class="mark {automatedMark}" aria-hidden="true"></span>
                       <span class="row-text">
-                        <span class="preview">{messagePreview(automated.message_preview ?? originLabel(automated))}</span>
+                        <span class="preview">{automated.workflow_worker?.label ?? messagePreview(automated.message_preview ?? originLabel(automated))}</span>
+                        {#if runApart(entry, automated)}
+                          {@const run = `Part of ${workedRun(automated.workflow_worker!)}`}
+                          <span class="part-of" title={run}>{run}</span>
+                        {/if}
                         <span class="meta">
-                          <span>{originLabel(automated)} · {automated.agent_id}</span>
+                          <span>{openedWords(automated)}</span>
                           {#if automatedWords}<span class="state-words {automatedMark}">{automatedWords}</span>{/if}
                           <span class="timestamp">{relativeTime(automated.last_activity)}</span>
                         </span>
@@ -478,6 +487,14 @@
     gap: 0 var(--space-2);
     font-size: var(--font-label-sm);
     color: var(--ink-mute);
+  }
+
+  .part-of {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-label-sm);
+    color: var(--ink-soft);
   }
 
   .topic-label {

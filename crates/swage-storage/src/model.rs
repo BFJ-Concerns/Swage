@@ -3662,6 +3662,19 @@ pub struct WorkflowRunHoldRecord {
     pub answered_at: Option<DateTime<Utc>>,
 }
 
+/// A question of a run's that nobody has answered yet, whichever way its
+/// script asked it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenWorkflowQuestion {
+    /// The hold to answer, where the question is one.
+    pub hold_id: Option<Uuid>,
+    /// The nonce an answer repeats, where the question was posted as an event.
+    pub nonce: Option<String>,
+    /// The script's own name for where in its work the question arose.
+    pub stage: Option<String>,
+    pub content: serde_json::Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewWorkflowRunHold {
     pub run_id: Uuid,

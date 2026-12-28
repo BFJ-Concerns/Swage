@@ -3004,6 +3004,10 @@
     },
     "ConversationSummary": {
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "description": "The agent definition the session runs under.",
           "type": "string"
@@ -3063,6 +3067,7 @@
       "required": [
         "id",
         "agent_id",
+        "agent_display_name",
         "created_at",
         "last_activity",
         "has_interrupted_turn"
@@ -9735,6 +9740,10 @@
     "RecentSession": {
       "description": "One session as the recent-sessions list shows it.",
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -9807,12 +9816,24 @@
         "topic_name": {
           "description": "The topic's display name, including the current name of the default topic.",
           "type": "string"
+        },
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [
         "id",
         "topic_name",
         "agent_id",
+        "agent_display_name",
         "origin",
         "created_at",
         "last_activity",
@@ -13925,6 +13946,37 @@
           "type": "object"
         }
       ]
+    },
+    "SessionWorkflowWorker": {
+      "description": "The workflow run a session works for, and what the run has it do.",
+      "properties": {
+        "label": {
+          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_given": {
+          "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_name"
+      ],
+      "type": "object"
     },
     "SessionsConfig": {
       "additionalProperties": false,

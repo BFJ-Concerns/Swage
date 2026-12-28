@@ -566,8 +566,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
     /// A call that would hand a secret to a site is asked about as that,
     /// and one the secret's scope does not cover is refused with nobody
     /// asked. So is one that would attach a folder by a path leading to
-    /// another, since the question names the path the call gives. A sandboxed
-    /// call of a skill is asked about as the skill.
+    /// another, since the question names the path the call gives, and one
+    /// that would act in the person's place on the agent's own work, which no
+    /// answer allows. A sandboxed call of a skill is asked about as the skill.
     async fn review_subject(
         &self,
         tool: &dyn Tool,
@@ -584,6 +585,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 name: tool.name().to_owned(),
                 message,
             });
+        }
+        if let Some(state) = &self.app_state {
+            crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
         }
         let Some(state) = self
             .app_state

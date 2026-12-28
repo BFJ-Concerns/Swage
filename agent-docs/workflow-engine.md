@@ -959,7 +959,9 @@ A `land` that asks for fixes has them made and reviewed, and then asks again.
 ### Run-ending notices
 
 A run that `workflow_run` started adds a message with a link to the run, its
-`workflow_run_id`, to the conversation that started it:
+`workflow_run_id`, to the conversation that started it. The message names the
+run by its workflow and what it was given (`workflow/run_naming.rs`); the
+agent there also reads the run's id beneath it. It is added:
 
 - when the reply is stopped and the run goes on;
 - when the run ends after the tool had returned a progress update, even while

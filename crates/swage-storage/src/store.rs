@@ -2327,6 +2327,16 @@ pub trait WorkflowStore: Send + Sync {
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
+    /// The questions `workflow_run_standing` counts, its decisions before
+    /// what it asked by event and each in the order asked.
+    async fn open_workflow_questions(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::model::OpenWorkflowQuestion>, StorageError>;
+    /// What the run calls each piece of its workers' work that it named, by
+    /// the turn that did it.
+    async fn workflow_call_labels(&self, run_id: Uuid)
+    -> Result<Vec<(Uuid, String)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
 
     /// The child run a parent's journalled `workflow()` call already started,
@@ -4813,6 +4823,15 @@ mod tests {
             _: Uuid,
         ) -> Result<Option<(String, u32)>, StorageError> {
             Ok(None)
+        }
+        async fn open_workflow_questions(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<crate::model::OpenWorkflowQuestion>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn workflow_call_labels(&self, _: Uuid) -> Result<Vec<(Uuid, String)>, StorageError> {
+            Ok(Vec::new())
         }
         async fn get_workflow_run(
             &self,
