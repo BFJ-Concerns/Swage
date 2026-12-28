@@ -13,6 +13,7 @@ workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+url = { workspace = true }
 chrono = { workspace = true }
 ts-rs = { workspace = true }
 # The projections list an object's fields, and a route's query parameters, in

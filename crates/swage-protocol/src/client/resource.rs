@@ -317,9 +317,9 @@ impl FromStr for Resource {
 /// One entry of the list of what waits for the person's yes: a thing by its
 /// name, or `private` for the private places on the machine together.
 ///
-/// How freely agents run and what this list holds always wait, listed or
-/// not. A tool the person wants to be asked about goes in the approval list,
-/// which can also say how long a question waits.
+/// Where this list applies, changing it or how freely agents run waits
+/// for permission too. A tool the person wants to be asked about goes in
+/// the approval list, which can also say how long a question waits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WaitsForYes {
     /// The places Swage keeps apart: its own stored data, and where this
@@ -363,6 +363,11 @@ pub enum UnreadableWaitsForYes {
     )]
     Login(String),
     #[error(
+        "Use a host name such as example.org or *.example.org without a scheme, port or path. \
+         The rule covers every port on that host. Received `{0}`."
+    )]
+    Site(String),
+    #[error(
         "`{0}` cannot be made to wait for a yes: the list holds `administrator`, `unconfined`, \
          `private`, and a folder, site or service of this machine as `folder:<absolute path>`, \
          `site:<host>` or `service:<absolute path of its socket>`"
@@ -400,8 +405,22 @@ impl FromStr for WaitsForYes {
             {
                 Ok(Self::Resource(resource))
             }
-            (None, ResourceItem::Site { host }) if !host.contains(['/', ' ']) => {
-                Ok(Self::Resource(resource))
+            (None, ResourceItem::Site { host }) => {
+                // Use the same host a browser or fetch will ask about, including
+                // internationalised names and the short form of IPv6 addresses.
+                let (prefix, name) = host
+                    .strip_prefix("*.")
+                    .map_or(("", host.as_str()), |name| ("*.", name));
+                let parsed = url::Host::parse(name)
+                    .map_err(|_| UnreadableWaitsForYes::Site(text.to_owned()))?;
+                if parsed.to_string().contains('*')
+                    || (!prefix.is_empty() && !matches!(parsed, url::Host::Domain(_)))
+                {
+                    return Err(UnreadableWaitsForYes::Site(text.to_owned()));
+                }
+                Ok(Self::Resource(Resource::here(ResourceItem::Site {
+                    host: format!("{prefix}{parsed}"),
+                })))
             }
             // An entry would say that something asks about these, and nothing
             // does.
@@ -463,6 +482,31 @@ mod tests {
             "desktop::folder:/srv/notes",
         ] {
             assert!(name.parse::<WaitsForYes>().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_listed_site_matches_the_host_as_an_address_gives_it() {
+        for (entry, host) in [
+            ("site:BÜCHER.example", "site:xn--bcher-kva.example"),
+            ("site:*.bücher.example", "site:*.xn--bcher-kva.example"),
+            ("site:[0:0:0:0:0:0:0:1]", "site:[::1]"),
+        ] {
+            let listed: WaitsForYes = serde_json::from_value(entry.into()).unwrap();
+            assert_eq!(listed.to_string(), host);
+        }
+    }
+
+    #[test]
+    fn a_site_with_a_port_or_path_cannot_be_listed() {
+        for entry in [
+            "site:bank.example:443",
+            "site:[::1]:8080",
+            "site:bank.example/path",
+            "site:x*.example",
+        ] {
+            let error = entry.parse::<WaitsForYes>().unwrap_err();
+            assert!(error.to_string().contains("port"), "{error}");
         }
     }
 
