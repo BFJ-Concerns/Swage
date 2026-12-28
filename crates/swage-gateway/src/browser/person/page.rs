@@ -21,8 +21,8 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, EventFrameNavigated, Frame,
-    GetFrameTreeParams, GetNavigationHistoryParams, NavigateParams, NavigateToHistoryEntryParams,
-    ReloadParams,
+    GetFrameTreeParams, GetLayoutMetricsParams, GetNavigationHistoryParams, NavigateParams,
+    NavigateToHistoryEntryParams, ReloadParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
@@ -69,11 +69,18 @@ const MOST_ANSWERED: usize = 5;
 /// How long each request for a picture has, within [`ANSWER_WAIT`]. The
 /// browser never answers one that a page left for another address part-way
 /// through, and answers the next as usual.
+/// Each leaves the page at the scale of a picture until it is answered, so the
+/// page is given its own size again between them ([`PersonPage::draw`]).
 const DRAW_WAITS: [Duration; 3] = [
     Duration::from_millis(600),
     Duration::from_millis(1500),
     Duration::from_millis(2500),
 ];
+/// How long a size set between two requests for a picture is waited for.
+const SIZE_WAIT: Duration = Duration::from_millis(50);
+/// How long a page has to take its own scale back after a picture. One that is
+/// busy for longer than this may lose a touch.
+const SCALE_WAIT: Duration = Duration::from_secs(2);
 /// The size the browser gives every page an agent uses, which it has again
 /// when it is handed back.
 const AGENTS_SIZE: Size = Size {
@@ -734,25 +741,58 @@ impl PersonPage {
         Ok(view)
     }
 
-    async fn draw(&self, page: &Page) -> Result<BrowserPagePicture, CdpError> {
+    /// A picture of `page`, asked for again where the browser is slow with it
+    /// ([`DRAW_WAITS`]).
+    ///
+    /// For as long as it draws, the browser has the page at another scale, and
+    /// it then puts back what it found as it began. A request that finds the
+    /// page as an unanswered one left it would put that back for good, and
+    /// every touch would miss from then on. One answered late puts back a size
+    /// the person may have changed since. The page is given its own size
+    /// after both.
+    async fn draw(self: &Arc<Self>, page: &Page) -> Result<BrowserPagePicture, CdpError> {
         let drawing = Arc::clone(&self.drawing).lock_owned().await;
         let Size { width, height, .. } = self.now().size;
+        let person = Arc::clone(self);
         let page = page.clone();
         // The browser goes on drawing though nobody waits for the picture, so
         // the turn lasts until it has answered.
         let jpeg = tokio::spawn(async move {
-            let _drawing = drawing;
             for wait in DRAW_WAITS {
-                let picture = page.screenshot(
-                    CaptureScreenshotParams::builder()
-                        .format(CaptureScreenshotFormat::Jpeg)
-                        .quality(70)
-                        .optimize_for_speed(true)
-                        .build(),
-                );
-                if let Ok(picture) = tokio::time::timeout(wait, picture).await {
-                    return picture;
+                let mut asked = tokio::spawn({
+                    let page = page.clone();
+                    async move {
+                        page.screenshot(
+                            CaptureScreenshotParams::builder()
+                                .format(CaptureScreenshotFormat::Jpeg)
+                                .quality(70)
+                                .optimize_for_speed(true)
+                                .build(),
+                        )
+                        .await
+                    }
+                });
+                if let Ok(picture) = tokio::time::timeout(wait, &mut asked).await {
+                    // The page is told that its scale is back as the picture
+                    // comes, and may take a touch before it hears, which then
+                    // lands nearer its corner than the person put it. It
+                    // answers this only once it has heard.
+                    tokio::spawn(async move {
+                        let heard = page.execute(GetLayoutMetricsParams::default());
+                        let _ = tokio::time::timeout(SCALE_WAIT, heard).await;
+                        drop(drawing);
+                    });
+                    return picture.map_err(|error| CdpError::msg(error.to_string()))?;
                 }
+                // The browser takes this as it comes, though a busy page
+                // answers later.
+                let _ = tokio::time::timeout(SIZE_WAIT, person.set_size(&page)).await;
+                let (person, page) = (Arc::clone(&person), page.clone());
+                tokio::spawn(async move {
+                    if matches!(asked.await, Ok(Ok(_))) {
+                        person.answer(person.lay_out(&page)).await;
+                    }
+                });
             }
             Err(CdpError::Timeout)
         })
@@ -768,6 +808,11 @@ impl PersonPage {
     /// Give `page` the room the person has for it.
     async fn lay_out(&self, page: &Page) -> Result<(), CdpError> {
         let _still = self.drawing.lock().await;
+        self.set_size(page).await
+    }
+
+    /// Do that in the turn at drawing the caller already has.
+    async fn set_size(&self, page: &Page) -> Result<(), CdpError> {
         let size = self.now().size;
         page.execute(SetDeviceMetricsOverrideParams::new(
             size.width,

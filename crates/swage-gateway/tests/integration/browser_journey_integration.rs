@@ -7070,6 +7070,91 @@ async fn a_page_takes_each_touch_where_its_picture_shows_it() {
     host.shutdown().await;
 }
 
+/// A page that is always at work hears late that a picture of it is done. It
+/// takes each touch where that shows it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_at_work_takes_each_touch_where_its_picture_shows_it() {
+    const TOUCHES: usize = 20;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/touch-at-work").await;
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "resize", "width": 390, "height": 600, "scale": 3.0}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"] == "390 wide")
+    })
+    .await;
+    let _watching = watching(&pages.router, &page);
+    for _ in 0..TOUCHES {
+        act(
+            &pages.router,
+            &page,
+            json!([
+                {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+                {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+            ]),
+        )
+        .await;
+    }
+    let touched = format!("Touched {TOUCHES}");
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"] == touched)
+    })
+    .await;
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// A page that was too busy to be drawn in time takes a touch where its
+/// picture shows it once it is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_slow_to_draw_takes_a_touch_where_its_picture_shows_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/touch-once-free").await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "button", "Press").is_some()
+    })
+    .await;
+    let _watching = watching(&pages.router, &page);
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "resize", "width": 390, "height": 600, "scale": 3.0}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"].to_string().contains("Free again"))
+            && view["picture"]["width"] == 390
+    })
+    .await;
+    act(
+        &pages.router,
+        &page,
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+            {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+        ]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"].to_string().contains("Touched 1"))
+    })
+    .await;
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
 /// The person opens a site themselves, with no agent asking, and signs in
 /// through a window it opens, as a sign-in with another account does. The
 /// page's question is put to them, and an agent then finds the site signed
@@ -9130,6 +9215,8 @@ impl SignInSite {
             )
             .route("/framed-email", get(framed_email_page))
             .route("/touch", get(touch_page))
+            .route("/touch-once-free", get(touch_once_free_page))
+            .route("/touch-at-work", get(touch_at_work_page))
             .route("/opens-touch", get(|| async {
                 Html(r#"<title>Opens a window</title>
                     <button onclick="open('/touch', '_blank', 'width=300,height=300')">Open</button>
@@ -9740,6 +9827,40 @@ async fn touch_page() -> Html<&'static str> {
         say();
         </script>"#,
     )
+}
+
+/// The same button, on a page that is at work nearly all the time.
+async fn touch_at_work_page() -> Html<String> {
+    let Html(touch) = touch_page().await;
+    Html(touch.replace(
+        "</script>",
+        r#"setInterval(() => {
+            const until = Date.now() + 40;
+            while (Date.now() < until);
+            work.textContent = "Work " + Date.now();
+        }, 45);
+        </script><p id="work"></p>"#,
+    ))
+}
+
+/// The same button, on a page too busy to draw itself for a second at a time
+/// once it is given its room, and free again a few seconds later.
+async fn touch_once_free_page() -> Html<String> {
+    let Html(touch) = touch_page().await;
+    Html(touch.replace(
+        "</script>",
+        r#"addEventListener("resize", () => {
+            let spells = 4;
+            const work = () => {
+                const until = Date.now() + 1000;
+                while (Date.now() < until);
+                if (--spells > 0) setTimeout(work, 30);
+                else document.body.append("Free again");
+            };
+            setTimeout(work, 200);
+        }, { once: true });
+        </script>"#,
+    ))
 }
 
 /// Fields and controls that answer being used with a message, once each.
