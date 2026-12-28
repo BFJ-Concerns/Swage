@@ -1579,26 +1579,25 @@ mod tests {
         ctx.working_directory = root;
         let tool = ObservingTool::new(json!({}));
         let run = async |ctx: &MockToolContext| {
-            executor
-                .execute(&tool, "observing", &json!({}), ctx)
-                .await
-                .unwrap_err()
-                .to_string()
+            executor.execute(&tool, "observing", &json!({}), ctx).await
         };
-
-        // No such machine is dialled in, which a call sent to it finds out.
-        let sent = run(&ctx).await;
-        assert!(sent.contains("not connected"), "{sent}");
-        state
-            .storage
-            .set_workspace_trust(attachment.id, false)
-            .await
-            .unwrap();
-        let kept_back = run(&ctx).await;
-        assert!(kept_back.contains("no longer open"), "{kept_back}");
-        ctx.allowed_paths = vec![ctx.working_directory.clone()];
-        let allowed = run(&ctx).await;
-        assert!(allowed.contains("not connected"), "{allowed}");
+        let received = crate::device::tests::operations_received(&state, "laptop", async {
+            run(&ctx).await.unwrap();
+            state
+                .storage
+                .set_workspace_trust(attachment.id, false)
+                .await
+                .unwrap();
+            let refused = run(&ctx).await.unwrap_err();
+            assert_eq!(
+                refused.execution(),
+                swage_protocol::client::conversation::ToolExecution::refused()
+            );
+            ctx.allowed_paths = vec![ctx.working_directory.clone()];
+            run(&ctx).await.unwrap();
+        })
+        .await;
+        assert_eq!(received, ["observing", "observing"]);
     }
 
     /// A tool that names an image file has it read once, as the call's own

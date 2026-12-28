@@ -1426,8 +1426,8 @@ async fn withdraw_during_delegation(worktree: bool, change: Withdrawal) {
     );
 }
 
-/// Use the delegated child's recorded session for calls to a paired
-/// machine. Only a call that passes the gateway discovers it is offline.
+/// Use the delegated child's recorded session for local and paired calls.
+/// The device should receive only the read.
 async fn check_worker_file_access(state: &AppState, session_id: Uuid, folder: &std::path::Path) {
     use swage_tool::dispatch::ToolExecutionStrategy;
     let config = sandboxed_turn_config();
@@ -1463,42 +1463,51 @@ async fn check_worker_file_access(state: &AppState, session_id: Uuid, folder: &s
     ctx.working_directory = folder.to_owned();
     let paired = executor(Some(device));
     let local = executor(None);
-    for (name, args, expected) in [
-        (
-            "file_read",
-            serde_json::json!({"path":"before"}),
-            "not connected",
-        ),
-        (
-            "file_write",
-            serde_json::json!({"path":"after","content":"marker"}),
-            "may only read",
-        ),
-        (
-            "file_edit",
-            serde_json::json!({"changes":[{"path":"before","edits":[{"type":"replace","old_text":"marker","new_text":"changed"}]}]}),
-            "may only read",
-        ),
-        (
-            "shell",
-            serde_json::json!({"command":"touch after"}),
-            "may only read",
-        ),
-    ] {
-        let tool = tools.iter().find(|tool| tool.name() == name).unwrap();
-        if name == "file_write" {
-            let error = local
-                .execute(tool.as_ref(), name, &args, &ctx)
+    let received = crate::device::tests::operations_received(state, "laptop", async {
+        use serde_json::json;
+        use swage_protocol::client::conversation::ToolExecution;
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap()
+                .as_ref()
+        };
+        paired
+            .execute(
+                tool("file_read"),
+                "file_read",
+                &json!({"path":"before"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let write = json!({"path":"after","content":"marker"});
+        let refused = local
+            .execute(tool("file_write"), "file_write", &write, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.execution(), ToolExecution::refused());
+        assert!(!folder.join("after").exists());
+
+        let edit = json!({
+            "changes": [{
+                "path": "before",
+                "edits": [{"type":"replace", "old_text":"marker", "new_text":"changed"}]
+            }]
+        });
+        for (name, args) in [
+            ("file_write", write),
+            ("file_edit", edit),
+            ("shell", json!({"command":"touch after"})),
+        ] {
+            let refused = paired
+                .execute(tool(name), name, &args, &ctx)
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("may only read"), "{error}");
-            assert!(!folder.join("after").exists());
+            assert_eq!(refused.execution(), ToolExecution::refused(), "{name}");
         }
-        let error = paired
-            .execute(tool.as_ref(), name, &args, &ctx)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(expected), "{name}: {error}");
-    }
+    })
+    .await;
+    assert_eq!(received, ["file_read"]);
 }
