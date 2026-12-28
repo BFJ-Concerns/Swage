@@ -156,7 +156,16 @@ pub(crate) async fn turn_changes(
                 None => unique.get(id).copied().flatten(),
             };
             if let Some(index) = call {
-                change.tool = Some(calls[index].tool.clone());
+                let call = &calls[index];
+                // Each hook and before-step saw its own input. A result
+                // belongs to the invocation admitted after all rewrites.
+                if change.changed == Part::ToolResult {
+                    change.tool = call
+                        .admitted_as
+                        .as_ref()
+                        .map(|invocation| invocation.tool.clone());
+                }
+                change.tool.get_or_insert_with(|| call.tool.clone());
                 // Nested calls have their own position counter. Their round
                 // belongs to the outer call, as in the conversation view.
                 let outer = &calls[swage_storage::model::outermost_call(&calls, index)];
@@ -231,7 +240,10 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         step: Some(step.id),
         round: metadata["round"].as_u64().and_then(|n| n.try_into().ok()),
         call_id: metadata["input"]["call_id"].as_str().map(str::to_owned),
-        tool: None,
+        tool: match changed {
+            Part::ToolCall => metadata["input"]["name"].as_str().map(str::to_owned),
+            _ => None,
+        },
         before,
         after,
     })
@@ -262,7 +274,12 @@ fn hook_change(event: &AuditEvent, point: &str, changed: Part) -> Option<TurnCha
         step: None,
         round: None,
         call_id: metadata["call_id"].as_str().map(str::to_owned),
-        tool: None,
+        tool: match changed {
+            Part::ToolCall => metadata["from"]["name"].as_str(),
+            Part::ToolRefusal => metadata["name"].as_str(),
+            _ => None,
+        }
+        .map(str::to_owned),
         before,
         after,
     })

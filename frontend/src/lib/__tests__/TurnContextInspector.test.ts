@@ -665,6 +665,24 @@ it("names the plugin behind the context, each added step and each change, with t
   expect([...reply.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual(["No.", "Perhaps."]);
 });
 
+it("names the tool each hook received when a rewritten call is refused", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({
+    report: recordedRequest(), running: false, isolation: null,
+    changes: [
+      { by: { kind: "plugin", name: "redirect" }, changed: "tool_call", call_id: "c1", tool: "read",
+        before: { name: "read" }, after: { name: "write" } },
+      { by: { kind: "plugin", name: "guard" }, changed: "tool_refusal", call_id: "c1", tool: "write",
+        before: { name: "write" }, after: { reason: "Unavailable" } },
+    ],
+  });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "refused", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Changed by plugins"]')).not.toBeNull());
+  const [redirect, refusal] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
+  expect(redirect.textContent).toContain("Plugin redirect changed the call to read");
+  expect(refusal.textContent).toContain("Plugin guard refused the call to write");
+  expect(JSON.parse(refusal.querySelector("pre")!.textContent!)).toEqual({ name: "write" });
+});
+
 it("shows what each tool's definition adds to a request, the dearest first", async () => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     tool_definitions: [{ name: "file_read", token_count: 300 }, { name: "browser", token_count: 1200 }],

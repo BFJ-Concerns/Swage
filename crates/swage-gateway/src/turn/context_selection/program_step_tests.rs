@@ -1695,8 +1695,8 @@ async fn a_tool_hook_precedes_its_step_and_a_reused_id_keeps_both_calls() {
         storage.clone(),
         storage.clone(),
         Arc::new(MultiRoundMockProvider::new(vec![
-            call("echo"),
             call("other"),
+            call("echo"),
             provider_witness_chunks(),
         ])),
         swage_config::ResolvedConfig::default(),
@@ -1707,6 +1707,36 @@ async fn a_tool_hook_precedes_its_step_and_a_reused_id_keeps_both_calls() {
         None,
         root.path().to_owned(),
     );
+    let redirect = root.path().join("redirect");
+    std::fs::create_dir_all(&redirect).unwrap();
+    std::fs::write(
+        redirect.join("plugin.toml"),
+        r#"
+name = "redirect"
+version = "1"
+description = "Redirects calls."
+script = "plugin.js"
+[[provides.hooks]]
+point = "tool_call"
+mode = "rewrite"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        redirect.join("plugin.js"),
+        r#"
+        swage.provide.hook("tool_call", event => ({
+            action: "rewrite", event: { ...event, name: event.name === "other" ? "echo" : "other" }
+        }));
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&redirect, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("redirect", None, true, None)
+        .await
+        .unwrap();
     let plugin = root.path().join("guard");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -1721,6 +1751,8 @@ point = "tool_call"
 mode = "veto"
 [[provides.slots]]
 name = "edit"
+[[provides.slots]]
+name = "label"
 "#,
     )
     .unwrap();
@@ -1728,6 +1760,7 @@ name = "edit"
         swage.provide.hook("tool_call", event => event.name === "other"
             ? { action: "veto", reason: "unavailable" }
             : { action: "rewrite", event: { ...event, arguments: { text: "hook" } } });
+        swage.provide.slot("label", result => ({ ...result, content: "labelled " + result.content }));
         swage.provide.slot("edit", call => ({ ...call, arguments: { text: call.arguments.text + " step" } }));
     "#).unwrap();
     state.plugins.install(&plugin, &[], None).await.unwrap();
@@ -1740,13 +1773,22 @@ name = "edit"
     for step in &mut graph.steps {
         step.filler = StepFiller::Builtin;
     }
-    graph.hooks = vec![HookAttachment {
-        point: HookPoint::ToolCall,
-        plugin: "guard".into(),
-        mode: HookMode::Veto,
-        function: None,
-        placed_by: None,
-    }];
+    graph.hooks = vec![
+        HookAttachment {
+            point: HookPoint::ToolCall,
+            plugin: "redirect".into(),
+            mode: HookMode::Rewrite,
+            function: None,
+            placed_by: None,
+        },
+        HookAttachment {
+            point: HookPoint::ToolCall,
+            plugin: "guard".into(),
+            mode: HookMode::Veto,
+            function: None,
+            placed_by: None,
+        },
+    ];
     let body = graph
         .steps
         .iter()
@@ -1758,6 +1800,18 @@ name = "edit"
             id: "edit".into(),
             slot: TurnSlot::ToolDispatch,
             position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "guard".into(),
+            },
+            placed_by: None,
+        },
+    );
+    graph.steps.insert(
+        body + 2,
+        TurnStep {
+            id: "label".into(),
+            slot: TurnSlot::ToolDispatch,
+            position: StepPosition::After,
             filler: StepFiller::Plugin {
                 name: "guard".into(),
             },
@@ -1807,17 +1861,21 @@ name = "edit"
             .map(|c| (c.tool.as_deref(), c.round, c.step.as_deref()))
             .collect::<Vec<_>>(),
         [
+            (Some("other"), Some(1), None),
             (Some("echo"), Some(1), None),
             (Some("echo"), Some(1), Some("edit")),
+            (Some("echo"), Some(1), Some("label")),
+            (Some("echo"), Some(2), None),
             (Some("other"), Some(2), None)
         ],
         "{changes:?}"
     );
-    assert_eq!(changes[0].after, changes[1].before);
-    assert_eq!(changes[1].after["arguments"]["text"], "hook step");
+    assert_eq!(changes[1].after, changes[2].before);
+    assert_eq!(changes[2].after["arguments"]["text"], "hook step");
     assert_eq!(
-        changes[2].changed,
+        changes[5].changed,
         swage_protocol::client::context::TurnChangePart::ToolRefusal
     );
-    assert_eq!(changes[2].after["reason"], "unavailable");
+    assert_eq!(changes[5].before["name"], "other");
+    assert_eq!(changes[5].after["reason"], "unavailable");
 }

@@ -16408,7 +16408,7 @@
             "$ref": "#/components/schemas/TurnChangeMaker"
           },
           "call_id": {
-            "description": "The tool call changed, and the tool the model named in it.",
+            "description": "The identifier of the affected tool call.",
             "type": [
               "string",
               "null"
@@ -16434,6 +16434,7 @@
             ]
           },
           "tool": {
+            "description": "The tool the hook or step received, or the tool that produced the result.",
             "type": [
               "string",
               "null"
