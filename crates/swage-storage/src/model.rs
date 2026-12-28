@@ -4130,6 +4130,10 @@ pub struct WorkflowCutShortSettlement {
     pub error: &'static str,
     pub termination: serde_json::Value,
     pub metadata: std::collections::HashMap<Uuid, serde_json::Value>,
+    /// The turns whose workers the ending cuts short, and what their provider
+    /// rounds still open are recorded as having come to.
+    pub turns: Vec<Uuid>,
+    pub open_round_outcome: serde_json::Value,
 }
 
 #[derive(Clone, Debug)]

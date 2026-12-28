@@ -23,12 +23,22 @@ const ENDING_REACHED: &str = "ending_reached";
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ReachedEnding {
     state: String,
+    /// A script that returned `null` has an output, unlike one that failed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     output: Option<Value>,
     handover: Option<Value>,
     error: Option<String>,
     cancellation: Option<WorkflowRunCancellation>,
     /// The audit events that were to be written with the ending.
     events: Vec<ReachedEvent>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -23,8 +23,8 @@ use super::budget::{AttemptAdmission, terminal_budget_intent, terminal_reading_w
 
 use super::cancellation::recorded_cancellation;
 use super::journal::{
-    agent_call_attempt_turns, has_workflow_worker, interrupt_outstanding_rounds,
-    is_agent_call_admission_refusal, journal_result_from_storage, recorded_dispatch_attempts,
+    agent_call_attempt_turns, has_workflow_worker, is_agent_call_admission_refusal,
+    journal_result_from_storage, recorded_dispatch_attempts,
 };
 
 use crate::state::AppState;
@@ -271,7 +271,6 @@ pub(super) async fn finalise_workflow_run(
         &journal,
     );
     let termination = cut_short_termination(&ending);
-    let cuts_short = termination.is_some();
     let mut account = terminal_account_from_journal(&journal, ending.clone(), termination.clone())
         .map_err(StorageError::QueryFailed)?;
     if matches!(ending, WorkflowRunEnding::Cancelled) {
@@ -288,9 +287,6 @@ pub(super) async fn finalise_workflow_run(
                 metadata.insert(entry.id, details);
             }
         }
-    }
-    if outcome.expected_state == "running" && termination.is_some() {
-        interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
     }
     let reading = terminal_reading_with_settlements(&journal, budget, &metadata);
     let mut events = outcome.events;
@@ -316,6 +312,8 @@ pub(super) async fn finalise_workflow_run(
             error: run_end_settlement_detail(&ending),
             termination: serde_json::to_value(termination).expect("termination serialises"),
             metadata,
+            turns: cut_short_turns(run_id, &journal),
+            open_round_outcome: super::journal::interrupted_round(),
         }),
         held_worker_closures: super::held_worker::held_worker_closures(&journal, run_id),
         journal_len: journal.len(),
@@ -338,11 +336,6 @@ pub(super) async fn finalise_workflow_run(
             }
             if placements.is_empty() {
                 state.worktree_host.release(run_id).await;
-            }
-            // A run with no engine (parked or interrupted) has its cut-short
-            // workers' rounds ended once its ending is claimed, never before.
-            if outcome.expected_state != "running" && cuts_short {
-                interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
             }
             Ok(true)
         }
@@ -391,28 +384,13 @@ pub(super) async fn cut_short_worker_metadata(
     Some(metadata)
 }
 
-/// End the provider requests belonging to workers the run cut short. The
-/// journal settlement itself is performed while the terminal account is
-/// recorded, so both projections use the same derived termination.
-pub(super) async fn interrupt_cut_short_worker_rounds(
-    storage: &dyn Storage,
-    run_id: Uuid,
-    journal: &[WorkflowJournalRecord],
-) {
+/// The turns of the workers the run's ending cuts short. Their provider
+/// rounds still open end with the run, in the same write as its ending.
+fn cut_short_turns(run_id: Uuid, journal: &[WorkflowJournalRecord]) -> Vec<Uuid> {
+    let mut turns = Vec::new();
     for entry in journal.iter().filter(|entry| entry.status == "started") {
         match agent_call_attempt_turns(entry) {
-            Ok(turns) => {
-                if let Err(error) =
-                    interrupt_outstanding_rounds(storage, turns.into_iter().flatten()).await
-                {
-                    tracing::warn!(
-                        %run_id,
-                        journal_entry_id = %entry.id,
-                        %error,
-                        "could not end the cut-short worker's outstanding provider rounds"
-                    );
-                }
-            }
+            Ok(attempts) => turns.extend(attempts.into_iter().flatten()),
             Err(problem) => tracing::warn!(
                 %run_id,
                 journal_entry_id = %entry.id,
@@ -421,6 +399,7 @@ pub(super) async fn interrupt_cut_short_worker_rounds(
             ),
         }
     }
+    turns
 }
 
 pub(super) fn terminal_account_from_journal(

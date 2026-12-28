@@ -17,6 +17,7 @@
 //!   channel that carries them.
 //! - `command_loop`: the loop that serves those commands in order,
 //!   replaying the journal first.
+//! - `replay_order`: what a run taken up again hears, and in what order.
 //! - `parking`: when a waiting run may give up its engine.
 //! - `journal`: the journal's writes, its attempt records and its wire
 //!   form.
@@ -76,6 +77,7 @@ mod journal;
 mod launcher;
 mod parking;
 mod reached_ending;
+mod replay_order;
 mod resolution;
 mod resumption;
 mod run_event;

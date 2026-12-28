@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { WorkflowRun } from "../protocol/WorkflowRun";
 import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunState } from "../protocol/WorkflowRunState";
 import { describeAnswerer, runDecisions, runStanding, runTakesAnswers } from "../workflow-decisions";
@@ -122,7 +123,12 @@ describe("runTakesAnswers", () => {
     ["running", true], ["parked", true], ["interrupted", true],
     ["completed", false], ["failed", false], ["cancelled", false],
   ] as [WorkflowRunState, boolean][])("a %s run: %s", (state, takes) => {
-    expect(runTakesAnswers(state)).toBe(takes);
+    expect(runTakesAnswers({ state })).toBe(takes);
+  });
+
+  it("takes none for an interrupted run that cannot go on", () => {
+    const terminal_account = { ending: { ending: "interrupted_without_resume" } } as unknown as WorkflowRun["terminal_account"];
+    expect(runTakesAnswers({ state: "interrupted", terminal_account })).toBe(false);
   });
 });
 

@@ -62,6 +62,24 @@ fn row_to_round(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderRoundRecord
     })
 }
 
+/// End the rounds still open on `turn_id`. No response arrived, but the
+/// request stopped being answerable at this moment and that is an observed
+/// time, not a guess at when a response would have come: the outcome says
+/// which kind of end it was.
+pub(super) fn interrupt_open_rounds(
+    conn: &rusqlite::Connection,
+    turn_id: Uuid,
+    now: &str,
+    outcome: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE provider_rounds SET completed_at=?2, outcome_json=?3
+         WHERE turn_id=?1 AND completed_at IS NULL",
+        params![turn_id.to_string(), now, outcome],
+    )?;
+    Ok(())
+}
+
 #[async_trait]
 impl ProviderRoundStore for SqliteStorage {
     async fn open_provider_round(
@@ -129,16 +147,7 @@ impl ProviderRoundStore for SqliteStorage {
         let outcome = serde_json::to_string(&outcome)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
         self.with_conn(move |conn| {
-            // The round ends here. No response arrived, but the request
-            // stopped being answerable at this moment and that is an
-            // observed time, not a guess at when a response would have come:
-            // the outcome says which kind of end it was.
-            conn.execute(
-                "UPDATE provider_rounds SET completed_at=?2, outcome_json=?3
-                 WHERE turn_id=?1 AND completed_at IS NULL",
-                params![turn_id.to_string(), now.to_rfc3339(), outcome],
-            )?;
-            Ok(())
+            interrupt_open_rounds(conn, turn_id, &now.to_rfc3339(), &outcome)
         })
         .await
     }
