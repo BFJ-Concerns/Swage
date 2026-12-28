@@ -65,14 +65,16 @@ export interface ConversationStore {
   // threading topicId through every intermediate component. `shouldInstall`
   // is asked once the gateway has answered: when it says no, the created
   // session is neither listed nor activated here — the caller has moved on,
-  // and the session waits in its own scope's records.
+  // and the session waits in its own scope's records. Resolves with the id
+  // of the session the gateway made, brought into view or not, where the
+  // store that made it says.
   createConversation(
     topicId?: string | null,
     selectedModelId?: string | null,
     agentId?: string | null,
     effort?: Effort | null,
     shouldInstall?: () => boolean,
-  ): Promise<void>;
+  ): Promise<string | void>;
   /**
    * Deletes the conversation, resolving once it is gone. What the gateway
    * says went with it or was kept is for whoever provides this store to
@@ -813,7 +815,7 @@ export function createConversationStore(
       // there and reports no topic on it.
       const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort);
       askSessionEffort(resp.id)(resp.effort ?? null);
-      if (shouldInstall && !shouldInstall()) return;
+      if (shouldInstall && !shouldInstall()) return resp.id;
 
       // Creation omits the root thread ID. Resolve Main before joining
       // the socket, where even a turn from another tab names its thread.
@@ -823,7 +825,7 @@ export function createConversationStore(
         markIncomplete(conversationViewKey(resp.id, null), true);
         return { ...resp, topic_id: resp.topic_id ?? undefined, messages: [] };
       });
-      if (shouldInstall && !shouldInstall()) return;
+      if (shouldInstall && !shouldInstall()) return resp.id;
       rememberRoot(detail);
 
       // Build the summary for the list. The new conversation has no messages yet.
@@ -847,6 +849,7 @@ export function createConversationStore(
       activeConversationStore.set(detail);
       activeThreadIdStore.set(null);
       branchesStore.set([]);
+      return resp.id;
     },
 
     async deleteConversation(id) {

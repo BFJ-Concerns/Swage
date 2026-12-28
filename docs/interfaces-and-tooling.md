@@ -791,6 +791,14 @@ agent has it:
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
 
+The first message of a new session goes to that session, whatever you open
+next. If you choose **New session** or another session before the new one has
+been made, the message still starts it, and the session appears in the list
+of sessions; nothing of it is shown where you have gone. **Stop**, pressed
+before the session has been made, keeps the message in the message box. If
+the session could not be made, a notice says so, and the message is still in
+the message box of the new session that has not started.
+
 After a reload or a lost connection, **checking delivery** means Swage is
 looking for your message in the session. This includes a message that was
 waiting for a connection when you closed the page. If Swage is unreachable

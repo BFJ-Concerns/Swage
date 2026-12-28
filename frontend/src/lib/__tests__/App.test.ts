@@ -2930,7 +2930,6 @@ describe("ambient channel control path", () => {
     expect(document.body.textContent).toContain("History of conv-2");
     expect(button("Other", sessionRegion)).toBeDefined();
     expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
-    expect(wsClient.connect).not.toHaveBeenCalledWith("late");
   });
 
   it("does not install a delayed creation after selecting another session in the same topic", async () => {
@@ -2947,7 +2946,80 @@ describe("ambient channel control path", () => {
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
     expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
-    expect(wsClient.connect).not.toHaveBeenCalledWith("late");
+  });
+
+  it("sends a new session's first message to that session when New session is pressed straight after Send", async () => {
+    await mountAppOnConversation();
+    let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    button("New session", sessionIndex)!.click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    // The session is still being made when the person starts the next one.
+    button("New session", sessionIndex)!.click();
+    await tick();
+    wsClient.send.mockClear();
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+
+    // The message goes to the session it was sent in, over that session's connection.
+    await vi.waitFor(() => expect(wsClient.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "send_message", content: "First message" }),
+    ));
+    expect(wsClient.connect).toHaveBeenCalledWith("late");
+    // The person is still where they went, and the box there is theirs to write in.
+    expect(window.location.pathname).toBe("/");
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe(""));
+    expect(createConversation).toHaveBeenCalledOnce();
+  });
+
+  it("gives a first message back in its own session, and says so, where it could not be sent after the person moved on", async () => {
+    await mountAppOnConversation();
+    let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    button("New session", sessionIndex)!.click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    button("New session", sessionIndex)!.click();
+    await tick();
+    wsClient.send.mockClear();
+    release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
+    await vi.waitFor(() => expect(wsClient.send).toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" })));
+    const sentAs = wsClient.send.mock.lastCall![0].client_id;
+
+    // The gateway will not take it.
+    wsClient.onEvent.mock.lastCall![0]({
+      type: "message_refused", client_id: sentAs, code: "request_failed",
+      message: "The chosen model is switched off in Settings.",
+    });
+
+    // The person is told where they are, by the message's own words: the session has no name yet.
+    await vi.waitFor(() => expect(document.body.textContent).toContain(
+      "A message you sent in another session was not sent: “First message”.",
+    ));
+    expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+    flushSync(() => button("Open session")!.click());
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/late"));
+    await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message"));
+    expect(document.body.textContent).toContain("The chosen model is switched off in Settings.");
+  });
+
+  it("says that a first message was not sent where its session could not be made after the person moved on", async () => {
+    await mountAppOnConversation();
+    let fail!: (reason: unknown) => void;
+    vi.mocked(createConversation).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+    button("New session", sessionIndex)!.click();
+    await sendDraft();
+    await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
+    button("New session", sessionIndex)!.click();
+    await tick();
+    fail(new ApiError(422, "validation_error", "Choose an available agent"));
+
+    // One notice says why no session was made, that the message did not go, and where it is.
+    await vi.waitFor(() => expect(document.querySelector('.toast[role="alert"]')?.textContent).toContain(
+      "Could not create session: Choose an available agent. Your message was not sent. It is still in the message box of a new session.",
+    ));
+    expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("First message");
+    expect(wsClient.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "send_message" }));
   });
 
   it("does not install a session created for a chosen file after the person has moved on", async () => {

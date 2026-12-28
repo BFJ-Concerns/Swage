@@ -690,14 +690,16 @@
       // The scope in view, or none: a conversation started without a topic
       // runs in the general scope.
       const topicId = topicStore.currentTopic?.id ?? null;
-      await conversationStore.createConversation(
+      const made = await conversationStore.createConversation(
         topicId,
         selectedModelId,
         agentId,
         effort,
         () => generation === scopeGeneration,
       );
-      if (generation !== scopeGeneration) return { status: "superseded" };
+      // The person has gone elsewhere since: the session exists, and is
+      // left where it was made for whatever was sent in it.
+      if (generation !== scopeGeneration) return made ? { status: "left", id: made } : { status: "superseded" };
       const id = conversationStore.activeConversation?.id;
       if (!id) return { status: "failed" };
       pendingStart = null;
@@ -705,9 +707,10 @@
       router.navigate(conversationPath(id));
       return { status: "created", id };
     } catch (err) {
-      if (generation !== scopeGeneration) return { status: "superseded" };
+      // Said wherever the person now is: what they sent or attached was
+      // waiting on this session, and has not gone.
       actionError = describeActionError("Could not create session", err);
-      return { status: "failed" };
+      return generation !== scopeGeneration ? { status: "superseded" } : { status: "failed" };
     }
   }
 
@@ -986,6 +989,11 @@
   const composerStreamingStore = withConversationAutoCreate(streamingStore, {
     activeConversationId: () => conversationStore.activeConversation?.id ?? null,
     createConversation: createAndNavigate,
+    // Added to the reason the creation gave, so that one notice says both.
+    messageLeftUnsent: () => {
+      const why = actionError ? `${actionError.replace(/[.\s]*$/, "")}. ` : "";
+      actionError = `${why}Your message was not sent. It is still in the message box of a new session.`;
+    },
   });
 
   // ---------------------------------------------------------------------------
