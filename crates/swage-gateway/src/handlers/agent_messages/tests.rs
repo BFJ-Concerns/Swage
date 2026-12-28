@@ -527,7 +527,7 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
     use swage_core::{FinishReason, MessageKind, StreamChunk};
     use swage_storage::{
         model::NewAgentMessage,
-        store::{ThreadStore, ToolCallStore, TurnStore},
+        store::{ContextSnapshotStore, ThreadStore, ToolCallStore, TurnStore},
     };
 
     use crate::test_support::NamedTool;
@@ -555,16 +555,16 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("get default topic");
     let swage_home = SwageHomeGuard::new();
-    for (agent_id, allowed_tools) in [
-        ("agent-a", "[\"shared\"]"),
-        ("agent-b", "[\"shared\", \"target_only\"]"),
+    for (agent_id, allowed_tools, denied) in [
+        ("agent-a", "[\"shared\"]", "['former-group']"),
+        ("agent-b", "[\"shared\", \"target_only\"]", "[]"),
     ] {
         let agent_dir = swage_home.path().join("general/agents").join(agent_id);
         std::fs::create_dir_all(&agent_dir).expect("create agent config directory");
         std::fs::write(
             agent_dir.join("config.toml"),
             format!(
-                "[tools]\nallow = {allowed_tools}\ndeny = []\nbundles = {{}}\nrequire_approval = []\n"
+                "[tools]\nallow = {allowed_tools}\ndeny = {denied}\nbundles = {{}}\nrequire_approval = []\n"
             ),
         )
         .expect("write agent permissions");
@@ -643,6 +643,18 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
         .list_turns_by_thread(child_threads[0].id)
         .await
         .expect("list child turns");
+    let snapshot: serde_json::Value = serde_json::from_str(
+        &storage
+            .get_snapshot(child_turns[0].id)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot["effective_tool_permissions"]["unmatched_denials"],
+        serde_json::json!(["former-group"])
+    );
     let tool_calls = storage
         .list_tool_calls_by_turn(child_turns[0].id)
         .await

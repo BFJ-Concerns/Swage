@@ -152,16 +152,15 @@ pub(super) async fn check_tool_rules(
         // same save is an edit of its own, as it is without the rename. An
         // empty bundle keeps its new tools here: with none, a rule already
         // waiting under the new name would seem to gain nothing.
-        let mut after = after.clone();
+        let mut moved_only = after.clone();
         for (from, to) in renames.iter() {
             if let (Some(members), Some(moved)) =
-                (before.bundles.get(from), after.bundles.get_mut(to))
+                (before.bundles.get(from), moved_only.bundles.get_mut(to))
                 && !members.is_empty()
             {
                 moved.clone_from(members);
             }
         }
-        let after = &after;
         let save = Save {
             install: &install,
             stored: file,
@@ -190,7 +189,7 @@ pub(super) async fn check_tool_rules(
             };
         for scope in &scopes {
             let now = scope.resolve(before, |file| &file.now);
-            let next = scope.resolve(after, |file| &file.next);
+            let next = scope.resolve(&moved_only, |file| &file.next);
             check(scope, None, &now, &next);
             for (definition, topic) in &definitions {
                 if scope.runs(&definition.stored, topic.as_ref(), &scopes)
@@ -400,6 +399,21 @@ impl Save<'_> {
         next: &Rules,
     ) -> Found {
         let mut found = Found::default();
+        let local = |name: &str| {
+            defined_in(&scope.files, name).is_some()
+                || definition.is_some_and(|d| d.stored.permissions()["bundles"].get(name).is_some())
+        };
+        // Two groups using the same name cannot both be followed by
+        // staging both names. Equal members today do not make them the
+        // same group when someone edits one of them tomorrow.
+        let ambiguous = |name: &str| {
+            !local(name)
+                && self.said.is_some_and(|said| {
+                    said.iter().any(|(from, to)| {
+                        from != to && !self.renames.contains(from) && (name == from || name == to)
+                    })
+                })
+        };
         // Approval rules are saved separately. Neither losing their bundle
         // nor acquiring a new one can be part of an edit here.
         let approvals = Changed {
@@ -414,7 +428,8 @@ impl Save<'_> {
         };
         let mut asked = (approvals.list)(now);
         asked.retain(|name| {
-            self.names.contains(*name) && now.bundles.get(*name) != next.bundles.get(*name)
+            ambiguous(name)
+                || (self.names.contains(*name) && now.bundles.get(*name) != next.bundles.get(*name))
         });
         asked.sort_unstable();
         if !asked.is_empty() {
@@ -452,7 +467,24 @@ impl Save<'_> {
                     && next.bundles.get(name).is_some_and(holds)
             })
         };
-        let (mut allow, mut deny) = (false, false);
+        // The membership edit belongs to the installation's group. If
+        // only one end of a rename resolves locally, check the actual
+        // members on the other end too, before accepting an inherited rule.
+        let displaced = |held: &[String], moved: &[String]| {
+            held.iter().any(|entry| ambiguous(entry))
+                || self.renames.iter().any(|(from, to)| {
+                    held.iter().any(|entry| entry == from)
+                        && moved.iter().any(|entry| entry == to)
+                        && local(from) != local(to)
+                        && (if local(from) {
+                            now.bundles.get(from) != self.after.bundles.get(to)
+                        } else {
+                            next.bundles.get(to) != self.after.bundles.get(to)
+                        })
+                })
+        };
+        let mut allow = displaced(&now.allow, &next.allow);
+        let mut deny = displaced(&now.deny, &next.deny);
         for name in self.names {
             let members = now
                 .bundles

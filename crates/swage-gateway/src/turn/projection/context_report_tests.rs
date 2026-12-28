@@ -241,7 +241,7 @@ async fn assembly_report_persisted_as_context_snapshot() {
                 names: sent,
                 ..Default::default()
             },
-            &[],
+            &crate::turn::ToolRuleSources::new(&state.active_config(), &state.active_config()),
             state.active_tool_dispatcher().registry(),
         ))
         .unwrap(),

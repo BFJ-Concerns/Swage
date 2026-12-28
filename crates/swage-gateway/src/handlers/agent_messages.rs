@@ -406,13 +406,9 @@ async fn execute_external_delegate_message(
             delegate_msg.recipient_agent_id.clone(),
             tool_root,
             child_events.clone(),
-            crate::turn::effective_tool_permissions_record(
-                dispatcher_build.dispatcher.permissions(),
-                &dispatcher_build.dispatcher.enforced_approvals(),
-                &dispatcher_build.dispatcher.offered(),
-                &target_resolved.tools_without_effect,
-                dispatcher_build.dispatcher.registry(),
-            ),
+            dispatcher_build
+                .rule_sources
+                .record(&dispatcher_build.dispatcher),
             composition,
             dispatcher_build.dispatcher.offered(),
             dispatcher_build.delegated_tools,

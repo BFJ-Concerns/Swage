@@ -166,8 +166,41 @@ describe("SettingsPage: tool bundles", () => {
     renameBundle("reading", "looking");
     await waitForSaveCall();
     await flushUi();
+    // A later save must not erase the explanation while it is being read.
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    await flushUi();
     expect(document.body.textContent).toContain("topics/orchard/config.toml, agent Joiner");
     expect(document.body.textContent).toMatch(/now withholds its tools: topics\/meadow\/config.toml/);
+    buttonNamed("Dismiss rule changes").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("agent Joiner");
+  });
+
+  it("keeps one bundle when a reply is lost and another window changes Tools", async () => {
+    const refresh = await openTools(emptySettings());
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise);
+    addBundle("reading");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Tool deny rules", "reading");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    pending.reject(new TypeError("Failed to fetch"));
+    await flushUi();
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    live.tools.deny = ["reading", "browser_*"];
+    save.mockClear();
+    await refresh(live);
+    expect(document.querySelector('[aria-label="Tools in reading"]')).toBeNull();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0]).toMatchObject({
+      renamed_bundles: { reading: "looking" },
+      tools: { deny: ["looking", "browser_*"], bundles: { looking: ["file_read"], writing: ["file_edit"] } },
+    });
+    expect(save.mock.calls[0][0].tools?.bundles).not.toHaveProperty("reading");
   });
 
   it("releases a bundle name only after the rename saves", async () => {

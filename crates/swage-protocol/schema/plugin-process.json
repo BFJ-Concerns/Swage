@@ -717,6 +717,13 @@
             "null"
           ]
         },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "without_effect": {
           "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
           "items": {

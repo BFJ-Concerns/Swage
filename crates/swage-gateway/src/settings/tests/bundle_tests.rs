@@ -1461,3 +1461,99 @@ async fn a_definition_kept_to_a_topic_follows_the_bundle_it_means_there() {
         assert_eq!(stored[0].tool_permissions, Some(denying(name)));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_swap_does_not_leave_a_topic_denying_the_replacement() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, "[tools.bundles]\na=['shell']\nb=['shell']\n");
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    std::fs::write(topic.join("config.toml"), "[tools]\ndeny=['a']").unwrap();
+    // A swap, a chain, and a new group taking the old one's name.
+    // The replacement has exactly the tools the topic used to deny.
+    for destination in [Some("a"), Some("c"), None] {
+        let mut bundles = vec![("a", &["shell"][..]), ("b", &["file_read"][..])];
+        let mut moves = std::collections::BTreeMap::from([("a".to_owned(), "b".to_owned())]);
+        if let Some(name) = destination {
+            moves.insert("b".to_owned(), name.to_owned());
+            if name == "c" {
+                bundles.push(("c", &["shell"]));
+            }
+        }
+        let mut edit = bundle_draft(&state, &bundles);
+        edit.renamed_bundles = Some(moves);
+        refused(&state, edit, "tools.deny", "a").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_keeps_its_own_members_when_an_inherited_rule_moves() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, &format!("[tools]\ndeny=['review']\n{BUNDLE}"));
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    let path = topic.join("config.toml");
+    std::fs::write(&path, BUNDLE).unwrap();
+    let edit_for_checks = || {
+        let mut edit = bundle_draft(&state, &[("checks", &["file_read"])]);
+        edit.renamed_bundles = Some([("review".into(), "checks".into())].into());
+        edit
+    };
+    refused(&state, edit_for_checks(), "tools.deny", "review").await;
+    std::fs::write(&path, format!("{BUNDLE}checks=['shell']\n")).unwrap();
+    save_settings(&state, edit_for_checks()).await.unwrap();
+    let scope = ScopeLocation::topic("orchard");
+    for base in [
+        state.active_config(),
+        swage_config::load_resolved_config_from(home.path(), &ScopeLocation::General, "default")
+            .unwrap(),
+    ] {
+        let scoped =
+            swage_config::overlay_scope_configuration(base, home.path(), &scope, None).unwrap();
+        assert!(
+            scoped
+                .runtime
+                .tools
+                .permissions
+                .deny
+                .contains(&"checks".to_owned())
+        );
+        assert_eq!(
+            scoped.runtime.tools.permissions.bundles["checks"],
+            ["shell"]
+        );
+        assert!(!allowed(&state, &scoped, "shell"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_a_disconnected_bundle_save() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, BUNDLE);
+    define_agent(&state, "joiner", denying("review")).await;
+    let (reached, resume) = config_write_pause::before_write(global_config_path(home.path()));
+    let request = rename(&state, "review", Some("checks"));
+    let save = tokio::spawn({
+        let state = state.clone();
+        async move { save_settings(&state, request).await }
+    });
+    reached.await.unwrap();
+    save.abort();
+    let mut drain = Box::pin(state.drain_committed_changes());
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(50), &mut drain)
+        .await
+        .is_err();
+    resume.send(()).unwrap();
+    assert!(waited, "shutdown finished before the save");
+    drain.await;
+    assert!(
+        state
+            .active_config()
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .contains_key("checks")
+    );
+    assert!(!may_call(&state, &ScopeLocation::General, "joiner", "shell").await);
+}

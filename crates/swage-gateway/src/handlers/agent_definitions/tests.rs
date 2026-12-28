@@ -32,16 +32,23 @@ fn effective_agent_response_maps_each_source_scope() {
     }
 
     assert_eq!(
-        effective_agent_definition_response(effective(None, true), vec![], None).source_scope,
+        effective_agent_definition_response(effective(None, true), vec![], vec![], None)
+            .source_scope,
         EffectiveAgentDefinitionSourceScope::BuiltIn
     );
     assert_eq!(
-        effective_agent_definition_response(effective(None, false), vec![], None).source_scope,
+        effective_agent_definition_response(effective(None, false), vec![], vec![], None)
+            .source_scope,
         EffectiveAgentDefinitionSourceScope::Global
     );
     assert_eq!(
-        effective_agent_definition_response(effective(Some(Uuid::new_v4()), false), vec![], None)
-            .source_scope,
+        effective_agent_definition_response(
+            effective(Some(Uuid::new_v4()), false),
+            vec![],
+            vec![],
+            None
+        )
+        .source_scope,
         EffectiveAgentDefinitionSourceScope::Topic
     );
 }
@@ -136,5 +143,64 @@ async fn a_definition_is_listed_with_the_tools_it_names_without_effect() {
         without_effect(&["*", "settings", "channel"])
             .await
             .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_catalogue_names_unmatched_denials_in_files_and_definitions() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let mut install = swage_config::ResolvedConfig::default();
+    install.runtime.tools.permissions.deny = vec!["review".into()];
+    let state = crate::state::AppState::new_with_config_root(
+        storage.clone(),
+        storage,
+        std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+        install,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let topic = state.topic_store.general_scope().await.unwrap();
+    state
+        .storage
+        .create_session(swage_storage::NewSession {
+            agent_id: "retired".into(),
+            ..new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let dir = topic.location().agent_dir(root.path(), "steward");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "[tools]\ndeny=['former-group']").unwrap();
+    std::fs::write(
+        topic.location().data_dir(root.path()).join("config.toml"),
+        "[tools]\ndeny=['topic-group']",
+    )
+    .unwrap();
+    state.storage.upsert_agent_definition(serde_json::from_value(serde_json::json!({
+        "id":"steward","topic_id":null,"display_name":"Steward","description":"","instructions":"",
+        "model_id":null,"skills":[],"output_schema":null,"output_max_retries":null,"light_work":false,
+        "tool_permissions":{"allow":["*"],"deny":["other-group"],"bundles":{}}
+    })).unwrap()).await.unwrap();
+    let Json(response) = effective_agent_definitions_for_scope(&state, topic.id)
+        .await
+        .unwrap();
+    for id in ["gateway", "retired"] {
+        let agent = response
+            .definitions
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(agent.unmatched_denials, ["review", "topic-group"]);
+    }
+    let agent = response
+        .definitions
+        .iter()
+        .find(|row| row.id == "steward")
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(agent).unwrap()["unmatched_denials"],
+        serde_json::json!(["former-group", "other-group", "review"])
     );
 }

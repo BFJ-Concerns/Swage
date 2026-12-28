@@ -2331,7 +2331,8 @@ async fn change_catalogue_locked(
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
     // caller disconnects. Hold the writer lock until publication is settled.
-    tokio::spawn(
+    let changes = state.committed_changes.clone();
+    changes.spawn(
         async move {
             let _config_update = config_update;
             let state = &state;
