@@ -433,7 +433,11 @@ async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
         .unwrap();
     let root = store.list_by_session(session.id).await.unwrap()[0].id;
     let first = store
-        .append_message(append_message(root, Role::User, "Start here"))
+        .append_message(append_message(
+            root,
+            Role::User,
+            "Start here private-phrase",
+        ))
         .await
         .unwrap();
     let branch = store
@@ -476,6 +480,16 @@ async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
     assert_eq!(hit["session_id"], json!(session.id));
     assert_eq!(hit["topic_id"], json!(topic.id));
     assert_eq!(hit["archived"], true);
+    assert!(
+        hit["opening_message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Start here")
+    );
+    assert!(!page.to_string().contains("private-phrase"));
+    let original = tool.execute(search("Start here"), &context).await.unwrap();
+    assert_eq!(original["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(original["matches"][0]["message_id"], json!(first.id));
     assert_eq!(hit["speaker"], "user");
     assert!(hit["timestamp"].is_string());
     let excerpt = hit["excerpt"].as_str().unwrap();
@@ -537,24 +551,56 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         })
         .await
         .unwrap();
+    let line = format!(
+        "start of file {} booking {} Delivery\nMonday parcel-secret",
+        "a".repeat(4000),
+        "b".repeat(150)
+    );
+    let lookup = NewToolCall {
+        turn_id: turn.id,
+        agent_id: session.agent_id,
+        call_id: "lookup-1".into(),
+        tool: "lookup".into(),
+        arguments: json!({"query":"argument only"}).to_string(),
+        result: Some(json!({"lines":[line]}).to_string()),
+        model_result: Some("replay only".into()),
+        execution: None,
+        status: Some("success".into()),
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: 0,
+        position: 0,
+        parent_call_id: None,
+        display_summary: None,
+    };
+    store.create_tool_call(lookup.clone()).await.unwrap();
     store
         .create_tool_call(NewToolCall {
-            turn_id: turn.id,
-            agent_id: session.agent_id,
-            call_id: "lookup-1".into(),
-            tool: "lookup".into(),
-            arguments: json!({"query":"argument only"}).to_string(),
-            result: Some(json!({"lines":["Delivery\nMonday parcel-secret"]}).to_string()),
-            model_result: Some("replay only".into()),
-            execution: None,
-            status: Some("success".into()),
-            duration_ms: None,
-            truncated: false,
-            total_bytes: None,
-            provider_round: 0,
-            position: 0,
-            parent_call_id: None,
-            display_summary: None,
+            call_id: "lookup-2".into(),
+            position: 1,
+            result: Some(json!("unrelated delivery").to_string()),
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            provider_round: 1,
+            result: Some(json!("later round").to_string()),
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            call_id: "history".into(),
+            tool: "conversation".into(),
+            arguments: json!({"operation":"search_conversations","query":{"text":"monday"}})
+                .to_string(),
+            result: Some(json!({"matches":[{"excerpt":"Monday echo"}]}).to_string()),
+            position: 2,
+            ..lookup
         })
         .await
         .unwrap();
@@ -587,7 +633,48 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         assert!(hit.get("topic_id").is_none());
     }
     assert!(!page.to_string().contains("parcel-secret"));
-    for hidden in ["argument only", "replay only", "parcel-sec"] {
+    assert_eq!(hits[1]["call_id"], "lookup-1");
+    let open = |call: &str, text: &str| {
+        json!({
+            "operation":"get_thread", "path":{"id":thread},
+            "query":{"around_message_id":reply.id,"around_call_id":call,"text":text}
+        })
+    };
+    let detail = tool
+        .execute(open("lookup-1", "monday"), &context)
+        .await
+        .unwrap();
+    let parts = detail["messages"][0]["parts"].as_array().unwrap();
+    let calls: Vec<_> = parts.iter().filter_map(|part| part.get("call")).collect();
+    assert_eq!(calls.len(), 1);
+    let passage = calls[0]["result"].as_str().unwrap();
+    assert!(passage.contains("booking") && passage.contains("Delivery\nMonday"));
+    assert!(!passage.contains("start of file"));
+    assert!(!detail.to_string().contains("parcel-secret"));
+    assert_eq!(calls[0]["truncated"], true);
+    let mut incomplete = open("lookup-1", "monday");
+    incomplete["query"]["text"] = json!(null);
+    for invalid in [
+        incomplete,
+        open("lookup-2", "monday"),
+        open("lookup-1", "parcel-sec"),
+        open("history", "Monday"),
+        open("lookup-1", " "),
+    ] {
+        assert!(tool.execute(invalid, &context).await.is_err());
+    }
+    let whole = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":thread}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert!(whole.to_string().contains("start of file"));
+    assert!(whole.to_string().contains("unrelated delivery"));
+    assert!(whole.to_string().contains("later round"));
+    assert!(whole.to_string().contains("Monday echo"));
+    for hidden in ["argument only", "replay only", "parcel-sec", "Monday echo"] {
         assert_eq!(
             tool.execute(search(hidden), &context).await.unwrap()["matches"],
             json!([])
@@ -611,10 +698,28 @@ async fn search_resumes_after_newer_messages_arrive() {
         .unwrap();
     let thread = store.list_by_session(session.id).await.unwrap()[0].id;
     for i in 0..15 {
-        store
+        let message = store
             .append_message(append_message(thread, Role::User, format!("parcel {i}")))
             .await
             .unwrap();
+        if i == 14 {
+            let branch = store
+                .create_branch_beside(thread, message.id, true, None, None)
+                .await
+                .unwrap();
+            let repeated = store
+                .append_message(append_message(
+                    branch.child_thread_id,
+                    Role::User,
+                    "parcel 14",
+                ))
+                .await
+                .unwrap();
+            store
+                .create_branch_beside(branch.child_thread_id, repeated.id, false, None, None)
+                .await
+                .unwrap();
+        }
     }
     let search = json!({"operation":"search_conversations","query":{"text":"parcel"}});
     let first = tool.execute(search.clone(), &context).await.unwrap();
@@ -634,8 +739,8 @@ async fn search_resumes_after_newer_messages_arrive() {
         .collect();
     assert_eq!(
         excerpts,
-        (0..15)
-            .rev()
+        std::iter::once(14)
+            .chain((0..15).rev())
             .map(|i| format!("parcel {i}"))
             .collect::<Vec<_>>()
     );
