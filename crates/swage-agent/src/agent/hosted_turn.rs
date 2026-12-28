@@ -1163,6 +1163,16 @@ mod tests {
         assert!(matches!(nothing, ActionReview::Declined(_)), "{nothing:?}");
     }
 
+    /// Whether the record says that somebody stopped the turn, which ends
+    /// whatever was to go on from it.
+    async fn was_stopped(storage: &SqliteStorage, turn_id: Uuid) -> bool {
+        use swage_storage::AuditStore;
+        let events = storage.list_audit_events().await.unwrap();
+        events.iter().any(|event| {
+            event.event_kind == "stop_requested" && event.entity_id == turn_id.to_string()
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_question_nobody_waits_on_any_more_is_taken_back_and_the_turn_goes_on() {
         let mut hosted = hosted(true, ApprovalDecisionValue::Approved).await;
@@ -1205,6 +1215,7 @@ mod tests {
         let turn_id = turn.execution().turn_id;
         let recorded = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(recorded.state, TurnState::Processing);
+        assert!(!was_stopped(&storage, turn_id).await);
         assert!(
             std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
                 event,
@@ -1259,6 +1270,7 @@ mod tests {
         let turn_id = turn.execution().turn_id;
         let recorded = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(recorded.state, TurnState::Processing);
+        assert!(!was_stopped(&storage, turn_id).await);
         let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
         assert_eq!(calls[0].status.as_deref(), Some(CANCELLED_TOOL_STATUS));
         assert_eq!(calls[0].execution, Some(ToolExecution::cancelled(false)));

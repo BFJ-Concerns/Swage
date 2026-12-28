@@ -4913,7 +4913,11 @@ impl ApprovalStore for MockStorage {
         match db.approvals.get_mut(&id) {
             None => Ok(false),
             Some(approval) => {
-                if approval.state != ApprovalState::Pending {
+                let left_to_a_session = matches!(
+                    approval.owner,
+                    swage_protocol::client::question::QuestionOwner::Session(_)
+                );
+                if approval.state != ApprovalState::Pending || left_to_a_session {
                     return Ok(false);
                 }
                 approval.state = state;

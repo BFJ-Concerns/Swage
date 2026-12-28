@@ -5271,24 +5271,20 @@ impl Agent {
     async fn interrupt_approval_gate(
         &self,
         approval_id: Uuid,
-        turn_id: Uuid,
         reason: &str,
         cancelled: bool,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
-        if cancelled {
-            // One left to its conversation meanwhile is not the turn's to end.
-            self.storage
-                .record_turn_questions_stopped(turn_id, reason)
-                .await?;
-        } else {
-            self.storage
-                .update_approval_state(
-                    approval_id,
-                    swage_storage::model::ApprovalState::Expired,
-                    Some(reason),
-                )
-                .await?;
-        }
+        // This question alone ends, and one left to its conversation meanwhile
+        // goes on waiting there. A wait also ends when the gateway stops or
+        // whoever asked withdraws the question, neither of which stops the
+        // work: whoever does stop it records that.
+        self.storage
+            .update_approval_state(
+                approval_id,
+                swage_storage::model::ApprovalState::Expired,
+                Some(reason),
+            )
+            .await?;
         // The turn is ended by whoever holds its partial reply, in the same
         // write as that reply (`end_turn_with_reply`).
         Ok(if cancelled {
@@ -5702,7 +5698,6 @@ impl Agent {
                 approval_scope.interrupted = Some(approval.id);
                 self.interrupt_approval_gate(
                     approval.id,
-                    execution.turn_id,
                     crate::approval::WORK_STOPPED_REASON,
                     true,
                 )
@@ -5791,13 +5786,8 @@ impl Agent {
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
                         // Turn is interrupted — no further processing.
-                        self.interrupt_approval_gate(
-                            approval.id,
-                            execution.turn_id,
-                            "approval timed out",
-                            false,
-                        )
-                        .await
+                        self.interrupt_approval_gate(approval.id, "approval timed out", false)
+                            .await
                     }
                 }
             }
