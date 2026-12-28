@@ -18,9 +18,11 @@ use crate::model::{
     NewSurface, NewSurfaceModule, RemovedSurfaceModule, Surface, SurfaceModule,
 };
 use crate::sqlite::SqliteStorage;
-use crate::sqlite::surface_annotation::{COLUMNS as ANNOTATION_COLUMNS, row_to_annotation};
+use crate::sqlite::surface_annotation::{
+    COLUMNS as ANNOTATION_COLUMNS, insert_annotation, row_to_annotation,
+};
 use crate::sqlite::topic::{decode_tags, encode_tags};
-use crate::store::SurfaceStore;
+use crate::store::{SurfaceModuleRemovalRecord, SurfaceStore};
 
 /// Every surface read selects the same column list, lineage included.
 const SURFACE_COLUMNS: &str = "id, session_id, title, created_at, updated_at, library_entry_id, seeded_at, seeded_from_name, shape_only";
@@ -416,6 +418,7 @@ impl SurfaceStore for SqliteStorage {
     async fn remove_surface_module(
         &self,
         id: Uuid,
+        record: SurfaceModuleRemovalRecord,
     ) -> Result<Option<RemovedSurfaceModule>, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -441,12 +444,77 @@ impl SurfaceStore for SqliteStorage {
                 params![id.to_string()],
             )?;
             let remaining = modules_in_order(&tx, module.surface_id)?;
-            write_module_order(&tx, module.surface_id, remaining)?;
-            tx.commit()?;
-            Ok(Some(RemovedSurfaceModule {
+            let removed = RemovedSurfaceModule {
+                followed_by: remaining
+                    .iter()
+                    .filter(|other| other.position > module.position)
+                    .map(|other| other.id)
+                    .collect(),
                 module,
                 annotations,
-            }))
+            };
+            write_module_order(&tx, removed.module.surface_id, remaining)?;
+            super::audit::insert_audit_event(&tx, record(&removed))?;
+            tx.commit()?;
+            Ok(Some(removed))
+        })
+        .await
+    }
+
+    async fn restore_surface_module(
+        &self,
+        surface_id: Uuid,
+        module_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceModule>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if let Some(module) = module_by_id(&tx, module_id)? {
+                return Ok((module.surface_id == surface_id).then_some(module));
+            }
+            let Some(removed) = super::audit::last_removal::<RemovedSurfaceModule>(
+                &tx,
+                surface_id,
+                "surface_module_deleted",
+                "$.module_id",
+                module_id,
+            )?
+            else {
+                return Ok(None);
+            };
+            let module = removed.module;
+            tx.execute(
+                "INSERT INTO surface_modules (id, surface_id, kind, position, source, created_at,
+                                              updated_at, revision, delivery_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    module_id.to_string(),
+                    surface_id.to_string(),
+                    &module.kind,
+                    module.position,
+                    &module.source,
+                    module.created_at.to_rfc3339(),
+                    module.updated_at.to_rfc3339(),
+                    module.revision,
+                    encode_delivery(module.delivery.as_ref()),
+                ],
+            )?;
+            for annotation in &removed.annotations {
+                insert_annotation(&tx, annotation)?;
+            }
+            let mut ordered = modules_in_order(&tx, surface_id)?;
+            ordered.retain(|other| other.id != module_id);
+            let at = removed
+                .followed_by
+                .iter()
+                .find_map(|next| ordered.iter().position(|other| other.id == *next))
+                .unwrap_or(ordered.len());
+            ordered.insert(at, module);
+            write_module_order(&tx, surface_id, ordered)?;
+            super::audit::insert_audit_event(&tx, audit)?;
+            let restored = module_by_id(&tx, module_id)?;
+            tx.commit()?;
+            Ok(restored)
         })
         .await
     }
@@ -1041,6 +1109,18 @@ mod tests {
         );
     }
 
+    fn removal_event(removed: &RemovedSurfaceModule) -> NewAuditEvent {
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "surface".into(),
+            entity_id: removed.module.surface_id.to_string(),
+            event_kind: "surface_module_deleted".into(),
+            summary: "module removed".into(),
+            metadata: serde_json::Value::Null,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn removing_a_module_takes_its_notes_and_closes_the_gap() {
         use crate::model::NewSurfaceAnnotation;
@@ -1062,7 +1142,7 @@ mod tests {
             .unwrap();
 
         let removed = storage
-            .remove_surface_module(middle.id)
+            .remove_surface_module(middle.id, Box::new(removal_event))
             .await
             .unwrap()
             .expect("the module exists");
@@ -1089,7 +1169,7 @@ mod tests {
         );
         assert!(
             storage
-                .remove_surface_module(middle.id)
+                .remove_surface_module(middle.id, Box::new(removal_event))
                 .await
                 .unwrap()
                 .is_none(),

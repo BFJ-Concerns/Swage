@@ -36,6 +36,8 @@
 //! - `effect`: delivering a journalled effect once across a crash.
 //! - `ending`: how a run ended, and the terminal account of its workers.
 //! - `handover`: what a failed run leaves for whoever picks it up.
+//! - `run_naming`: a run and what it asks, each in a line, for lists and
+//!   messages.
 //! - `run_projection`: a run as its readers see it, in detail and in
 //!   lists.
 //! - `cancellation`: cancelling a run, and the record of the request.
@@ -77,6 +79,7 @@ mod reached_ending;
 mod resolution;
 mod resumption;
 mod run_event;
+mod run_naming;
 mod run_projection;
 mod scripts;
 mod staffing;
@@ -108,6 +111,7 @@ pub(crate) use journal::{
 };
 pub(crate) use resumption::spawn_workflow_wake_loop;
 pub(crate) use run_event::{RunEventSource, post_external_run_event};
+pub(crate) use run_naming::{ListedNames, RunName, question_line};
 pub(crate) use run_projection::{dispatching_session, ending_notice, originating_run};
 pub(crate) use scripts::list_scripts_for_session;
 pub(crate) use start::run_saved_workflow_for_slot;

@@ -608,7 +608,9 @@ The recent-sessions list covers topics and the general scope, newest message
 first. It omits memory-curation sessions with no attended session. Each
 session is named by the first message a person sent in it. Automated sessions
 are grouped by their source conversation, schedule or workflow run, and show
-their latest message.
+their latest message. A workflow's worker is shown by the name its workflow
+gave the work, where it gave one, and says which run it is part of and what
+that run was given.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
 stays beside the open session. Narrow it to one topic with the **All topics**
@@ -1038,9 +1040,15 @@ tells you what to check.
 
 A save that changes your providers, models or generation presets is refused if
 it would break a topic's or an agent's own `config.toml` that loads today, for
-example by removing a provider it uses or switching off the model it names as
-its default. The refusal names each such file and setting, so you can correct
-them first.
+example by removing a provider it uses, switching off the model it names as
+its default, or choosing a diagnosis model that the file switches off. The
+refusal names each such file and setting, so you can correct them first.
+
+**Settings → Security** shows what is running under **In force now**. If
+`config.toml` holds other checks, because you edited it by hand, the page lists
+what each becomes at the next restart, and the controls below show what the
+file holds. A save that is refused says so beside the button and changes
+nothing in force.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -2078,13 +2086,32 @@ the picture. If the box names a field, **Send** puts the cursor back there.
 When a website asks for a code in a row of matching boxes and moves the
 cursor along as you type, you can send the whole code from the first box.
 Before each keystroke, Swage checks that the cursor is still in the
-field or has moved to the next box of a code it recognises. If the
-cursor has moved anywhere else, typing stops.
+field or has moved to the next box of a code it recognises. It recognises
+boxes for one character each that are limited to one or ask for digits, also
+where the first has room for the whole code. In a row of plain text boxes it
+can't tell a code from an ordinary form, so click each box before you type in
+it. If the cursor has moved anywhere else, typing stops. That goes for what
+you type straight onto the picture too: Swage gives the keyboard back, so that
+the rest of a password you are still typing goes nowhere, and you go on by
+clicking the field you want. A website that moves the cursor between ordinary
+fields, such as the parts of a licence key, stops you at each part.
+
+A key you press after typing, such as Enter, is for the field you typed in. If
+the website has moved the cursor out of it, to a button that pays for instance,
+Swage does not press the key and says so. Check the page, then press the key
+again if you want it where the cursor is now. Swage can't see where the cursor
+goes between fields inside a part of the page that belongs to another website.
 
 If the page stops taking what you type, because it showed a message or closed
 the window for instance, Swage says so. The box under the picture gets back
-the part that did not get there. What you typed straight onto the picture is
-not given back, so look at the page to see how much of it arrived.
+the part that did not get there, and names the box of a code that it goes on
+in. Where the page was too slow to confirm the last of it, the box gets that
+back as well, though it may have arrived. What you typed straight onto the
+picture is not given back, so look at the page to see how much of it arrived.
+
+What you do in a window the website has opened is done in that window. If it
+closes before a key or a click reaches it, Swage says so and does not pass it
+to the page beneath.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
@@ -2263,12 +2290,18 @@ new module, and any of it discarded. All of this is kept in the open page,
 so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes the
-module and its notes from the surface at once, and there is no undo.
+module and its notes from the surface at once. A line where it stood says what
+was deleted, with **Undo**, which puts it back in its place with its notes.
+**Remove** on a note works the same way. The line stays until you undo or
+dismiss it, also while the pane is closed or another surface is open. A reload
+of the page takes it away.
 
 The audit trail keeps what a deleted module held and the text an edit
 replaced. To find it, open **Activity → Record → Events**, set **Entity type**
 to `surface` and **Entity ID** to the last part of the surface's address, and
 open an event's **Full record**. These events go when the session is deleted.
+Until then an agent that has the `surface` tool can put a deleted module or a
+removed note back for you.
 
 ### The shared library
 

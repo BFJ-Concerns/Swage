@@ -757,6 +757,8 @@ async fn workflow_notices_survive_a_stop_and_report_the_ending_once_to_the_start
             .create_workflow_run_for_turn(
                 swage_storage::NewWorkflowRun {
                     dispatching_session_id: Some(session.id),
+                    inline_workflow_name: Some("Sweep".into()),
+                    args: serde_json::json!({ "question": "Which birds sing at night?" }),
                     ..swage_storage::fixtures::new_workflow_run(topic.id)
                 },
                 Some(turn.id),
@@ -826,6 +828,19 @@ async fn workflow_notices_survive_a_stop_and_report_the_ending_once_to_the_start
         assert!(notice.delivered);
         assert_eq!(notice.origin, MessageOrigin::Workflow);
         assert_eq!(notice.workflow_run_id, Some(run.id));
+        assert!(notice.content.contains("Sweep: Which birds sing at night?"));
+        assert!(!notice.content.contains(&run.id.to_string()));
+        // The agent has no link to follow, so it is given the run's id.
+        let read =
+            crate::turn::history::rebuild_thread_history_messages(storage.as_ref(), original)
+                .await
+                .unwrap();
+        assert!(
+            read.last()
+                .unwrap()
+                .text_content()
+                .contains(&run.id.to_string())
+        );
         assert_eq!(notice.turn_id, None);
         assert!(notice.content.contains(if ending == "completed" {
             "finished"

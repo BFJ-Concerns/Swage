@@ -53,6 +53,7 @@ function makeSession(overrides: Partial<RecentSession> = {}): RecentSession {
     id: "conv-1",
     topic_name: "General",
     agent_id: "gateway",
+    agent_display_name: "Gateway",
     origin: { kind: "direct" },
     created_at: "2026-09-15T08:00:00Z",
     last_activity: "2026-09-15T08:00:00Z",
@@ -292,6 +293,7 @@ describe("SessionIndex", () => {
       topic_name: "Research",
       topic_id: "topic-research",
       agent_id: "builder",
+      agent_display_name: "Builder",
       origin: { kind: "workflow_worker", run_id: "run-1" },
       message_preview: null,
       last_activity: "2026-09-15T09:00:00Z",
@@ -320,10 +322,56 @@ describe("SessionIndex", () => {
     const nested = automatedSessions()!;
     expect(sessionButton("Ship it").closest("li")).toBe(nested.parentElement);
     const workerButton = sessionButton("Workflow worker", nested);
-    expect(workerButton.textContent).toContain("Workflow worker · builder");
+    expect(workerButton.textContent).toContain("Workflow worker · Builder");
 
     flushSync(() => workerButton.click());
     expect(onSelectSession).toHaveBeenCalledWith("worker-1");
+  });
+
+  it("tells two runs' workers apart by their run and names one with no agent of its own", async () => {
+    const worker = (id: string, given: string, label: string | null) => makeSession({
+      id, agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+      origin: { kind: "workflow_worker", run_id: `run-${id}` }, message_preview: "Inspect the evidence.",
+      has_running_turn: true, workflow_worker: { run_id: `run-${id}`, run_name: "survey", run_given: given, label },
+    });
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      conversationEntry(makeSession(), [worker("a", "Bath", "Read the sources"), worker("b", "Wells", null)]),
+      {
+        source: { kind: "workflow_run", id: "run-c", label: "survey" },
+        last_activity: "2026-09-15T08:00:00Z",
+        automated: [worker("c", "York", null)],
+      },
+    ]);
+    component = mount(SessionIndex, { target: document.body });
+    await settle();
+    for (const group of document.querySelectorAll<HTMLButtonElement>('.group-summary[aria-expanded="false"]')) flushSync(() => group.click());
+    const [first, second, third] = [...document.querySelectorAll(".automated button")].map((row) => row.textContent);
+    expect(first).toContain("Read the sources");
+    expect(first).toContain("Part of survey: Bath");
+    expect(second).toContain("Inspect the evidence.");
+    expect(second).toContain("Part of survey: Wells");
+    // Its group is the run's own, so the row need not say it again.
+    expect(third).not.toContain("Part of");
+    expect(document.body.textContent).toContain("Workflow worker");
+    expect(document.body.textContent).not.toContain("__workflow_ephemeral__");
+  });
+
+  it("names a worker's run where the conversation that started it is gone", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      conversationEntry(makeSession({
+        agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+        origin: { kind: "workflow_worker", run_id: "run-a" },
+        workflow_worker: { run_id: "run-a", run_name: "survey", run_given: "Bath", label: "Read the sources" },
+      })),
+      conversationEntry(makeSession({ id: "own", message_preview: "Plan the trip" })),
+    ]);
+    component = mount(SessionIndex, { target: document.body });
+    await settle();
+    const [worker, own] = [...document.querySelectorAll(".entries > li")].map((row) => row.textContent);
+    expect(worker).toContain("Read the sources");
+    expect(worker).toContain("Part of survey: Bath");
+    expect(worker).toContain("Workflow worker");
+    expect(own).not.toContain("Part of");
   });
 
   it("narrows to a topic with the filter and returns to all sessions", async () => {

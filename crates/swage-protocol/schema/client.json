@@ -671,6 +671,13 @@
         "message": {
           "type": "string"
         },
+        "site": {
+          "description": "The origin that is asking, such as `https://example.org`: that of the\npage, or of a frame in it. Absent where it could not be told.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "suggestion": {
           "description": "What the page suggests as the answer, for a `prompt`.",
           "type": [
@@ -774,7 +781,7 @@
           "type": "object"
         },
         {
-          "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.",
+          "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.\nAfter a `text` or a `fill` it is for the field that was typed in, and\nis not pressed where the page has moved the cursor out of that.",
           "properties": {
             "alt": {
               "default": false,
@@ -807,7 +814,7 @@
           "type": "object"
         },
         {
-          "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it.",
+          "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it. Typing stops where the\npage moves the cursor to anything but the next box of a code. So does\none `text` that follows another where the page moved it in between.",
           "properties": {
             "into": {
               "type": [
@@ -1015,6 +1022,13 @@
             "$ref": "#/$defs/BrowserPageInput"
           },
           "type": "array"
+        },
+        "window": {
+          "description": "The `window` of the view these were done on. They reach that one alone:\nwhere it has closed, nothing that was meant for it is done to what is\nbeneath. Without it they are for whatever is on top as they arrive.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1031,6 +1045,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "resume": {
+          "description": "The field the rest of that text goes in, where it was named. A code in\nseveral boxes goes on in the one it had reached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "stopped": {
           "description": "Why the rest were not carried out, in words for the person. Absent\nwhere all of them were.",
           "type": [
@@ -1039,7 +1060,7 @@
           ]
         },
         "typed": {
-          "description": "Where the one after those is a `text`, how many of its characters the\npage took, counted as Unicode code points.",
+          "description": "Where the one after those is a `text`, how many of its characters the\npage has confirmed, counted as Unicode code points. A page that was slow\nto answer may have taken more.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1404,7 +1425,7 @@
       "description": "What a page shows.",
       "properties": {
         "address": {
-          "description": "The address of the page shown.",
+          "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
           "type": "string"
         },
         "dialog": {
@@ -1445,7 +1466,7 @@
           "type": "boolean"
         },
         "problem": {
-          "description": "Why the last address asked for did not open.",
+          "description": "Why the address asked for did not open.",
           "type": [
             "string",
             "null"
@@ -1457,12 +1478,17 @@
         },
         "title": {
           "type": "string"
+        },
+        "window": {
+          "description": "Names the page or the window shown, for the inputs done on it.",
+          "type": "string"
         }
       },
       "required": [
         "stamp",
         "address",
         "title",
+        "window",
         "popup",
         "parts",
         "parts_missing"
@@ -3004,6 +3030,10 @@
     },
     "ConversationSummary": {
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "description": "The agent definition the session runs under.",
           "type": "string"
@@ -3063,6 +3093,7 @@
       "required": [
         "id",
         "agent_id",
+        "agent_display_name",
         "created_at",
         "last_activity",
         "has_interrupted_turn"
@@ -9786,6 +9817,10 @@
     "RecentSession": {
       "description": "One session as the recent-sessions list shows it.",
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -9858,12 +9893,24 @@
         "topic_name": {
           "description": "The topic's display name, including the current name of the default topic.",
           "type": "string"
+        },
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [
         "id",
         "topic_name",
         "agent_id",
+        "agent_display_name",
         "origin",
         "created_at",
         "last_activity",
@@ -11140,6 +11187,16 @@
           },
           "type": "object"
         },
+        "renamed_bundles": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The tool bundles this save gives a new name, each old name with the\nnew one, so that the rules naming them follow; empty where it renames\nnone. Absent, a bundle that is gone and a new one with exactly its\ntools are taken for one bundle renamed.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "runtime_baseline": {
           "anyOf": [
             {
@@ -12155,6 +12212,17 @@
     "SecuritySettingsResponse": {
       "description": "A scope's security settings as the settings surface reads them.",
       "properties": {
+        "after_restart": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectiveSecurityChecks"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The install's checks as its configuration file has them, where a\nhand edit left it otherwise than `effective`. They take effect when\nthe gateway next starts."
+        },
         "available_tools": {
           "description": "Tools currently registered with the gateway, available to the approval picker.",
           "items": {
@@ -13987,6 +14055,37 @@
           "type": "object"
         }
       ]
+    },
+    "SessionWorkflowWorker": {
+      "description": "The workflow run a session works for, and what the run has it do.",
+      "properties": {
+        "label": {
+          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_given": {
+          "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_name"
+      ],
+      "type": "object"
     },
     "SessionsConfig": {
       "additionalProperties": false,

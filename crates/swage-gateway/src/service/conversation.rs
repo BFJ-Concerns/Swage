@@ -1356,7 +1356,23 @@ impl ConversationService {
             })
             .await?;
         activities.sort_by_key(|activity| std::cmp::Reverse(activity.last_activity));
-        Ok(activities.into_iter().map(conversation_summary).collect())
+        let mut agent_names = HashMap::new();
+        let mut summaries = Vec::with_capacity(activities.len());
+        for activity in activities {
+            let agent_id = &activity.session.agent_id;
+            if !agent_names.contains_key(agent_id) {
+                let name = crate::workflow::session_agent_display_name(
+                    self.storage.as_ref(),
+                    agent_id,
+                    topic_id,
+                )
+                .await?;
+                agent_names.insert(agent_id.clone(), name);
+            }
+            let agent_display_name = agent_names[agent_id].clone();
+            summaries.push(conversation_summary(activity, agent_display_name));
+        }
+        Ok(summaries)
     }
 
     /// A new session opens with its topic's default surfaces; the rule is
@@ -1416,11 +1432,15 @@ impl ConversationService {
     }
 }
 
-fn conversation_summary(activity: SessionActivity) -> ConversationSummary {
+fn conversation_summary(
+    activity: SessionActivity,
+    agent_display_name: String,
+) -> ConversationSummary {
     let session = activity.session;
     ConversationSummary {
         id: session.id,
         agent_id: session.agent_id,
+        agent_display_name,
         selected_model_id: session.selected_model_id,
         unmatched_model_choice: session.unmatched_model_choice,
         created_at: session.created_at,

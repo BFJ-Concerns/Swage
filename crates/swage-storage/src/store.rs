@@ -2330,6 +2330,16 @@ pub trait WorkflowStore: Send + Sync {
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
+    /// The questions `workflow_run_standing` counts, its decisions before
+    /// what it asked by event and each in the order asked.
+    async fn open_workflow_questions(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::model::OpenWorkflowQuestion>, StorageError>;
+    /// What the run calls each piece of its workers' work that it named, by
+    /// the turn that did it.
+    async fn workflow_call_labels(&self, run_id: Uuid)
+    -> Result<Vec<(Uuid, String)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
 
     /// The child run a parent's journalled `workflow()` call already started,
@@ -2648,6 +2658,10 @@ pub trait ProviderRoundStore: Send + Sync {
     ) -> Result<Vec<ProviderRoundText>, StorageError>;
 }
 
+/// Builds the event of a module's removal from what was removed.
+pub type SurfaceModuleRemovalRecord =
+    Box<dyn FnOnce(&RemovedSurfaceModule) -> NewAuditEvent + Send>;
+
 #[async_trait]
 pub trait SurfaceStore: Send + Sync {
     /// Rename and audit one surface atomically, returning the displaced title.
@@ -2699,11 +2713,24 @@ pub trait SurfaceStore: Send + Sync {
         delivery: Option<ModuleDelivery>,
     ) -> Result<Option<ModuleSourceReplacement>, StorageError>;
     /// Remove a module instance and the notes hung on it, closing the gap in
-    /// the surface's positions. `None` when there is no such module.
+    /// the surface's positions, and write `record`'s event of it in the same
+    /// transaction. `None` when there is no such module.
     async fn remove_surface_module(
         &self,
         id: Uuid,
+        record: SurfaceModuleRemovalRecord,
     ) -> Result<Option<RemovedSurfaceModule>, StorageError>;
+    /// Put a removed module back on its surface as it was, notes and all,
+    /// from the last `surface_module_deleted` event of it, and write `audit`
+    /// in the same transaction. A module that is on the surface is returned
+    /// as it stands, with nothing written. `None` when no record holds it
+    /// whole.
+    async fn restore_surface_module(
+        &self,
+        surface_id: Uuid,
+        module_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceModule>, StorageError>;
     /// Place a module instance at `position` among its surface's modules —
     /// 0 first, anything past the end last — renumbering the rest
     /// contiguously. Returns the surface's modules in their new order;
@@ -2817,14 +2844,25 @@ pub trait SurfaceAnnotationStore: Send + Sync {
         tags: &[String],
         edited_by: &str,
     ) -> Result<(), StorageError>;
-    /// Delete an annotation, advance its surface timestamp, and append its
-    /// provenance event in one transaction. `false` means another writer
-    /// removed the annotation first, so no audit event was written.
+    /// Delete an annotation, advance its surface timestamp and record the
+    /// removed note in the audit event, all in one transaction. `false`
+    /// means another writer removed it first, so no event was written.
     async fn delete_surface_annotation_with_audit(
         &self,
-        annotation: SurfaceAnnotation,
+        id: Uuid,
         audit_event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
+    /// Put a removed note back on its module as it was, from the last
+    /// `surface_annotation_deleted` event of it, and write `audit` in the
+    /// same transaction. A note that is there is returned as it stands, with
+    /// nothing written. `None` when no record holds it whole, or its module
+    /// is no longer on the surface.
+    async fn restore_surface_annotation(
+        &self,
+        surface_id: Uuid,
+        annotation_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceAnnotation>, StorageError>;
 }
 
 pub trait Storage:
@@ -3922,7 +3960,16 @@ mod tests {
         async fn remove_surface_module(
             &self,
             _: Uuid,
+            _: SurfaceModuleRemovalRecord,
         ) -> Result<Option<RemovedSurfaceModule>, StorageError> {
+            unimplemented!()
+        }
+        async fn restore_surface_module(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<Option<SurfaceModule>, StorageError> {
             unimplemented!()
         }
         async fn move_surface_module(
@@ -4023,9 +4070,17 @@ mod tests {
         }
         async fn delete_surface_annotation_with_audit(
             &self,
-            _: SurfaceAnnotation,
+            _: Uuid,
             _: NewAuditEvent,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn restore_surface_annotation(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<Option<SurfaceAnnotation>, StorageError> {
             unimplemented!()
         }
     }
@@ -4817,6 +4872,15 @@ mod tests {
             _: Uuid,
         ) -> Result<Option<(String, u32)>, StorageError> {
             Ok(None)
+        }
+        async fn open_workflow_questions(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<crate::model::OpenWorkflowQuestion>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn workflow_call_labels(&self, _: Uuid) -> Result<Vec<(Uuid, String)>, StorageError> {
+            Ok(Vec::new())
         }
         async fn get_workflow_run(
             &self,

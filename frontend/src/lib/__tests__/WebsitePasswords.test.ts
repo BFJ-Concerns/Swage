@@ -96,3 +96,56 @@ it("lists only the secrets kept for a website, and replaces, revokes and restore
   await settle();
   expect(generated.restoreSecret).toHaveBeenCalledWith("s1");
 });
+
+it("keeps what is typed while a password is being stored", async () => {
+  const pending = Promise.withResolvers<never>();
+  vi.mocked(generated.createSecret).mockReturnValue(pending.promise);
+  await open();
+  type("#website-password-site", "example.org");
+  type("#website-password-value", "hunter2");
+  await settle();
+  button("Store password").click();
+  await settle();
+  // The next website's, begun before the first has been answered.
+  type("#website-password-site", "example.com");
+  type("#website-password-value", "correct horse");
+  pending.resolve(secret({}) as never);
+  await settle();
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Password stored for https://example.org.");
+  expect(document.querySelector<HTMLInputElement>("#website-password-site")!.value).toBe("example.com");
+  expect(document.querySelector<HTMLInputElement>("#website-password-value")!.value).toBe("correct horse");
+});
+
+it("never leaves the password just stored beside a website typed meanwhile", async () => {
+  const pending = Promise.withResolvers<never>();
+  vi.mocked(generated.createSecret).mockReturnValue(pending.promise);
+  await open();
+  type("#website-password-site", "example.org");
+  type("#website-password-value", "hunter2");
+  await settle();
+  button("Store password").click();
+  await settle();
+  type("#website-password-site", "example.com");
+  pending.resolve(secret({}) as never);
+  await settle();
+  expect(document.querySelector<HTMLInputElement>("#website-password-site")!.value).toBe("example.com");
+  expect(document.querySelector<HTMLInputElement>("#website-password-value")!.value).toBe("");
+});
+
+it("keeps a further value typed while a replacement is being saved", async () => {
+  holds(secret({}));
+  const pending = Promise.withResolvers<never>();
+  vi.mocked(generated.rotateSecret).mockReturnValue(pending.promise);
+  await open();
+  button("Replace the value of Library card").click();
+  await settle();
+  type("li input", "new-value");
+  await settle();
+  button("Save").click();
+  await settle();
+  type("li input", "newer-value");
+  pending.resolve(secret({}) as never);
+  await settle();
+  expect(generated.rotateSecret).toHaveBeenCalledWith("s1", { value: "new-value" });
+  expect(document.querySelector<HTMLInputElement>("li input")!.value).toBe("newer-value");
+});

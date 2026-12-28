@@ -792,6 +792,9 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
+    /// Fields that are masked under one name of theirs only: a message box
+    /// opened before the page had told the other.
+    half_masked: Vec<RefEntry>,
     /// Fields that hold a password or a code the person typed. No picture is
     /// taken of the page while one is on it.
     kept_fields: HashSet<BackendNodeId>,
@@ -1318,6 +1321,7 @@ impl BrowserTurn {
                 if !same_document {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
+                    page.half_masked.clear();
                     page.kept_fields.clear();
                 }
                 let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await
@@ -2163,6 +2167,7 @@ impl BrowserTurn {
                 "browser_snapshot",
                 "failed to enable accessibility tree",
             ))?;
+        page.mask_the_rest().await;
         let mut nodes = page
             .page
             .execute(GetFullAxTreeParams::builder().depth(100).build())
@@ -3098,6 +3103,7 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
+            half_masked: Vec::new(),
             kept_fields: HashSet::new(),
             hidden: None,
             no_pictures: false,
@@ -3348,28 +3354,43 @@ impl PageSession {
         // renderer changes path later in the session.
         if target.backend_node_id != BackendNodeId::new(0) {
             self.masked_backend_nodes.insert(target.backend_node_id);
-            if target.selector.is_none()
-                && let Some(Ok(Some(selector))) = self
-                    .boxes
-                    .unless_open(selector_for_backend_node(
-                        &self.page,
-                        target.backend_node_id,
-                    ))
-                    .await
-            {
-                self.masked_selectors.insert(selector);
-            }
         }
         if let Some(selector) = &target.selector {
             self.masked_selectors.insert(selector.clone());
-            if target.backend_node_id == BackendNodeId::new(0)
-                && let Some(Ok(Some(backend_node_id))) = self
-                    .boxes
-                    .unless_open(backend_node_for_selector(&self.page, selector))
-                    .await
-            {
-                self.masked_backend_nodes.insert(backend_node_id);
+        }
+        self.half_masked.push(target.clone());
+        self.mask_the_rest().await;
+    }
+
+    /// Mask each half-masked field under its other name too. One stays half
+    /// masked where a message box holds up the page's answer.
+    async fn mask_the_rest(&mut self) {
+        while let Some(target) = self.half_masked.last().cloned() {
+            let known = self
+                .boxes
+                .unless_open(async {
+                    match &target.selector {
+                        None => selector_for_backend_node(&self.page, target.backend_node_id)
+                            .await
+                            .map(|selector| (selector, None)),
+                        Some(selector) if target.backend_node_id == BackendNodeId::new(0) => {
+                            backend_node_for_selector(&self.page, selector)
+                                .await
+                                .map(|node| (None, node))
+                        }
+                        Some(_) => Ok((None, None)),
+                    }
+                })
+                .await;
+            let Some(known) = known else {
+                return;
+            };
+            // One the page no longer has is shown by neither.
+            if let Ok((selector, node)) = known {
+                self.masked_selectors.extend(selector);
+                self.masked_backend_nodes.extend(node);
             }
+            self.half_masked.pop();
         }
     }
 }

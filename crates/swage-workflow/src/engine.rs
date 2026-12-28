@@ -776,8 +776,8 @@ const HOST_SHIM: &str = r#"
                                 default: return false;
                             }
                         };
-                        const mergeDefaults = (options) => {
-                            const merged = { ...__defaults };
+                        const mergeDefaults = (options, header = __defaults) => {
+                            const merged = { ...header };
                             for (const key of Object.keys(options)) {
                                 if (options[key] !== undefined) merged[key] = options[key];
                             }
@@ -792,14 +792,14 @@ const HOST_SHIM: &str = r#"
                         // one naming its own role does not run on the
                         // header's model. `merged` is left with no `role`,
                         // which the host is never sent.
-                        const settleRole = (merged, options) => {
+                        const settleRole = (merged, options, header = __defaults) => {
                             const own = options.role !== undefined;
                             const role = (own || options.model === undefined)
                                 ? (merged.role ?? null)
                                 : null;
                             delete merged.role;
                             if (role === null) return null;
-                            if ((own ? options : __defaults).model !== undefined) {
+                            if ((own ? options : header).model !== undefined) {
                                 const error = new Error(
                                     `opts.role and opts.model cannot both be given: work done as role '${role}' runs on that role's model`
                                 );
@@ -810,11 +810,90 @@ const HOST_SHIM: &str = r#"
                             return role;
                         };
                         const beginRoleCall = (role) => role === null ? () => {} : __roles.begin(role);
+                        // Everything about a worker that is settled as it
+                        // opens: what `session()` takes, and what the header
+                        // gives a worker once and never again.
+                        const workerCreationOptions = new Set([
+                            "agent", "task", "tools", "skills", "model", "fallbackModel",
+                            "effort", "cwd", "isolation", "elements", "variables",
+                            "assembly", "label", "role",
+                        ]);
+                        const briefingOptions = ["elements", "variables", "assembly"];
+                        // What the header still gives a turn of a held worker.
+                        const heldTurnHeader = () => {
+                            const header = { ...__defaults };
+                            for (const key of workerCreationOptions) delete header[key];
+                            return header;
+                        };
+                        // What each worker this run can go back to was opened
+                        // with, by its session.
+                        const openedWorkers = new Map();
+                        const rememberWorker = (session, opened) => {
+                            if (session && !openedWorkers.has(session.session_id)) {
+                                openedWorkers.set(session.session_id, opened);
+                            }
+                        };
+                        // The options a continued call repeats as the worker was
+                        // opened with them, and those it leaves out because the
+                        // worker's session already has them. The rest a call
+                        // chooses each time, so the header goes on giving them.
+                        const continuedCall = {
+                            repeats: ["agent", "tools", "skills"],
+                            omits: ["task", "model", "role", "cwd", "isolation"],
+                        };
+                        const continuedHeldWorker = {
+                            repeats: [
+                                "agent", "task", "tools", "skills", "effort",
+                                "elements", "variables", "assembly",
+                            ],
+                            omits: ["model", "fallbackModel", "role", "cwd", "isolation"],
+                        };
+                        // The header as it stands for a call that goes on with a
+                        // worker: what the header gives a new worker is not a
+                        // change asked of one already open.
+                        const continuedHeader = (opened) => {
+                            const header = { ...__defaults };
+                            const { repeats, omits } = opened?.held ? continuedHeldWorker : continuedCall;
+                            for (const key of omits) delete header[key];
+                            for (const key of repeats) {
+                                if (header[key] === undefined) continue;
+                                header[key] = opened?.options[key] ?? null;
+                            }
+                            return header;
+                        };
+                        // A call that names a held worker, or its session, takes
+                        // the briefing the worker was opened with or is refused.
+                        const keepBriefing = ({ worker, session }, merged) => {
+                            const held = heldWorkerStates.get(worker) ??
+                                [...heldWorkerStates.values()].find((state) => state.session !== null
+                                    && state.session.session_id === session?.session_id);
+                            if (held === undefined) return;
+                            for (const key of briefingOptions) {
+                                const [opened, received] = [held.creation[key], merged[key]]
+                                    .map((value) => JSON.stringify(value ?? null));
+                                if (opened !== received) {
+                                    throw heldWorkerError(
+                                        `the worker fixes ${key} at creation (${opened}); received ${received}`
+                                    );
+                                }
+                            }
+                        };
                         // Returns the request the host is sent and the role
                         // the call is counted under, if it named one.
-                        const buildAgentRequest = (options) => {
-                            const merged = mergeDefaults(options);
-                            const role = settleRole(merged, options);
+                        const buildAgentRequest = (options, turnHeader) => {
+                            const session = options.session ?? null;
+                            const opened = session === null ? undefined : openedWorkers.get(session.session_id);
+                            const header = turnHeader ?? (session === null ? __defaults : continuedHeader(opened));
+                            const merged = mergeDefaults(options, header);
+                            let role = settleRole(merged, options, header);
+                            // Work the header gives a role is that role's in every
+                            // turn: the one the worker was opened for.
+                            if (turnHeader === undefined && session !== null
+                                && __defaults.role != null
+                                && options.role === undefined && options.model === undefined) {
+                                role = opened?.role ?? null;
+                            }
+                            if (turnHeader === undefined) keepBriefing(options, merged);
                             const knownOptions = new Set([
                                 "agent", "task", "tools", "skills", "model", "fallbackModel", "effort", "minEffort",
                                 "timeoutMs", "cwd", "isolation", "schema", "maxAttempts", "label", "phase", "identity",
@@ -935,6 +1014,7 @@ const HOST_SHIM: &str = r#"
                                 await __agent(prompt, requestJson),
                                 request,
                             );
+                            rememberWorker(response.session, { options: request, role });
                             answered(response.answeredBy);
                             return response.value;
                         };
@@ -972,8 +1052,11 @@ const HOST_SHIM: &str = r#"
                             const answered = beginRoleCall(role);
                             handle.result = __agent(prompt, requestJson)
                                 .then((json) => {
-                                    const response = unwrapAgentResponse(json, request);
+                                    // A failure the gateway answered with is an
+                                    // ending too, so this is set before it throws.
                                     handle.done = true;
+                                    const response = unwrapAgentResponse(json, request);
+                                    rememberWorker(response.session, { options: request, role });
                                     handle.session = response.session ?? handle.session;
                                     handle.workingDirectory = response.workingDirectory;
                                     handle.answeredBy = response.answeredBy;
@@ -994,10 +1077,6 @@ const HOST_SHIM: &str = r#"
                         // each turn shares everything the worker has already
                         // seen. Grants are not frozen with them — the turn
                         // path re-derives effective authority every turn.
-                        const workerCreationOptions = new Set([
-                            "agent", "task", "tools", "skills", "model", "fallbackModel",
-                            "effort", "cwd", "isolation", "label", "role",
-                        ]);
                         // What a single turn may vary. Everything else about
                         // a worker was settled when it opened, so a bigger
                         // model or more effort is a new worker, not a switch.
@@ -1067,7 +1146,14 @@ const HOST_SHIM: &str = r#"
                                     ? {} : { label: String(merged.label) }),
                             };
                             const opened = unwrapHostResponse(await __workerOpen(JSON.stringify(open)));
-                            const creation = opened.creation ?? open;
+                            // What its briefing is made of goes with each turn
+                            // and is kept here: the opening's record is matched
+                            // again when a run goes on after an upgrade, so it
+                            // stays in the form it has had.
+                            const creation = { ...(opened.creation ?? open) };
+                            for (const key of briefingOptions) {
+                                if (merged[key] != null) creation[key] = merged[key];
+                            }
                             const state = {
                                 creation,
                                 role,
@@ -1123,9 +1209,9 @@ const HOST_SHIM: &str = r#"
                                 throw heldWorkerError("this worker is already taking a turn; a worker's turns are sequential");
                             }
                             const { fallback_model: fallbackModel, ...creation } = state.creation;
-                            // The worker's role and model were settled when it
-                            // opened, so a turn names no role of its own and
-                            // takes none from the header.
+                            // The worker was settled when it opened, so a turn
+                            // is sent what it was opened with and takes only a
+                            // turn's own options from the header.
                             const { request } = buildAgentRequest({
                                 ...creation,
                                 fallbackModel,
@@ -1136,7 +1222,7 @@ const HOST_SHIM: &str = r#"
                                 label: options.label ?? state.creation.label,
                                 session: state.session,
                                 worker: worker.workerId,
-                            });
+                            }, heldTurnHeader());
                             if (state.session !== null) {
                                 delete request.model;
                                 delete request.cwd;
@@ -1151,6 +1237,11 @@ const HOST_SHIM: &str = r#"
                                     await __agent(prompt, JSON.stringify(request)), request
                                 );
                                 state.session = response.session ?? state.session;
+                                rememberWorker(state.session, {
+                                    held: true,
+                                    options: state.creation,
+                                    role: state.role,
+                                });
                                 state.turns += 1;
                                 state.answeredBy = response.answeredBy;
                                 answered(response.answeredBy);
@@ -1997,6 +2088,36 @@ mod tests {
             host.agent_requests.lock().unwrap()[0].model.as_deref(),
             Some("strong")
         );
+    }
+
+    /// A header's role is the work of the worker a call goes back to as much
+    /// as of a new one, so the call is made as the role's and counted as it,
+    /// and names no model a second time.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_that_continues_an_earlier_one_goes_on_with_its_role() {
+        for (header, opening, reviewer) in [
+            (r#"{ role: "reviewer" }"#, "{}", 2),
+            (r#"{ role: "writer" }"#, r#"{ role: "reviewer" }"#, 2),
+            // A worker opened on a model of its own is nobody's role.
+            (r#"{ role: "reviewer" }"#, r#"{ model: "other" }"#, 0),
+        ] {
+            let host = answered_by(&[("strong", None), ("strong", None)]);
+            let source = format!(
+                r#"
+                export const defaults = {header};
+                const read = agentStart("read", {opening});
+                await read.result;
+                await agent("read on", {{ session: read.session }});
+                return roleWork("reviewer").calls;
+                "#
+            );
+            let models = role_models(&[("reviewer", Some("strong")), ("writer", Some("quick"))]);
+            let calls = run_with_roles(&host, &models, &source).await.expect(header);
+            assert_eq!(calls, json!(reviewer), "{header} {opening}");
+            let requests = host.agent_requests.lock().unwrap();
+            assert!(requests[0].model.is_some());
+            assert_eq!(requests[1].model, None, "{header} {opening}");
+        }
     }
 
     /// The count is rebuilt from the replies alone, so a run executed again

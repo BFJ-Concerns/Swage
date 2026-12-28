@@ -12,9 +12,14 @@ export type BrowserPageView = {
  */
 stamp: string,
 /**
- * The address of the page shown.
+ * The address of the page shown, or the one that was asked for where that
+ * did not open. Empty where it is not known.
  */
 address: string, title: string,
+/**
+ * Names the page or the window shown, for the inputs done on it.
+ */
+window: string,
 /**
  * Whether this is a window the page opened, over the page itself.
  */
@@ -39,6 +44,6 @@ parts_missing: boolean,
  */
 dialog?: BrowserPageDialog | null,
 /**
- * Why the last address asked for did not open.
+ * Why the address asked for did not open.
  */
 problem?: string | null, };

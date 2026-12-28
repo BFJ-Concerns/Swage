@@ -162,12 +162,14 @@ function mockSurfacesStore(): SurfacesStore {
     refreshLibrary: async () => {},
     writeModule: async () => ({ outcome: "written", module: surface.modules[0]! }),
     deleteModule: async () => {},
+    restoreModule: async () => {},
     moveModule: async () => {},
     annotate: async () => {},
     updateAnnotation: async () => {},
     renameSurface: async () => {},
     resolveAnnotation: async () => {},
     removeAnnotation: async () => {},
+    restoreAnnotation: async () => {},
     stopListening: () => {},
   };
 }
@@ -306,6 +308,7 @@ function recentSession(overrides: Partial<RecentSession> = {}): RecentSession {
     topic_id: "default",
     topic_name: "default",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     origin: { kind: "direct" },
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",

@@ -8,12 +8,11 @@
   import type { BrowserPageInput } from "../protocol/BrowserPageInput";
 
   interface Props {
-    address: string;
     dialog: BrowserPageDialog;
     onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
-  let { address, dialog, onInput }: Props = $props();
+  let { dialog, onInput }: Props = $props();
 
   // The buttons of each kind of message: going on, and not.
   const ANSWERS: Record<BrowserPageDialog["kind"], { accept: string; refuse: string | null }> = {
@@ -22,10 +21,6 @@
     prompt: { accept: "OK", refuse: "Cancel" },
     leaving: { accept: "Leave page", refuse: "Stay" },
   };
-  const site = $derived.by(() => {
-    const url = URL.parse(address);
-    return url && ["https:", "http:"].includes(url.protocol) ? url.origin : null;
-  });
   const answers = $derived(ANSWERS[dialog.kind]);
   const says = $derived(dialog.message || (dialog.kind === "leaving" ? "What you typed on this page may be lost." : ""));
 
@@ -50,7 +45,7 @@
   class="message float" role="alertdialog" tabindex="-1" bind:this={box}
   aria-labelledby="browser-page-message" aria-describedby="browser-page-message-says"
 >
-  <h2 id="browser-page-message">{site ? `${site} says` : "Message from an unknown site"}</h2>
+  <h2 id="browser-page-message">{dialog.site ? `${dialog.site} says` : "Message from an unknown site"}</h2>
   <p id="browser-page-message-says">{says}</p>
   <form onsubmit={(event) => { event.preventDefault(); void answer(true); }}>
     {#if dialog.kind === "prompt"}

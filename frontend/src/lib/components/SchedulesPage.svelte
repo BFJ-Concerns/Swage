@@ -28,7 +28,7 @@
   import { LINKED_BY_CODE } from "../channel-names";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
-  import { originLabel } from "../session-origin-label";
+  import { originLabel, workedRun } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
@@ -421,9 +421,10 @@
 
   function sessionName(session: RecentSession): string {
     const direct = session.origin.kind === "direct";
-    const words = session.opening_message ?? session.message_preview;
+    const worker = session.workflow_worker;
+    const words = worker?.label ?? session.opening_message ?? session.message_preview;
     const said = words ? messagePreview(words) : direct ? "New session" : null;
-    return [direct ? null : originLabel(session), said, session.topic_name, direct ? null : momentWords(session.created_at)].filter(Boolean).join(" · ");
+    return [direct ? null : originLabel(session), said, worker ? workedRun(worker) : null, session.topic_name, direct ? null : momentWords(session.created_at)].filter(Boolean).join(" · ");
   }
 
   const sessionChoices = $derived.by(() => {

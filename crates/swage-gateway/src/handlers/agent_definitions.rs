@@ -309,11 +309,31 @@ fn mutation_response(
     }
 }
 
+/// Add an agent. An id its scope already has is refused, so that no agent
+/// somebody made is replaced by a request to add one.
 pub async fn create_agent_definition(
     State(state): State<AppState>,
     Json(request): Json<CreateAgentDefinitionRequest>,
 ) -> Result<Json<AgentDefinitionMutationResponse>, ApiError> {
     let _write = state.agent_definition_writes.lock().await;
+    let taken = state
+        .storage
+        .list_agent_definitions(request.topic_id)
+        .await
+        .map_err(GatewayError::from)?
+        .into_iter()
+        .any(|definition| definition.id == request.id);
+    if taken {
+        return Err(ApiError::conflict(format!(
+            "There is already an agent with the id '{0}' {1}, and it was left as it is. Choose another id, or change that agent with PUT /api/operator/agent-definitions/{0}.",
+            request.id,
+            if request.topic_id.is_some() {
+                "in this topic"
+            } else {
+                "for every topic"
+            },
+        )));
+    }
     let definition = new_agent_definition(
         request.id,
         UpdateAgentDefinitionRequest {

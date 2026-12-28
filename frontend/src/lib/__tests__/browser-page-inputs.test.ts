@@ -73,7 +73,7 @@ describe("what is sent to a page", () => {
     expect(await queue.add(text("a"))).toEqual([text("a")]);
     expect(failed).toHaveBeenCalledOnce();
     expect(await queue.add(text("b"))).toEqual([]);
-    expect(send).toHaveBeenLastCalledWith([text("b")]);
+    expect(send).toHaveBeenLastCalledWith([text("b")], undefined);
   });
 
   it("gives each back only what the page did not take of its own", async () => {
@@ -84,7 +84,7 @@ describe("what is sent to a page", () => {
       queue.add({ kind: "back" }), queue.add(text("Ada")), queue.add(text("é🙂l")), queue.add({ kind: "reload" }),
     ];
     expect(await Promise.all(given)).toEqual([[], [], [text("l")], [{ kind: "reload" }]]);
-    expect(send).toHaveBeenCalledWith([{ kind: "back" }, text("Adaé🙂l"), { kind: "reload" }]);
+    expect(send).toHaveBeenCalledWith([{ kind: "back" }, text("Adaé🙂l"), { kind: "reload" }], undefined);
     expect(failed).toHaveBeenCalledExactlyOnceWith("The page showed a message.");
   });
 
@@ -94,7 +94,7 @@ describe("what is sent to a page", () => {
     void queue.add(text("Ada", "f1"));
     void queue.add(text("hunter2", "f2"));
     await queue.add(text("!", "f2"));
-    expect(send).toHaveBeenCalledWith([text("Ada", "f1"), text("hunter2!", "f2")]);
+    expect(send).toHaveBeenCalledWith([text("Ada", "f1"), text("hunter2!", "f2")], undefined);
   });
 
   it("tells the last first, so that what comes back is put together in order", async () => {

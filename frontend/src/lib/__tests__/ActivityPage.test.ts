@@ -79,6 +79,7 @@ function makeOverview(overrides: Partial<OperatorOverview> = {}): OperatorOvervi
         has_running_turn: true,
         awaiting_approval: false,
         agent_id: "gateway",
+        agent_display_name: "Gateway",
         activity: "processing",
       },
     ],
@@ -208,10 +209,10 @@ describe("ActivityPage", () => {
 
   function liveFleet(): OperatorOverview {
     const overview = makeOverview();
-    overview.sessions[0] = { ...overview.sessions[0], id: "child-1", agent_id: "researcher", parent_session_id: "parent-1" };
+    overview.sessions[0] = { ...overview.sessions[0], id: "child-1", agent_id: "researcher", agent_display_name: "Researcher", parent_session_id: "parent-1" };
     overview.workflow_runs = [
-      { id: "run-1", name: "Research sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing", started_at: "2026-04-07T12:00:00Z" },
-      { id: "run-2", name: "Second sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing", started_at: "2026-04-07T12:00:01Z" },
+      { id: "run-1", name: "Research sweep", state: "running", agent_id: "researcher", agent_display_name: "Researcher", questions: [], parent_session_id: "parent-1", activity: "Executing", started_at: "2026-04-07T12:00:00Z" },
+      { id: "run-2", name: "Second sweep", state: "running", agent_id: "researcher", agent_display_name: "Researcher", questions: [], parent_session_id: "parent-1", activity: "Executing", started_at: "2026-04-07T12:00:01Z" },
     ];
     return overview;
   }
@@ -248,13 +249,13 @@ describe("ActivityPage", () => {
       expect(running.contains(run)).toBe(true);
       expect(run.textContent).toContain("Research sweep");
       expect(run.textContent).toContain("Workflow run");
-      expect(run.textContent).toContain("researcher");
+      expect(run.textContent).toContain("Researcher");
       expect(run.querySelector("a:not(.row-title)")?.textContent).toMatch(/^From\s+Session parent-1$/);
       expect(run.querySelector("a:not(.row-title)")?.getAttribute("href")).toBe("/conversations/parent-1");
       expect(badgeLabels(run)).toEqual(["Running"]);
       const child = rowLinkingTo("/conversations/child-1");
       expect(running.contains(child)).toBe(true);
-      expect(child.textContent).toContain("researcher");
+      expect(child.textContent).toContain("Researcher");
       expect(child.querySelector("a:not(.row-title)")?.getAttribute("href")).toBe("/conversations/parent-1");
       expect(child.textContent).toContain("Session parent-1");
 
@@ -309,7 +310,7 @@ describe("ActivityPage", () => {
       // A worker's own delegate works for it, and through it for its run.
       { ...session, id: "child-1", message_preview: "Check the dates.", parent_session_id: "worker-1" },
     ];
-    const run = { name: "research-sweep", state: "running", agent_id: "gateway", parent_session_id: "conv-1", activity: "Executing" };
+    const run = { name: "research-sweep", state: "running", questions: [], agent_id: "gateway", agent_display_name: "Gateway", parent_session_id: "conv-1", activity: "Executing" };
     const today = (time: string) => new Date(`${new Date().toDateString()} ${time}`).toISOString();
     overview.workflow_runs = [
       { ...run, id: "run-2", given: "Tunnels", started_at: today("09:00:07") },
@@ -386,7 +387,7 @@ describe("ActivityPage", () => {
 
   it("lists waiting runs by when each started, each with a way to the run that started it", async () => {
     const overview = makeOverview();
-    const run = { name: "research-sweep", state: "parked", activity: "Waiting", parent_run_id: "run-1" };
+    const run = { name: "research-sweep", state: "parked", questions: [], activity: "Waiting", parent_run_id: "run-1" };
     overview.workflow_runs = [
       { ...run, id: "run-3", started_at: "2026-04-07T12:00:09Z" },
       { ...run, id: "run-2", started_at: "2026-04-07T12:00:05Z" },
@@ -401,6 +402,63 @@ describe("ActivityPage", () => {
     for (const row of rows) {
       expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent).toBe("Parent run");
     }
+  });
+
+  it("puts a run stopped on a question under Waiting on you, with what it asks", async () => {
+    const overview = makeOverview({ approvals: [] });
+    const run = { name: "research-sweep", state: "parked", activity: "Waiting", questions: [], started_at: "2026-04-07T12:00:05Z" };
+    overview.sessions[0] = { ...overview.sessions[0], opening_message: "Survey the **bridges**", message_preview: "Started two runs." };
+    overview.workflow_runs = [
+      {
+        ...run, id: "run-1", given: "Bridges", parent_session_id: "conv-1",
+        questions: [{ stage: "verify", asks: "Publish the **findings**?" }, { stage: null, asks: null }],
+      },
+      { ...run, id: "run-2", given: "Tunnels" },
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    const onNavigate = vi.fn();
+    try {
+      component = mount(ActivityPage, { target: document.body, props: { onNavigate } });
+      await settleUi();
+      const waiting = sectionHeaded("Waiting on you");
+      expect(waiting.querySelector("h2 .tag")?.textContent).toBe("1");
+      expect(waiting.textContent).not.toContain("Nothing is waiting on you.");
+      const [row] = waiting.querySelectorAll("li");
+      expect(row.textContent).toContain("Bridges");
+      expect(row.textContent).toContain("verify: Publish the findings?");
+      expect(row.textContent).toContain("It asks for a decision.");
+      expect(row.querySelector('a[href="/conversations/conv-1"]')?.textContent).toBe("From Survey the bridges");
+
+      const waitingElsewhere = sectionHeaded("Waiting workflows");
+      expect(waitingElsewhere.querySelector('a[href="/workflow-runs/run-1"]')).toBeNull();
+      expect(waitingElsewhere.querySelector('a[href="/workflow-runs/run-2"]')).not.toBeNull();
+
+      flushSync(() => row.querySelector<HTMLAnchorElement>(".actions a")!.click());
+      expect(onNavigate).toHaveBeenCalledWith("/workflow-runs/run-1");
+      flushSync(() => buttonNamed("Cancel run", row)!.click());
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/cancel", expect.anything()));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("names a workflow's worker, and its run, beside what the worker asks", async () => {
+    const overview = makeOverview();
+    overview.sessions[0] = {
+      ...overview.sessions[0], agent_id: "__workflow_ephemeral__", agent_display_name: "Workflow worker",
+      workflow_worker: { run_id: "run-1", run_name: "research-sweep", run_given: "Bridges" },
+    };
+    overview.approvals[0] = {
+      ...overview.approvals[0], agent_id: "__workflow_ephemeral__", session_id: "conv-1",
+    } as OperatorOverview["approvals"][number];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    expect(sectionHeaded("Waiting on you").textContent).toContain("asked by Workflow worker");
+    expect(sectionHeaded("Waiting on you").textContent).toContain("Part of research-sweep: Bridges");
+    expect(document.body.textContent).not.toContain("__workflow_ephemeral__");
   });
 
   it("names the run of a worker that has finished", async () => {
@@ -422,7 +480,7 @@ describe("ActivityPage", () => {
     const overview = makeOverview();
     overview.sessions[0] = { ...overview.sessions[0], workflow_worker: { run_id: "run-9", run_name: "Research sweep", run_given: "Bridges", label: "search:1" } };
     overview.workflow_runs = [
-      { id: "run-10", name: "Parked sweep", state: "parked", parent_run_id: "run-9", activity: "Waiting", started_at: "2026-04-07T12:00:00Z" },
+      { id: "run-10", name: "Parked sweep", state: "parked", questions: [], parent_run_id: "run-9", activity: "Waiting", started_at: "2026-04-07T12:00:00Z" },
     ];
     vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
     const fetch = vi.fn(async () => new Response(null, { status: 204 }));

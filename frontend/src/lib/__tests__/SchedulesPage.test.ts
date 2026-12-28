@@ -1519,6 +1519,7 @@ describe("SchedulesPage", () => {
       id: "conversation",
       topic_name: "General",
       agent_id: "gateway",
+      agent_display_name: "Swage default",
       origin: { kind: "direct" },
       created_at: "2026-09-15T08:00:00Z",
       last_activity: "2026-09-15T08:00:00Z",
