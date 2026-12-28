@@ -151,8 +151,8 @@ pub(crate) async fn save_under_lock(
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     let (source, session_id) = caller.audit_fields();
-    end_yeses_to_what_is_listed(state, &file.scope, &prior, &current, source).await?;
-    hold_kept_processes(state, &file.scope, &prior, &current).await;
+    end_yeses_to_what_is_listed(state, &file.scope, prior, &current, source).await?;
+    hold_kept_processes(state, &file.scope, prior, &current).await;
     record_config_change(
         state,
         ConfigChange {

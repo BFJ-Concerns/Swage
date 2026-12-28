@@ -1868,7 +1868,12 @@ async fn carry_run(
         let state = state.clone();
         let schedule = schedule.clone();
         let opened = Arc::clone(&opened);
-        async move { run_body(&state, &schedule, &run, fired_in, limits, begun, &opened).await }
+        async move {
+            Box::pin(run_body(
+                &state, &schedule, &run, fired_in, limits, begun, &opened,
+            ))
+            .await
+        }
     });
     let outcome = match work.await {
         Ok(result) => result,

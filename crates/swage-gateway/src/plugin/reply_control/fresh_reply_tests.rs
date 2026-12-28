@@ -652,12 +652,12 @@ async fn position_after_branching(replacement: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conversation_position_after_edit_tracks_only_the_retained_prefix() {
-    position_after_branching("An edited second request.").await;
+    Box::pin(position_after_branching("An edited second request.")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conversation_position_after_ask_again_excludes_the_reply_it_replaces() {
-    position_after_branching("A second request.").await;
+    Box::pin(position_after_branching("A second request.")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

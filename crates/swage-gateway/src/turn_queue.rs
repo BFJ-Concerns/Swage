@@ -394,7 +394,7 @@ fn report_drain(session_id: Uuid, drained: Result<Option<Uuid>, GatewayError>) {
 /// waits for that turn's end, whose hand-off drains it).
 pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uuid>, GatewayError> {
     let claim = state.turn_ownership.session(session_id).claim().await;
-    drain_claimed(state, claim).await
+    Box::pin(drain_claimed(state, claim)).await
 }
 
 /// Drain under `claim`, the session's reservation; `None` when another

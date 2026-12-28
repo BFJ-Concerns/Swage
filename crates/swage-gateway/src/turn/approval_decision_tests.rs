@@ -765,12 +765,12 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
 
 #[tokio::test]
 async fn approval_scope_expired_live_waiter_continues_turn() {
-    expired_live_waiter(true, false).await;
+    Box::pin(expired_live_waiter(true, false)).await;
 }
 
 #[tokio::test]
 async fn approval_scope_expired_live_waiter_records_expired_feedback() {
-    expired_live_waiter(false, false).await;
+    Box::pin(expired_live_waiter(false, false)).await;
 }
 
 #[tokio::test]
@@ -871,7 +871,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
 
 #[tokio::test]
 async fn settlement_websocket_expiry_continues_a_reject_policy_turn() {
-    expired_live_waiter(true, true).await;
+    Box::pin(expired_live_waiter(true, true)).await;
 }
 
 async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, Uuid) {
@@ -1150,9 +1150,9 @@ async fn answer_browser_review(scope: AnswerScope, mark_during_write: bool) {
                 storage.approved_write_release.notify_one();
             }
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(Box::pin(answer), mark)
-        })
+        }))
         .await
         .unwrap();
         if mark_during_write && !scope.is_once() {

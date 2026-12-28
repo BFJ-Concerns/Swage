@@ -679,11 +679,11 @@ async fn run_scripted_turn_with_schema(
     scenario: Value,
     schema: Value,
 ) -> Result<OutboundMessage, AgentError> {
-    run_scripted_turn_with_config(
+    Box::pin(run_scripted_turn_with_config(
         scenario,
         ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
         workspace_config().with_output_schema(schema, 0),
-    )
+    ))
     .await
     .0
 }
@@ -948,7 +948,7 @@ async fn codex_output_schema_uses_the_last_valid_json_value() {
             ]
         }
     ]});
-    let result = run_scripted_turn_with_schema(
+    let result = Box::pin(run_scripted_turn_with_schema(
         scenario,
         json!({
             "type": "object",
@@ -956,7 +956,7 @@ async fn codex_output_schema_uses_the_last_valid_json_value() {
             "required": ["answer"],
             "additionalProperties": false
         }),
-    )
+    ))
     .await
     .expect("the final schema-valid Codex value should win");
 
@@ -1285,7 +1285,7 @@ async fn scripted_schema_exhaustion_retries_to_the_configured_bound_and_fails_th
     let dispatcher = ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new());
 
     let (result, _, storage, events) =
-        run_scripted_turn_with_config(scenario, dispatcher, config).await;
+        Box::pin(run_scripted_turn_with_config(scenario, dispatcher, config)).await;
 
     assert!(matches!(
         result,
@@ -1381,11 +1381,11 @@ async fn scripted_schema_retry_accumulates_usage_from_each_attempt() {
         .with_workspace("/work", vec!["/work".into()])
         .with_output_schema(json!({"type":"object","required":["result"]}), 1);
 
-    let (result, _, storage, _) = run_scripted_turn_with_config(
+    let (result, _, storage, _) = Box::pin(run_scripted_turn_with_config(
         scenario,
         ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
         config,
-    )
+    ))
     .await;
 
     let output = result.expect("a valid retry completes the turn");
@@ -1869,7 +1869,8 @@ async fn scripted_schema_retry_records_tool_calls_in_their_provider_round() {
         .with_workspace("/work", vec!["/work".into()])
         .with_output_schema(json!({"type":"object","required":["result"]}), 1);
 
-    let (result, _, storage, _) = run_scripted_turn_with_config(scenario, dispatcher, config).await;
+    let (result, _, storage, _) =
+        Box::pin(run_scripted_turn_with_config(scenario, dispatcher, config)).await;
 
     result.expect("a valid retry completes the turn");
     let calls = storage.db.lock().await.tool_calls.clone();

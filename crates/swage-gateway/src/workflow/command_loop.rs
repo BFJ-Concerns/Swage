@@ -1445,7 +1445,7 @@ async fn run_host_commands_inner(
                             .result
                             .ok_or_else(|| "completed workflow entry has no result".to_string())
                     } else {
-                        complete_workflow_call_entry(
+                        Box::pin(complete_workflow_call_entry(
                             &state,
                             run_id,
                             topic_id,
@@ -1454,7 +1454,7 @@ async fn run_host_commands_inner(
                             request,
                             cancellation,
                             resolved,
-                        )
+                        ))
                         .await
                     };
                     let settled = work.settle();
