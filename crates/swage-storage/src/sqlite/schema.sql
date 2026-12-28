@@ -1396,6 +1396,9 @@ CREATE TABLE "workflow_runs" (
     handover_json        TEXT,
     error_message        TEXT,
     engine_version       TEXT NOT NULL,
+    -- Last command recorded when the script header still applied to
+    -- every turn. Calls after that position use the opening choices.
+    legacy_worker_options_through INTEGER,
     created_at           TEXT NOT NULL,
     completed_at         TEXT,
     parent_run_id        TEXT REFERENCES workflow_runs(id),

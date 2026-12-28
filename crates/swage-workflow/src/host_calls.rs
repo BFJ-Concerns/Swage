@@ -309,6 +309,11 @@ impl HostCalls for WorkflowHostCalls {
                     .abandon_timer(number_argument(&arguments, 0) as u64);
                 ok(Value::Null)
             }
+            // A lookup miss leaves validation to the call that uses the id.
+            "canonicalUuid" => ok(json!(
+                uuid::Uuid::parse_str(&string_argument(&arguments, 0)).ok()
+            )),
+            "legacyWorkerOptions" => ok(self.host.replaying_legacy_worker_options()),
             "budgetSpent" => ok(serde_json::json!(self.host.budget_spent())),
             // `null` reads as `undefined` in the shim: an unbounded budget has
             // no remaining figure.

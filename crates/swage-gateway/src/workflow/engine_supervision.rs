@@ -515,7 +515,10 @@ async fn start_generation(
     let agent_calls = Arc::new(AtomicU32::new(initial_agent_calls));
     let token_budget = Arc::new(Mutex::new(initial_accounting));
     let failed_agent_calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let host_admission = Arc::new(StdMutex::new(HostCommandAdmission::default()));
+    let host_admission = Arc::new(StdMutex::new(HostCommandAdmission {
+        legacy_worker_options_through: record.legacy_worker_options_through,
+        ..Default::default()
+    }));
     let host_task = tokio::spawn(run_host_commands_with_budget(
         state.clone(),
         record.id,
@@ -544,6 +547,8 @@ async fn start_generation(
         live_budget,
     });
     let models = swage_workflow::RoleModels {
+        predates_role_work: record.legacy_worker_options_through.is_some()
+            && record.models.predates_role_work,
         keys: record.models.roles.clone(),
         families: record.models.role_families.clone(),
         family_names: swage_context::working_norms::ModelFamily::names()
