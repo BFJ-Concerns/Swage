@@ -231,6 +231,24 @@ describe("a page as controls", () => {
     expect(document.querySelector<HTMLInputElement>("[aria-label=Address]")!.value).toBe("https://example.org/sign-in");
   });
 
+  it.each(["Grace", ""])("keeps an interrupted answer of %j with its own question", async (draft) => {
+    const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
+    const prompt = (id: number, suggestion: string) => showing({
+      stamp: String(id), picture: null,
+      dialog: { id, site: "https://example.org", kind: "prompt", message: "Name?", suggestion },
+    });
+    await open(prompt(1, "Ada"));
+    type(answer(), draft);
+    give(prompt(2, "Lin"));
+    await vi.waitFor(() => expect(answer().value).toBe("Lin"));
+    button("OK").click();
+    await vi.waitFor(() => expect(sent().at(-1)).toEqual({ kind: "answer_dialog", id: 2, accept: true, text: "Lin" }));
+    give(prompt(1, "Ada"));
+    await vi.waitFor(() => expect(answer().value).toBe(draft));
+    button("OK").click();
+    await vi.waitFor(() => expect(sent().at(-1)).toEqual({ kind: "answer_dialog", id: 1, accept: true, text: draft }));
+  });
+
   it("asks a second question afresh, and keeps an answer that did not arrive", async () => {
     const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
     const asks = (id: number, message: string, suggestion: string | null) =>

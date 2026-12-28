@@ -56,6 +56,10 @@
   let parts = $state.raw<{ parts: BrowserPagePart[]; missing: boolean } | null>(null);
   const moved = $derived(address !== null && !!view?.address && view.address !== address.from);
 
+  // Another window can interrupt a prompt. Drafts belong only to this
+  // page and are forgotten when the box is answered or no boxes remain.
+  let drafts = $state<Record<number, string>>({});
+
   const queue = new InputQueue(
     (inputs, window) => generated.useBrowserPage(id, { inputs, window }),
     (error) => {
@@ -79,7 +83,10 @@
   }
 
   function show(next: BrowserPageView): void {
-    if (!next.dialog) parts = { parts: next.parts, missing: next.parts_missing };
+    if (!next.dialog) {
+      drafts = {};
+      parts = { parts: next.parts, missing: next.parts_missing };
+    }
     // One that did not open is kept to be put right. The notice can come
     // before the page has left where it was.
     if (address?.sent) {
@@ -285,7 +292,10 @@
     {#if view?.dialog}
       <!-- A page may ask something else as soon as it is answered. That is a
            new message, with none of the last answer in it. -->
-      {#key view.dialog.id}<BrowserPageMessage dialog={view.dialog} onInput={act} />{/key}
+      {#key view.dialog.id}
+        {@const dialog = view.dialog}
+        <BrowserPageMessage {dialog} onInput={act} bind:written={drafts[dialog.id]} />
+      {/key}
     {/if}
 
     <BrowserPageScreen picture={view?.picture ?? null} title={view?.title ?? ""} onInput={act} />
