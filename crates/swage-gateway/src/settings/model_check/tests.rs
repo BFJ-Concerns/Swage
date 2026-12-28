@@ -2106,11 +2106,12 @@ async fn a_topics_first_completion_uses_its_own_discovered_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_follows_an_account_to_a_check_already_asking_under_an_alias() {
     for explicit in [false, true] {
-        refusal_during_check(explicit).await;
+        refusal_during_check(explicit, false).await;
+        refusal_during_check(explicit, true).await;
     }
 }
 
-async fn refusal_during_check(explicit: bool) {
+async fn refusal_during_check(explicit: bool, router: bool) {
     let wait = Arc::new(tokio::sync::Notify::new());
     let endpoint = running(Endpoint {
         only: None,
@@ -2119,12 +2120,22 @@ async fn refusal_during_check(explicit: bool) {
         ..CARRIES
     })
     .await;
-    let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
-    let provider = json!({"protocol":"openai-responses", "base_url":endpoint.base_url});
+    let protocol = if router {
+        "openrouter"
+    } else {
+        "openai-responses"
+    };
+    let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+    let provider = json!({"protocol":protocol, "base_url":endpoint.base_url});
+    let alias = if router {
+        json!({"protocol":"openai", "api":"chat_completions", "base_url":endpoint.base_url})
+    } else {
+        provider.clone()
+    };
     gateway
         .save(json!({
             "default_provider": "local",
-            "providers": {"local":provider, "alias":provider},
+            "providers": {"local":provider, "alias":alias},
             "default_model": KEY,
             "models": {
                 KEY: {"provider_id":"local","model_id":"chat","aliases":[]},

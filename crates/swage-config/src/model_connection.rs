@@ -76,9 +76,10 @@ impl ModelServer {
     fn of(endpoint: &ProviderEndpointConfig) -> Self {
         Self {
             // One server can speak both of OpenAI's APIs. Which of them is
-            // spoken is the connection's to say.
+            // spoken is the connection's to say. OpenRouter also uses
+            // the Chat Completions route at its configured address.
             protocol: match &endpoint.protocol {
-                Protocol::OpenAiResponses => Protocol::OpenAi,
+                Protocol::OpenAiResponses | Protocol::OpenRouter => Protocol::OpenAi,
                 protocol => protocol.clone(),
             },
             base_url: endpoint.request_base_url().to_owned(),
@@ -94,6 +95,16 @@ pub struct ProviderAccount {
     pub server: ModelServer,
     /// The key requests carry, or `None` where they carry none.
     pub key: Option<KeyMark>,
+}
+
+impl ProviderAccount {
+    /// The account used for a request, including one listing all models.
+    pub fn of(endpoint: &ProviderEndpointConfig, key: Option<KeyMark>) -> Self {
+        Self {
+            server: ModelServer::of(endpoint),
+            key,
+        }
+    }
 }
 
 /// One model on one account, over one API (see the module's documentation).
@@ -128,10 +139,7 @@ impl ModelConnection {
             protocol => Some(CheckApi::of(protocol)),
         };
         Self {
-            account: ProviderAccount {
-                server: ModelServer::of(endpoint),
-                key,
-            },
+            account: ProviderAccount::of(endpoint, key),
             model: model.model_id.clone(),
             api,
         }
@@ -196,6 +204,26 @@ mod tests {
 
     fn mark(digest: u8) -> Option<KeyMark> {
         Some(KeyMark::from_keyed_digest(&[digest; 48]))
+    }
+
+    #[test]
+    fn one_chat_endpoint_has_one_account_under_either_protocol_name() {
+        let router = ProviderEndpointConfig {
+            protocol: Protocol::OpenRouter,
+            ..endpoint()
+        };
+        let chat = ProviderEndpointConfig {
+            api: Some(OpenAiApi::ChatCompletions),
+            ..endpoint()
+        };
+        let account = ModelConnection::of(&router, &model(), mark(1)).account;
+        assert!(account == ModelConnection::of(&chat, &model(), mark(1)).account);
+        assert!(account != ModelConnection::of(&chat, &model(), mark(2)).account);
+        let moved = ProviderEndpointConfig {
+            base_url: Some("http://other/v1".into()),
+            ..chat
+        };
+        assert!(account != ModelConnection::of(&moved, &model(), mark(1)).account);
     }
 
     #[test]
