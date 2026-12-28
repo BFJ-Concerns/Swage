@@ -56,7 +56,7 @@
   let reachLines = $state<Record<ReachList, string>>({ local_sockets: "", egress_hosts: "" });
   let busy = $state(false);
   let loadError = $state<string | null>(null);
-  let saveError = $state<{ message: string; refused: boolean } | null>(null);
+  let saveError = $state<{ message: string; outcome: "refused" | "failed" | "unanswered" } | null>(null);
   let notice = $state("");
   type Control = Exclude<keyof SaveSecuritySettingsRequest, "list_baseline">;
   // A refresh can show newer overrides beside a draft. Compare each
@@ -80,24 +80,43 @@
   const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
   const approvalWords = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry
     : [entry.tool, entry.timeout != null && `after ${entry.timeout} seconds`, entry.timeout_policy].filter(Boolean).join(", ");
+  const approvalList = (entries: RequireApprovalEntry[]) => entries.map(approvalWords).join("; ") || "none";
+  // The sandbox may be on and still confine no new session: a preset that
+  // runs without one says so.
+  function sandboxWords({ sandbox_enabled, permission_preset }: EffectiveSecurityChecks): string {
+    if (!sandbox_enabled) return "Off";
+    return permission_preset === "unrestricted" ? "Off for new sessions" : "On";
+  }
+  // The rules as sessions meet them: bundles opened, and only tools granted.
+  const ASKED_ABOUT = "Tools sessions ask about";
+  function askedWords(checks: EffectiveSecurityChecks, asked: RequireApprovalEntry[]): string {
+    const newSessionsAsk = checks.permission_preset === "workspace";
+    return approvalList(asked) + (asked.length && !newSessionsAsk ? " (none in new sessions)" : "");
+  }
   // Each check by its name here, and what a set of checks makes of it.
-  const CHECK_WORDS: [string, (checks: EffectiveSecurityChecks) => string][] = [
+  const CHECK_WORDS: [string, (checks: EffectiveSecurityChecks, asked: RequireApprovalEntry[]) => string][] = [
     ["New sessions start", (checks) => PRESET_LABELS[checks.permission_preset]],
-    [labels.sandbox_enabled, (checks) => checks.sandbox_enabled ? "On" : "Off"],
+    [labels.sandbox_enabled, sandboxWords],
     [labels.sandbox_network, (checks) => NETWORK_LABELS[checks.sandbox_network]],
     [labels.local_sockets, (checks) => checks.local_sockets.join(", ") || "none"],
     [labels.egress_hosts, (checks) => checks.egress_hosts.join(", ") || "none"],
     [labels.environment_passthrough, (checks) => checks.environment_passthrough.join(", ") || "none"],
-    [labels.require_approval, (checks) => checks.require_approval.map(approvalWords).join("; ") || "none"],
+    [ASKED_ABOUT, askedWords],
+    [labels.require_approval, (checks) => approvalList(checks.require_approval)],
     [labels.access_gate, (checks) => checks.access_gate],
     ["Questions", (checks) => checks.questions_skipped ? "skipped (dangerously_skip_permissions)" : "asked"],
   ];
+  const askedAbout = $derived(security?.tools_asked_about ?? security?.effective.require_approval ?? []);
   // What the install's file holds otherwise than what is running.
   const waiting = $derived.by(() => {
     const [now, then] = [security?.effective, security?.after_restart];
     if (!now || !then) return [];
-    return CHECK_WORDS.map(([name, words]) => ({ name, now: words(now), then: words(then) }))
+    const differing = CHECK_WORDS
+      .map(([name, words]) => ({ name, now: words(now, askedAbout), then: words(then, then.tools_asked_about) }))
       .filter((check) => check.now !== check.then);
+    // The rules say the same again where the tools they cover are told.
+    return differing.some((check) => check.name === ASKED_ABOUT)
+      ? differing.filter((check) => check.name !== labels.require_approval) : differing;
   });
   // The list of hosts does nothing under any other network.
   const proxied = $derived(security?.effective.sandbox_network === "proxy");
@@ -254,10 +273,10 @@
       showControls(security!);
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
     } catch (err) {
-      const refused = err instanceof ApiError && err.status < 500;
-      saveError = { message: err instanceof Error ? err.message : "Swage did not answer.", refused };
+      const outcome = !(err instanceof ApiError) ? "unanswered" : err.status < 500 ? "refused" : "failed";
+      saveError = { message: err instanceof Error ? err.message : "Swage did not answer.", outcome };
       // Without a refusal the save may have landed all the same.
-      if (!refused) await reload();
+      if (outcome !== "refused") await reload();
     }
     if (notice) {
       try { await onSaved?.(); }
@@ -296,7 +315,7 @@
       {#if proxied}<p>{labels.egress_hosts}: {security.effective.egress_hosts.join(", ") || "none"}</p>{/if}
       {#if security.effective.environment_passthrough.length}<p>{labels.environment_passthrough}: {security.effective.environment_passthrough.join(", ")}</p>{/if}
       {#if security.effective.permission_preset === "workspace" && !security.effective.questions_skipped}
-        <p>Configured approval rules: {security.effective.require_approval.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
+        <p>{ASKED_ABOUT}: {askedAbout.map((entry) => typeof entry === "string" ? entry : entry.tool).join(", ") || "none"}</p>
       {:else}
         <p>Approval prompts for new sessions: none</p>
       {/if}
@@ -397,8 +416,11 @@
         <button type="submit" class="btn primary reactive">{busy ? "Saving…" : "Save security settings"}</button>
         {#if saveError}
           <p class="notice error" role="alert"><span>
-            {#if saveError.refused}Not saved, so the checks in force are as they were. Your changes are still here to save again.
-            {:else}This may not have been saved. In force now, above, shows what is running.{/if}
+            {#if saveError.outcome === "refused"}Not saved, so the checks in force are as they were. Your changes are still here to save again.
+            {:else}
+              {saveError.outcome === "failed" ? "Something went wrong with this save." : "This may not have been saved."}
+              {loadError ? "What is running could not be read since." : "In force now, above, shows what is running."}
+            {/if}
             <br />{saveError.message}
           </span></p>
         {/if}

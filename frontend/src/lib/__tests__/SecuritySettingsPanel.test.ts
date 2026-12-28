@@ -580,7 +580,7 @@ it("says a save was made though the rest of Settings could not be read after it"
 it("tells what is running from what a hand edit put in the file", async () => {
   const reading = proxiedReading(["running.test"]);
   reading.overrides.egress_hosts = ["written.test"];
-  reading.after_restart = { ...reading.effective, egress_hosts: ["written.test"], sandbox_enabled: false };
+  reading.after_restart = { ...reading.effective, egress_hosts: ["written.test"], sandbox_enabled: false, tools_asked_about: [] };
   vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
   component = mount(SecuritySettingsPanel, { target: document.body });
   await settle();
@@ -592,4 +592,48 @@ it("tells what is running from what a hand edit put in the file", async () => {
   expect(later.join(" ")).toMatch(/Off \(now On\).*written\.test \(now running\.test\)/);
   expect(document.querySelector("form")!.textContent).toContain("what config.toml holds, not what is running now");
   expect(hostsControl().value).toBe("written.test");
+});
+
+const restartLines = () => [...document.querySelectorAll('[aria-label="Checks after a restart"] li')].map((line) => line.textContent);
+
+it("names the tools a rule covers now and after a restart, where only the bundle changed", async () => {
+  const reading = installReading(true);
+  reading.effective.require_approval = ["editing"];
+  reading.tools_asked_about = ["file_edit"];
+  reading.after_restart = { ...reading.effective, tools_asked_about: ["file_edit", { tool: "file_write", timeout: 30, timeout_policy: null }] };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const inForce = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(inForce).toContain("file_edit");
+  expect(inForce).not.toContain("editing");
+  expect(restartLines()).toHaveLength(1);
+  expect(restartLines()[0]).toMatch(/file_edit; file_write, after 30 seconds.*\(now file_edit\)/);
+});
+
+it("says a restart leaves new sessions without the sandbox where the preset runs without one", async () => {
+  const reading = installReading(true);
+  reading.tools_asked_about = ["shell"];
+  reading.after_restart = { ...reading.effective, permission_preset: "unrestricted", tools_asked_about: ["shell"] };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  expect(restartLines().find((line) => line!.startsWith("Sandbox:"))).toMatch(/Off for new sessions \(now On\)/);
+  expect(restartLines().find((line) => line!.includes("ask about"))).toMatch(/none in new sessions/);
+});
+
+it("does not call a save refused, or lost, when Swage says it is in force", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(proxiedReading(["held.test"]))
+    .mockResolvedValue(proxiedReading(["held.test", "typed.test"]));
+  vi.mocked(api.saveInstallSecuritySettings).mockRejectedValue(new ApiError(500, "internal_error", "The settings are saved and in force."));
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  hostsControl().value = "held.test\ntyped.test";
+  hostsControl().dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  const alert = document.querySelector('form [role="alert"]')!.textContent!;
+  expect(alert).toContain("saved and in force");
+  expect(alert).not.toMatch(/not (have been )?saved/i);
+  expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain("typed.test");
 });

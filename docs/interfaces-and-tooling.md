@@ -1046,11 +1046,13 @@ example by removing a provider it uses, switching off the model it names as
 its default, or choosing a diagnosis model that the file switches off. The
 refusal names each such file and setting, so you can correct them first.
 
-**Settings → Security** shows what is running under **In force now**. If
-`config.toml` holds other checks, because you edited it by hand, the page lists
-what each becomes at the next restart, and the controls below show what the
-file holds. A save that is refused says so beside the button and changes
-nothing in force.
+**Settings → Security** shows what is running under **In force now**. Where a
+rule names a bundle, it lists the tools in that bundle that sessions ask you
+about. If `config.toml` holds other checks, because you edited it by hand, the
+page lists what each becomes at the next restart, a bundle's changed tools
+included, and the controls below show what the file holds. A save that is
+refused says so beside the button and changes nothing in force. If something
+goes wrong after a save took effect, the page says that it is in force.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
