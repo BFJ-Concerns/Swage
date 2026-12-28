@@ -1329,11 +1329,19 @@ const HOST_SHIM: &str = r#"
                             if (workerView(state).busy) {
                                 throw heldWorkerError("this worker is already taking a turn; close it after the turn settles");
                             }
-                            if (state.closing) return state.closing;
-                            state.closing = __workerClose(state.id).then(json => {
+                            const finish = json => {
                                 unwrapHostResponse(json);
                                 state.closed = true;
-                            });
+                            };
+                            // Both releases sent each overlapping close to
+                            // the host. Its refusal took no journal position
+                            // but could become input to a later command.
+                            if (replayingLegacyOptions()) {
+                                finish(await __workerClose(state.id));
+                                return;
+                            }
+                            if (state.closing) return state.closing;
+                            state.closing = __workerClose(state.id).then(finish);
                             try { await state.closing; }
                             finally { state.closing = null; }
                         };

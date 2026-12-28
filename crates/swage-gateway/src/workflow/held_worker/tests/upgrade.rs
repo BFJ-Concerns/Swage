@@ -154,11 +154,10 @@ async fn wake(state: &AppState, id: Uuid, kind: &str) {
 }
 
 async fn check_replay(name: &str, source: &str, expected: Value) {
-    check_release_replay(name, source, &expected, &expected).await;
+    check_release_replay(journal(name), source, &expected, &expected).await;
 }
 
-async fn check_release_replay(name: &str, source: &str, v03: &Value, v04: &Value) {
-    let mut entries = journal(name);
+async fn check_release_replay(mut entries: Vec<Value>, source: &str, v03: &Value, v04: &Value) {
     check_parked(V03, source, &entries, v03).await;
     for entry in &mut entries {
         if entry["kind"] == "agent_call" && entry["status"] == "completed" {
@@ -198,6 +197,43 @@ async fn check_parked(schema: &str, source: &str, entries: &[Value], expected: &
     let run = wait_for_run_state(&storage, id, "completed").await;
     assert_eq!(run.final_output.as_ref(), Some(expected));
     assert_eq!(provider.requests.lock().expect("requests").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_closes_replay_the_refusal_but_share_a_fresh_close() {
+    let source = r#"
+        async function finish(w) {
+            const outcomes = await Promise.allSettled([close(w), close(w), close({...w})]);
+            await close(w);
+            return outcomes.map(x => x.status).join(",");
+        }
+        const w = await session();
+        const recorded = await agent(await finish(w));
+        await awaitEvent({kinds: ["operator.continue"]});
+        const next = await session();
+        const fresh = await send(next, "fresh");
+        const closed = await finish(next);
+        await awaitEvent({kinds: ["operator.finish"]});
+        return [recorded, fresh, closed, w.closed, next.closed];
+    "#;
+    // Only the first close took a position. The following agent call
+    // recorded what the script saw from all three concurrent attempts.
+    let mut entries = journal("label");
+    let worker = &entries[0]["result"]["worker_id"];
+    entries[1] = completed(
+        "worker",
+        json!({"action": "close", "worker_id": worker, "closed_by": "script"}),
+        json!({"worker_id": worker, "closed_by": "script"}),
+    );
+    entries.insert(2, recorded_answer("fulfilled,rejected,rejected"));
+    let expected = json!([
+        "recorded",
+        "new work",
+        "fulfilled,fulfilled,fulfilled",
+        true,
+        true
+    ]);
+    check_release_replay(entries, source, &expected, &expected).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -251,7 +287,7 @@ async fn replay_keeps_each_releases_worker_fields_and_role_refusal_until_the_wai
         return [...before, answer.output, !!answer.answeredBy, !!h.answeredBy, !!w.answeredBy];
     "#;
     check_release_replay(
-        "label",
+        journal("label"),
         source,
         &json!([false, "unknown send() option 'role'", "new work", true, true, true]),
         &json!([true, "'role' is fixed when a worker is created; open a new worker instead of changing it mid-session", "new work", true, true, true]),
