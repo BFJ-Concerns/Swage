@@ -26,7 +26,16 @@ pub struct RecordedDelivery {
 pub struct ChannelInboundResponse {
     pub queued: Option<crate::client::conversation::QueuedMessageView>,
     pub session_id: Uuid,
+    /// Successful routes, including development channels that take no messages.
     pub delivered_to: Vec<DeliveryTarget>,
+    /// These destinations may already have the reply. Check before resending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub uncertain_to: Vec<DeliveryTarget>,
+    /// Definite failures alongside an unconfirmed delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub failed_to: Vec<DeliveryTarget>,
     /// What was sent: the agent's answer, or word that none came and why.
     /// Empty where nothing was sent yet, as for a queued message.
     pub response: String,

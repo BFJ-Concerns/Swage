@@ -75,8 +75,15 @@ impl LlmProvider for MockProvider {
 }
 
 async fn start_test_server(provider: impl LlmProvider + 'static) -> SocketAddr {
+    start_channel_server(provider, None).await
+}
+
+async fn start_channel_server(
+    provider: impl LlmProvider + 'static,
+    telegram: Option<swage_gateway::telegram::TelegramClient>,
+) -> SocketAddr {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let state = AppState::for_test(
+    let mut state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider),
@@ -84,6 +91,7 @@ async fn start_test_server(provider: impl LlmProvider + 'static) -> SocketAddr {
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
+    state.telegram = telegram.map(Arc::new);
     let router: Router = build_router(state);
 
     start_live_server(router).await.0
@@ -272,6 +280,99 @@ fn channel_target(integration: &str, account: &str, conversation: &str) -> Value
         "account": account,
         "conversation": conversation,
     })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
+    use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
+    let (tx, mut received) = mpsc::unbounded_channel();
+    let timeout = post(move |Json(body): Json<Value>| async move {
+        tx.send(body).unwrap();
+        StatusCode::GATEWAY_TIMEOUT
+    });
+    let service = Router::new()
+        .route("/bottest/sendMessage", timeout.clone())
+        .route("/hook", timeout)
+        .route("/refuse", post(|| async { StatusCode::FORBIDDEN }));
+    let (service, _server) = start_live_server(service).await;
+    let telegram = channel_target("telegram", "bot", "777");
+    let webhook = json!({"kind":"webhook","url":format!("http://{service}/hook")});
+    let refused = json!({"kind":"webhook","url":format!("http://{service}/refuse")});
+    for (path, origin) in [
+        ("dev-dm", channel_target("dev_dm", "work", "alice")),
+        (
+            "dev-thread",
+            channel_target("dev_thread", "work", "room/topic"),
+        ),
+    ] {
+        for target in [&telegram, &webhook] {
+            for mixed in [false, true] {
+                let client = TelegramClient::new(TelegramClientConfig {
+                    base_url: format!("http://{service}"),
+                    token: "test".into(),
+                    request_timeout: std::time::Duration::from_secs(5),
+                })
+                .unwrap();
+                let addr = start_channel_server(
+                    MockProvider::new(vec![vec![
+                        StreamChunk::Delta {
+                            content: "once".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ]]),
+                    Some(client),
+                )
+                .await;
+                let mut request = if path == "dev-dm" {
+                    json!({"account":"work","user_id":"alice","text":"hello"})
+                } else {
+                    json!({"account":"work","channel_id":"room","thread_id":"topic","text":"hello"})
+                };
+                request["routing"] = if !mixed {
+                    json!({"deliver_to_origin":false,"explicit_targets":[target]})
+                } else if path == "dev-dm" {
+                    json!({"home_target":refused,"explicit_targets":[target],"store_local_output":true})
+                } else {
+                    json!({"home_target":target,"explicit_targets":[refused],"store_local_output":true})
+                };
+                let (status, body) =
+                    post_json(addr, &format!("/api/channels/{path}/inbound"), request).await;
+                let sent = received.try_recv().unwrap();
+                assert!(sent["text"] == "once" || sent["content"] == "once");
+                assert!(received.try_recv().is_err());
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                assert_eq!(body["uncertain_to"], json!([target]));
+                assert_eq!(
+                    body["delivered_to"],
+                    if mixed {
+                        json!([origin, {"kind":"local_storage"}])
+                    } else {
+                        json!([])
+                    }
+                );
+                if mixed {
+                    assert_eq!(body["failed_to"], json!([refused]));
+                }
+                let (_, log) = get_json(
+                    addr,
+                    &format!(
+                        "/api/deliveries/log?session_id={}",
+                        body["session_id"].as_str().unwrap()
+                    ),
+                )
+                .await;
+                let entries = log["deliveries"].as_array().unwrap();
+                assert_eq!(entries.len(), if mixed { 4 } else { 1 });
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry["target"] == *target && entry["status"] == "uncertain")
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

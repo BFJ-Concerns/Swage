@@ -7,6 +7,14 @@
           "type": "boolean"
         },
         "delivered_to": {
+          "description": "Successful routes, including development channels that take no messages.",
+          "items": {
+            "$ref": "#/$defs/DeliveryTarget"
+          },
+          "type": "array"
+        },
+        "failed_to": {
+          "description": "Definite failures alongside an unconfirmed delivery.",
           "items": {
             "$ref": "#/$defs/DeliveryTarget"
           },
@@ -29,6 +37,13 @@
         "session_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "uncertain_to": {
+          "description": "These destinations may already have the reply. Check before resending.",
+          "items": {
+            "$ref": "#/$defs/DeliveryTarget"
+          },
+          "type": "array"
         }
       },
       "required": [

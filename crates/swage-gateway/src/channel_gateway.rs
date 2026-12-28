@@ -233,8 +233,8 @@ async fn handle_inbound(
     } else {
         answer_message(state, session_id, text.clone(), &targets).await
     };
-    let reply = match result {
-        Ok(reply) => reply,
+    match result {
+        Ok(response) => Ok(response),
         Err(GatewayError::TurnInProgress { .. }) => {
             let queued = crate::turn_queue::queue_input_with_attribution(
                 state,
@@ -250,27 +250,25 @@ async fn handle_inbound(
                 found_holding,
             )
             .await?;
-            return Ok(ChannelInboundResponse {
-                session_id,
+            Ok(ChannelInboundResponse {
                 queued: Some(queued),
-                delivered_to: Vec::new(),
-                response: String::new(),
-                answered: false,
-            });
+                ..empty_response(session_id)
+            })
         }
-        Err(error) => return Err(error),
-    };
-    let (delivered_to, response, answered) = match reply {
-        Some(reply) => (targets, reply.text, reply.answered),
-        None => (Vec::new(), String::new(), false),
-    };
-    Ok(ChannelInboundResponse {
+        Err(error) => Err(error),
+    }
+}
+
+fn empty_response(session_id: Uuid) -> ChannelInboundResponse {
+    ChannelInboundResponse {
         queued: None,
         session_id,
-        delivered_to,
-        response,
-        answered,
-    })
+        delivered_to: Vec::new(),
+        uncertain_to: Vec::new(),
+        failed_to: Vec::new(),
+        response: String::new(),
+        answered: false,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -618,22 +616,23 @@ pub(crate) async fn queued_response_targets(
 }
 
 /// Run a chat's message as a turn of its own and send `targets` what came
-/// of that turn. `None` where the answer is still to come from the turn that
+/// of that turn. An empty response awaits the answer from the turn that
 /// carries the work on after a restart.
 async fn answer_message(
     state: &AppState,
     session_id: Uuid,
     text: String,
     targets: &[DeliveryTarget],
-) -> Result<Option<reply::Reply>, GatewayError> {
+) -> Result<ChannelInboundResponse, GatewayError> {
     let _sending = state.sends.token();
     let ended = run_channel_turn(state, session_id, text, targets).await?;
     let reply = match &ended {
         Some(turn) => reply::Reply::of(state, turn).await,
         None => Some(reply::Reply::conversation_deleted()),
     };
-    if let Some(reply) = &reply {
-        deliver_to_targets(
+    let mut response = empty_response(session_id);
+    if let Some(reply) = reply {
+        let deliveries = send_to_targets(
             state,
             // Deleting a conversation takes its turns with it, so a record
             // of what is sent then can name neither.
@@ -645,9 +644,21 @@ async fn answer_message(
             targets,
             &reply.text,
         )
-        .await?;
+        .await;
+        // A failure response invites a retry of the whole request. Where
+        // any destination may have the reply, report each outcome instead.
+        if deliveries.uncertain.is_empty()
+            && let Some(error) = deliveries.error
+        {
+            return Err(error);
+        }
+        response.delivered_to = deliveries.delivered;
+        response.uncertain_to = deliveries.uncertain;
+        response.failed_to = deliveries.failed;
+        response.response = reply.text;
+        response.answered = reply.answered;
     }
-    Ok(reply)
+    Ok(response)
 }
 
 /// Run the message and return its turn as it ended: `None` where the
@@ -754,23 +765,48 @@ pub async fn deliver_to_targets(
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
-    let session_id = session_id.into();
-    let mut delivery_failure = None;
+    send_to_targets(state, session_id.into(), attribution, targets, content)
+        .await
+        .error
+        .map_or(Ok(()), Err)
+}
+
+#[derive(Default)]
+struct Deliveries {
+    delivered: Vec<DeliveryTarget>,
+    uncertain: Vec<DeliveryTarget>,
+    failed: Vec<DeliveryTarget>,
+    error: Option<GatewayError>,
+}
+
+async fn send_to_targets(
+    state: &AppState,
+    session_id: Option<Uuid>,
+    attribution: DeliveryAttribution,
+    targets: &[DeliveryTarget],
+    content: &str,
+) -> Deliveries {
+    let mut deliveries = Deliveries::default();
     let mut recording_failure = None;
     for target in targets {
         let (status, delivery_error) =
             match deliver_to_target(state, session_id, &attribution, target, content).await {
-                Ok(DeliveryOutcome::Sent) => ("sent", None),
-                Ok(DeliveryOutcome::NotSent(why)) => ("not_sent", Some(why.to_owned())),
+                Ok(outcome) => {
+                    deliveries.delivered.push(target.clone());
+                    match outcome {
+                        DeliveryOutcome::Sent => ("sent", None),
+                        DeliveryOutcome::NotSent(why) => ("not_sent", Some(why.to_owned())),
+                    }
+                }
+                Err(failure) if failure.unanswered => {
+                    deliveries.uncertain.push(target.clone());
+                    ("uncertain", Some(reason_words(&failure.error)))
+                }
                 Err(failure) => {
+                    deliveries.failed.push(target.clone());
                     let error_text = reason_words(&failure.error);
-                    delivery_failure.get_or_insert(failure.error);
-                    let status = if failure.unanswered {
-                        "uncertain"
-                    } else {
-                        "failed"
-                    };
-                    (status, Some(error_text))
+                    deliveries.error.get_or_insert(failure.error);
+                    ("failed", Some(error_text))
                 }
             };
 
@@ -803,7 +839,8 @@ pub async fn deliver_to_targets(
         }
     }
     // Keep the original error for callers that need the cause of a failed send.
-    delivery_failure.or(recording_failure).map_or(Ok(()), Err)
+    deliveries.error = deliveries.error.or(recording_failure);
+    deliveries
 }
 
 /// What produced the output being delivered: a scheduled run (with its
