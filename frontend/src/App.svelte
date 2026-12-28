@@ -16,6 +16,7 @@
   is sent, in the scope chosen for it (a topic or none).
 -->
 <script lang="ts">
+  import { namedByMessage } from "./lib/message-preview";
   import { pairingRequired } from "./lib/stores/access";
   import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
@@ -522,6 +523,20 @@
   // Messages that did not go, in a session or branch the person is not
   // looking at. Dismissals are per message, never per conversation.
   let dismissedUnsent = $state<readonly string[]>([]);
+
+  // Which session a message did not go in, named as the list of sessions
+  // names it. One with no name yet is told by the message itself.
+  function notSentIn(place: GivenBack): string {
+    const session = conversationStore.conversations.find((listed) => listed.id === place.conversationId);
+    const opening = session?.opening_message ?? session?.message_preview;
+    if (opening) return `A message you sent in the session ${namedByMessage(opening)} was not sent.`;
+    const there = streamingStore.streamFor(place.conversationId);
+    const words = [...there.refusedSends, ...there.waitingSends]
+      .find((send) => send.client_id === place.clientId)?.content.trim();
+    return words
+      ? `A message you sent in another session was not sent: ${namedByMessage(words)}.`
+      : "A message you sent in another session was not sent.";
+  }
   const unsentElsewhere = $derived(streamingStore.givenBackIn.filter((place) =>
     !isGivenBackInView(place) && !dismissedUnsent.includes(place.clientId)));
 
@@ -1378,7 +1393,7 @@
           ? "A message from another tab may have arrived. Check the conversation before sending it again."
           : sameConversation
           ? `A message you sent on another branch was not sent. ${heldThere}`
-          : `A message you sent in another session was not sent. ${heldThere}`}</span>
+          : `${notSentIn(place)} ${heldThere}`}</span>
         <button class="text-btn" onclick={() => navigate(
           conversationThreadPath(place.conversationId, place.threadId),
         )}>{sameConversation ? "Open branch" : "Open session"}</button>

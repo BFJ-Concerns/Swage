@@ -782,8 +782,11 @@ agent has it:
   the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open session** or **Open
-  branch** takes you to it. Each given-back message has its own notice,
-  so dismissing one does not hide another.
+  branch** takes you to it. The notice names the session as the list of
+  sessions does, by the words that opened it. Where the session has no
+  messages yet, it gives the opening words of the message instead. Each
+  given-back message has its own notice, so dismissing one does not hide
+  another.
 - Where the session itself has been deleted, in another window or by an
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.

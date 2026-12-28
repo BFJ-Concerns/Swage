@@ -75,6 +75,12 @@ const summaries = [
   },
 ];
 
+/** Whether a notice says that a message sent in a session out of view did not go. */
+function saysNotSentElsewhere(): boolean {
+  return Array.from(document.querySelectorAll(".toast"))
+    .some((notice) => /^A message you sent in (another|the) session\b.* was not sent\b/.test(notice.textContent?.trim() ?? ""));
+}
+
 function indexEntry(
   summary: (typeof summaries)[number],
   overrides: Partial<RecentSession> = {},
@@ -1619,7 +1625,7 @@ describe("ambient channel control path", () => {
       expect(unsent()!.textContent).toContain("Written, and no word since");
       // The one the record holds is no longer kept, and nothing is said of it.
       await vi.waitFor(() => expect(shelf.kept.has("sent:arrived")).toBe(false));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
     });
 
     it("says so where one that may have gone did not arrive in a session not in view", async () => {
@@ -1628,7 +1634,7 @@ describe("ambient channel control path", () => {
         "sent:lost": { ...sent, client_id: "lost", conversation_id: "conv-2", content: "Lost in the other session", state: "written" },
       });
 
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
       flushSync(() => button("Open session")!.click());
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
       const unsent = () => document.querySelector('[aria-label="Waiting message"]');
@@ -2140,14 +2146,30 @@ describe("ambient channel control path", () => {
         },
       });
 
+      // The session is named as the list of sessions names it.
       await vi.waitFor(() => expect(document.body.textContent).toContain(
-        "A message you sent in another session was not sent. It is saved there so you can send it again.",
+        "A message you sent in the session “Ledger migration” was not sent. It is saved there so you can send it again.",
       ));
       flushSync(() => button("Open session")!.click());
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Refused in the other session"));
       expect(document.body.textContent).toContain("The chosen model is switched off in Settings.");
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
+    });
+
+    it("names the message itself where the session it did not go in has no name yet", async () => {
+      await mountWith({
+        "sent:first": {
+          ...sent, client_id: "first", conversation_id: "conv-unnamed", content: "Start on the **parser**",
+          state: "returned", reason: "The chosen model is switched off in Settings.",
+        },
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message you sent in another session was not sent: “Start on the parser”. It is saved there so you can send it again.",
+      ));
+      flushSync(() => button("Open session")!.click());
+      await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-unnamed"));
     });
  
     it("offers nothing back for a session that has been deleted since", async () => {
@@ -2166,7 +2188,7 @@ describe("ambient channel control path", () => {
 
       // The session still there has its message back; the deleted one says nothing.
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Never left the page"));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
       expect(shelf.kept.has("sent:gone")).toBe(false);
     });
 
@@ -2192,7 +2214,7 @@ describe("ambient channel control path", () => {
       await confirmSessionDeletion();
 
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
     });
 
     it.each(["session", "missing session", "topic"])(
@@ -2271,7 +2293,7 @@ describe("ambient channel control path", () => {
       expect(document.querySelector<HTMLTextAreaElement>(composer)).not.toBeNull();
 
       slow.resolve(detail("conv-slow"));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
     });
 
     it("checks a saved waiting message again when its branch is processing without a row yet", async () => {
@@ -2365,12 +2387,12 @@ describe("ambient channel control path", () => {
 
       // While conv-2 is still processing, the message cannot yet be called missing.
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
 
       // Turn finishes on the gateway -> session_updated arrives -> App re-checks conv-2 without opening it.
       working = false;
       signal({ type: "session_updated", session_id: "conv-2" });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
     });
 
     it("rescues a message just given back when the open session is deleted in another window", async () => {
@@ -2413,7 +2435,7 @@ describe("ambient channel control path", () => {
           reason: "Model switched off.",
         },
       });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
 
       // An agent or another window deletes conv-2 while conv-1 is open here.
       vi.mocked(getConversation).mockImplementation(async (id: string) => {
@@ -2426,7 +2448,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain(
         "A message kept for a deleted session was moved to a new conversation draft.",
       ));
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
       expect(shelf.kept.has("sent:offscreen-returned")).toBe(false);
 
       flushSync(() => button("Open new conversation")!.click());
@@ -2568,7 +2590,7 @@ describe("ambient channel control path", () => {
       await slow.promise;
       await new Promise((resolve) => setTimeout(resolve, 0));
       await tick();
-      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
+      expect(saysNotSentElsewhere()).toBe(false);
     });
 
     it("rescues the send inherited after a deleted session’s draft exactly once", async () => {
@@ -2675,11 +2697,11 @@ describe("ambient channel control path", () => {
           reason: "Model switched off.",
         },
       });
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(true));
 
       // Tab 1 opened conv-2, restored and sent/cleared the message, removing its sent: key.
       shelf.changeElsewhere("sent:handled-in-tab-1", undefined);
-      await vi.waitFor(() => expect(document.body.textContent).not.toContain("A message you sent in another session was not sent."));
+      await vi.waitFor(() => expect(saysNotSentElsewhere()).toBe(false));
 
       // Opening conv-2 in this tab must not restore the already-handled message.
       selectSession("Ledger migration");
