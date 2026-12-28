@@ -600,7 +600,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
                 .to_string(),
             result: Some(json!({"matches":[{"excerpt":"Monday echo"}]}).to_string()),
             position: 2,
-            ..lookup
+            ..lookup.clone()
         })
         .await
         .unwrap();
@@ -674,6 +674,107 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     assert!(whole.to_string().contains("unrelated delivery"));
     assert!(whole.to_string().contains("later round"));
     assert!(whole.to_string().contains("Monday echo"));
+    // Record what the reader actually received in a newer conversation.
+    // The whole reads include an earlier search answer inside the reply.
+    store
+        .update_response(turn.id, "Expected Monday")
+        .await
+        .unwrap();
+    let reader = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap()
+        .id;
+    let reader_thread = store.list_by_session(reader).await.unwrap()[0].id;
+    let reader_context = super::super::tests::context(&state, reader);
+    let reading = store
+        .create_turn(NewTurn {
+            thread_id: reader_thread,
+            agent_id: lookup.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let branch_request = json!({"operation":"create_conversation_branch","path":{"id":session.id},
+        "body":{"thread_id":thread,"from_message_id":reply.id}});
+    let branch = tool
+        .execute(branch_request.clone(), &reader_context)
+        .await
+        .unwrap();
+    let requests = [
+        search("monday"),
+        open("lookup-1", "monday"),
+        json!({"operation":"get_thread","path":{"id":thread},"query":{"around_message_id":reply.id}}),
+        json!({"operation":"get_thread","path":{"id":thread}}),
+        json!({"operation":"get_conversation","path":{"id":session.id}}),
+        json!({"operation":"list_conversations"}),
+        json!({"operation":"list_recent_sessions"}),
+        json!({"operation":"get_turn","path":{"id":turn.id}}),
+        json!({"operation":"list_topic_sessions","path":{"topic_id":general.id}}),
+        branch_request,
+        json!({"operation":"abandon_thread","path":{"id":branch["child_thread_id"]}}),
+        json!({"operation":"list_conversation_branches","path":{"id":session.id}}),
+    ];
+    let reread_position = requests.len() as i32;
+    for (position, request) in requests.into_iter().enumerate() {
+        let name = if request["operation"] == "get_turn" {
+            "conversation_turn"
+        } else {
+            "conversation"
+        };
+        let answer = resource_tool(name)
+            .execute(request.clone(), &reader_context)
+            .await
+            .unwrap();
+        assert!(answer.to_string().contains("Monday"), "{request}: {answer}");
+        store
+            .create_tool_call(NewToolCall {
+                turn_id: reading.id,
+                call_id: format!("read-{position}"),
+                tool: name.into(),
+                arguments: request.to_string(),
+                result: Some(answer.to_string()),
+                position: position as i32,
+                ..lookup.clone()
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: reading.id,
+            call_id: "reread".into(),
+            tool: "tool_result_read".into(),
+            arguments: json!({"reference":format!("tool_call:{}:read-0:result",reading.id)})
+                .to_string(),
+            result: Some(json!({"output":page.to_string(),"tool":"conversation"}).to_string()),
+            position: reread_position,
+            ..lookup
+        })
+        .await
+        .unwrap();
+    let mut account = append_message(reader_thread, Role::Assistant, "I looked it up.");
+    account.turn_id = Some(reading.id);
+    store.append_message(account).await.unwrap();
+    store
+        .update_turn_state(reading.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let again = tool
+        .execute(search("monday"), &reader_context)
+        .await
+        .unwrap();
+    assert_eq!(again, page);
+    let read_back = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":reader_thread}}),
+            &reader_context,
+        )
+        .await
+        .unwrap();
+    assert!(read_back.to_string().contains("Monday echo"));
     for hidden in ["argument only", "replay only", "parcel-sec", "Monday echo"] {
         assert_eq!(
             tool.execute(search(hidden), &context).await.unwrap()["matches"],

@@ -119,7 +119,7 @@ impl ConversationService {
                 {
                     continue;
                 }
-                exclude_search_results(&mut message);
+                exclude_transcript_copies(&mut message);
                 // Match again once masked, not only mask on delivery. Otherwise
                 // a hit reveals a secret fragment even if the excerpt hides it.
                 if !sought.secrets.is_empty() {
@@ -266,19 +266,65 @@ fn matches_in<'a>(
         }))
 }
 
-// Identify the operation before masking can change its name or arguments.
-fn exclude_search_results(message: &mut MessageView) {
-    message.parts.retain(|part| {
+// A read of history can contain earlier reads, including search answers.
+// Classify the executed operation before masking can change its name.
+// Only the search view is filtered. Opening the original thread still
+// shows the complete record of what each call returned.
+fn exclude_transcript_copies(message: &mut MessageView) {
+    use swage_tool::configuration::{CONVERSATION, CONVERSATION_TURN};
+
+    for part in &mut message.parts {
         let MessagePart::ToolCall { call } = part else {
-            return true;
+            continue;
+        };
+        let Some(result) = &mut call.result else {
+            continue;
         };
         let (tool, arguments) = match &call.admitted_as {
             Some(actual) => (&actual.tool, &actual.arguments),
             None => (&call.tool, &call.arguments),
         };
-        tool != swage_tool::configuration::CONVERSATION.kind()
-            || arguments.get("operation").and_then(Value::as_str) != Some("search_conversations")
-    });
+        let operation = arguments.get("operation").and_then(Value::as_str);
+        if tool == crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL {
+            call.result = None;
+        } else if tool == CONVERSATION.kind() {
+            match operation {
+                Some(
+                    "search_conversations" | "get_thread" | "get_conversation" | "abandon_thread",
+                ) => call.result = None,
+                Some(
+                    "list_recent_sessions"
+                    | "list_conversations"
+                    | "list_topic_sessions"
+                    | "list_conversation_branches"
+                    | "create_conversation_branch",
+                ) => {
+                    remove_previews(result);
+                }
+                _ => {}
+            }
+        } else if tool == CONVERSATION_TURN.kind()
+            && operation == Some("get_turn")
+            && let Some(fields) = result.as_object_mut()
+        {
+            fields.remove("assistant_response");
+        }
+    }
+}
+
+// Lists also report facts of their own, such as a schedule's instructions.
+// Remove only copied messages, including those in grouped sessions.
+fn remove_previews(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(remove_previews),
+        Value::Object(fields) => {
+            fields.remove("opening_message");
+            fields.remove("message_preview");
+            fields.remove("branched_from_preview");
+            fields.values_mut().for_each(remove_previews);
+        }
+        _ => {}
+    }
 }
 
 impl ConversationService {
@@ -290,7 +336,7 @@ impl ConversationService {
     ) -> Result<(), GatewayError> {
         validate_query(text)?;
         let sought = SoughtText::new(text, self.storage.registered_secret_values().current())?;
-        exclude_search_results(message);
+        exclude_transcript_copies(message);
         mask_message(message, &sought.secrets);
         // Providers can reuse an id across rounds of a reply. Keep the
         // matching passages in order, even if more than one qualifies.
