@@ -846,19 +846,12 @@ const HOST_SHIM: &str = r#"
                             repeats: ["agent", "tools", "skills"],
                             omits: ["task", "model", "role", "cwd", "isolation"],
                         };
-                        const continuedHeldWorker = {
-                            repeats: [
-                                "agent", "task", "tools", "skills", "effort",
-                                "elements", "variables", "assembly",
-                            ],
-                            omits: ["model", "fallbackModel", "role", "cwd", "isolation"],
-                        };
                         // The header as it stands for a call that goes on with a
                         // worker: what the header gives a new worker is not a
                         // change asked of one already open.
                         const continuedHeader = (opened) => {
                             const header = { ...__defaults };
-                            const { repeats, omits } = opened?.held ? continuedHeldWorker : continuedCall;
+                            const { repeats, omits } = continuedCall;
                             for (const key of omits) delete header[key];
                             for (const key of repeats) {
                                 if (header[key] === undefined) continue;
@@ -866,27 +859,26 @@ const HOST_SHIM: &str = r#"
                             }
                             return header;
                         };
-                        // A call that names a held worker, or its session, takes
-                        // the briefing the worker was opened with or is refused.
-                        const keepBriefing = ({ worker, session }, merged) => {
-                            const held = heldWorkerStates.get(worker) ??
-                                [...heldWorkerStates.values()].find((state) => state.session !== null
-                                    && state.session.session_id === session?.session_id);
-                            if (held === undefined) return;
-                            for (const key of briefingOptions) {
-                                const [opened, received] = [held.creation[key], merged[key]]
-                                    .map((value) => JSON.stringify(value ?? null));
-                                if (opened !== received) {
-                                    throw heldWorkerError(
-                                        `the worker fixes ${key} at creation (${opened}); received ${received}`
-                                    );
-                                }
+                        // A variable map has no order. Elements are an ordered
+                        // list. Both belong to the worker, even when the script
+                        // edits its options or the copy on the public handle.
+                        const sameBriefing = (key, a, b) => {
+                            if (a == null || b == null) return a == null && b == null;
+                            if (key === "elements") {
+                                return Array.isArray(a) && Array.isArray(b) &&
+                                    a.length === b.length && a.every((v, i) => v === b[i]);
                             }
+                            if (key === "variables") {
+                                return typeof a === "object" && typeof b === "object" &&
+                                    !Array.isArray(a) && !Array.isArray(b) &&
+                                    Object.keys(a).length === Object.keys(b).length &&
+                                    Object.keys(a).every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+                            }
+                            return a === b;
                         };
                         // Returns the request the host is sent and the role
                         // the call is counted under, if it named one.
                         const buildAgentRequest = (options, turnHeader) => {
-                            if (replayingLegacyOptions()) turnHeader = __defaults;
                             const session = options.session ?? null;
                             const opened = session === null ? undefined : openedWorkers.get(session.session_id);
                             const header = turnHeader ?? (session === null ? __defaults : continuedHeader(opened));
@@ -899,7 +891,6 @@ const HOST_SHIM: &str = r#"
                                 && options.role === undefined && options.model === undefined) {
                                 role = opened?.role ?? null;
                             }
-                            if (turnHeader === undefined) keepBriefing(options, merged);
                             const knownOptions = new Set([
                                 "agent", "task", "tools", "skills", "model", "fallbackModel", "effort", "minEffort",
                                 "timeoutMs", "cwd", "isolation", "schema", "maxAttempts", "label", "phase", "identity",
@@ -1010,20 +1001,6 @@ const HOST_SHIM: &str = r#"
                                 throw error;
                             }
                         };
-                        globalThis.agent = async (prompt, options = {}) => {
-                            validateAgentPrompt(prompt, "agent");
-                            validateAgentOptions(options, "agent");
-                            const { request, role } = buildAgentRequest(options);
-                            const requestJson = agentRequestJson(request, "agent");
-                            const answered = beginRoleCall(role);
-                            const response = unwrapAgentResponse(
-                                await __agent(prompt, requestJson),
-                                request,
-                            );
-                            rememberWorker(response.session, { options: request, role });
-                            answered(response.answeredBy);
-                            return response.value;
-                        };
                         globalThis.workerPlacements = async () => {
                             const response = JSON.parse(await __workerPlacements());
                             if (!response.ok) {
@@ -1032,50 +1009,6 @@ const HOST_SHIM: &str = r#"
                                 throw error;
                             }
                             return response.value;
-                        };
-                        // Dispatch without awaiting: the returned handle
-                        // carries the result promise wait() races, plus
-                        // `label`/`done` for the script's own bookkeeping and
-                        // `session` — the worker's continuation token, set
-                        // when the call completes. Pass it back whole as the
-                        // `session` option to land the worker's next turn in
-                        // the same session: worker restates, worker proceeds,
-                        // one session. `answeredBy` is set with it: the
-                        // model that answered and its family, and null for a
-                        // call that failed or whose schema attempts ran out.
-                        globalThis.agentStart = (prompt, options = {}) => {
-                            validateAgentPrompt(prompt, "agentStart");
-                            validateAgentOptions(options, "agentStart");
-                            const { request, role } = buildAgentRequest(options);
-                            const requestJson = agentRequestJson(request, "agentStart");
-                            const handle = {
-                                label: request.label,
-                                done: false,
-                                session: request.session ?? null,
-                                workingDirectory: null,
-                                answeredBy: null,
-                            };
-                            const answered = beginRoleCall(role);
-                            handle.result = __agent(prompt, requestJson)
-                                .then((json) => {
-                                    // A failure the gateway answered with is an
-                                    // ending too, so this is set before it throws.
-                                    handle.done = true;
-                                    const response = unwrapAgentResponse(json, request);
-                                    rememberWorker(response.session, { options: request, role });
-                                    handle.session = response.session ?? handle.session;
-                                    handle.workingDirectory = response.workingDirectory;
-                                    handle.answeredBy = response.answeredBy;
-                                    answered(response.answeredBy);
-                                    return response.value;
-                                }, (error) => {
-                                    handle.done = true;
-                                    throw error;
-                                });
-                            // A wait() loser's rejection is observed by no one
-                            // by design; without this the run dies on it.
-                            handle.result.catch(() => {});
-                            return handle;
                         };
                         // A held worker: a party the script returns to, not
                         // a fresh instance per call. Model, effort, placement
@@ -1158,17 +1091,21 @@ const HOST_SHIM: &str = r#"
                                 ...(merged.label === undefined || merged.label === null
                                     ? {} : { label: String(merged.label) }),
                             };
+                            const briefing = {};
+                            for (const key of briefingOptions) {
+                                if (merged[key] != null) briefing[key] = merged[key];
+                            }
+                            const snapshot = JSON.parse(agentRequestJson(briefing, "session"));
                             const opened = unwrapHostResponse(await __workerOpen(JSON.stringify(open)));
                             // What its briefing is made of goes with each turn
                             // and is kept here: the opening's record is matched
                             // again when a run goes on after an upgrade, so it
                             // stays in the form it has had.
-                            const creation = { ...(opened.creation ?? open) };
-                            for (const key of briefingOptions) {
-                                if (merged[key] != null) creation[key] = merged[key];
-                            }
+                            const creation = { ...(opened.creation ?? open), ...snapshot };
                             const state = {
+                                id: opened.worker_id,
                                 creation,
+                                closing: null,
                                 role,
                                 session: null,
                                 turns: 0,
@@ -1182,8 +1119,8 @@ const HOST_SHIM: &str = r#"
                                 label: creation.label ?? null,
                             };
                             Object.defineProperties(worker, {
-                                creation: {enumerable: true, get: () => state.creation},
-                                session: {enumerable: true, get: () => state.session},
+                                creation: {enumerable: true, get: () => JSON.parse(JSON.stringify(state.creation))},
+                                session: {enumerable: true, get: () => state.session && {...state.session}},
                                 turns: {enumerable: true, get: () => state.turns},
                                 // Who answered the latest turn: its model and
                                 // family, and null where that turn did not
@@ -1194,13 +1131,7 @@ const HOST_SHIM: &str = r#"
                             });
                             return worker;
                         };
-                        // One turn on a held worker. Turns are sequential: a
-                        // second send while one is in flight is refused rather
-                        // than quietly queued, so the script's own ordering is
-                        // the ordering the journal records.
-                        globalThis.send = async (worker, prompt, options = {}) => {
-                            const state = requireWorker(worker, "send()");
-                            validateAgentPrompt(prompt, "send");
+                        const validateSendOptions = (options) => {
                             for (const key of Object.keys(options)) {
                                 if (options[key] === undefined) continue;
                                 // A turn option is admitted even where creation
@@ -1215,56 +1146,107 @@ const HOST_SHIM: &str = r#"
                                 }
                                 throw heldWorkerError(`unknown send() option '${key}'`);
                             }
-                            if (state.closed) {
+                        };
+                        const heldTurn = (state, options, legacy) => {
+                            if (state.closed || state.closing) {
                                 throw heldWorkerError("this worker is closed; open a new one to keep working");
                             }
                             if (state.busy) {
                                 throw heldWorkerError("this worker is already taking a turn; a worker's turns are sequential");
                             }
-                            const { fallback_model: fallbackModel, ...creation } = state.creation;
-                            if (replayingLegacyOptions()) {
+                            const { fallback_model, ...creation } = state.creation;
+                            if (legacy) {
+                                // A release send took its briefing from the header.
                                 for (const key of briefingOptions) delete creation[key];
+                            } else {
+                                for (const key of briefingOptions) {
+                                    if (options[key] !== undefined && !sameBriefing(key, creation[key], options[key])) {
+                                        throw heldWorkerError(`the worker fixes ${key} at creation`);
+                                    }
+                                }
+                                if (options.role !== undefined && options.role !== state.role) {
+                                    throw heldWorkerError("the worker fixes its role at creation");
+                                }
                             }
-                            // The worker was settled when it opened, so a turn
-                            // is sent what it was opened with and takes only a
-                            // turn's own options from the header.
-                            const { request } = buildAgentRequest({
-                                ...creation,
-                                fallbackModel,
-                                role: null,
-                                schema: options.schema,
-                                maxAttempts: options.maxAttempts,
-                                timeoutMs: options.timeoutMs,
-                                label: options.label ?? state.creation.label,
-                                session: state.session,
-                                worker: worker.workerId,
-                            }, heldTurnHeader());
+                            // Inherit even when the script named just the worker id.
+                            // The gateway checks explicit changes against the opening.
+                            const header = legacy ? {...__defaults} : heldTurnHeader();
+                            Object.assign(header, creation, {worker: state.id, session: state.session, role: null});
+                            if (fallback_model != null) header.fallbackModel = fallback_model;
                             if (state.session !== null) {
-                                delete request.model;
-                                delete request.cwd;
-                                delete request.isolation;
-                                delete request.fallback_model;
+                                delete header.model;
+                                delete header.cwd;
+                                delete header.isolation;
+                                delete header.fallbackModel;
                             }
-                            const answered = beginRoleCall(state.role);
-                            state.answeredBy = null;
-                            state.busy = true;
-                            try {
-                                const response = unwrapAgentResponse(
-                                    await __agent(prompt, JSON.stringify(request)), request
-                                );
-                                state.session = response.session ?? state.session;
-                                rememberWorker(state.session, {
-                                    held: true,
-                                    options: state.creation,
-                                    role: state.role,
-                                });
-                                state.turns += 1;
-                                state.answeredBy = response.answeredBy;
-                                answered(response.answeredBy);
-                                return response.value;
-                            } finally {
-                                state.busy = false;
+                            const { request } = buildAgentRequest(options, header);
+                            return { request, role: state.role };
+                        };
+                        // Every route takes the worker before dispatch and gives
+                        // it back when the reply (including a failure) settles.
+                        // agentStart validates synchronously and exposes the
+                        // handle. agent and send return only its result promise.
+                        const startCall = (caller, prompt, options, worker) => {
+                            validateAgentPrompt(prompt, caller);
+                            validateAgentOptions(options, caller);
+                            const legacy = replayingLegacyOptions();
+                            let state;
+                            if (caller === "send") {
+                                state = requireWorker(worker, "send()");
+                                validateSendOptions(options);
+                                options = {...options, label: options.label ?? state.creation.label};
+                            } else if (!legacy) {
+                                state = heldWorkerStates.get(options.worker) ??
+                                    openedWorkers.get(options.session?.session_id)?.held;
                             }
+                            const { request, role } = state
+                                ? heldTurn(state, options, legacy)
+                                : buildAgentRequest(options, legacy ? __defaults : undefined);
+                            const requestJson = agentRequestJson(request, caller);
+                            const handle = {
+                                label: request.label,
+                                done: false,
+                                session: request.session && {...request.session},
+                                workingDirectory: null,
+                                answeredBy: null,
+                            };
+                            const answered = beginRoleCall(role);
+                            if (state) {
+                                state.busy = true;
+                                state.answeredBy = null;
+                            }
+                            handle.result = (async () => {
+                                try {
+                                    const response = unwrapAgentResponse(await __agent(prompt, requestJson), request);
+                                    handle.session = response.session ?? handle.session;
+                                    handle.workingDirectory = response.workingDirectory;
+                                    handle.answeredBy = response.answeredBy;
+                                    if (state) {
+                                        if (response.session) state.session = {...response.session};
+                                        state.turns += 1;
+                                        state.answeredBy = response.answeredBy;
+                                    }
+                                    rememberWorker(response.session, {held: state, options: request, role});
+                                    answered(response.answeredBy);
+                                    return response.value;
+                                } finally {
+                                    handle.done = true;
+                                    if (state) state.busy = false;
+                                }
+                            })();
+                            return handle;
+                        };
+                        const callResult = (...args) => {
+                            try { return startCall(...args).result; }
+                            catch (error) { return Promise.reject(error); }
+                        };
+                        globalThis.send = (worker, prompt, options = {}) => callResult("send", prompt, options, worker);
+                        globalThis.agent = (prompt, options = {}) => callResult("agent", prompt, options);
+                        globalThis.agentStart = (prompt, options = {}) => {
+                            const handle = startCall("agentStart", prompt, options);
+                            // A wait() loser's rejection is observed by no one.
+                            handle.result.catch(() => {});
+                            return handle;
                         };
                         globalThis.close = async (worker) => {
                             const state = requireWorker(worker, "close()");
@@ -1272,8 +1254,13 @@ const HOST_SHIM: &str = r#"
                             if (state.busy) {
                                 throw heldWorkerError("this worker is already taking a turn; close it after the turn settles");
                             }
-                            unwrapHostResponse(await __workerClose(worker.workerId));
-                            state.closed = true;
+                            if (state.closing) return state.closing;
+                            state.closing = __workerClose(state.id).then(json => {
+                                unwrapHostResponse(json);
+                                state.closed = true;
+                            });
+                            try { await state.closing; }
+                            finally { state.closing = null; }
                         };
                         // What the worker's idle gap actually is, against the
                         // threshold of the route its model draws on — recorded
