@@ -282,6 +282,13 @@ fn channel_target(integration: &str, account: &str, conversation: &str) -> Value
     })
 }
 
+fn telegram_service() -> Router {
+    Router::new().route(
+        "/bottest/getMe",
+        post(|| async { Json(json!({"ok": true, "result": {"id": 12345}})) }),
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
     use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
@@ -295,7 +302,7 @@ async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
         (1, StatusCode::OK),
     ] {
         let (tx, mut requests) = mpsc::unbounded_channel();
-        let service = Router::new().route(
+        let service = telegram_service().route(
             "/bottest/sendMessage",
             post(move |Json(body): Json<Value>| async move {
                 let text = body["text"].as_str().unwrap();
@@ -448,7 +455,7 @@ async fn check_inbound_delivery(
         tx.send(body).unwrap();
         std::future::ready(answer.clone())
     });
-    let service = Router::new()
+    let service = telegram_service()
         .route("/bottest/sendMessage", destination.clone())
         .route("/hook", destination)
         .route("/refuse", post(|| async { StatusCode::FORBIDDEN }));
