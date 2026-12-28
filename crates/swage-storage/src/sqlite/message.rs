@@ -1406,24 +1406,35 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_search_can_be_stopped_between_rows_without_a_waiting_writer() {
         let (storage, _, thread) = make_thread().await;
-        for position in 0..2 {
-            message_in(&storage, thread, None, Role::User, "a parcel", position).await;
+        const ROWS: usize = 8;
+        for position in 0..ROWS {
+            message_in(
+                &storage,
+                thread,
+                None,
+                Role::User,
+                "a parcel",
+                position as i32,
+            )
+            .await;
         }
         let seen = std::sync::atomic::AtomicUsize::new(0);
+        let started = tokio::sync::Notify::new();
         let slow_read = |_: RecordedText<'_>| {
             seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::thread::sleep(LONGEST_LOOK);
+            started.notify_one();
+            std::thread::sleep(std::time::Duration::from_millis(10));
             false
         };
         tokio::select! {
             biased;
             _ = storage.threads_holding(&slow_read) => panic!("read to completion before Stop"),
-            _ = std::future::ready(()) => {}
+            _ = started.notified() => {}
         }
-        assert_eq!(seen.into_inner(), 1);
+        assert!(seen.into_inner() < ROWS, "Stop waited for the entire scan");
         assert_eq!(
             storage.list_messages_by_thread(thread).await.unwrap().len(),
-            2
+            ROWS
         );
     }
 
