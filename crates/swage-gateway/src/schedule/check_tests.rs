@@ -1,0 +1,322 @@
+//! What a schedule's check is given to weigh, and what becomes of it where
+//! the check comes to nothing.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use swage_core::{CompletionResponse, FinishReason, ProviderError};
+use swage_provider::LlmProvider;
+use swage_storage::{
+    GateObservation, NewWorkflowRun, NewWorkspaceAttachment, ScheduleStore, SecretStore,
+    SqliteStorage, TopicStore, WorkflowStore, WorkspaceAttachmentStore,
+};
+
+use super::script::tests::{fixture, request};
+use super::*;
+
+/// Answers each check with the next of its replies, or not at all.
+struct Checker {
+    replies: Mutex<VecDeque<Option<&'static str>>>,
+    asked: Mutex<Vec<String>>,
+    storage: Arc<SqliteStorage>,
+    /// How many endings were still unseen as each check was asked.
+    unseen: Mutex<Vec<usize>>,
+}
+
+#[async_trait]
+impl LlmProvider for Checker {
+    fn model_id(&self) -> &str {
+        "checker"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(request.messages[0].text_content());
+        let topic = self.storage.general_scope().await.unwrap().id;
+        let schedule = self.storage.list_schedules().await.unwrap()[0].id;
+        let unseen = self
+            .storage
+            .list_unacknowledged_workflow_runs(topic, &format!("schedule:{schedule}"), 10)
+            .await
+            .unwrap()
+            .len();
+        self.unseen.lock().unwrap().push(unseen);
+        let reply = self.replies.lock().unwrap().pop_front().expect("a reply");
+        match reply {
+            Some(content) => Ok(CompletionResponse {
+                content: content.into(),
+                usage: None,
+                finish_reason: FinishReason::Stop,
+                provider_stop_reason: None,
+                cost: None,
+                model: None,
+                upstream: None,
+            }),
+            None => Err(ProviderError::Network {
+                provider: "mock".into(),
+                message: "nothing answered".into(),
+            }),
+        }
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, ProviderError> {
+        unreachable!("a check offers no tools")
+    }
+
+    fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>> {
+        unreachable!("a check that skips starts no agent")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflows_ending_is_weighed_until_a_check_has_decided() {
+    let fixture = fixture(1, |config| {
+        config.providers.entries.insert(
+            "mock".into(),
+            swage_config::ProviderEndpointConfig::default(),
+        );
+        config.models.entries.insert(
+            "small".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "mock".into(),
+                model_id: "small-model".into(),
+                ..Default::default()
+            },
+        );
+    })
+    .await;
+    let topic = fixture.storage.general_scope().await.unwrap().id;
+    let schedule = create_schedule(
+        &fixture.state,
+        wire::CreateScheduleRequest {
+            gate: Some(GateConfig {
+                model: "small".into(),
+                criteria: None,
+                observations: Vec::new(),
+            }),
+            session: SessionPolicy::Fresh {
+                topic_id: Some(topic),
+                agent_id: "gateway".into(),
+            },
+            script: None,
+            ..request("true", ScriptFollowUp::WakeAgent)
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap();
+    let ended = fixture
+        .storage
+        .create_workflow_run(NewWorkflowRun {
+            inline_workflow_name: Some("docs-update".into()),
+            source: Some("return null;".into()),
+            source_hash: "hash".into(),
+            budget: serde_json::Value::Null,
+            ..swage_storage::fixtures::new_workflow_run(topic)
+        })
+        .await
+        .unwrap();
+    fixture
+        .storage
+        .update_workflow_run_state(ended.id, "completed", None, None, None)
+        .await
+        .unwrap();
+    let skip = Some(r#"{"decision":"skip","reasoning":"nothing to do"}"#);
+    let checker = Arc::new(Checker {
+        replies: Mutex::new([None, skip, skip].into()),
+        asked: Mutex::default(),
+        storage: Arc::clone(&fixture.storage),
+        unseen: Mutex::default(),
+    });
+    fixture.state.replace_provider(Arc::clone(&checker) as _);
+
+    let states: Vec<_> = [
+        fixture.run(schedule.id).await.state,
+        fixture.run(schedule.id).await.state,
+        fixture.run(schedule.id).await.state,
+    ]
+    .into();
+    assert_eq!(
+        states,
+        [
+            ScheduleRunState::Failed,
+            ScheduleRunState::Skipped,
+            ScheduleRunState::Skipped
+        ]
+    );
+    let listed: Vec<bool> = checker
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt.contains(&ended.id.to_string()))
+        .collect();
+    assert_eq!(listed, [true, true, false]);
+    // One cut off while it is asked, as by a restart, has seen nothing.
+    assert_eq!(*checker.unseen.lock().unwrap(), [1, 1, 0]);
+}
+
+fn state_in(prompt: &str) -> serde_json::Value {
+    let (_, data) = prompt.split_once("\n```json\n").expect("the state");
+    let (json, _) = data.split_once("\n```\n").expect("its end");
+    serde_json::from_str(json).expect("the state is JSON")
+}
+
+/// A check of files in a folder, with `values` stored.
+async fn prompt_over(
+    folder: &std::path::Path,
+    paths: &[&str],
+    message: &str,
+    criteria: &str,
+    values: &[&str],
+) -> String {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap().id;
+    let attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic,
+            label: "folder".into(),
+            path: folder.to_string_lossy().into_owned(),
+            permissions: vec!["read".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    let session = swage_storage::SessionStore::create_session(
+        storage.as_ref(),
+        swage_storage::NewSession {
+            active_workspace_attachment_id: Some(attachment.id),
+            ..swage_storage::fixtures::new_session(topic)
+        },
+    )
+    .await
+    .unwrap();
+    let gate = GateConfig {
+        model: "small".into(),
+        criteria: Some(criteria.into()),
+        observations: paths
+            .iter()
+            .map(|path| GateObservation::File {
+                path: (*path).into(),
+            })
+            .collect(),
+    };
+    let schedule = swage_storage::ScheduleStore::create_schedule(
+        storage.as_ref(),
+        NewSchedule {
+            id: Uuid::new_v4(),
+            message: message.into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Interval,
+            expression: "every 5 minutes".into(),
+            session_policy: SessionPolicy::Continuation {
+                session_id: session.id,
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: serde_json::json!({}),
+            gate: Some(gate.clone()),
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let registry = storage.registered_secret_values();
+    registry.replace(values.iter().map(|value| (*value).to_owned()).collect());
+    let storage: Arc<dyn Storage> = storage;
+    let mut digest = read_gate_inputs(&storage, &schedule).await.unwrap();
+    digest.prepare_prompt(&registry, &schedule, &gate)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_is_also_a_number_leaves_the_check_its_state() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("notes.md"), "n".repeat(7319)).unwrap();
+    let prompt = prompt_over(
+        folder.path(),
+        &["notes.md"],
+        "Tidy up.",
+        "Run where notes.md has text.",
+        &["7319"],
+    )
+    .await;
+    let seen = &state_in(&prompt)["observations"][0];
+    assert_eq!(seen["status"], "found");
+    // Swage measured the file: it is no value being shown.
+    assert_eq!(seen["size_bytes"], 7319);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_in_url_form_is_all_the_check_goes_without() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("notes.md"),
+        "Sent to ftp://me:pass%2Fword@host today.",
+    )
+    .unwrap();
+    std::fs::write(folder.path().join("pass word.md"), "Kept.").unwrap();
+    let prompt = prompt_over(
+        folder.path(),
+        &["notes.md", "pass word.md"],
+        "Fetch ftp://me:pass%2Fword@host and tidy up.",
+        "Run where ftp://me:pass%2Fword@host has news.",
+        &["pass/word", "pass word"],
+    )
+    .await;
+    let host = "ftp://me:[REDACTED_SECRET]@host";
+    assert!(prompt.contains(&format!("Fetch {host} and tidy up.")));
+    assert!(prompt.contains(&format!("Run where {host} has news.")));
+    let state = state_in(&prompt);
+    assert_eq!(
+        state["observations"][0]["excerpt"],
+        format!("Sent to {host} today.")
+    );
+    assert_eq!(state["observations"][1]["path"], "[REDACTED_SECRET].md");
+    assert_eq!(state["observations"][1]["excerpt"], "Kept.");
+    assert!(!prompt.contains("pass"), "{prompt}");
+}
+
+/// The reading of a file stops somewhere, and where that is inside a value,
+/// neither part of it is shown and what stands around it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_longer_than_a_first_reading_of_a_file_is_not_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let key = "QZJKVWXY".repeat(700);
+    for (name, before) in [("first.txt", ""), ("later.txt", "To send: ")] {
+        std::fs::write(
+            folder.path().join(name),
+            format!("{before}{key} and then this"),
+        )
+        .unwrap();
+    }
+    let prompt = prompt_over(
+        folder.path(),
+        &["first.txt", "later.txt"],
+        "Tidy up.",
+        "Run where there is something to send.",
+        &[&key],
+    )
+    .await;
+    let state = state_in(&prompt);
+    assert!(!prompt.contains("QZ"), "{prompt}");
+    for (index, before) in ["", "To send: "].into_iter().enumerate() {
+        let excerpt = state["observations"][index]["excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.starts_with(&format!("{before}[REDACTED_SECRET]")),
+            "{excerpt}"
+        );
+    }
+}

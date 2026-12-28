@@ -469,6 +469,12 @@ The value of a stored secret in `command` is refused on create and update
 (`refuse_stored_secret`), since the store would mask it. A run's record masks
 one that was stored after the script was saved.
 
+The check (`run_gate_check`) is given the topic's workflow endings that no
+earlier check of the schedule has decided on. They are acknowledged once its
+decision is recorded, so one that fails, gives an answer that cannot be read or
+is cut off by a restart leaves them for the next. Each text it is given is
+masked before it is cut and written into the prompt.
+
 A script's two streams come back from `shell` as one text (`split_streams` in
 `tool/program_output.rs`). `stdout_lines_starting_stderr` in the result,
 present only where it is not nought, says how many lines of ordinary output
