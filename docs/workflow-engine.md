@@ -21,7 +21,8 @@ and text as it writes them.
 A run that has asked a question is under *Waiting on you*, with what it asks
 and a way to its page to answer it. It stays there until somebody answers or
 the run ends. A run parked on anything else, such as a timer, is under
-*Waiting workflows*.
+*Waiting workflows*, and so is one the gateway stopped under that has not
+resumed yet, marked *Interrupted*.
 
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left
@@ -893,10 +894,9 @@ whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel run** on its row on the **Activity** page, under
-*Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page. An interrupted run
-has the button in neither place: send `POST /api/workflow-runs/{id}/cancel`
-with no body, which works for any run. What the request returns depends on the
-run:
+*Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page.
+A client sends `POST /api/workflow-runs/{id}/cancel` with no body. What the
+request returns depends on the run:
 
 - A parked or interrupted run comes back already `cancelled`.
 - A running run comes back as it stood when the cancellation was accepted,

@@ -69,9 +69,11 @@
   const activeRuns = $derived(runs.filter((run) => run.state === "running"));
   const work = $derived(runningWork(running, activeRuns));
   // A run stopped on a question goes nowhere until somebody answers it, so it
-  // waits on the person and not among those a time or an event will wake.
+  // waits on the person and not among those a time, an event or Swage taking
+  // them up again will wake.
   const askingRuns = $derived(runs.filter((run) => run.questions.length > 0));
-  const parkedRuns = $derived(runs.filter((run) => run.state === "parked" && run.questions.length === 0));
+  const waitingRuns = $derived(runs.filter((run) =>
+    (run.state === "parked" || run.state === "interrupted") && run.questions.length === 0));
   const waitingCount = $derived((overview?.approvals.length ?? 0) + askingRuns.length);
   const scripts = $derived((overview?.schedules.schedules ?? []).filter(scriptRunning));
   const runningCount = $derived(running.length + activeRuns.length + scripts.length);
@@ -401,7 +403,7 @@
       </div>
       <StatusBadge
         register={run.state === "running" ? "in-motion" : "not-yet"}
-        label={run.state === "parked" ? "Waiting" : "Running"}
+        label={run.state === "parked" ? "Waiting" : run.state === "interrupted" ? "Interrupted" : "Running"}
       />
       {@render cancelButton(run.id)}
     </div>
@@ -591,11 +593,11 @@
         {/if}
       </section>
 
-      {#if parkedRuns.length}
+      {#if waitingRuns.length}
         <section class="group" aria-labelledby="activity-parked">
-          <h2 id="activity-parked">Waiting workflows<span class="tag">{parkedRuns.length}</span></h2>
+          <h2 id="activity-parked">Waiting workflows<span class="tag">{waitingRuns.length}</span></h2>
           <ul class="ruled-list">
-            {#each parkedRuns as run (run.id)}
+            {#each waitingRuns as run (run.id)}
               {@render workflowRow(run, [], false)}
             {/each}
           </ul>

@@ -964,13 +964,26 @@ describe("a run the gateway stopped under", () => {
     const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetch);
     page = render({ ...run(null), state: "interrupted" });
-    const resume = document.querySelector<HTMLButtonElement>("header button")!;
-    expect(resume.textContent).toBe("Resume run");
+    const resume = Array.from(document.querySelectorAll<HTMLButtonElement>("header button"))
+      .find((button) => button.textContent === "Resume run")!;
     flushSync(() => resume.click());
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/resume", {
       method: "POST", headers: { "x-swage-page-request": "1" },
     }));
-    await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>("header button")?.disabled).toBe(true));
+    await vi.waitFor(() => expect(resume.disabled).toBe(true));
+  });
+
+  it("can be cancelled from its page, for a person who does not want it resumed", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    page = render({ ...run(null), state: "interrupted" });
+    const button = (name: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("header button"))
+      .find((each) => each.textContent === name);
+    flushSync(() => button("Cancel run")!.click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/cancel", expect.objectContaining({ method: "POST" })));
+    // The two answers to one question are not both given.
+    expect(button("Cancelling…")?.disabled).toBe(true);
+    expect(button("Resume run")?.disabled).toBe(true);
   });
 
   it("offers no resuming of a run that is going or has ended", () => {
