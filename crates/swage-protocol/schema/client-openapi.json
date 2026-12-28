@@ -12117,6 +12117,17 @@
       "SecuritySettingsResponse": {
         "description": "A scope's security settings as the settings surface reads them.",
         "properties": {
+          "after_restart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EffectiveSecurityChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The install's checks as its configuration file has them, where a\nhand edit left it otherwise than `effective`. They take effect when\nthe gateway next starts."
+          },
           "available_tools": {
             "description": "Tools currently registered with the gateway, available to the approval picker.",
             "items": {
