@@ -543,7 +543,7 @@ export async function getTurnGraph(): Promise<TurnGraphResponse> {
   return request<TurnGraphResponse>("GET", `/api/turn-graph`);
 }
 
-/** Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving. */
+/** Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving. */
 export async function proposeTurnGraph(body: ProposeTurnGraphRequest): Promise<TurnGraphRevision> {
   return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions`, body);
 }

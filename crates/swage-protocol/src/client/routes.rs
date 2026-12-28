@@ -1420,7 +1420,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/turn-graph/revisions",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Propose a revision of the turn graph: validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving.",
+            summary: "Propose a revision of the turn graph: refused unrecorded if `replaces` is not the revision serving, otherwise validated, recorded, and activated if valid; a failed revision is recorded and the last good one keeps serving.",
             request_optional: false,
 
             request: schema::<ProposeTurnGraphRequest>(),
