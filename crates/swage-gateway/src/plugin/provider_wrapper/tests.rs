@@ -3855,10 +3855,8 @@ async fn wrapped_reply_changes(
         placement.insert(0, placed("sealed-calls", "sealed", 1));
     }
     let (state, storage) = gateway(&url, &packages, placement).await;
-    if parts.contains(&"first-secret") {
-        swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
-            .replace(vec!["first-secret".into(), "second-secret".into()]);
-    }
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
+        .replace(vec!["first-secret".into(), "second-secret".into()]);
     let topic = storage.general_scope().await.unwrap();
     let session = storage.create_session(new_session(topic.id)).await.unwrap();
     let turn_id = Uuid::new_v4();
@@ -3919,6 +3917,53 @@ async fn wrapped_reply_changes(
         .await
         .unwrap();
     (reply, changes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_edit_shows_whole_characters_at_both_edges() {
+    for (input, output, before, after) in [
+        ("café", "cafè", "é", "è"),
+        ("🙂!", "🙃!", "🙂", "🙃"),
+        ("é.", "ĩ.", "é", "ĩ"),
+        ("é.", "©.", "é", "©"),
+        ("é.", "天.", "é", "天"),
+    ] {
+        let decision = format!(
+            r#"if (part.kind === "body") return {{action:"rewrite", bytes:{{text:"{output}"}}}};"#
+        );
+        let (_, changes) = wrapped_reply_changes(&decision, None, &[input], false).await;
+        assert_eq!(changes[0].before, before);
+        assert_eq!(changes[0].after, after);
+    }
+    let (_, changes) = wrapped_reply_changes(
+        r#"if (part.kind === "body") return {action:"rewrite", bytes:{base64:
+            part.bytes.text === "café" ? "Y2Fmww==" : "qCE="}};"#,
+        None,
+        &["café", "!"],
+        false,
+    )
+    .await;
+    assert_eq!(changes[0].before, "é");
+    assert_eq!(changes[0].after, "è");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_edit_masks_only_letters_inside_a_secret() {
+    let marker = swage_core::secret_masking::REDACTED_SECRET;
+    for (start, end, replacement, before, after) in [
+        ("data: ca", "t\n", "r\n", "t", "r"),
+        ("data: fir", "st-secret\n", "st-secrer\n", marker, "r"),
+        ("data: fir", "st-secrer\n", "st-secret\n", "r", marker),
+        ("data: fir", "st-secret\n", "st-Xecret\n", marker, "X"),
+    ] {
+        let decision = format!(
+            r#"if (part.kind === "body" && part.bytes.text === {end:?})
+                return {{action:"rewrite", bytes:{{text:{replacement:?}}}}};"#
+        );
+        let (_, changes) = wrapped_reply_changes(&decision, None, &[start, end], false).await;
+        assert_eq!(changes[0].before, before);
+        assert_eq!(changes[0].after, after);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

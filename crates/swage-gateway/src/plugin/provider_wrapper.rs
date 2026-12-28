@@ -1226,18 +1226,27 @@ impl ReadPart {
 }
 
 /// The two byte streams from their first difference, independent of how
-/// either side divided them into parts. Until a difference is certain,
-/// only the side that has run ahead needs storage.
+/// either side divided them into parts. Keep just enough shared context
+/// to recognise a character or secret spanning the first difference.
 #[derive(Default)]
 struct ReplyBytes {
+    context: Vec<u8>,
     handed: BytesMut,
     passed: BytesMut,
     rewritten: bool,
 }
 
 impl ReplyBytes {
-    fn accept(&mut self, part: &ReadPart) {
+    fn accept(&mut self, part: &ReadPart, longest_secret: usize) {
+        let remember = |context: &mut Vec<u8>, common: &[u8]| {
+            // A UTF-8 character can share up to three leading bytes.
+            let limit = longest_secret.saturating_sub(1).max(3);
+            let keep = limit.saturating_sub(common.len());
+            context.drain(..context.len().saturating_sub(keep));
+            context.extend_from_slice(&common[common.len().saturating_sub(limit)..]);
+        };
         if self.handed.is_empty() && self.passed.is_empty() && !part.changed() {
+            remember(&mut self.context, &part.passed);
             return;
         }
         self.rewritten = true;
@@ -1250,6 +1259,9 @@ impl ReplyBytes {
             .zip(&self.passed)
             .take_while(|(a, b)| a == b)
             .count();
+        if common != 0 {
+            remember(&mut self.context, &self.handed[..common]);
+        }
         for side in [&mut self.handed, &mut self.passed] {
             if common == side.len() {
                 *side = BytesMut::new();
@@ -1273,9 +1285,34 @@ impl ReplyBytes {
             .zip(self.passed.iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        let shown = |mut bytes: BytesMut| {
-            bytes.truncate(bytes.len() - suffix);
-            match call_bytes(&mask_reply_part(&bytes.freeze(), secrets)) {
+        let shown = |bytes: BytesMut| {
+            let whole = [self.context.as_slice(), bytes.as_ref()].concat();
+            let mut start = self.context.len();
+            let mut end = whole.len() - suffix;
+            // The retained context itself can start in the middle of a
+            // character. Only inspect the two cuts, not the whole buffer.
+            while start > 0 && matches!(whole.get(start), Some(0x80..=0xbf)) {
+                start -= 1;
+            }
+            while matches!(whole.get(end), Some(0x80..=0xbf)) {
+                end += 1;
+            }
+            // Match before cropping. Even one differing letter inside a
+            // secret needs a marker, but that letter elsewhere is public.
+            let mut masked = Vec::new();
+            for secret in secret_ranges(&whole, secrets) {
+                if secret.start >= end || start == end {
+                    break;
+                }
+                if secret.end > start {
+                    masked.extend_from_slice(&whole[start..secret.start.max(start)]);
+                    masked
+                        .extend_from_slice(swage_core::secret_masking::REDACTED_SECRET.as_bytes());
+                    start = secret.end.min(end);
+                }
+            }
+            masked.extend_from_slice(&whole[start..end]);
+            match call_bytes(&masked) {
                 CallBytes::Text(text) | CallBytes::Base64(text) => text,
             }
         };
@@ -1365,13 +1402,15 @@ impl PluginReplyReader {
     fn take_rewrites(
         &mut self,
         record: &CallRecord,
+        secrets: &[String],
         accepted: bool,
         order: usize,
     ) -> Option<NewAuditEvent> {
         let mut parts = std::mem::take(&mut self.pending);
         if accepted {
             for part in &parts {
-                self.stream.accept(part);
+                self.stream
+                    .accept(part, secrets.first().map_or(0, String::len));
             }
         }
         parts.retain(ReadPart::changed);
@@ -1380,7 +1419,7 @@ impl PluginReplyReader {
         }
         let mut event = record
             .of(&self.wrapper.placed)
-            .reply_rewritten(parts, &record.secret_values());
+            .reply_rewritten(parts, secrets);
         event.metadata["location"] = json!(self.wrapper.function);
         event.metadata["reply_order"] = json!(order);
         Some(event)
@@ -1501,11 +1540,13 @@ impl WrappedCallState {
     }
 
     fn take_rewrites(&mut self, accepted: bool) -> Vec<NewAuditEvent> {
-        let record = Arc::clone(&self.record);
+        let secrets = self.record.secret_values();
         self.readers
             .iter_mut()
             .enumerate()
-            .filter_map(|(order, reader)| reader.take_rewrites(&record, accepted, order))
+            .filter_map(|(order, reader)| {
+                reader.take_rewrites(&self.record, &secrets, accepted, order)
+            })
             .collect()
     }
 
@@ -1827,12 +1868,7 @@ fn text_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Strin
         .collect()
 }
 
-/// `parts` as the record keeps them: every value in `values` masked as
-/// though the parts were one run of bytes, so a value cut across two parts
-/// is masked too. A value is replaced where it begins, and the rest of it is
-/// left out of each part it runs on into. `values` are held longest first.
-fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
-    let whole = parts.concat();
+fn secret_ranges(whole: &[u8], values: &[String]) -> Vec<std::ops::Range<usize>> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < whole.len() {
@@ -1848,6 +1884,16 @@ fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
             None => at += 1,
         }
     }
+    found
+}
+
+/// `parts` as the record keeps them: every value in `values` masked as
+/// though the parts were one run of bytes, so a value cut across two parts
+/// is masked too. A value is replaced where it begins, and the rest of it is
+/// left out of each part it runs on into. `values` are held longest first.
+fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
+    let whole = parts.concat();
+    let found = secret_ranges(&whole, values);
     let mut masked = Vec::with_capacity(parts.len());
     let mut found = found.into_iter().peekable();
     let mut start = 0;
