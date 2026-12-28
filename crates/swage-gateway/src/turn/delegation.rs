@@ -516,18 +516,23 @@ impl GatewayDelegatedContextAssembler {
                     }),
                     &model_choices,
                 );
-                Some(
-                    tools
-                        .bind(
-                            session,
-                            turn_id,
-                            conversation_position,
-                            call_hook,
-                            admission,
-                        )
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
-                )
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                let bound = tools
+                    .bind(
+                        session,
+                        turn_id,
+                        cancel_token,
+                        conversation_position,
+                        call_hook,
+                        admission,
+                    )
+                    .await;
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                Some(bound.map_err(|error| AgentError::InvalidConfig(error.to_string()))?)
             }
             None => None,
         };

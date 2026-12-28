@@ -285,7 +285,7 @@ fn propose(
         }
         paths
             .iter()
-            .map(|path| path_within(path, roots, granted).ok_or("it reaches outside the workspace"))
+            .map(|path| path_within(path, granted).ok_or("it reaches outside the workspace"))
             .collect::<Result<Vec<_>, _>>()
     };
     let writable = |paths: &[PathBuf]| {
@@ -302,7 +302,7 @@ fn propose(
             confined,
         } => {
             if let Some(directory) = directory
-                && path_within(directory, roots, granted).is_none()
+                && path_within(directory, granted).is_none()
             {
                 return Err("the command would run outside the workspace");
             }
@@ -347,15 +347,15 @@ fn propose(
     })
 }
 
-/// `path` with its links resolved, where it lies in one of the session's
-/// `roots` or in a place the session has been `granted` since, which it may
-/// use from then on.
-fn path_within(path: &Path, roots: &[PathBuf], granted: &SandboxConfig) -> Option<PathBuf> {
-    roots
+/// Resolve relative names where the program runs. Only current grants
+/// count, even if the program's own sandbox still opens its original roots.
+fn path_within(path: &Path, granted: &SandboxConfig) -> Option<PathBuf> {
+    let path = granted.working_directory.join(path);
+    granted
+        .write_paths
         .iter()
-        .chain(&granted.write_paths)
         .chain(&granted.read_only_paths)
-        .find_map(|root| crate::tool::workspace::validate_path(root, path).ok())
+        .find_map(|root| crate::tool::workspace::validate_path(root, &path).ok())
 }
 
 #[cfg(test)]
@@ -373,13 +373,12 @@ mod tests {
     }
 
     #[test]
-    fn a_path_is_the_session_s_in_its_workspace_and_where_it_was_granted_more() {
-        let roots = [PathBuf::from("/work")];
+    fn a_new_grant_opens_its_own_paths_without_rebasing_relative_names() {
         let more = Path::new("/more");
-        assert!(path_within(Path::new("/work/file"), &roots, &granted(&[])).is_some());
-        assert!(path_within(Path::new("/more/file"), &roots, &granted(&[])).is_none());
-        assert!(path_within(Path::new("/more/file"), &roots, &granted(&[more])).is_some());
-        assert!(path_within(Path::new("/elsewhere/file"), &roots, &granted(&[more])).is_none());
+        let file = Path::new("/more/file");
+        assert!(path_within(file, &granted(&[])).is_none());
+        assert!(path_within(file, &granted(&[more])).is_some());
+        assert!(path_within(Path::new("file"), &granted(&[more])).is_none());
     }
 
     #[cfg(unix)]
@@ -389,7 +388,6 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), workspace.path().join("escape")).unwrap();
         let path = workspace.path().join("escape/new-file.txt");
-        let roots = [workspace.path().to_path_buf()];
-        assert!(path_within(&path, &roots, &granted(&[])).is_none());
+        assert!(path_within(&path, &granted(&[workspace.path()])).is_none());
     }
 }

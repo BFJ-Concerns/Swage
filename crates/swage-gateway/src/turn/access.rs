@@ -65,7 +65,7 @@ pub(crate) struct TurnAccess {
     pub(super) session_id: Option<Uuid>,
     /// A delegated sandbox is provisioned before its session exists. Its
     /// placement is checked against that session as soon as it is bound.
-    pub(super) delegated_session: std::sync::OnceLock<Uuid>,
+    pub(super) delegated_session: std::sync::OnceLock<super::sandbox_policy::DelegatedTurn>,
     /// What the run that handed this turn its work could use, as it was kept
     /// with the work (`RunAccess::hand_on`).
     pub(super) handed_on: Option<RunAccess>,
@@ -541,7 +541,7 @@ impl TurnAccess {
         };
         let Some(session_id) = self
             .session_id
-            .or_else(|| self.delegated_session.get().copied())
+            .or_else(|| self.delegated_session.get().map(|child| child.session_id))
         else {
             // Provisioning only. bind_placement checks the child session
             // before the worker can make its first call.

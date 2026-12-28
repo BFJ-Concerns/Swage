@@ -2055,6 +2055,30 @@ async fn a_command_antigravity_was_running_as_its_turn_ended_is_shown_as_cancell
 }
 
 #[tokio::test]
+async fn a_program_loses_reads_in_a_withdrawn_folder_except_where_still_granted() {
+    let session = Session::new(Program::Antigravity).await;
+    let workspace = session.workspace();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(move |mut stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                let notes = workspace.join("notes.md");
+                assert!(leave_for(&mut stage, reading(&notes)).await);
+                std::fs::write(workspace.with_file_name("withdrawn"), "").unwrap();
+                assert!(!leave_for(&mut stage, reading(&notes)).await);
+                assert!(leave_for(&mut stage, reading(&workspace.join(".git/config"))).await);
+                assert!(!leave_for(&mut stage, reading(Path::new("notes.md"))).await);
+                antigravity_ends(&mut stage, &prompt, "Done.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    assert!(ran.questions().is_empty());
+}
+
+#[tokio::test]
 async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
     let mut session = Session::new(Program::Antigravity).await;
     session.answers = vec![ApprovalDecisionValue::Approved];
@@ -2068,10 +2092,7 @@ async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
         )
         .await;
     assert_eq!(ran.questions(), ["file_write"]);
-    assert_eq!(
-        session.actions().await[0]["reason"],
-        "it changes a place the session may only read"
-    );
+    assert_eq!(session.actions().await[0]["allowed"], false);
 }
 
 /// The program's sandbox goes on opening what the session has lost, so a

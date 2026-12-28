@@ -270,6 +270,13 @@ impl Live {
     }
 }
 
+/// The worker that takes over the provisioned sandbox once its turn exists.
+pub(super) struct DelegatedTurn {
+    pub(super) session_id: Uuid,
+    turn_id: Uuid,
+    stop: CancellationToken,
+}
+
 /// A turn's sandbox for the whole turn: each tool call runs in the sandbox
 /// the record gives at that call. It is the [`Sandbox`] the turn's executor
 /// and shutdown guard hold, whichever sandbox is running behind it.
@@ -363,15 +370,22 @@ impl TurnSandbox {
     pub(super) async fn bind_placement(
         &self,
         session_id: Uuid,
+        turn_id: Uuid,
+        stop: &CancellationToken,
     ) -> Result<(), swage_core::SandboxError> {
         let access = &self.source.access;
+        let child = access.delegated_session.get_or_init(|| DelegatedTurn {
+            session_id,
+            turn_id,
+            stop: stop.clone(),
+        });
+        if child.session_id != session_id || child.turn_id != turn_id {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "the worker's sandbox belongs to another turn".into(),
+            });
+        }
         if !super::worker_placement_metadata_present(access.session_metadata.as_ref()) {
             return Ok(());
-        }
-        if *access.delegated_session.get_or_init(|| session_id) != session_id {
-            return Err(swage_core::SandboxError::Unavailable {
-                message: "the worker's folder belongs to another session".into(),
-            });
         }
         let Some(live) = &self.live else {
             return Ok(());
@@ -453,6 +467,16 @@ impl TurnSandbox {
         Ok(Some(current.downgrade()))
     }
 
+    fn stopped(&self) -> bool {
+        self.ended.is_cancelled()
+            || self
+                .source
+                .access
+                .delegated_session
+                .get()
+                .is_some_and(|child| child.stop.is_cancelled())
+    }
+
     /// Bring `current` up to the record at `revision`. A failure leaves it
     /// behind the count, so every later call tries again and is refused
     /// until the derivation succeeds.
@@ -461,7 +485,7 @@ impl TurnSandbox {
         current: &mut Live,
         revision: u64,
     ) -> Result<(), swage_core::SandboxError> {
-        if self.ended.is_cancelled() {
+        if self.stopped() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
@@ -479,6 +503,12 @@ impl TurnSandbox {
             current.revision = revision;
             return Ok(());
         }
+        // The worker can be stopped while its folder or signing setup is read.
+        if self.stopped() {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "the turn stopped before its sandbox could restart".into(),
+            });
+        }
         let build = build_turn_sandbox(
             &self.source.access.state,
             &self.source.access.config,
@@ -486,7 +516,9 @@ impl TurnSandbox {
             self.egress.clone(),
         )
         .await?;
-        let refused = if build.backend != self.backend {
+        let refused = if self.stopped() {
+            Some("the turn stopped while its sandbox restarted".into())
+        } else if build.backend != self.backend {
             Some(format!(
                 "the turn's sandbox could not be started again as it was ({:?}, now {:?}), \
                  and a turn keeps the isolation it started at",
@@ -534,7 +566,11 @@ impl TurnSandbox {
         &self,
         reach: &swage_sandbox::SandboxConfig,
     ) -> Result<(), swage_core::StorageError> {
-        let (entity_kind, entity_id) = match (self.source.turn_id, self.source.access.session_id) {
+        let (turn_id, session_id) = self.source.access.delegated_session.get().map_or(
+            (self.source.turn_id, self.source.access.session_id),
+            |child| (Some(child.turn_id), Some(child.session_id)),
+        );
+        let (entity_kind, entity_id) = match (turn_id, session_id) {
             (Some(turn_id), _) => ("turn", turn_id.to_string()),
             (None, Some(session_id)) => ("session", session_id.to_string()),
             // A dispatcher built for no turn and no session: the gateway's
@@ -547,7 +583,7 @@ impl TurnSandbox {
             .storage
             .create_audit_event(swage_storage::NewAuditEvent {
                 id: format!("sandbox-policy-changed-{}", Uuid::new_v4()),
-                session_id: self.source.access.session_id,
+                session_id,
                 entity_kind: entity_kind.into(),
                 entity_id,
                 event_kind: "sandbox_policy_changed".into(),
@@ -573,7 +609,7 @@ impl Sandbox for TurnSandbox {
         stop: Option<&swage_tool::call_stop::CallStop>,
         environment: &[(String, String)],
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
-        if self.ended.is_cancelled() {
+        if self.stopped() {
             return Err(swage_core::SandboxError::Unavailable {
                 message: "the turn's sandbox has shut down".into(),
             });
@@ -966,6 +1002,106 @@ mod tests {
         std::os::unix::fs::symlink(&private, &worktree).unwrap();
         let error = sandbox.policy().await.err().expect("a refusal").to_string();
         assert!(error.contains("no current workspace grant"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_worker_does_not_replace_its_sandbox_when_binding_its_folder() {
+        use crate::turn::*;
+        use swage_storage::{NewSession, NewThread, NewTurn, TurnState, fixtures::new_session};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let config = sandboxed_turn_config();
+        let (state, topic_id) = sandboxed_gateway(fixture.path(), config.clone(), vec![]).await;
+        attach_working_folder(&state, topic_id, &folder, &["read", "write"]).await;
+        let metadata = serde_json::json!({
+            WORKER_PLACEMENT_CWD_METADATA_KEY: folder,
+            WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY: true,
+            WORKER_PLACEMENT_AUTHORITY_PATH_METADATA_KEY: folder,
+            WORKER_PLACEMENT_AUTHORITY_CONTEXT_METADATA_KEY: Uuid::new_v4(),
+        });
+        let agent_config = AgentConfig::new("worker").with_workspace(&folder, vec![folder.clone()]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let build = build_gateway_dispatcher(
+            &state,
+            GatewayDispatcherRequest {
+                admission: None,
+                tool_surface: None,
+                browser: None,
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: Some(&metadata),
+                topic_id: Some(topic_id),
+                active_workspace_attachment_id: None,
+                ws_tx: tx.clone(),
+                session_id: None,
+                turn_id: Some(Uuid::new_v4()),
+                call_hook: None,
+                conversation_position: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let session = state
+            .storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                metadata: Some(metadata),
+                ..new_session(topic_id)
+            })
+            .await
+            .unwrap();
+        let thread = swage_storage::ThreadStore::create(
+            &*state.storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = state
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Pending,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let assembler = delegation::delegated_context_assembler(
+            state.clone(),
+            state.topic_store.general_scope().await.unwrap(),
+            config,
+            session.agent_id.clone(),
+            ResolvedToolRoot::worker_placement(folder.clone()),
+            tx,
+            build.rule_sources.record(&build.dispatcher),
+            Default::default(),
+            build.dispatcher.offered(),
+            build.delegated_tools,
+            None,
+            crate::work_behind::Behind::NOTHING,
+        );
+        attach_working_folder(&state, topic_id, &folder, &["read"]).await;
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let result = assembler
+            .assemble(&session, turn.id, vec![], &stop, None)
+            .await;
+        build.sandbox_guard.unwrap().shutdown().await.unwrap();
+        let events = state.storage.list_audit_events().await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.event_kind == "sandbox_policy_changed"),
+            "a replacement policy was taken after Stop"
+        );
+        assert!(matches!(result, Err(error) if matches!(error.error, AgentError::Cancelled)));
     }
 
     /// The two rules of this module's header, end to end. The policy's
