@@ -3891,10 +3891,12 @@ async fn a_field_something_was_hidden_in_stays_hidden() {
     assert!(!pin.read.contains("value=\"428\""), "{}", pin.read);
     assert!(!pin.picture, "no picture shows a PIN");
     // It is too short to look for in a picture of whatever comes next.
-    pin.agent
+    let next = pin
+        .agent
         .navigate(&pages.site.url("/fields"))
         .await
         .expect("go on");
+    assert!(next.pictures_withheld, "{}", next.output);
     assert!(!pictured(&pin.agent).await, "nor of the page after it");
 
     // The code's field says it is for a name by the time it is handed back,
@@ -5892,6 +5894,48 @@ async fn reloading_a_failed_address_clears_the_notice_only_when_it_opens() {
     .await;
     assert!(next["problem"].is_null(), "{}", next["problem"]);
     close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_and_agent_are_told_when_a_code_stops_pictures() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().unwrap();
+    let agent = BrowserTurn::new(pages.host.clone(), session.into(), &pages.browser);
+    let url = pages.site.url("/digits?advance");
+    let original = agent.navigate(&url).await.unwrap();
+    assert!(!original.pictures_withheld);
+    let (_, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    let id = taken["id"].as_str().unwrap();
+    let view = view_until(&pages.router, id, |v| part(v, "field", "Digit 1").is_some()).await;
+    assert_eq!(view["agent_pictures_withheld"], false);
+    act(&pages.router, id, fill("Digit 1", SITE_CODE)(&view)).await;
+    let view = view_until(&pages.router, id, |v| {
+        part(v, "text", "Your code: 493817").is_some()
+    })
+    .await;
+    assert_eq!(view["agent_pictures_withheld"], true);
+    assert_eq!(
+        close_page(&pages.router, id, true).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let read = agent.snapshot().await.unwrap();
+    assert!(read.pictures_withheld);
+    assert!(!read.output.contains(SITE_CODE));
+    assert!(!pictured(&agent).await);
+    let next = agent.navigate(&url).await.unwrap();
+    assert!(next.pictures_withheld);
+    assert!(!pictured(&agent).await);
     pages.host.shutdown().await;
 }
 

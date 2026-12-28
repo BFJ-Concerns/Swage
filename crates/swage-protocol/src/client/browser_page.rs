@@ -82,6 +82,10 @@ pub struct BrowserPageView {
     pub window: String,
     /// Whether this is a window the page opened, over the page itself.
     pub popup: bool,
+    /// Private input has ruled out pictures for the agent until this page closes.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub agent_pictures_withheld: bool,
     /// The page as a picture. Absent while it cannot be drawn, as when it is
     /// waiting on a `dialog`.
     pub picture: Option<BrowserPagePicture>,

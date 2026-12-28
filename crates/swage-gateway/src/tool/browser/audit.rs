@@ -181,6 +181,7 @@ impl BrowserAudit {
                 "target_name": target.map(|target| &target.name),
                 "navigated": receipt.navigated,
                 "message_box": receipt.message_box,
+                "pictures_withheld": receipt.pictures_withheld,
                 "artifacts": {"full_snapshot": artifacts[0], "screenshot": artifacts[1]},
             }),
         }

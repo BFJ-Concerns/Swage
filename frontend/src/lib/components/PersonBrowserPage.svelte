@@ -222,6 +222,9 @@
       <div class="way-out">
         {#if sessionId}
           <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
+          {#if view?.agent_pictures_withheld}
+            <p class="notice" role="status">To protect what you typed, the agent gets no pictures until this page closes. It can still read the text. A page opened afresh can be pictured.</p>
+          {/if}
           <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={ending !== null} onclick={() => void close("finish")}>Hand back to agent</button>
           <button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close without finishing</button>
         {:else}

@@ -861,6 +861,7 @@ mod tests {
             refs: Default::default(),
             registered_values: Default::default(),
             message_box: None,
+            pictures_withheld: false,
         };
         let shot = observation_json(
             observation(),
@@ -1404,6 +1405,7 @@ mod tests {
             refs: Default::default(),
             registered_values: browser.registered_values(),
             message_box: None,
+            pictures_withheld: false,
         };
         let absolute = tool_output_artifact_path(&ctx, "snapshot.txt").absolute;
         let artifact = write_full_snapshot(&ctx, browser, &observation)

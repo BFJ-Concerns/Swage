@@ -1441,6 +1441,11 @@
             "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
             "type": "string"
           },
+          "agent_pictures_withheld": {
+            "default": false,
+            "description": "Private input has ruled out pictures for the agent until this page closes.",
+            "type": "boolean"
+          },
           "dialog": {
             "anyOf": [
               {

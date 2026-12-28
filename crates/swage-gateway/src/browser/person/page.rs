@@ -338,6 +338,7 @@ impl PersonPage {
     ) -> Arc<Self> {
         session.release_unfinished_navigation().await;
         let now = Instant::now();
+        let typed = Typed::continuing(session.no_pictures);
         let person = Arc::new(Self {
             id: Uuid::new_v4(),
             session_id,
@@ -368,7 +369,7 @@ impl PersonPage {
                 closed: Vec::new(),
                 setting_up: None,
                 opening: None,
-                typed: Typed::default(),
+                typed,
                 typing_in: None,
                 pressed: None,
                 key_down: None,
@@ -713,6 +714,8 @@ impl PersonPage {
             address: address.unwrap_or_default(),
             title,
             window: page.target_id().as_ref().to_owned(),
+            agent_pictures_withheld: self.session_id.is_some()
+                && self.now().typed.pictures_withheld(),
             popup: page.target_id() != self.page.target_id(),
             picture,
             parts,
@@ -1999,6 +2002,7 @@ fn stamp(view: &BrowserPageView) -> String {
         &view.title,
         &view.window,
         view.popup,
+        view.agent_pictures_withheld,
         &view.parts,
         view.parts_missing,
         &view.dialog,
@@ -2040,6 +2044,7 @@ mod tests {
             title: "Example".into(),
             window: "page".into(),
             popup: false,
+            agent_pictures_withheld: false,
             picture: Some(BrowserPagePicture {
                 jpeg_base64: "AAAA".into(),
                 width: 400,

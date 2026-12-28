@@ -88,6 +88,8 @@ pub struct BrowserObservation {
     pub url: String,
     pub title: String,
     pub snapshot_seq: u64,
+    /// Whether private input prevents pictures until the page closes.
+    pub pictures_withheld: bool,
     pub full_snapshot: Option<String>,
     pub refs: RefTable,
     pub(crate) registered_values: Arc<Vec<String>>,
@@ -614,6 +616,7 @@ pub(crate) struct BrowserActionReceipt {
     pub url_after: Option<String>,
     pub title_after: Option<String>,
     pub navigated: Option<bool>,
+    pub pictures_withheld: bool,
     /// The message box the call left the page showing.
     pub message_box: Option<BrowserPageDialog>,
 }
@@ -651,6 +654,7 @@ impl BrowserActionReceipt {
         self.url_after = Some(observation.url.clone());
         self.title_after = Some(observation.title.clone());
         self.message_box.clone_from(&observation.message_box);
+        self.pictures_withheld = observation.pictures_withheld;
     }
 }
 
@@ -2092,6 +2096,12 @@ impl BrowserTurn {
             let held_back: String = stopped.into_iter().map(|hop| hop.note(&secrets)).collect();
             observation.output.insert_str(0, &held_back);
         }
+        if observation.pictures_withheld {
+            observation.output.insert_str(
+                0,
+                &format!("{}\n\n", result_definition::SCREENSHOTS_WITHHELD),
+            );
+        }
         Ok((observation, actual_url))
     }
 
@@ -2152,6 +2162,7 @@ impl BrowserTurn {
                 url,
                 title: String::new(),
                 snapshot_seq: page.snapshot_seq,
+                pictures_withheld: page.no_pictures,
                 full_snapshot: rendered.full_output,
                 refs: rendered.refs,
                 registered_values,
@@ -2229,6 +2240,7 @@ impl BrowserTurn {
                     url,
                     title,
                     snapshot_seq: page.snapshot_seq,
+                    pictures_withheld: page.no_pictures,
                     full_snapshot: rendered.full_output,
                     refs: rendered.refs,
                     registered_values,
@@ -2255,6 +2267,7 @@ impl BrowserTurn {
                 url,
                 title,
                 snapshot_seq: page.snapshot_seq,
+                pictures_withheld: page.no_pictures,
                 full_snapshot: rendered.full_output,
                 refs: rendered.refs,
                 registered_values,
