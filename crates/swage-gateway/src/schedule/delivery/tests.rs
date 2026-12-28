@@ -621,3 +621,25 @@ async fn one_destination_can_be_sent_to_while_another_keeps_refusing() {
     assert_eq!(done.state, ScheduleRunState::Completed);
     assert_eq!(next(&done), [false, false, false]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_read_while_sending_is_told_when_it_can_retry() {
+    use swage_protocol::client::websocket::ServerEvent;
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let refuses = Destination::new([Status(503)]).await;
+    let id = schedule(state, "echo report", to(&[&refuses])).await;
+    let run = fixture.run(id).await;
+
+    // Hold the interval between recording a refusal and releasing the run
+    // open, so the other page always finishes its read inside that interval.
+    let sending = SendingRun::begin(state, run.id).unwrap();
+    assert!(!latest_run(state, id).await.deliveries[0].next_to_send);
+    let mut events = state.broadcast.subscribe();
+    drop(sending);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(ServerEvent::SchedulesChanged)
+    ));
+    assert!(latest_run(state, id).await.deliveries[0].next_to_send);
+}
