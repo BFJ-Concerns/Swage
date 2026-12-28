@@ -126,8 +126,8 @@ export interface EntryEdit extends Saved {
   // saved, so a tag somebody else has added meanwhile is still there.
   removed: readonly string[];
   added: readonly string[];
-  /** The change awaiting an answer, even when the catalogue already shows it. */
-  pendingTags?: { added: readonly string[]; removed: readonly string[] };
+  /** A tag sent from the input, and the tags explicitly edited since Save. */
+  pendingTags?: { input: string; changed: readonly string[] };
   /** A further tag as it is being typed, not yet added to the rest. */
   newTag: string;
 }

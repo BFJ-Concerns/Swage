@@ -1546,6 +1546,85 @@ describe("changing a library entry from the library page", () => {
     expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
   });
 
+  for (const action of ["add", "remove"] as const) {
+    it.each([true, false])(`respects a newer reversal of a pending ${action} unless chosen again (chosen again: %s)`, async (again) => {
+      const adding = action === "add";
+      const initial = adding ? ["ops"] : ["ops", "daily"];
+      const { form, type, pending, update, saved, refresh } = await editingLiveEntry(initial);
+      if (adding) type("Tag to add", "daily");
+      else button("Remove tag daily", form).click();
+      flushSync();
+      button("Save", form).click();
+      const committed = { ...saved, tags: adding ? ["ops", "daily"] : ["ops"] };
+      await refresh(committed);
+      await refresh({ ...saved, tags: [...initial, "north"], updated_at: "2026-10-03T10:00:00Z" });
+      if (again) {
+        if (!adding) type("Tag to add", "daily");
+        button("Add tag", form).click();
+        flushSync();
+        if (!adding) button("Remove tag daily", form).click();
+        flushSync();
+      }
+      type("Entry description", "Morning");
+      pending.resolve(committed);
+      await settled();
+      expect(form.textContent?.includes("daily")).toBe(again ? adding : !adding);
+      expect(form.textContent).toContain("north");
+      button("Save", form).click();
+      await settled();
+      expect(update).toHaveBeenLastCalledWith("saved", {
+        description: "Morning",
+        ...(again ? { [adding ? "add_tags" : "remove_tags"]: ["daily"] } : {}),
+      });
+    });
+  }
+
+  for (const action of ["input", "chip", "removal"] as const) {
+    it.each(["before", "after"])(`keeps an undo of a pending ${action} when the catalogue refreshes %s a lost reply`, async (order) => {
+      const removing = action === "removal";
+      const { form, type, pending, update, saved, refresh } = await editingLiveEntry(removing ? ["ops", "daily"] : ["ops"]);
+      if (removing) button("Remove tag daily", form).click();
+      else type("Tag to add", "daily");
+      if (action === "chip") button("Add tag", form).click();
+      flushSync();
+      button("Save", form).click();
+      flushSync();
+      if (removing) {
+        type("Tag to add", "daily");
+        button("Add tag", form).click();
+      } else if (action === "input") type("Tag to add", "");
+      else button("Remove tag daily", form).click();
+      flushSync();
+      const committed = { ...saved, tags: removing ? ["ops"] : ["ops", "daily"] };
+      if (order === "before") {
+        await refresh(committed);
+        expect(form.textContent?.includes("daily")).toBe(removing);
+      }
+      pending.reject(new TypeError("Failed to fetch"));
+      await settled();
+      if (order === "after") await refresh(committed);
+      expect(form.querySelector('[role="alert"]')).not.toBeNull();
+      expect(form.textContent?.includes("daily")).toBe(removing);
+      button("Save", form).click();
+      await settled();
+      expect(update).toHaveBeenLastCalledWith("saved", { [removing ? "add_tags" : "remove_tags"]: ["daily"] });
+    });
+  }
+
+  it("keeps a replacement typed during a save whose reply is lost", async () => {
+    const { form, type, pending, update, saved, refresh } = await editingLiveEntry();
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    flushSync();
+    type("Tag to add", "weekly");
+    await refresh(saved);
+    pending.reject(new TypeError("Failed to fetch"));
+    await settled();
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["weekly"], remove_tags: ["daily"] });
+  });
+
   it("keeps the confirmed tag for retry when the save fails", async () => {
     const { form, type, pending, update } = await editingLiveEntry();
     type("Tag to add", "daily");
@@ -1581,7 +1660,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("changes an entry's tags on the entry itself, sending only what the person altered", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { store, form, field, type } = showEntry();
     expect(field("Entry name").value).toBe("Plan");
@@ -1603,7 +1682,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("renames and redescribes an entry, and will not save one without a name or a description", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry();
     type("Entry name", "  ");
@@ -1631,7 +1710,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("keeps a tag that holds a comma whole, one the entry has and one that is added", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry(["ops", "plans, north"]);
     const kept = Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), (tag) => tag.textContent);
@@ -1646,7 +1725,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("keeps a tag somebody else added while the form was open, when another is added beside it", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { store, form, type } = showEntry();
     // Added elsewhere, and the catalogue was read again on the signal.
@@ -1662,7 +1741,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
     type("Entry name", "Morning plan");
@@ -1690,7 +1769,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry();
     type("Tag to add", "daily");
@@ -1723,7 +1802,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("adds no second spelling of a tag the entry has", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry(["research"]);
     type("Tag to add", "Research");
@@ -1738,7 +1817,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("leaves the tags alone where one taken off is put back before saving", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry(["ops", "plans, north"]);
     button("Remove tag plans, north", form).click();
@@ -1757,7 +1836,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry(["ops", "daily"]);
     button("Remove tag ops", form).click();
@@ -1787,7 +1866,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry();
     type("Tag to add", "daily");
@@ -1811,7 +1890,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("takes one tag off an entry and leaves the rest as they were", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form } = showEntry(["ops", "plans, north"]);
     button("Remove tag ops", form).click();
@@ -1822,7 +1901,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("sends no tags when none was added or taken off", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry(["ops", "plans, north"]);
     type("Entry description", "A plan for the north");
@@ -1835,7 +1914,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
     type("Entry name", "Morning plan");
@@ -1864,7 +1943,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
     type("Tag to add", "daily");
@@ -1888,7 +1967,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
     type("Entry name", "Morning plan");
@@ -1911,7 +1990,7 @@ describe("changing a library entry from the library page", () => {
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
+      .mockResolvedValue({ ...entry("saved", "Plan"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const { form, type } = showEntry();
     type("Entry name", "Morning plan");
@@ -1969,7 +2048,7 @@ describe("changing a library entry from the library page", () => {
     form?.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)?.value;
 
   it("keeps what was typed for one entry when a second is changed, and saves each as its own", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...entry("second", "Night rota"), modules: [] });
     onTestFinished(() => update.mockRestore());
     const store = fakeStore(surface([]));
     Object.assign(store, { library: [entry("first", "Plan"), entry("second", "Rota")] });

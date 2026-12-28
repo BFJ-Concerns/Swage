@@ -196,20 +196,37 @@
     store.drafts.entries.change(entryId, change);
   }
 
-  // A live refresh may already show the save that is awaiting an answer.
-  // Keep a confirmation of that change in the draft until it settles, and
-  // reflect an undo immediately even if the catalogue now shows the tag.
-  function setTag(entryId: string, edit: EntryEdit, tag: string, keep: boolean): void {
+  // During a save, the catalogue can show the write, miss it or already
+  // show somebody else's next edit. Keep each explicit choice until the
+  // answer, even if the catalogue happens to agree with it right now.
+  function setTag(entryId: string, edit: EntryEdit, tag: string, keep: boolean, typed?: string): void {
+    const pending = edit.pendingTags;
     const listed = tagsOf(entryId, edit).includes(tag);
+    const clearInput = typed === undefined && (keep || tagAsKept(edit.newTag) === tag);
     changeEdit(entryId, {
-      newTag: keep || tagAsKept(edit.newTag) === tag ? "" : edit.newTag,
-      added: keep && (!listed || edit.pendingTags?.added.includes(tag))
+      newTag: typed ?? (clearInput ? "" : edit.newTag),
+      pendingTags: pending && {
+        input: clearInput ? "" : pending.input,
+        changed: withTag(pending.changed, tag),
+      },
+      added: keep && (pending || !listed)
         ? withTag(edit.added, tag)
         : edit.added.filter((added) => added !== tag),
-      removed: !keep && (listed || edit.pendingTags?.removed.includes(tag))
+      removed: !keep && (pending || listed)
         ? withTag(edit.removed, tag)
         : edit.removed.filter((removed) => removed !== tag),
     });
+  }
+
+  function typeTag(entryId: string, edit: EntryEdit, newTag: string): void {
+    const pending = edit.pendingTags;
+    if (!pending?.input) {
+      changeEdit(entryId, { newTag });
+      return;
+    }
+    // Replacing the input undoes the tag sent straight from it. Pressing
+    // Add instead confirms it and frees the input for a different tag.
+    setTag(entryId, edit, pending.input, tagAsKept(newTag) === pending.input, newTag);
   }
 
   // Save the edit as a change to the entry itself. Only what the person
@@ -226,7 +243,8 @@
     const typed = tagAsKept(sent.newTag);
     const added = tagsOf(entryId, sent).includes(typed) ? sent.added : withTag(sent.added, typed);
     const taken = sent.removed.filter((tag) => tag !== typed);
-    changeEdit(entryId, { pendingTags: { added, removed: taken } });
+    const input = added.includes(typed) && !sent.added.includes(typed) ? typed : "";
+    changeEdit(entryId, { pendingTags: { input, changed: [] } });
     const answer = store.drafts.entries.send(entryId);
     let saved: LibraryEntryResponse;
     try {
@@ -245,20 +263,13 @@
     // showed it and is measured against that: this answer is none of its
     // own, and would have its next save send the older name back.
     answer((held) => {
-      // What is left of the change to the tags, now that the entry holds
-      // the change as it was sent: what was taken off or added since the
-      // save went out, and what was sent and has been undone since. A tag
-      // taken off, saved so and put back is to be added again, and one
-      // added, saved so and taken off is to be taken off.
-      const sameInput = tagAsKept(held.newTag) === typed;
-      const removed = [...new Set([
-        ...held.removed.filter((tag) => !taken.includes(tag) && !(sameInput && tag === typed)),
-        ...added.filter((tag) => !held.added.includes(tag) && !(sameInput && tag === typed)),
-      ])];
-      const stillToAdd = [...new Set([
-        ...held.added.filter((tag) => !added.includes(tag)),
-        ...taken.filter((tag) => !held.removed.includes(tag)),
-      ])];
+      const listed = store.library.find((entry) => entry.id === entryId);
+      const latest = listed && later(listed.updated_at, saved.updated_at) ? listed : saved;
+      // Only choices made since Save can still be outstanding. Compare
+      // those with the newest row, including a reversal by another editor.
+      const changed = held.pendingTags?.changed ?? [];
+      const removed = held.removed.filter((tag) => changed.includes(tag) && latest.tags.includes(tag));
+      const stillToAdd = held.added.filter((tag) => changed.includes(tag) && !latest.tags.includes(tag));
       const nameAsSent = held.name === sent.name;
       const descriptionAsSent = held.description === sent.description;
       if (
@@ -276,8 +287,6 @@
       // send the older text back over theirs. A field typed in since the
       // save went out is theirs, even where they have put it back as it
       // was before.
-      const listed = store.library.find((entry) => entry.id === entryId);
-      const latest = listed && later(listed.updated_at, saved.updated_at) ? listed : saved;
       const from = {
         name: latest.name,
         description: latest.description,
@@ -473,7 +482,7 @@
                 label="Entry tags"
                 tags={tagsAfter(tagsOf(entry.id, edit), edit)}
                 typed={edit.newTag}
-                onTyped={(newTag) => changeEdit(entry.id, { newTag })}
+                onTyped={(newTag) => typeTag(entry.id, edit, newTag)}
                 onAdd={(tag) => setTag(entry.id, edit, tag, true)}
                 onRemove={(tag) => setTag(entry.id, edit, tag, false)}
               />
