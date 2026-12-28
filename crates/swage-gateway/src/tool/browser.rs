@@ -199,7 +199,7 @@ async fn reach_site(
             access
                 .record(&reported, standing, &Decision::Taken, &call)
                 .await?;
-            access.keep(site(&host)).await;
+            access.keep(site(&host), &Decision::Taken).await;
             Ok(SiteReach::Decided)
         }
         Standing::CannotHave => {
@@ -243,7 +243,7 @@ async fn ask_for_site(
             return Err(QuestionError::Unavailable);
         }
         if answer.is_ok() {
-            access.keep(site).await;
+            access.keep(site, &decision).await;
         }
     }
     answer.map(drop)
@@ -269,15 +269,16 @@ async fn have_site_handed_back(
     }
     let mut reported = host.to_owned();
     mask_record_text(&mut reported, &browser.registered_values());
+    let decision = Decision::Allowed(swage_protocol::client::question::AnswerScope::Once);
     access
         .record(
             &site(&reported),
             standing,
-            &Decision::Allowed(swage_protocol::client::question::AnswerScope::Once),
+            &decision,
             &RecordedCall::new(tool_name, ctx),
         )
         .await?;
-    access.keep(site(host)).await;
+    access.keep(site(host), &decision).await;
     Ok(())
 }
 
@@ -1453,6 +1454,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(opens(&sent).await, "{host} was handed to this work");
+            let handed = sent.0.access.as_ref().unwrap().hand_on().await;
+            let stored = handed.stored_for_later();
+            let later = crate::turn::Limits::from_stored(stored.as_ref()).unwrap();
+            assert!(
+                !opens(&ask(host, later)).await,
+                "{host} was not given to later runs"
+            );
             assert!(!opens(&ask(host, sender())).await, "and to no other");
 
             pages.forget_site(host, Some(&page));

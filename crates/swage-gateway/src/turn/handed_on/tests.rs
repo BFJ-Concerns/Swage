@@ -684,29 +684,7 @@ async fn a_saved_workflow_keeps_the_limits_of_the_agent_that_wrote_it() {
         .await
         .unwrap()
         .remove(0);
-    let run = async || {
-        let started = crate::workflow::start_saved_run(
-            axum::extract::State(gateway.state.clone()),
-            crate::error::Path(script.id),
-            crate::error::Json(swage_protocol::client::workflow::StartWorkflowRunRequest {
-                args: Value::Null,
-                budget: None,
-            }),
-        )
-        .await
-        .expect("the run starts");
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let run = gateway.state.storage.get_workflow_run(started.0.id).await;
-                if run.unwrap().unwrap().state != "running" {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the run ends");
-    };
+    let run = || crate::turn::test_support::run_saved(&gateway.state, script.id);
     run().await;
     assert!(!gateway.wrote("agents"));
 
@@ -805,7 +783,13 @@ fn whoever_changes_work_settles_what_it_keeps() {
             ..RunAccess::default()
         })
     };
-    let kept = having("/srv/made").after_changing(having("/srv/changed"));
+    let after_changing = |editor: Limits, previous: Limits| {
+        let stored = editor
+            .after_changing(previous.stored().as_ref(), &Default::default())
+            .unwrap();
+        Limits::from_stored(stored.as_ref()).unwrap()
+    };
+    let kept = after_changing(having("/srv/made"), having("/srv/changed"));
     let account = kept.0.as_ref().unwrap();
     assert_eq!(account.standing(&folder("/srv/both")), Standing::Has);
     for one in ["/srv/made", "/srv/changed"] {
@@ -814,10 +798,10 @@ fn whoever_changes_work_settles_what_it_keeps() {
     assert_eq!(Limits::from_stored(kept.stored().as_ref()).unwrap(), kept);
 
     assert_eq!(
-        having("/srv/a").after_changing(Limits::NONE),
+        after_changing(having("/srv/a"), Limits::NONE),
         having("/srv/a")
     );
-    assert_eq!(Limits::NONE.after_changing(having("/srv/a")), Limits::NONE);
+    assert_eq!(after_changing(Limits::NONE, having("/srv/a")), Limits::NONE);
 }
 
 #[test]
@@ -952,4 +936,54 @@ fn an_answer_about_one_act_counts_only_where_the_handing_run_had_it() {
     };
     assert_eq!(both(strict.access), vec![act("send")]);
     assert_eq!(both(free.access), vec![act("send"), act("delete")]);
+}
+
+/// A remembered answer the maker had is checked anew when the person
+/// starts the saved script, even when the worker itself runs freely.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_workflows_worker_is_refused_after_forget() {
+    let gateway = Gateway::answering(|notes| {
+        vec![
+            call(
+                "workflow_save",
+                json!({
+                    "action": "save", "name": "writer", "source": "return await agent('Write it');",
+                }),
+            ),
+            done(),
+            write(notes, "before"),
+            done(),
+            write(notes, "after"),
+            done(),
+        ]
+    })
+    .await;
+    let answer = crate::turn::test_support::remember_for_test(
+        &gateway.state,
+        crate::turn::test_support::location_question(gateway.notes.path(), LocationAccess::Write),
+        RememberedFor::Everywhere,
+    )
+    .await;
+    gateway.person_writes_in(gateway.strict).await;
+    let topic = gateway.storage.general_scope().await.unwrap();
+    let script = gateway
+        .state
+        .storage
+        .list_workflow_scripts(topic.id)
+        .await
+        .unwrap()
+        .remove(0);
+    crate::turn::test_support::run_saved(&gateway.state, script.id).await;
+    assert!(gateway.wrote("before"));
+    gateway
+        .state
+        .storage
+        .forget_answer(answer, "operator_http", None)
+        .await
+        .unwrap();
+    crate::turn::test_support::run_saved(&gateway.state, script.id).await;
+    assert!(!gateway.wrote("after"));
+    let refused = gateway.refused().await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].1);
 }

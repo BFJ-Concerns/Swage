@@ -129,12 +129,12 @@ pub struct RunAccess {
     /// the run hands on is held to what the run had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Uuid>,
-    /// The answers this run could use when it made or changed a
-    /// schedule. Each firing checks that they still apply there.
+    /// The remembered answers this run could use when it saved work
+    /// for later. Each new run checks that they still apply there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_answers: Vec<Uuid>,
-    /// What remains open without remembered answers. A worker can go
-    /// on to make a schedule, so this distinction travels with the work.
+    /// What remains open without any answers. A worker can go on to
+    /// save work for later, so this distinction travels with the work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent: Option<Box<Grants>>,
     /// What the run that handed on this work could use.
@@ -153,7 +153,7 @@ pub struct Grants {
 }
 
 impl RunAccess {
-    /// Keep separately what the work had before applying remembered answers.
+    /// Keep separately what the work had before applying any answers.
     pub fn keep_independent(&mut self, base: Self) {
         self.independent = (base.held != self.held
             || base.reviewed != self.reviewed
@@ -169,7 +169,7 @@ impl RunAccess {
             });
     }
 
-    /// Leave only what the work had without the person's remembered answers.
+    /// Leave only what the work had without the person's answers.
     pub fn without_answers(mut self) -> Self {
         if let Some(base) = self.independent.take() {
             self.held = base.held;

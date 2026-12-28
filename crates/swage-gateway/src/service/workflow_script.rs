@@ -103,7 +103,7 @@ pub async fn create_workflow_script(
             delivery_grant: draft.delivery_grant,
             captured_sources_grant: draft.captured_sources_grant,
             authoring_session_id: draft.authoring_session_id,
-            limits_handed_on: draft.limits.stored(),
+            limits_handed_on: draft.limits.stored_for_later(),
         })
         .await
         .map_err(GatewayError::from)?;
@@ -182,8 +182,12 @@ pub async fn update_workflow_script(
 
     let limits = edit
         .limits
-        .after_changing(Limits::from_stored(record.limits_handed_on.as_ref())?)
-        .stored();
+        .kept_for_later(
+            state,
+            record.limits_handed_on.as_ref(),
+            crate::question::workflow_place(state, record.topic_id),
+        )
+        .await?;
 
     if description.is_some()
         || edit.delivery_grant.is_some()

@@ -1,9 +1,9 @@
 //! The limits that go with work one agent hands on.
 //!
-//! They are the handing run's account as it stood then
-//! (`RunAccess::hand_on`), kept with the work itself: on the turn that does
-//! it, and until there is one, on the queued message, the schedule or the
-//! workflow the turn comes from. A conversation keeps none, so what a person
+//! Immediate work keeps the handing run's account as it stood then.
+//! Schedules and saved workflows keep the grants it had independently of
+//! answers. Each new run takes up the answers still in force where it runs.
+//! A conversation keeps no limits of work handed on, so what a person
 //! writes in the same conversation is not held by them.
 //!
 //! [`Limits`] is what is kept. A turn takes them up once, when its
@@ -17,7 +17,7 @@ use serde_json::Value;
 use swage_core::GatewayError;
 use swage_protocol::client::{
     permission::{PermissionChoice, PermissionPreset},
-    question::QuestionSubject,
+    question::{QuestionPlace, QuestionSubject},
     resource::{Resource, ResourceItem, Standing},
 };
 use swage_storage::Session;
@@ -67,7 +67,7 @@ impl Limits {
             .fold(Self::NONE, Self::within))
     }
 
-    /// A schedule can have limits from both sides of a remembered answer.
+    /// Work kept for later can have limits from both sides of an answer.
     /// Keep those apart until the run checks whether that answer still stands.
     fn accounts(stored: Option<&Value>) -> Result<Vec<Self>, GatewayError> {
         let Some(stored) = stored else {
@@ -91,27 +91,48 @@ impl Limits {
             .collect()
     }
 
-    /// A schedule holds the independent grants and references to
-    /// answers that still have to apply at the next firing.
-    fn for_saving_schedule(self) -> Self {
+    /// A schedule or saved workflow keeps independent grants and references
+    /// to remembered answers that still have to apply at the next start.
+    fn for_later(self) -> Self {
         self.0
             .map_or(Self::NONE, |access| Self::of(access.without_answers()))
     }
 
-    pub(crate) fn stored_for_schedule(self) -> Option<Value> {
-        self.for_saving_schedule().stored()
+    pub(crate) fn stored_for_later(self) -> Option<Value> {
+        self.for_later().stored()
     }
 
-    /// Combine handovers where the same live answers reach both.
-    pub(crate) fn kept_with_schedule(
+    /// An edit by the person makes the work their own. An agent leaves
+    /// both sets of limits in force. Combine handovers where the same live
+    /// answers reach both.
+    pub(crate) async fn kept_for_later(
+        self,
+        state: &AppState,
+        stored: Option<&Value>,
+        place: impl Future<Output = Result<QuestionPlace, GatewayError>>,
+    ) -> Result<Option<Value>, GatewayError> {
+        // Only an agent editing work that already has limits needs to
+        // resolve the destination and compare the answers reaching it.
+        let answers = if self != Self::NONE && stored.is_some() {
+            crate::question::SessionAnswers::load_at(state, &place.await?).await
+        } else {
+            crate::question::SessionAnswers::default()
+        };
+        self.after_changing(stored, &answers)
+    }
+
+    fn after_changing(
         self,
         stored: Option<&Value>,
         answers: &crate::question::SessionAnswers,
     ) -> Result<Option<Value>, GatewayError> {
+        if self == Self::NONE || stored.is_none() {
+            return Ok(self.stored_for_later());
+        }
         let mut groups: Vec<RunAccess> = Vec::new();
         for limits in Self::accounts(stored)?
             .into_iter()
-            .chain([self.for_saving_schedule()])
+            .chain([self.for_later()])
         {
             let Some(mut access) = limits.0 else { continue };
             // A grant can precede one handover but follow another. Compare
@@ -139,20 +160,21 @@ impl Limits {
         })
     }
 
-    /// Apply still-remembered answers at firing time, before meeting the
-    /// limits of each later agent that changed or resumed the schedule.
-    pub(crate) async fn for_run(
+    /// Start a fresh run under each maker's limits, opening only what
+    /// the person still allows where the run works. A parked run already
+    /// has its own account and never comes back through here.
+    pub(crate) async fn start_kept_work(
         state: &AppState,
-        schedule: &swage_storage::Schedule,
-        answers: &crate::question::SessionAnswers,
+        stored: Option<&Value>,
+        place: &QuestionPlace,
     ) -> Result<Self, GatewayError> {
+        let answers = crate::question::SessionAnswers::load_at(state, place).await;
         let mut limits = Self::NONE;
-        for account in Self::accounts(schedule.limits_handed_on.as_ref())? {
-            let account = account
-                .for_schedule(schedule.id)
-                .with_live_answers(state, answers)
-                .await?;
-            limits = limits.within(account);
+        for mut account in Self::accounts(stored)? {
+            if let Some(id) = place.schedule_id {
+                account = account.for_schedule(id);
+            }
+            limits = limits.within(account.with_live_answers(state, &answers).await?);
         }
         Ok(limits)
     }
@@ -205,7 +227,7 @@ impl Limits {
     }
 
     /// Apply the live answers for this run. Keep independent grants
-    /// separate in case this run makes or changes another schedule.
+    /// separate in case this run itself saves work for later.
     async fn with_live_answers(
         mut self,
         state: &AppState,
@@ -240,16 +262,6 @@ impl Limits {
         }
         access.keep_independent(*base);
         Ok(self)
-    }
-
-    /// What work that kept `kept` keeps once whoever these are the limits of
-    /// has changed what it does. An agent leaves the smaller of the two; a
-    /// person makes the work their own.
-    pub(crate) fn after_changing(self, kept: Self) -> Self {
-        match self.0 {
-            Some(_) => self.within(kept),
-            None => Self::NONE,
-        }
     }
 
     /// These limits, run no more freely than `choice` says.

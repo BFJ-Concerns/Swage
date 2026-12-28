@@ -20,6 +20,7 @@ use crate::tool::shell::{ShellEnvironment, ShellTool};
 use crate::turn::{GatewayDispatcherRequest, SandboxGuard, build_gateway_dispatcher};
 
 mod handed_on;
+mod kept_work;
 mod listed;
 mod one_question;
 
@@ -1162,7 +1163,7 @@ async fn a_forgotten_tool_answer_cannot_be_saved_with_a_new_schedule() {
     );
     forget_what_is_remembered(&turn.state).await;
     let access = turn.reach.as_ref().unwrap().access();
-    let stored = access.hand_on().await.stored_for_schedule();
+    let stored = access.hand_on().await.stored_for_later();
     let limits = Limits::from_stored(stored.as_ref()).unwrap();
     let sender = limits.hold(&mut sandboxed_turn_config()).unwrap();
     assert_eq!(sender.standing(&tool_named("mail")), Standing::MustAsk);
@@ -1192,13 +1193,17 @@ async fn a_yes_remembered_during_a_turn_is_the_turns_until_it_is_forgotten() {
         };
         let storage = &turn.state.storage;
         storage.remember_answer(answer, None).await.unwrap();
-        access.keep(remembered.clone()).await;
+        access
+            .keep(remembered.clone(), &Decision::Allowed(AnswerScope::Session))
+            .await;
         assert_eq!(access.now().await.standing(&remembered), Standing::Has);
         forget_what_is_remembered(&turn.state).await;
         let standing = access.now().await.standing(&remembered);
         assert_eq!(standing, Standing::MustAsk, "{remembered}");
 
-        access.keep(remembered.clone()).await;
+        access
+            .keep(remembered.clone(), &Decision::Allowed(AnswerScope::Once))
+            .await;
         assert_eq!(access.now().await.standing(&remembered), Standing::Has);
     }
     turn.end().await;

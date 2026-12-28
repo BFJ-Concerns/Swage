@@ -805,9 +805,15 @@ services they may use.
   is held to that agent's limits even when you start it, until you save a
   change to it yourself.
 
+A schedule or saved workflow keeps what the agent had without asking you.
+Each time it starts, Swage checks which of your remembered answers still
+apply there. Allowing something once or handing the agent a web page gives
+no permission to future runs.
+
 Tighten the way a conversation runs and whatever its agent handed on is held
-to that too, from the next turn, helper or scheduled run to start. Work
-already under way finishes as it began; to end it sooner, stop it. Loosening
+to that too, from the next turn, helper or scheduled run to start. **Forget**
+also takes an answer away from future runs. A run already under way, even
+one waiting to resume, finishes as it began. To end it sooner, stop it. Loosening
 the way a conversation runs, and a folder you attach later, does not reach work
 already handed on. A yes you give later does, where it is for that work, its
 agent, its topic or every agent.

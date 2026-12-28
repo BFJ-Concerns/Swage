@@ -111,6 +111,24 @@ pub(crate) fn place_without_session(
     }
 }
 
+/// A workflow runs in a topic. Its workers can each have a different
+/// conversation, agent and task, so none of those grants belongs to the
+/// workflow as a whole.
+pub(crate) async fn workflow_place(
+    state: &AppState,
+    topic_id: Uuid,
+) -> Result<QuestionPlace, GatewayError> {
+    let topic = state
+        .topic_store
+        .get(topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+    Ok(QuestionPlace {
+        topic_id: (!topic.is_general).then_some(topic_id),
+        ..Default::default()
+    })
+}
+
 /// Whether questions are switched off where `session_id`'s are asked, for the
 /// installation or in the files of its topic or its agent
 /// (`crate::turn::load_session_config_from_root` reads the setting for every
@@ -588,13 +606,8 @@ impl SessionAnswers {
             .filter_map(|(given, subject)| Some((given.id?, subject)))
     }
 
-    /// The places given directly through the browser do not come from
-    /// the remembered answers store.
-    pub(crate) fn given_directly(&self) -> impl Iterator<Item = &QuestionSubject> {
-        self.given
-            .iter()
-            .zip(&self.allowed)
-            .filter_map(|(given, subject)| given.id.is_none().then_some(subject))
+    pub(crate) fn is_empty(&self) -> bool {
+        self.allowed.is_empty()
     }
 
     /// What the person allowed that reaches work held to `limits` whatever

@@ -355,12 +355,11 @@ pub(crate) async fn keep_limits(
     schedule: &Schedule,
     limits: Limits,
 ) -> Result<Option<Value>, GatewayError> {
-    if limits == Limits::NONE || schedule.limits_handed_on.is_none() {
-        return Ok(limits.stored_for_schedule());
-    }
-    let runs = runs_in(state, schedule).await?;
-    let answers = super::SessionAnswers::load_at(state, &runs.place).await;
-    limits.kept_with_schedule(schedule.limits_handed_on.as_ref(), &answers)
+    limits
+        .kept_for_later(state, schedule.limits_handed_on.as_ref(), async {
+            Ok(runs_in(state, schedule).await?.place)
+        })
+        .await
 }
 
 /// Only the run takes up remembered answers. Forget therefore reaches
@@ -373,8 +372,7 @@ pub(crate) async fn limits_now(
         return Ok(Limits::NONE);
     }
     let runs = runs_in(state, schedule).await?;
-    let answers = super::SessionAnswers::load_at(state, &runs.place).await;
-    Limits::for_run(state, schedule, &answers).await
+    Limits::start_kept_work(state, schedule.limits_handed_on.as_ref(), &runs.place).await
 }
 
 /// Where a schedule's runs work.

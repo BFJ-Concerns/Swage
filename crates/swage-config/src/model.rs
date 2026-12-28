@@ -1826,9 +1826,9 @@ pub struct ResolvedConfig {
     /// configuration carries its session's preset here.
     #[serde(default)]
     pub permission_preset: swage_protocol::client::permission::PermissionPreset,
-    /// What waits for the person's yes in this scope, beside how freely
-    /// agents run and this list itself, which always wait. A topic's list
-    /// takes the place of the install's.
+    /// What waits for the person's yes in this scope. A topic's list takes
+    /// the place of the install's. Changing how freely agents run or this
+    /// list itself also waits, except under No limits.
     #[serde(default)]
     pub waits_for_yes: WaitsForYesList,
     /// Whether what an agent would change waits for the person's yes,

@@ -303,10 +303,15 @@ impl TurnAccess {
     /// Add to `access` what the person decided about each of `logins`, and
     /// those the turn has that no mark has ended its hold on. Where the list
     /// could not be read nobody knows what they decided, so none is had.
-    pub(super) fn add_logins(&self, access: &mut RunAccess, logins: &StoredLogins) {
+    pub(super) fn add_logins(
+        &self,
+        access: &mut RunAccess,
+        logins: &StoredLogins,
+        taken: &[Taken],
+    ) {
         access.logins_unread = logins.0.is_err();
         add_to(access, logins.list(), &self.agent_config.agent_id);
-        access.own.extend(still_had(&self.taken(), logins));
+        access.own.extend(still_had(taken, logins));
         if let Some(handed_on) = &mut access.handed_on {
             hold_to(handed_on, logins.list());
         }
@@ -463,12 +468,11 @@ impl TurnAccess {
             Standing::CanTake => {
                 self.write_record(Some(&wanted), standing, &Decision::Taken, &run.asking())
                     .await?;
-                self.take(Taken {
-                    by_answer: false,
-                    resource: wanted,
-                    times_marked: Some(login.times_marked),
-                    at: std::time::Instant::now(),
-                })
+                self.take(Taken::new(
+                    wanted,
+                    &Decision::Taken,
+                    Some(login.times_marked),
+                ))
                 .await;
             }
             Standing::MustAsk | Standing::CannotHave => {
@@ -882,12 +886,11 @@ mod tests {
             let (turn, login) = turn_with_login(store.path(), once).await;
             let mut grant = LoginsOfOneCall::none(&turn);
             if once {
-                grant.add(Taken {
-                    by_answer: false,
-                    resource: resource(&login),
-                    times_marked: Some(login.times_marked),
-                    at: std::time::Instant::now(),
-                });
+                grant.add(Taken::new(
+                    resource(&login),
+                    &Decision::Allowed(swage_protocol::client::question::AnswerScope::Once),
+                    Some(login.times_marked),
+                ));
             }
             let call = grant.environment().map(|(_, id)| id.parse().unwrap());
             let (program, mut unlock) = waiting(&turn, &listener, call).await;

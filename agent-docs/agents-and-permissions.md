@@ -893,8 +893,9 @@ on stops the session's running work as a narrower preset does.
 
 What an agent sets going is held to the choice, preset and
 `ask_before_changes` both, that the agent runs under now. It is one half of
-the limits that go with work; the other is the agent's whole account as it
-handed the work on ([What a run may use](#what-a-run-may-use)),
+the limits that go with work; the other is what the agent could use when
+it handed the work on, excluding answers for work saved to run again
+([What a run may use](#what-a-run-may-use)),
 and `HandedWork::take_up` (`turn/handed_on.rs`) is where the two meet, taking
 the narrower. `work_behind::Behind::held_by` names the sessions whose choices
 hold a piece of work: the one that set it going, and those that held that
@@ -1278,11 +1279,13 @@ own call is recorded the same way, against the tool. The decisions are:
 | `asked` | The person has been asked. What they said is an event of its own, so one with none after it is a question left waiting |
 | `allowed`, `refused` | What was decided |
 
-The limits go with the work an agent hands on. They are the handing turn's
-whole account at that moment (`TurnAccess::hand_on`), kept as JSON in a
-`limits_handed_on_json` column on what the work is until it runs and on the
-turn that does it: `turns`, `turn_queue`, `schedules`, `workflow_scripts` and
-`workflow_runs`. A conversation keeps none, so a person who writes in it is
+The limits go with the work an agent hands on. For work done once,
+`TurnAccess::hand_on` gives the handing turn's whole account at that moment
+(`limits_handed_on_json` on `turns`, `turn_queue` and `workflow_runs`).
+For work kept for later (`schedules` and `workflow_scripts`), that column
+keeps what the agent had without asking and references to remembered
+answers. A one-time yes or a page handed back gives no access to later
+runs. A conversation keeps no such limits, so a person who writes in it is
 not held by them, and queued messages are drained into one turn only where
 their limits are the same. `Limits` (`swage-gateway/src/turn/handed_on.rs`) is
 the stored form and says how two accounts meet: the smaller of the two holds
@@ -1795,9 +1798,12 @@ times. An answer given to a schedule reaches the schedule's runs whenever it was
 given: `Limits::for_schedule` names the schedule in the limits a run takes up,
 and `RunAccess::hand_on` leaves the name out, so work the run hands on, or an
 agent's message into the same conversation, has only what its sender had
-(`question::Given::reaches`). Before a schedule's own limits meet those of an
-agent that changes, resumes or runs it, `for_schedule::limits_now` adds to them
-what the person has allowed there since they were kept.
+(`question::Given::reaches`). When a new run starts, `for_schedule::limits_now`
+and `EffectiveWorkflow::limits` use `Limits::start_kept_work` to apply
+remembered answers still in force where the run works, including those
+that reached the maker and those given later. Forget takes an answer away
+from future runs. A run already under way, even one parked, keeps the
+limits it started with.
 
 A schedule has one open `schedule_needs` question at most. `for_schedule::ask`
 replaces it, in one write, by one with everything still asked for whenever the

@@ -116,12 +116,23 @@ impl Default for SinceItBegan {
 #[derive(Debug, Clone)]
 pub(crate) struct Taken {
     resource: Resource,
-    /// Offered to this turn, but no grant to save for a schedule.
-    by_answer: bool,
+    /// Only what the turn took without a question is its own to save.
+    unasked: bool,
     /// For a login, how often it had been marked to wait for a yes by then. A
     /// mark made since ends the turn's hold on it.
     times_marked: Option<u32>,
     at: Instant,
+}
+
+impl Taken {
+    fn new(resource: Resource, decision: &Decision, times_marked: Option<u32>) -> Self {
+        Self {
+            resource,
+            unasked: matches!(decision, Decision::Taken),
+            times_marked,
+            at: Instant::now(),
+        }
+    }
 }
 
 impl std::fmt::Debug for TurnAccess {
@@ -256,7 +267,7 @@ impl TurnAccess {
         let logins = self.stored_logins().await;
         let (policy, answers) = self.given().await;
         let mut access = self.account(&policy, &answers);
-        self.add_logins(&mut access, &logins);
+        self.add_logins(&mut access, &logins, &self.taken());
         (access, logins)
     }
 
@@ -264,8 +275,10 @@ impl TurnAccess {
     pub(crate) async fn hand_on(&self) -> Limits {
         let logins = self.stored_logins().await;
         let (policy, answers) = self.given().await;
-        let hand_on = |mut account: RunAccess| {
-            self.add_logins(&mut account, &logins);
+        let mut taken = self.taken().clone();
+        let hand_on = |mut account: RunAccess, taken: &[Taken]| {
+            account.own.extend(self.taken_resources(taken));
+            self.add_logins(&mut account, &logins, taken);
             if self.skips_questions() {
                 account = account.asking_nothing();
             }
@@ -279,28 +292,16 @@ impl TurnAccess {
             .handed_on
             .as_ref()
             .is_some_and(|by| by.independent.is_some());
-        let by_answer: Vec<_> = self
-            .taken()
-            .iter()
-            .filter(|taken| taken.by_answer)
-            .map(|taken| taken.resource.clone())
-            .collect();
-        if !inherited && by_answer.is_empty() && answers.remembered().next().is_none() {
-            return Limits::of(hand_on(self.with_answers(base, &policy, &answers)));
+        if !inherited && taken.iter().all(|held| held.unasked) && answers.is_empty() {
+            return Limits::of(hand_on(base, &taken));
         }
 
-        // Immediate work has what the turn had. Keep its independent
-        // grants too, in case this turn or a later worker saves a schedule.
-        let mut now = hand_on(self.with_answers(base.clone(), &policy, &answers));
-        // An offered tool can outlast its answer in the running turn.
-        base.own.retain(|resource| !by_answer.contains(resource));
+        // Immediate work has what the turn had. Work saved for later
+        // starts without any yes, including a page the person handed back.
+        let mut now = hand_on(self.with_answers(base.clone(), &policy, &answers), &taken);
+        taken.retain(|held| held.unasked);
         base.handed_on = base.handed_on.map(|by| Box::new(by.without_answers()));
-        base.held.extend(
-            answers
-                .given_directly()
-                .filter_map(QuestionSubject::resource),
-        );
-        now.keep_independent(hand_on(base));
+        now.keep_independent(hand_on(base, &taken));
         if now.independent.is_some() {
             now.earlier_answers = answers
                 .remembered()
@@ -510,7 +511,7 @@ impl TurnAccess {
 
     /// The folders the turn took or was allowed since it began.
     pub(crate) fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
-        self.taken_resources()
+        self.taken_resources(&self.taken())
             .into_iter()
             .filter_map(folder_of)
             .collect()
@@ -519,8 +520,8 @@ impl TurnAccess {
     /// What the turn took or was allowed since it began, but for logins,
     /// whose hold a mark ends. A folder that leads somewhere else by now is
     /// not the one it took.
-    fn taken_resources(&self) -> Vec<Resource> {
-        self.taken()
+    fn taken_resources(&self, taken: &[Taken]) -> Vec<Resource> {
+        taken
             .iter()
             .filter(|taken| !self.listed_after(&taken.resource, taken.at))
             .map(|taken| &taken.resource)
@@ -756,12 +757,7 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, Standing::MustAsk, None)];
                 return Err(self.refused(call, lacks, &access).await);
             }
-            let had = Taken {
-                resource,
-                by_answer: matches!(decision, Decision::Allowed(scope) if !scope.is_once()),
-                times_marked,
-                at: Instant::now(),
-            };
+            let had = Taken::new(resource, &decision, times_marked);
             // A one-off login answer belongs to this command. A one-off
             // folder answer lasts for the turn.
             if is_login && decision == Decision::Allowed(AnswerScope::Once) {
@@ -779,14 +775,8 @@ impl TurnAccess {
     /// Where the person's yes was remembered, the turn has it by that answer
     /// and for as long as it stands, so forgetting it closes it to this turn
     /// too. A tool is kept all the same: the model is offered it from here.
-    pub(crate) async fn keep(&self, resource: Resource) {
-        self.take(Taken {
-            resource,
-            by_answer: false,
-            times_marked: None,
-            at: Instant::now(),
-        })
-        .await;
+    pub(crate) async fn keep(&self, resource: Resource, decision: &Decision) {
+        self.take(Taken::new(resource, decision, None)).await;
     }
 
     async fn take(&self, had: Taken) {
@@ -1329,7 +1319,9 @@ impl TurnAccess {
         policy: &TrustedWorkspacePolicy,
         answers: &crate::question::SessionAnswers,
     ) -> RunAccess {
-        self.with_answers(self.before_answers(policy), policy, answers)
+        let mut account = self.before_answers(policy);
+        account.own.extend(self.taken_resources(&self.taken()));
+        self.with_answers(account, policy, answers)
     }
 
     fn with_answers(
@@ -1480,7 +1472,6 @@ impl TurnAccess {
             .chain(&self.agent_config.tool_output_directory)
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(worktree)
-            .chain(self.taken_resources())
             .collect();
         // A denied bundle refuses each tool in it.
         let refused_by = |rules: &swage_config::ToolPermissionConfig| {

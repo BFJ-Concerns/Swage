@@ -152,8 +152,13 @@ pub(super) async fn complete_workflow_call_entry(
                     .as_ref()
                     .and_then(|parent| parent.limits_handed_on.as_ref()),
             )
-            .and_then(|limits| Ok(limits.within(script.limits()?)))
             .map_err(|error| error.to_string())?;
+            let limits = limits.within(
+                script
+                    .limits(state, topic_id)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
             let parent_budget = parent
                 .as_ref()
                 .map(|parent| parent.budget.clone())

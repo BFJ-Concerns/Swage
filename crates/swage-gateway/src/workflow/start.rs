@@ -185,8 +185,13 @@ pub(crate) async fn run_saved_workflow_for_slot(
         turn.as_ref()
             .and_then(|turn| turn.attribution.limits_handed_on.as_ref()),
     )
-    .and_then(|limits| Ok(limits.within(workflow.limits()?)))
     .map_err(|error| host(error.to_string()))?;
+    let limits = limits.within(
+        workflow
+            .limits(&state, topic_id)
+            .await
+            .map_err(|error| host(error.to_string()))?,
+    );
     // The step runs for the turn that holds the session.
     let asker = match session_id {
         Some(session_id) => state
@@ -518,7 +523,10 @@ pub async fn start_saved_run(
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow script", id))?;
     // An agent wrote it, so it runs as that agent could, whoever starts it.
-    let limits = script.limits().map_err(ApiError::from)?;
+    let limits = script
+        .limits(&state, script.topic_id)
+        .await
+        .map_err(ApiError::from)?;
     Ok(Json(
         start_run(
             state,

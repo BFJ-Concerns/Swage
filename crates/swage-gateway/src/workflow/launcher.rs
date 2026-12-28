@@ -98,7 +98,10 @@ impl WorkflowLauncher for GatewayWorkflowLauncher {
         let script = resolve_workflow_by_name(&self.state, session.topic_id, name, &skills)
             .await?
             .ok_or_else(|| format!("workflow script {name:?} was not found"))?;
-        let limits = script.limits().map_err(|error| error.to_string())?;
+        let limits = script
+            .limits(&self.state, session.topic_id)
+            .await
+            .map_err(|error| error.to_string())?;
         self.start_for_session(
             session,
             &skills,
