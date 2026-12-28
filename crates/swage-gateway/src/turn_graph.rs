@@ -45,6 +45,12 @@ pub enum TurnGraphError {
     /// changed what serves.
     #[error("{0}")]
     Refused(String),
+    /// Another revision serves than the one the change was made from.
+    /// Nothing was recorded.
+    #[error(
+        "Nothing was changed: this was made from revision {replaces} of the turn graph, and revision {serving} serves now. Look at what serves now, then make the change again."
+    )]
+    Moved { replaces: u32, serving: u32 },
     #[error("no turn graph revision {0} is recorded")]
     NotFound(u32),
     /// A recorded revision's graph no longer reads as a declaration — the
@@ -195,16 +201,31 @@ impl TurnGraphService {
         ))
     }
 
-    /// Propose `graph` as the next revision: validated against what is
-    /// installed now, recorded either way, and activated when it validates.
-    /// The record comes back in both cases — a failed revision carries why,
-    /// and the revision that served before keeps serving.
+    /// [`Self::propose_replacing`] the revision that serves now.
+    #[cfg(test)]
     pub async fn propose(
         &self,
         graph: TurnGraph,
         session_id: Option<Uuid>,
     ) -> Result<TurnGraphRevision, TurnGraphError> {
+        self.propose_replacing(graph, self.active().revision, session_id)
+            .await
+    }
+
+    /// Propose `graph` as the next revision: validated against what is
+    /// installed now, recorded either way, and activated when it validates.
+    /// The record comes back in both cases — a failed revision carries why,
+    /// and the revision that served before keeps serving. `replaces` is the
+    /// revision the graph was made from; where another serves by now, the
+    /// proposal would undo that one unseen, so it is refused unrecorded.
+    pub async fn propose_replacing(
+        &self,
+        graph: TurnGraph,
+        replaces: u32,
+        session_id: Option<Uuid>,
+    ) -> Result<TurnGraphRevision, TurnGraphError> {
         let _changing = self.change_lock.lock().await;
+        self.check_serving(replaces)?;
         let next = self.next_revision_number();
         let verdict = self.validate(&graph, Checking::Revision).await;
         let graph_json = serde_json::to_value(&graph)
@@ -262,13 +283,15 @@ impl TurnGraphService {
     /// what is installed now. A refusal is recorded as it is at `propose`:
     /// a new failed revision carrying the candidate's graph and why it
     /// cannot serve now, returned in the refused case, with the revision
-    /// that served before still serving.
+    /// that served before still serving. `replaces` is held to as it is there.
     pub async fn activate(
         &self,
         revision: u32,
+        replaces: u32,
         session_id: Option<Uuid>,
     ) -> Result<TurnGraphRevision, TurnGraphError> {
         let _changing = self.change_lock.lock().await;
+        self.check_serving(replaces)?;
         let candidate = self.revision(revision)?;
         if let Err(reason) = self.validate(&candidate.graph, Checking::Revision).await {
             let next = self.next_revision_number();
@@ -327,6 +350,17 @@ impl TurnGraphService {
         });
         self.compose().await;
         self.revision(revision)
+    }
+
+    /// Refuse a change made from another revision than the one serving. The
+    /// caller holds the change lock.
+    fn check_serving(&self, replaces: u32) -> Result<(), TurnGraphError> {
+        let serving = self.active().revision;
+        if serving == replaces {
+            Ok(())
+        } else {
+            Err(TurnGraphError::Moved { replaces, serving })
+        }
     }
 
     fn next_revision_number(&self) -> u32 {
@@ -944,7 +978,10 @@ mod tests {
         assert_eq!(refused.activation, RevisionActivation::Failed);
         assert_eq!(refused.graph, reordered);
         assert!(refused.failure.as_deref().unwrap().contains("order"));
-        let reactivated = graph.activate(refused.revision, None).await.unwrap();
+        let reactivated = graph
+            .activate(refused.revision, graph.active().revision, None)
+            .await
+            .unwrap();
         assert_eq!(reactivated.activation, RevisionActivation::Failed);
         assert_eq!(graph.list().await.unwrap().active, original.revision);
         assert_eq!(graph.active().graph, original.graph);
@@ -1188,7 +1225,10 @@ mod tests {
         assert!(wrong.failure.as_deref().unwrap().contains("slot 'curator'"));
         assert_eq!(graph.active().revision, 1);
 
-        let back = graph.activate(0, None).await.expect("rolls back");
+        let back = graph
+            .activate(0, graph.active().revision, None)
+            .await
+            .expect("rolls back");
         assert_eq!(back.activation, RevisionActivation::Active);
         assert_eq!(graph.active().revision, 0);
         assert_eq!(
@@ -1196,13 +1236,16 @@ mod tests {
             RevisionActivation::Superseded
         );
         assert!(matches!(
-            graph.activate(9, None).await,
+            graph.activate(9, graph.active().revision, None).await,
             Err(TurnGraphError::NotFound(9))
         ));
         // Re-activating a revision that does not validate now is recorded
         // as a failed revision of its own, naming the candidate and why,
         // and the one serving keeps serving.
-        let refused_again = graph.activate(2, None).await.unwrap();
+        let refused_again = graph
+            .activate(2, graph.active().revision, None)
+            .await
+            .unwrap();
         assert_eq!(refused_again.revision, 3);
         assert_eq!(refused_again.activation, RevisionActivation::Failed);
         assert!(

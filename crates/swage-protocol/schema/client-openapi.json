@@ -62,6 +62,21 @@
         ],
         "type": "object"
       },
+      "ActivateTurnGraphRequest": {
+        "description": "Make a recorded revision the one that serves.",
+        "properties": {
+          "replaces": {
+            "description": "The revision that was the active one when this was decided. The\nrequest is refused, and nothing changed, where another serves by now.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "replaces"
+        ],
+        "type": "object"
+      },
       "AllowStoredLoginRequest": {
         "description": "Let the agent that asked for a login use one the person already has.",
         "properties": {
@@ -9109,10 +9124,17 @@
         "properties": {
           "graph": {
             "$ref": "#/components/schemas/TurnGraph"
+          },
+          "replaces": {
+            "description": "The revision this graph was made from, which was the active one when\nit was read. The proposal is refused, and nothing recorded, where\nanother revision serves by now.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "graph"
+          "graph",
+          "replaces"
         ],
         "type": "object"
       },
@@ -26971,6 +26993,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateTurnGraphRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {

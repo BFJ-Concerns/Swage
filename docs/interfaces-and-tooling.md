@@ -5180,21 +5180,24 @@ The hooks and branches in a revision follow these rules:
 above them the steps and hooks installed plugins place themselves, with what
 became of each. **Use this revision** puts an earlier revision back into
 service. **Who does each step** at the top hands a step to an installed plugin
-that provides it, or back to Swage: assembling the context, summarising earlier
-messages, or tidying memories. The change is saved as a new revision and serves
-from the next turn. A choice that does not validate changes nothing, and the
-page says why. A plugin that is switched off or not running is listed as such
-and cannot be chosen, and one that is on or off in some topics says in how many:
-where it is off, Swage does the step itself, or for memories leaves them
-untidied. The API offers these operations:
+that provides it, or back to Swage: assembling the context, summarising
+earlier messages, or tidying memories. The change is saved as a new revision
+and serves from the next turn. A choice that does not validate changes
+nothing, and the page says why. Nor does one made while somebody else changed
+the steps, in another tab or through an agent: the page then shows what serves
+now, with your choice beside the step to use or leave. A plugin that is
+switched off or not running is listed as such and cannot be chosen, and one
+that is on or off in some topics says in how many: where it is off, Swage does
+the step itself, or for memories leaves them untidied. The API offers these
+operations:
 
 | Request | Operation |
 |---|---|
 | `GET /api/turn-graph` | List the active revision, the revision history, the placements serving plugins declare (`placements`) and the graph they compose with the active revision (`composed`). |
 | `GET /api/turn-graph/revisions/{n}` | Read one revision. |
-| `POST /api/turn-graph/revisions` | Propose a revision. A valid revision becomes active. A failed proposal is recorded with its reason. |
+| `POST /api/turn-graph/revisions` | Propose a revision: the `graph`, and in `replaces` the number of the revision it was made from. Where another serves by now, the answer is 409 and nothing is recorded. A valid revision becomes active. A failed proposal is recorded with its reason. |
 | `GET /api/turn-graph/diff/{from}/{to}` | Compare revisions, including step and hook order. |
-| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. A refusal creates a failed revision and leaves the current revision active. |
+| `POST /api/turn-graph/revisions/{n}/activate` | Revalidate a recorded revision before making it active. `replaces` gives the number of the revision serving when you chose, and is held to as in a proposal. A failed validation creates a failed revision and leaves the current revision active. |
 
 Around the succession body, a revision may declare steps with
 `position: "before"` or `position: "after"`. Each side runs in declaration

@@ -201,6 +201,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn_graph::TurnGraphResponse::export_all(&cfg).expect("export turn graph");
     client::turn_graph::ProposeTurnGraphRequest::export_all(&cfg)
         .expect("export propose turn graph");
+    client::turn_graph::ActivateTurnGraphRequest::export_all(&cfg)
+        .expect("export turn graph activation");
     client::turn_graph::TurnGraphDiff::export_all(&cfg).expect("export turn graph diff");
     client::topic::WorkspaceAttachmentListResponse::export_all(&cfg).expect("export workspaces");
     client::conversation::ConversationListResponse::export_all(&cfg).expect("export conversations");

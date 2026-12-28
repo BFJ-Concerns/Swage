@@ -506,6 +506,18 @@ pub struct TurnGraphResponse {
 #[ts(optional_fields = nullable)]
 pub struct ProposeTurnGraphRequest {
     pub graph: TurnGraph,
+    /// The revision this graph was made from, which was the active one when
+    /// it was read. The proposal is refused, and nothing recorded, where
+    /// another revision serves by now.
+    pub replaces: u32,
+}
+
+/// Make a recorded revision the one that serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ActivateTurnGraphRequest {
+    /// The revision that was the active one when this was decided. The
+    /// request is refused, and nothing changed, where another serves by now.
+    pub replaces: u32,
 }
 
 /// A step whose filler changed between two revisions.

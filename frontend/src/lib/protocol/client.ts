@@ -3,6 +3,7 @@
 // change the manifest and regenerate.
 
 import type { AccessStatusResponse } from "./AccessStatusResponse";
+import type { ActivateTurnGraphRequest } from "./ActivateTurnGraphRequest";
 import type { AllowStoredLoginRequest } from "./AllowStoredLoginRequest";
 import type { AnswerWorkflowRunHoldRequest } from "./AnswerWorkflowRunHoldRequest";
 import type { AnswerWorkflowRunHoldResponse } from "./AnswerWorkflowRunHoldResponse";
@@ -553,8 +554,8 @@ export async function getTurnGraphRevision(revision: string): Promise<TurnGraphR
 }
 
 /** Make a recorded revision the one that serves, re-validated against what is installed now. */
-export async function activateTurnGraphRevision(revision: string): Promise<TurnGraphRevision> {
-  return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions/${encodeURIComponent(revision)}/activate`);
+export async function activateTurnGraphRevision(revision: string, body: ActivateTurnGraphRequest): Promise<TurnGraphRevision> {
+  return request<TurnGraphRevision>("POST", `/api/turn-graph/revisions/${encodeURIComponent(revision)}/activate`, body);
 }
 
 /** What changed from one revision of the turn graph to another. */

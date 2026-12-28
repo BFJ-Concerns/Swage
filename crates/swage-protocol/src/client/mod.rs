@@ -168,6 +168,7 @@ pub struct ClientSurface {
     reply_control_outcome: plugin::ReplyControlOutcome,
     turn_graph: turn_graph::TurnGraphResponse,
     propose_turn_graph_request: turn_graph::ProposeTurnGraphRequest,
+    activate_turn_graph_request: turn_graph::ActivateTurnGraphRequest,
     turn_graph_diff: turn_graph::TurnGraphDiff,
     save_settings: settings::SaveSettingsRequest,
     settings_change: settings::SettingsChangeRequest,

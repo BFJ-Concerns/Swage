@@ -178,18 +178,15 @@ mod tests {
     #[test]
     fn a_request_is_the_one_the_screen_sends_for_the_route() {
         let request = request(
-            &route("activate_turn_graph_revision"),
-            &object(json!({ "revision": 3 })),
+            &route("revoke_secret"),
+            &object(json!({ "id": 3 })),
             &Map::new(),
             None,
         )
         .expect("the call is complete");
 
         assert_eq!(request.method(), HttpMethod::POST);
-        assert_eq!(
-            request.uri().to_string(),
-            "/api/turn-graph/revisions/3/activate"
-        );
+        assert_eq!(request.uri().to_string(), "/api/secrets/3/revoke");
         assert!(request.headers().get(header::CONTENT_TYPE).is_none());
     }
 
