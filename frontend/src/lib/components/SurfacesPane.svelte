@@ -113,6 +113,24 @@
     };
   });
 
+  // When a live update removes the part under the cursor, continue in
+  // its draft at the same selection. Leave focus elsewhere alone.
+  $effect.pre(() => {
+    for (const [id] of orphans.edits) {
+      const editor = document.activeElement;
+      if (!(editor instanceof HTMLTextAreaElement) || editor.id !== `editing-${id}`) continue;
+      const { selectionStart, selectionEnd, selectionDirection } = editor;
+      void tick().then(() => {
+        if (left || document.activeElement !== document.body) return;
+        const draft = document.getElementById(`removed-${id}`);
+        if (draft instanceof HTMLTextAreaElement) {
+          draft.focus();
+          draft.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+        }
+      });
+    }
+  });
+
   $effect(() => {
     const shown = session;
     const from = store;
@@ -792,7 +810,7 @@
       {#each orphans.edits as [moduleId, edit] (moduleId)}
         <article class="module orphaned-draft" aria-label="Draft of a removed module">
           <p class="notice warning">The module you were editing has been removed. Your draft is below.</p>
-          <textarea class="input mono" aria-label="Draft of the removed module, in Markdown" rows="8" bind:value={() => edit.text, (text: string) => store.drafts.edits.change(surface.id, moduleId, { text })}></textarea>
+          <textarea id={`removed-${moduleId}`} class="input mono" aria-label="Draft of the removed module, in Markdown" rows="8" bind:value={() => edit.text, (text: string) => store.drafts.edits.change(surface.id, moduleId, { text })}></textarea>
           {#if edit.error}<p class="notice error" role="alert">{edit.error}</p>{/if}
           <div class="module-actions shown">
             <button type="button" class="btn small" disabled={edit.saving} onclick={() => void appendDraft(surface.id, moduleId)}>Add as new module</button>
@@ -842,7 +860,7 @@
                 </div>
               </div>
             {/if}
-            <textarea class="input mono" aria-label="Module source, in Markdown" rows="10" bind:value={() => edit.text, (text: string) => store.drafts.edits.change(surface.id, module.id, { text })}></textarea>
+            <textarea id={`editing-${module.id}`} class="input mono" aria-label="Module source, in Markdown" rows="10" bind:value={() => edit.text, (text: string) => store.drafts.edits.change(surface.id, module.id, { text })}></textarea>
             {#if edit.error}<p class="notice error" role="alert">{edit.error}</p>{/if}
             <div class="module-actions shown">
               {#if !edit.newer}

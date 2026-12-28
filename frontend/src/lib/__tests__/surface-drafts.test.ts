@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { createSurfaceDrafts, NOTHING_WRITTEN, NOT_ADDED, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
-import type { EntryEdit } from "../stores/surface-drafts";
+import { editEntry } from "../stores/library-edit";
 
 const FIRST = "surface-1";
 const SECOND = "surface-2";
@@ -170,15 +170,8 @@ describe("the form that makes a new surface", () => {
 });
 
 describe("the change being made to a library entry", () => {
-  const edit = (name: string): EntryEdit => ({
-    from: { name, description: "A plan", tags: ["ops"], updated_at: "2026-10-01T10:00:00Z" },
-    name,
-    description: "A plan",
-    removed: [],
-    added: [],
-    newTag: "",
-    saving: false,
-    error: null,
+  const edit = (name: string) => editEntry({
+    name, description: "A plan", tags: ["ops"], updated_at: "2026-10-01T10:00:00Z",
   });
 
   it("is each entry's own, and one is dropped without touching another", () => {

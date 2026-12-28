@@ -471,7 +471,14 @@ pub async fn update_library_entry(
         // Who made the change; the store adds what the entry had and has.
         metadata: author.signed(json!({})),
     };
+    if request.tags.is_some() && (request.add_tags.is_some() || request.remove_tags.is_some()) {
+        return Err(GatewayError::ValidationError(
+            "replace the tag list or change individual tags in one request".into(),
+        ));
+    }
     let change = LibraryEntryChange {
+        add_tags: normalised_tags(request.add_tags.as_deref().unwrap_or_default()),
+        remove_tags: normalised_tags(request.remove_tags.as_deref().unwrap_or_default()),
         name: name.map(str::to_owned),
         description: description.map(str::to_owned),
         tags: request.tags.as_deref().map(normalised_tags),

@@ -22,6 +22,7 @@
 // reload starts with none.
 
 import { fromStore, get, writable } from "svelte/store";
+import type { EntryEdit } from "./library-edit";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
 /** What every draft says of the last attempt to save it. */
@@ -106,30 +107,6 @@ export interface NewSurfaceForm {
   error: string | null;
 }
 
-/** The change being made to a library entry's name, description and tags. */
-export interface EntryEdit extends Saved {
-  // The entry as the form opened on it, or as the form's last save left it.
-  // A save sends only what differs from this, so what somebody else changed
-  // meanwhile in a field the person left alone is kept.
-  from: {
-    name: string;
-    description: string;
-    tags: readonly string[];
-    /** When the entry last changed to this: what tells it from a later reading of the entry. */
-    updated_at: string;
-  };
-  name: string;
-  description: string;
-  // The change to the entry's tags, as the tags taken off and the tags
-  // added, each whole. It is kept as a change and never as the list it
-  // would leave: the entry's tags are read where the change is shown or
-  // saved, so a tag somebody else has added meanwhile is still there.
-  removed: readonly string[];
-  added: readonly string[];
-  /** A further tag as it is being typed, not yet added to the rest. */
-  newTag: string;
-}
-
 /** A library entry being added to a session as a surface, and what came of it. */
 export interface Addition {
   /** The request is out. Asking again would make a second copy. */
@@ -195,6 +172,7 @@ export interface SurfaceDrafts {
   writeNewSurface(sessionId: string, change: Partial<NewSurfaceForm>): void;
   readonly entries: EntryEdits;
   /** How adding a library entry to a session stands: not asked for, where it was not. */
+  additionsFor(sessionId: string): [string, Addition][];
   addition(sessionId: string, entryId: string): Addition;
   /** Record how one stands, or with null forget it. */
   writeAddition(sessionId: string, entryId: string, next: Addition | null): void;
@@ -371,6 +349,12 @@ export function createSurfaceDrafts(): SurfaceDrafts {
         return entries.current;
       },
       ...entryEdits,
+    },
+    additionsFor(sessionId) {
+      const prefix = additionOf(sessionId, "");
+      return Object.entries(additions.current)
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, addition]) => [key.slice(prefix.length), addition]);
     },
     addition(sessionId, entryId): Addition {
       return additions.current[additionOf(sessionId, entryId)] ?? NOT_ADDED;

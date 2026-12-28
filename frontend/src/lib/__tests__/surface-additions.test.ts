@@ -192,6 +192,26 @@ describe("adding a library entry to a session from the library's page", () => {
     expect(store.createSurface).toHaveBeenCalledOnce();
   });
 
+  it("opens the copy made while away even after its library entry was deleted", async () => {
+    const store = library(entry("first", "Plan"));
+    const pending = Promise.withResolvers<SurfaceResponse>();
+    store.createSurface.mockReturnValueOnce(pending.promise);
+    show(store);
+    add("Plan").click();
+    flushSync();
+    unmount(component!);
+    Object.assign(store, { library: [] });
+    pending.resolve(made("copy", "Plan"));
+    await settled();
+    const onSurfaceAdded = vi.fn();
+    show(store, { onSurfaceAdded });
+    expect(document.body.textContent).toContain("Plan");
+    button("Open it").click();
+    flushSync();
+    expect(onSurfaceAdded).toHaveBeenCalledExactlyOnceWith("copy");
+    expect(document.body.textContent).not.toContain("Open it");
+  });
+
   it("says beside the entry what was made while the person was away, and takes them to it only when asked", async () => {
     const store = library(entry("first", "Plan"));
     const pending = Promise.withResolvers<SurfaceResponse>();

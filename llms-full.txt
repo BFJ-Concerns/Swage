@@ -4702,9 +4702,11 @@ The description is required — it is what an agent chooses by.
 `GET /api/surface-library?tag=` is the catalogue (`LibraryListResponse`:
 names, descriptions, tags, origin; no module content);
 `GET /api/surface-library/{entry_id}` reads an entry with its module rows;
-`PUT` (`UpdateLibraryEntryRequest`: `name`, `description`, `tags`, each
-optional) changes how the entry is catalogued and leaves a field it does not
-name as it is; `DELETE` removes the entry. Neither touches the surfaces added
+`PUT` (`UpdateLibraryEntryRequest`) changes the supplied fields of the
+catalogue entry. Its optional fields are `name`, `description` and either
+`tags` for whole-list replacement or `add_tags` and/or `remove_tags` for
+individual changes to the current list, removals first. `DELETE` removes
+the entry. Neither touches the surfaces added
 from it, and `PUT` leaves the entry's saved modules as they are. A change
 and its `surface_library_entry_updated` audit event are written in one
 transaction (`SurfaceStore::update_library_entry`); the event's metadata

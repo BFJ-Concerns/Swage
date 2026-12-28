@@ -662,12 +662,19 @@ impl SurfaceStore for SqliteStorage {
             let Some(prior) = prior else {
                 return Ok(None);
             };
+            let mut tags = change.tags.unwrap_or_else(|| prior.tags.clone());
+            tags.retain(|tag| !change.remove_tags.contains(tag));
+            for tag in change.add_tags {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
             let entry = LibraryEntry {
                 name: change.name.unwrap_or_else(|| prior.name.clone()),
                 description: change
                     .description
                     .unwrap_or_else(|| prior.description.clone()),
-                tags: change.tags.unwrap_or_else(|| prior.tags.clone()),
+                tags,
                 updated_at: Utc::now(),
                 ..prior.clone()
             };
@@ -1529,7 +1536,7 @@ mod tests {
                 LibraryEntryChange {
                     name: Some("Morning standup".into()),
                     description: Some("Notes for the morning call.".into()),
-                    tags: None,
+                    ..LibraryEntryChange::default()
                 },
                 change_audit(entry.id),
             )
@@ -1547,8 +1554,8 @@ mod tests {
                 entry.id,
                 LibraryEntryChange {
                     name: Some("Morning standup".into()),
-                    description: None,
                     tags: Some(vec!["ops".into(), "daily".into()]),
+                    ..LibraryEntryChange::default()
                 },
                 change_audit(entry.id),
             )
