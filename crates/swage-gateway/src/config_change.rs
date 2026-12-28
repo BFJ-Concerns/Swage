@@ -66,6 +66,7 @@ impl<'a> ConfigChangeCaller<'a> {
     /// The gateway removing a login kept only until now.
     pub const LOGIN_ENDED: Self = Self {
         source: "login_ended",
+        asker: None,
         session_id: None,
     };
 
