@@ -196,24 +196,19 @@
     store.drafts.entries.change(entryId, change);
   }
 
-  // A tag the person took off and now adds is no longer taken off, and one
-  // the entry has already is not added to it a second time.
-  function addTag(entryId: string, edit: EntryEdit, tag: string): void {
+  // A live refresh may already show the save that is awaiting an answer.
+  // Keep a confirmation of that change in the draft until it settles, and
+  // reflect an undo immediately even if the catalogue now shows the tag.
+  function setTag(entryId: string, edit: EntryEdit, tag: string, keep: boolean): void {
+    const listed = tagsOf(entryId, edit).includes(tag);
     changeEdit(entryId, {
-      newTag: "",
-      ...(edit.removed.includes(tag)
-        ? { removed: edit.removed.filter((taken) => taken !== tag) }
-        : tagsOf(entryId, edit).includes(tag) ? {} : { added: withTag(edit.added, tag) }),
-    });
-  }
-
-  function removeTag(entryId: string, edit: EntryEdit, tag: string): void {
-    changeEdit(entryId, {
-      // A refresh can show a tag sent from the input before Save answers.
-      ...(tagAsKept(edit.newTag) === tag ? { newTag: "" } : {}),
-      ...(edit.added.includes(tag)
-        ? { added: edit.added.filter((added) => added !== tag) }
-        : { removed: [...edit.removed, tag] }),
+      newTag: keep || tagAsKept(edit.newTag) === tag ? "" : edit.newTag,
+      added: keep && (!listed || edit.pendingTags?.added.includes(tag))
+        ? withTag(edit.added, tag)
+        : edit.added.filter((added) => added !== tag),
+      removed: !keep && (listed || edit.pendingTags?.removed.includes(tag))
+        ? withTag(edit.removed, tag)
+        : edit.removed.filter((removed) => removed !== tag),
     });
   }
 
@@ -231,6 +226,7 @@
     const typed = tagAsKept(sent.newTag);
     const added = tagsOf(entryId, sent).includes(typed) ? sent.added : withTag(sent.added, typed);
     const taken = sent.removed.filter((tag) => tag !== typed);
+    changeEdit(entryId, { pendingTags: { added, removed: taken } });
     const answer = store.drafts.entries.send(entryId);
     let saved: LibraryEntryResponse;
     try {
@@ -241,7 +237,7 @@
         ...(taken.length ? { remove_tags: taken } : {}),
       });
     } catch (err) {
-      answer(() => ({ error: said(err, "Could not save this change.") }));
+      answer(() => ({ pendingTags: undefined, error: said(err, "Could not save this change.") }));
       return;
     }
     // The answer is for the form that sent it. One opened since, after a
@@ -291,6 +287,7 @@
       return {
         from,
         removed,
+        pendingTags: undefined,
         added: stillToAdd,
         ...(held.newTag === sent.newTag ? { newTag: "" } : {}),
         ...(nameAsSent ? { name: from.name } : {}),
@@ -477,8 +474,8 @@
                 tags={tagsAfter(tagsOf(entry.id, edit), edit)}
                 typed={edit.newTag}
                 onTyped={(newTag) => changeEdit(entry.id, { newTag })}
-                onAdd={(tag) => addTag(entry.id, edit, tag)}
-                onRemove={(tag) => removeTag(entry.id, edit, tag)}
+                onAdd={(tag) => setTag(entry.id, edit, tag, true)}
+                onRemove={(tag) => setTag(entry.id, edit, tag, false)}
               />
               <p class="note">Surfaces already started from this entry are not changed.</p>
               {#if edit.error}<p class="notice error" role="alert"><span>{edit.error}</span></p>{/if}

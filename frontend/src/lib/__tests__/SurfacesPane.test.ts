@@ -19,7 +19,7 @@ import * as pluginApi from "../api/plugins";
 import * as surfacesApi from "../api/surfaces";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
-import type { SurfacesStore } from "../stores/surfaces";
+import { createSurfacesStore, type SurfacesStore } from "../stores/surfaces";
 import type { ReadState } from "../stores/kept-read";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
@@ -1451,6 +1451,10 @@ describe("changing a library entry from the library page", () => {
     Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags, created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
     flushSync();
+    return { store, ...openEntry() };
+  }
+
+  function openEntry() {
     button("Edit").click();
     flushSync();
     const form = document.querySelector<HTMLFormElement>('form[aria-label="Edit Plan"]')!;
@@ -1460,26 +1464,115 @@ describe("changing a library entry from the library page", () => {
       field(label).dispatchEvent(new Event("input", { bubbles: true }));
       flushSync();
     };
-    return { store, form, field, type };
+    return { form, field, type };
   }
 
-  it("can undo a tag sent straight from the input without losing a newer catalogue row", async () => {
+  async function editingLiveEntry(tags = ["ops"]) {
+    const initial: LibraryEntrySummary = {
+      id: "saved", name: "Plan", description: "A plan", tags, origin_topic_deleted: false,
+      created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z",
+    };
+    const saved = { ...initial, tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00.000001Z", modules: [] };
     const pending = Promise.withResolvers<LibraryEntryResponse>();
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({} as LibraryEntryResponse);
-    onTestFinished(() => update.mockRestore());
-    const { store, form, field, type } = showEntry();
+      .mockResolvedValue(saved);
+    // Hold the read after Save so it cannot mask a row overwritten by a late answer.
+    const list = vi.spyOn(surfacesApi, "listLibrary").mockResolvedValueOnce({ entries: [initial] })
+      .mockImplementation(() => new Promise(() => {}));
+    const store = createSurfacesStore({
+      channelFactory: () => ({ onSignal() {}, onReconnect() {}, close() {} }),
+    });
+    onTestFinished(() => {
+      store.stopListening();
+      list.mockRestore();
+      update.mockRestore();
+    });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    await settled();
+    async function refresh(entry: LibraryEntrySummary) {
+      list.mockResolvedValueOnce({ entries: [entry] });
+      await store.refreshLibrary();
+      flushSync();
+    }
+    return { store, pending, update, saved, refresh, ...openEntry() };
+  }
+
+  it.each(["confirm input", "remove and re-add", "remove refreshed input and re-add"])(
+    "keeps a tag confirmed during a save after a live refresh (%s)", async (action) => {
+      const { form, type, pending, update, saved, refresh } = await editingLiveEntry();
+      type("Tag to add", "daily");
+      if (action === "remove and re-add") {
+        button("Add tag", form).click();
+        flushSync();
+      }
+      button("Save", form).click();
+      await refresh(saved);
+      if (action !== "confirm input") {
+        button("Remove tag daily", form).click();
+        flushSync();
+        expect(form.textContent).not.toContain("daily");
+        type("Tag to add", " DAILY ");
+      }
+      button("Add tag", form).click();
+      flushSync();
+      type("Entry description", "Morning");
+      pending.resolve(saved);
+      await settled();
+      expect(button("Remove tag daily", form)).toBeTruthy();
+      button("Save", form).click();
+      await settled();
+      expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
+    },
+  );
+
+  it("keeps a pending removal when the tag is put back and taken off after refresh", async () => {
+    const { form, type, pending, update, saved, refresh } = await editingLiveEntry(["ops", "daily"]);
+    button("Remove tag daily", form).click();
+    flushSync();
+    button("Save", form).click();
+    const withoutDaily = { ...saved, tags: ["ops"] };
+    await refresh(withoutDaily);
+    type("Tag to add", "daily");
+    button("Add tag", form).click();
+    flushSync();
+    button("Remove tag daily", form).click();
+    flushSync();
+    type("Entry description", "Morning");
+    pending.resolve(withoutDaily);
+    await settled();
+    expect(form.textContent).not.toContain("daily");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { description: "Morning" });
+  });
+
+  it("keeps the confirmed tag for retry when the save fails", async () => {
+    const { form, type, pending, update } = await editingLiveEntry();
+    type("Tag to add", "daily");
+    button("Save", form).click();
+    flushSync();
+    button("Add tag", form).click();
+    flushSync();
+    pending.reject(refusal("Could not save"));
+    await settled();
+    expect(form.querySelector('[role="alert"]')).not.toBeNull();
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { add_tags: ["daily"] });
+  });
+
+  it("can undo a tag sent straight from the input without losing a newer catalogue row", async () => {
+    const { store, form, field, type, refresh, pending, update, saved } = await editingLiveEntry();
     type("Tag to add", " Daily ");
     button("Save", form).click();
     flushSync();
     type("Tag to add", "");
-    Object.assign(store.library[0]!, { name: "Later", tags: ["ops", "daily", "north"], updated_at: "2026-10-02T10:00:00.000002Z" });
-    pending.resolve({
-      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00.000001Z",
-    } as LibraryEntryResponse);
+    const latest = { ...saved, name: "Later", tags: ["ops", "daily", "north"], updated_at: "2026-10-02T10:00:00.000002Z" };
+    await refresh(latest);
+    pending.resolve(saved);
     await settled();
-    const known = store.refreshLibrary.mock.lastCall![0]!;
-    expect(known(store.library)).toEqual(store.library);
+    expect(store.library[0]).toMatchObject({ name: "Later", tags: ["ops", "daily", "north"] });
+    expect(document.querySelector(".entry-name")?.textContent).toBe("Later");
     expect(field("Entry name").value).toBe("Later");
     expect(Array.from(form.querySelectorAll('[aria-label="Tags"] li > span'), tag => tag.textContent)).toEqual(["ops", "north"]);
     button("Save", form).click();
@@ -1619,22 +1712,14 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("gives the catalogue the entry as it was just saved, for a change begun before the catalogue is read again", async () => {
-    const saved = {
-      name: "Plan", description: "A plan", tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z",
-    } as LibraryEntryResponse;
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({ ...saved, id: "saved" });
-    onTestFinished(() => update.mockRestore());
-    const { store, form, type } = showEntry();
+    const { store, form, type, pending, saved } = await editingLiveEntry();
     type("Tag to add", "daily");
     button("Save", form).click();
+    pending.resolve(saved);
     await settled();
-
-    // The form is closed, and with it what it knew of the save. The row the
-    // next change starts from has the tag, though no read has shown it yet.
     expect(form.isConnected).toBe(false);
-    const known = store.refreshLibrary.mock.lastCall![0]!;
-    const listed: LibraryEntrySummary[] = store.library;
-    expect(known(listed)).toEqual([{ ...listed[0]!, tags: ["ops", "daily"], updated_at: "2026-10-02T10:00:00Z" }]);
+    expect(store.library[0]?.tags).toEqual(["ops", "daily"]);
+    expect(button("Remove tag daily", openEntry().form)).toBeTruthy();
   });
 
   it("adds no second spelling of a tag the entry has", async () => {
