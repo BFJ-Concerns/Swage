@@ -13,7 +13,7 @@ use swage_storage::{
 };
 use swage_workflow::{
     AgentCallRequest, AgentCallResult, AwaitEventRequest, GateRequest, HeldWorkerOpen, HoldRequest,
-    RunEventPost, WorkflowHost, journal_args_hash,
+    RunEventPost, WorkflowCallRequest, WorkflowHost, journal_args_hash,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -1796,4 +1796,567 @@ async fn a_replayed_wait_lets_a_stopped_run_end() {
         .await
         .expect("the loop ends with its script")
         .expect("command loop");
+}
+
+/// What one command's journal entry holds as a run is taken up again.
+struct Recorded {
+    kind: &'static str,
+    request: Value,
+    outcome: Option<Result<Value, &'static str>>,
+}
+
+impl Recorded {
+    /// The call `agent(prompt)` makes, answered with its own prompt where
+    /// `outcome` is `Ok`.
+    fn agent(prompt: &str, outcome: Option<Result<(), &'static str>>) -> Self {
+        let request = AgentCallRequest {
+            max_attempts: 3,
+            ..swage_workflow::fixtures::agent_call_request(prompt.into())
+        };
+        let answer = AgentCallResult {
+            output: Value::String(prompt.into()),
+            usage: WorkflowCallUsage::Known {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            working_directory: None,
+            session_id: None,
+            thread_id: None,
+            turn_id: None,
+            served_model: None,
+            served_family: None,
+            worktree: None,
+            provider_route: None,
+        };
+        Self {
+            kind: "agent_call",
+            request: serde_json::to_value(&request).expect("agent request"),
+            outcome: outcome.map(|outcome| {
+                outcome.map(|()| serde_json::to_value(answer).expect("agent answer"))
+            }),
+        }
+    }
+
+    fn timer(ms: u64, won: bool) -> Self {
+        Self {
+            kind: "timer",
+            request: serde_json::json!({ "ms": ms }),
+            outcome: won.then(|| Ok(serde_json::json!({"fired": true}))),
+        }
+    }
+
+    fn hold(request: &HoldRequest) -> Self {
+        Self {
+            kind: "hold",
+            request: serde_json::json!({
+                "action": "raise", "content": request.content, "verdicts": request.verdicts,
+            }),
+            outcome: None,
+        }
+    }
+}
+
+/// A run of `source` the gateway stopped under, its journal holding
+/// `entries` by position, those with an outcome finished in the order
+/// `finished` names their positions. Returns the journal's entry ids too.
+async fn interrupted_run(
+    storage: &Arc<SqliteStorage>,
+    source: &str,
+    budget: WorkflowBudget,
+    entries: Vec<Recorded>,
+    finished: &[usize],
+) -> (Uuid, Vec<Uuid>) {
+    let topic = storage.general_scope().await.expect("topic");
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            budget: serde_json::to_value(budget).expect("budget"),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let mut ids = Vec::new();
+    for (seq, entry) in entries.iter().enumerate() {
+        let intent = storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run.id,
+                seq: seq as u64,
+                kind: entry.kind.into(),
+                args_hash: journal_args_hash(&entry.request),
+                request: entry.request.clone(),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .expect("journal entry");
+        ids.push(intent.id);
+    }
+    for &position in finished {
+        match entries[position].outcome.clone().expect("an outcome") {
+            Ok(result) => storage
+                .complete_workflow_journal_entry(ids[position], result)
+                .await
+                .expect("complete the entry"),
+            Err(error) => storage
+                .fail_workflow_journal_entry(ids[position], error)
+                .await
+                .expect("fail the entry"),
+        };
+    }
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .expect("interrupt the run");
+    (run.id, ids)
+}
+
+/// Taken up again, a run gets past every call it had finished, however many
+/// it started together and however few may run at a time: a finished call
+/// asks no model, so it takes no place from one that must be heard first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_run_gets_past_more_finished_calls_than_may_run_together() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, provider) = scripted_state(&storage, vec![]);
+    let (run_id, _) = interrupted_run(
+        &storage,
+        r#"
+        const heard = [];
+        const calls = ["one", "two", "three"].map(
+            (name) => agent(name).then((answer) => heard.push(answer)),
+        );
+        log("asked");
+        await Promise.all(calls);
+        return heard;
+        "#,
+        WorkflowBudget {
+            max_concurrent_agent_calls: Some(1),
+            ..Default::default()
+        },
+        ["one", "two", "three"]
+            .into_iter()
+            .map(|name| Recorded::agent(name, Some(Ok(()))))
+            .chain([Recorded {
+                kind: "log",
+                request: serde_json::json!({"message": "asked"}),
+                outcome: Some(Ok(Value::Null)),
+            }])
+            .collect(),
+        &[3, 2, 1, 0],
+    )
+    .await;
+
+    resume_run(State(state.clone()), Path(run_id))
+        .await
+        .expect("resume");
+
+    let run = wait_for_run_state(&storage, run_id, "completed").await;
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!(["three", "two", "one"]))
+    );
+    assert!(provider.requests.lock().expect("requests").is_empty());
+}
+
+/// A script that goes by whichever came first takes the way it took before:
+/// answers and failures reach it in the order they first did, a failure
+/// waiting its turn like any other answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_run_hears_answers_and_failures_in_the_order_it_first_did() {
+    const CALLS: usize = 8;
+    let source = r#"
+        const heard = [];
+        await Promise.all(args_names.map((name) => agent(name).then(
+            () => heard.push(name),
+            () => heard.push(`${name} failed`),
+        )));
+        return heard;
+    "#
+    .replace(
+        "args_names",
+        &serde_json::json!(
+            (0..CALLS)
+                .map(|call| format!("call {call}"))
+                .collect::<Vec<_>>()
+        )
+        .to_string(),
+    );
+    // Each order finishes some later call before an earlier one. The odd
+    // calls failed.
+    for step in [1, 3, 5, 7] {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let (state, _) = scripted_state(&storage, vec![]);
+        let finished = (1..=CALLS)
+            .map(|place| (CALLS * step - place * step) % CALLS)
+            .collect::<Vec<_>>();
+        let (run_id, _) = interrupted_run(
+            &storage,
+            &source,
+            WorkflowBudget::default(),
+            (0..CALLS)
+                .map(|call| {
+                    let outcome = if call % 2 == 1 {
+                        Err("the model went away")
+                    } else {
+                        Ok(())
+                    };
+                    Recorded::agent(&format!("call {call}"), Some(outcome))
+                })
+                .collect(),
+            &finished,
+        )
+        .await;
+
+        resume_run(State(state.clone()), Path(run_id))
+            .await
+            .expect("resume");
+
+        let run = wait_for_run_state(&storage, run_id, "completed").await;
+        let expected = finished
+            .iter()
+            .map(|call| match call % 2 {
+                1 => format!("call {call} failed"),
+                _ => format!("call {call}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(run.final_output, Some(serde_json::json!(expected)));
+    }
+}
+
+/// A wait the timer won is won by the timer again, though the call it
+/// watched finished before the run was taken up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_run_hears_a_timer_before_the_call_that_finished_after_it() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, _) = scripted_state(&storage, vec![]);
+    let (run_id, _) = interrupted_run(
+        &storage,
+        r#"
+        const slow = agentStart("slow");
+        const first = await wait({ watches: [slow], timerMs: 10 });
+        return [first.wake, await slow.result];
+        "#,
+        WorkflowBudget::default(),
+        vec![
+            Recorded::agent("slow", Some(Ok(()))),
+            Recorded::timer(10, true),
+        ],
+        &[1, 0],
+    )
+    .await;
+
+    resume_run(State(state.clone()), Path(run_id))
+        .await
+        .expect("resume");
+
+    let run = wait_for_run_state(&storage, run_id, "completed").await;
+    assert_eq!(run.final_output, Some(serde_json::json!(["timer", "slow"])));
+}
+
+/// What is new since the run stopped comes after everything it had heard: a
+/// decision given while the gateway was down, and a timer that ran out then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_run_hears_what_is_new_after_what_it_had_heard() {
+    for held in [true, false] {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let (state, _) = scripted_state(&storage, vec![]);
+        let hold = decision_hold("ship it, or hold it?");
+        let (wait, waited) = if held {
+            (
+                format!(
+                    "hold({})",
+                    serde_json::json!({"content": hold.content, "verdicts": hold.verdicts})
+                ),
+                Recorded::hold(&hold),
+            )
+        } else {
+            ("wait({ timerMs: 1 })".to_owned(), Recorded::timer(1, false))
+        };
+        let (run_id, entries) = interrupted_run(
+            &storage,
+            &format!(
+                r#"
+                const heard = [];
+                await Promise.all([
+                    {wait}.then(() => heard.push("new")),
+                    (async () => {{
+                        heard.push(await agent("one"));
+                        heard.push(await agent("two"));
+                        heard.push(await agent("three"));
+                    }})(),
+                ]);
+                return heard;
+                "#
+            ),
+            WorkflowBudget::default(),
+            vec![
+                waited,
+                Recorded::agent("one", Some(Ok(()))),
+                Recorded::agent("two", Some(Ok(()))),
+                Recorded::agent("three", Some(Ok(()))),
+            ],
+            &[1, 2, 3],
+        )
+        .await;
+        if held {
+            let hold = storage
+                .create_workflow_run_hold(swage_storage::NewWorkflowRunHold {
+                    run_id,
+                    journal_entry_id: entries[0],
+                    content: hold.content,
+                    verdicts: hold.verdicts,
+                })
+                .await
+                .expect("open the hold");
+            answer_open_hold(&state, hold.id).await;
+        }
+
+        // Answering may take the run up itself.
+        let _ = resume_run(State(state.clone()), Path(run_id)).await;
+
+        let run = wait_for_run_state(&storage, run_id, "completed").await;
+        assert_eq!(
+            run.final_output,
+            Some(serde_json::json!(["one", "two", "three", "new"])),
+            "held: {held}"
+        );
+    }
+}
+
+/// A call that finishes while the run is still hearing what it had heard
+/// waits its turn without keeping the run's spending from the commands that
+/// must be answered before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_answer_waiting_its_turn_leaves_a_resumed_run_its_budget() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, _) = scripted_state(&storage, vec![scripted_text_output("new")]);
+    let (run_id, entries) = interrupted_run(
+        &storage,
+        "",
+        WorkflowBudget::default(),
+        vec![
+            Recorded::agent("new", None),
+            Recorded {
+                kind: "budget",
+                request: serde_json::json!({"budget": "snapshot"}),
+                outcome: Some(Ok(serde_json::json!({"winding_down": true}))),
+            },
+            Recorded::agent("recorded", Some(Ok(()))),
+        ],
+        &[1, 2],
+    )
+    .await;
+    let run = storage
+        .get_workflow_run(run_id)
+        .await
+        .expect("run")
+        .expect("present");
+    let replay = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let (tx, host) = spawn_event_loop(state, run_id, run.topic_id, replay);
+    let ask = |prompt: &str| {
+        let (reply, answer) = oneshot::channel();
+        tx.send(HostCommand::Agent {
+            resolved_working_directory: None,
+            request: AgentCallRequest {
+                max_attempts: 3,
+                ..swage_workflow::fixtures::agent_call_request(prompt.into())
+            },
+            cancellation: CancellationToken::new(),
+            reply,
+        })
+        .expect("ask an agent");
+        answer
+    };
+    let within = std::time::Duration::from_secs(10);
+
+    let mut new = ask("new");
+    tokio::time::timeout(within, async {
+        while storage
+            .list_workflow_journal(run_id)
+            .await
+            .expect("journal")
+            .iter()
+            .any(|entry| entry.id == entries[0] && entry.status == "started")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Its answer has still to reach its place in the order.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    })
+    .await
+    .expect("the new call finishes");
+
+    let (reply, snapshot) = oneshot::channel();
+    tx.send(HostCommand::BudgetSnapshot { reply })
+        .expect("ask for the budget");
+    let snapshot = tokio::time::timeout(within, snapshot)
+        .await
+        .expect("the budget is read while the new answer waits")
+        .expect("a reply")
+        .expect("a reading");
+    assert_eq!(snapshot["winding_down"], true);
+    assert!(new.try_recv().is_err(), "the new answer waits its turn");
+
+    let recorded = tokio::time::timeout(within, ask("recorded"))
+        .await
+        .expect("the recorded answer comes")
+        .expect("a reply")
+        .expect("an answer");
+    assert_eq!(recorded.output, "recorded");
+    let new = tokio::time::timeout(within, new)
+        .await
+        .expect("the new answer comes after it")
+        .expect("a reply")
+        .expect("an answer");
+    assert_eq!(new.output, "new");
+
+    drop(tx);
+    host.await.expect("host loop");
+}
+
+/// Whatever kind of command an answer belongs to, it keeps its place from the
+/// moment the command is taken up: a gate, a child workflow and an agent that
+/// could not be placed, each beside a finished agent call. Both commands are
+/// waiting when the loop starts, and it has the one thread, so nothing runs
+/// between its taking one and the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_recorded_answer_of_any_kind_keeps_its_place() {
+    let gate = GateRequest {
+        criteria: "worth waking for".into(),
+        model: None,
+    };
+    let child = WorkflowCallRequest {
+        name: "child".into(),
+        args: Value::Null,
+    };
+    let beside = |kind, request, outcome| {
+        vec![
+            Recorded {
+                kind,
+                request,
+                outcome: Some(outcome),
+            },
+            Recorded::agent("beside", Some(Ok(()))),
+        ]
+    };
+    // Each with the positions in the order the script first heard them.
+    for (kind, request, outcome, heard) in [
+        (
+            "gate",
+            serde_json::to_value(&gate).expect("gate request"),
+            Ok(serde_json::json!({"wake": true})),
+            [0, 1],
+        ),
+        (
+            "workflow_call",
+            serde_json::to_value(&child).expect("child request"),
+            Ok(serde_json::json!("child")),
+            [0, 1],
+        ),
+        (
+            "worker_placement",
+            serde_json::json!({"cwd": "/gone", "isolation": null}),
+            Err("no such directory"),
+            [1, 0],
+        ),
+    ] {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let (state, _) = scripted_state(&storage, vec![]);
+        let (run_id, _) = interrupted_run(
+            &storage,
+            "",
+            WorkflowBudget::default(),
+            beside(kind, request, outcome),
+            &heard,
+        )
+        .await;
+        let run = storage
+            .get_workflow_run(run_id)
+            .await
+            .expect("run")
+            .expect("present");
+        let replay = storage
+            .list_workflow_journal(run_id)
+            .await
+            .expect("journal");
+        let (tx, host) = queued_event_loop(state, run_id, run.topic_id, replay);
+
+        let taken = [CancellationToken::new(), CancellationToken::new()];
+        let send = |position: usize, command| {
+            tx.send(HostCommand::Attended {
+                command: Box::new(command),
+                heard: taken[position].clone(),
+            })
+            .expect("send the command");
+        };
+        let cancellation = CancellationToken::new();
+        let agent = |prompt: &str| AgentCallRequest {
+            max_attempts: 3,
+            ..swage_workflow::fixtures::agent_call_request(prompt.into())
+        };
+        let (value_reply, value) = oneshot::channel();
+        let (unplaced_reply, unplaced) = oneshot::channel();
+        send(
+            0,
+            match kind {
+                "gate" => HostCommand::Gate {
+                    request: gate.clone(),
+                    cancellation: cancellation.clone(),
+                    reply: value_reply,
+                },
+                "workflow_call" => HostCommand::Workflow {
+                    request: child.clone(),
+                    cancellation: cancellation.clone(),
+                    reply: value_reply,
+                },
+                _ => HostCommand::DispatchAgent {
+                    request: AgentCallRequest {
+                        cwd: Some("/gone".into()),
+                        ..agent("unplaced")
+                    },
+                    cancellation: cancellation.clone(),
+                    reply: unplaced_reply,
+                },
+            },
+        );
+        let (beside_reply, beside) = oneshot::channel();
+        send(
+            1,
+            HostCommand::Agent {
+                request: agent("beside"),
+                resolved_working_directory: None,
+                cancellation,
+                reply: beside_reply,
+            },
+        );
+        let host = tokio::spawn(host);
+        let mut answers: [std::pin::Pin<Box<dyn Future<Output = bool>>>; 2] = [
+            Box::pin(async move {
+                tokio::select! {
+                    Ok(answer) = value => answer.is_ok(),
+                    Ok(answer) = unplaced => answer.is_err(),
+                }
+            }),
+            Box::pin(async move { beside.await.expect("a reply").is_ok() }),
+        ];
+
+        let within = std::time::Duration::from_secs(10);
+        let [first, second] = heard;
+        let got = tokio::time::timeout(within, &mut answers[first]).await;
+        assert_eq!(got, Ok(true), "{kind}: what was heard first comes first");
+        let early = std::time::Duration::from_millis(100);
+        let early = tokio::time::timeout(early, &mut answers[second]).await;
+        assert!(early.is_err(), "{kind}: nothing overtakes the first answer");
+        taken[first].cancel();
+        let got = tokio::time::timeout(within, &mut answers[second]).await;
+        assert_eq!(got, Ok(true), "{kind}: the second follows the first");
+        taken[second].cancel();
+
+        drop(tx);
+        host.await.expect("host loop");
+    }
 }
