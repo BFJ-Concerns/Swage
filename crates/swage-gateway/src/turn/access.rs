@@ -652,11 +652,15 @@ impl TurnAccess {
             let waiting = self.waiting_among(&waiting, call).await;
             told = self.told_earlier(waiting.unwrap_or_default(), call).await;
         }
-        for (resource, standing) in wanted {
-            if self.now().await.standing(&resource) == Standing::Has {
-                continue;
-            }
+        for (resource, _) in wanted {
+            // The person may have listed this while an earlier question
+            // waited. Decide and record it under the limits in force now.
+            let (access, logins) = self.now_with_logins().await;
+            let standing = access.standing(&resource);
             let (decision, marks_answered) = match standing {
+                Standing::Has => continue,
+                Standing::CannotHave => (Decision::Refused(None), None),
+                Standing::CanTake => (Decision::Taken, None),
                 Standing::MustAsk => {
                     let asked = &Decision::Asked;
                     self.record(&resource, standing, asked, &call.recorded())
@@ -670,7 +674,6 @@ impl TurnAccess {
                         self.ask(subject, prompt, call).await
                     }
                 }
-                _ => (Decision::Taken, None),
             };
             // Constitutive (record_durability.rs): what the turn could use is
             // part of what it did, so nothing is had that is not recorded.

@@ -84,6 +84,66 @@ async fn listing_a_folder_shuts_it_to_the_turn_that_has_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_folder_listed_while_the_call_waits_needs_its_own_yes() {
+    struct Answer {
+        state: AppState,
+        first: Resource,
+        second: Resource,
+    }
+
+    #[async_trait::async_trait]
+    impl AskQuestion for Answer {
+        async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            let asked = question.subject.resource().unwrap();
+            if asked == self.first {
+                put_on_the_list(&self.state, &self.second.to_string()).await;
+                Ok(AnswerScope::Once)
+            } else {
+                assert_eq!(asked, self.second);
+                Err(QuestionError::Rejected)
+            }
+        }
+    }
+
+    let gateway = crate::question::fixture::started().await;
+    let root = tempfile::tempdir().unwrap();
+    let folders = ["first", "second"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        Resource::folder(
+            path.canonicalize().unwrap().to_str().unwrap(),
+            LocationAccess::Write,
+        )
+    });
+    let [first, second] = &folders;
+    put_on_the_list(&gateway.state, &first.to_string()).await;
+    let access = TurnAccess::for_tests(
+        &gateway.state,
+        gateway.session_id,
+        PermissionPreset::TakesWhatItNeeds,
+    );
+    assert_eq!(access.now().await.standing(second), Standing::CanTake);
+    let ctx = gateway.context().with_questions(Some(Arc::new(Answer {
+        state: gateway.state.clone(),
+        first: first.clone(),
+        second: second.clone(),
+    })));
+    let call = NamingCall {
+        tool: &ShellTool::new(&access.config.runtime.tools, ShellEnvironment::Constructed),
+        arguments: &json!({"command": "date", NEEDS: [first.to_string(), second.to_string()]}),
+        ctx: &ctx,
+        here: true,
+    };
+    let Err(error) = access.obtain(&folders, call).await else {
+        panic!("the call was allowed without a yes for the second folder");
+    };
+    let refusal = Turn::refusal(error);
+    assert_eq!(refusal["lacks"][0]["name"], second.to_string());
+    assert_eq!(refusal["lacks"][0]["because"], "declined");
+    assert_eq!(access.now().await.standing(second), Standing::MustAsk);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_yes_given_after_a_thing_is_listed_opens_it() {
     let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, Some(ONCE)).await else {
         return;
