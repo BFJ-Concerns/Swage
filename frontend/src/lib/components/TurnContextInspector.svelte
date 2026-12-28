@@ -440,10 +440,10 @@
           <p>{openingSent ? "Sent to the model" : "Prepared for the model"}: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
         {/if}
         {#if toolPermissions.without_effect?.length}
-          <p>Requested by agent, not granted:</p>
+          <p>Tools missing at the start despite the agent’s definition</p>
           <ToolsWithoutEffect tools={toolPermissions.without_effect} />
         {/if}
-        <p>Allowed: {names(toolPermissions.allow)}</p>
+        <p>Allowed at the start: {names(toolPermissions.allow)}</p>
         <p>Denied: {names(toolPermissions.deny)}</p>
         <p>May require approval: {names(toolPermissions.require_approval)}</p>
       {/if}

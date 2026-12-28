@@ -62,12 +62,13 @@ The overlay:
 
 - **Instructions** are appended after the configuration's own instructions
   (the merged `instructions/` content), extending them.
-- **Tool permissions** can only narrow the config's grants. A wildcard
-  allow list defers to the other list. Otherwise Swage expands each list's
-  bundles into the tools they hold and keeps the tools both lists then
-  name. For example, `browsing` on one list and `browser_navigate` on the
+- **Tool permissions** can narrow the tools an agent starts with. A
+  wildcard allow list defers to the other list. Otherwise Swage expands
+  each list's bundles and keeps the tools both lists then name.
+  For example, `browsing` on one list and `browser_navigate` on the
   other keep `browser_navigate`, since the `browsing` bundle holds it.
-  Denies from either side stand.
+  Denies from either side stand. The agent can still [name other
+  tools](#what-happens-when-an-agent-restricts-its-allow-list).
 - **Skills** are set directly from the definition. **Output schema** and
   **output retry limit** replace the configuration's only when the
   definition sets them; left empty, the configuration's stand.
@@ -129,8 +130,8 @@ Approval requirements belong in configuration files, not in a definition.
 
 After creating or editing, reload the page. Open **Settings → Agents** to
 read the definition's instructions, model preference, tool permissions,
-skills and output contract, and any [tools it names but does not
-get](#tools-a-definition-names-but-does-not-get). Its name is also available
+skills and output contract, and any [tools it does not start
+with](#tools-it-does-not-start-with). Its name is also available
 under **Agent** in the new-session picker for the scope where it is visible.
 Creating a definition does not switch the conversation you are in to that agent.
 
@@ -947,17 +948,18 @@ a name its list does not hold, such as a model no provider's listing names.
 Text typed into one of these fields is taken when you press Enter or leave the
 field.
 
-### Tools a definition names but does not get
+### Tools it does not start with
 
-An agent definition can name a tool that another rule withholds. **Settings →
-Agents** lists such names under **Tools it does not get**, each with the rule
-that withholds it and what to change:
+**Settings → Agents** shows which tools an agent's definition names but
+doesn't give it at the start of a turn. The agent can still ask for a tool
+by name or use it without asking, depending on the [permission
+preset](#permission-presets). A denied tool stays denied.
 
-| Why | What to change |
+| Why the agent starts without it | How to include it from the start |
 |---|---|
-| The tool is not allowed on this installation | Name it in **Tool allow rules** under **Settings → Tools** |
+| The installation's allow list omits it | Name it in **Tool allow rules** under **Settings → Tools** |
 | **Tool deny rules** withhold it | Change the rule under **Settings → Tools**, which may be a pattern that matches the name |
-| The topic's or the agent's own `config.toml` withholds it | Change the rules under `[tools]` in that file |
+| The topic's or agent's `config.toml` omits or denies it | Check the allow and deny rules under `[tools]` in that file |
 | The name is one of the **Tool bundles** in **Settings → Tools** | Name the tools you want from it one by one in the definition |
 
 A name under two rules needs both changed. `*` is listed only where it gives
@@ -995,7 +997,8 @@ With the default installation rule `*`, an agent with
 `allow: ["knowledge_search", "knowledge_orient"]` starts with just those
 two tools. With `allow: []` it starts with none. It can still name another
 tool. Under **No limits** or with [questions skipped](#skipping-questions)
-it can use that tool without asking.
+it can use that tool without asking. **Ask me before it changes anything**
+still applies if you select it.
 
 To keep a tool from an agent however it runs, add it to the agent's
 `deny` list. To withhold it from all agents, add it to **Settings → Tools →
@@ -1053,9 +1056,9 @@ session preset. It is empty under **No limits** or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it
 lists every tool that can change something. The gateway attaches the record to the delegated assembly
 report and emits it in the `ContextAssembled` event.
-The child's model is not told these lists, which are enforced when each call
-is dispatched. It is told only of tools its definition [names but does not
-get](#tools-a-definition-names-but-does-not-get).
+The child's model is told which tools its definition names that it
+[starts without](#tools-it-does-not-start-with). It does not receive the
+lists themselves.
 
 ## Topic-targeted session creation
 

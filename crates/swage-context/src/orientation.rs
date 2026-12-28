@@ -265,8 +265,9 @@ running commands belong to the file and shell tools where you have them.",
 const TOOLS_NOT_GIVEN_HEADING: &str = "## Tools your definition names that you were not given";
 const TOOLS_NOT_GIVEN_OPENING: &str = "\
 You are running as a saved agent, and its definition names tools for you \
-that this session was not given. You cannot call them, even where one is \
-listed with this request or your instructions rely on it:";
+that this session was not given. A tool missing from the starting list can \
+still be requested by name. A denied tool stays unavailable even if your \
+instructions rely on it:";
 const TOOLS_NOT_GIVEN_CLOSING: &str = "\
 Whether you are given one of these tools is the operator's decision, and \
 the lines say where it is changed. When the work needs one of them, say in \

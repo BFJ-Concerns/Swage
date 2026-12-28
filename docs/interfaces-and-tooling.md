@@ -514,9 +514,9 @@ tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
 sandboxed, off by configuration or without the sandbox and why, and, where
 recorded, the tools the model was sent, the turn's tool permissions and its
-workspace root. Tools the agent's definition names that the turn did not give
-it are listed there too, each with why (see [Tools a definition names but does
-not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
+workspace root. It also explains why the turn started without some tools
+named in the agent's definition (see [Tools it does not start
+with](agents-and-permissions.md#tools-it-does-not-start-with)).
 Around them, these sections appear when there is something to show:
 
 - **Opening** — whether the turn sent what an earlier turn did ahead of the

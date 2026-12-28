@@ -162,7 +162,7 @@
     <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small id={`${id}-allow-hint`}>The * rule includes every tool, even those that change permissions or act on your behalf. Use Tool deny rules to keep a tool from agents however they run.</small></div>
     <div class="setting-control">
       <ChoiceList id={`${id}-allow`} label={settingsLabels["tools.allow"]} values={settings.tools.allow} choices={allowChoices} known={choices !== null}
-        allowOther emptyWords="Agents are offered no tool." addWords="Find a tool or bundle to offer…" describedBy={`${id}-allow-hint`}
+        allowOther emptyWords="Agents start with no tools." addWords="Find a tool or bundle to offer…" describedBy={`${id}-allow-hint`}
         onchange={(values) => { settings.tools.allow = values; changed(); }} />
     </div>
   </div>

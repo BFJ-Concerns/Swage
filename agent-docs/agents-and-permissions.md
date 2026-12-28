@@ -798,8 +798,8 @@ plugin and nested Python dispatchers:
   no such question is added: commands run unconfined under the grants'
   ordinary review (`SessionPolicy::check_call`). Whether anyone attends the
   turn changes nothing there: an unattended call that is held leaves its
-  question with the person (`waiting::leave`). Turns that skip questions are
-  not reviewed at all.
+  question with the person (`waiting::leave`). Skipping questions leaves
+  `ask_before_changes` in force.
 - Unrestricted turns the sandbox off for the turn (recorded as
   `SandboxDisabled`) and allows unanswered location reach, recorded
   as a `resource_decided` event with the decision `had`.
@@ -853,8 +853,9 @@ plugin and nested Python dispatchers:
   tools it amounts to (`ToolDispatcher::review_action`), `shell`,
   `file_read`, `file_write` or `file_edit`, and raises the same questions.
   What it needs besides is settled by [what a run may
-  use](#what-a-run-may-use). With the session's sandbox off, a command that is
-  not confined asks only where `shell` is under `require_approval`.
+  use](#what-a-run-may-use). Switching off the sandbox adds no
+  review of its own. The session's other checks still apply, including
+  `ask_before_changes` and any review of `shell`.
   - What **Codex** does without asking is confined to the reach of the
     session's own commands and to the actions whose tools (`shell`,
     `file_edit`, `file_write`) are granted, each for itself
@@ -929,10 +930,9 @@ already running keeps the choice it was admitted under.
 ### Skipping questions
 
 `dangerously_skip_permissions = true` is a top-level key of `config.toml`,
-written above the first table. It allows every question (approvals, locations,
-sites and hooks) without asking. Grants, bundles and explicit denies still
-apply, and so does `ask_before_changes`, under which `turn/workspace.rs`
-(`session_policy`) skips nothing.
+written above the first table. It skips questions about approvals, locations,
+sites and hooks. The allow list and its bundles set the
+starting tools. Explicit denies and `ask_before_changes` still apply.
 
 | File | Covers | Takes effect |
 |---|---|---|
@@ -955,17 +955,18 @@ current `deny` list. Changes saved in Settings apply to new turns.
 3. **Approval check.** If the tool matches a `require_approval` entry
    (direct or bundle-expanded), return `RequiresApproval` carrying the
    entry's own `timeout` and `timeout_policy`, if it sets them (the
-   variant's fields are `timeout_secs` and `timeout_policy`). An attended turn
-   pauses for the operator's decision. Turns with
-   `approval_prompts_enabled = false` pass tool and hook review automatically,
-   except a call that `session_policy::needs_yes`: its question is left with
-   the person. So is an out-of-grant location request there, unless a request
-   judge is configured, which then decides it; an attended turn asks the person unless the judge is
-   confident.
+   variant's fields are `timeout_secs` and `timeout_policy`). When the session
+   [reviews calls](#what-waits-for-a-yes) and a question is needed, an
+   attended turn pauses for the person's decision. An unattended turn
+   (`approval_prompts_enabled = false`) leaves the question with the person.
+   For a location that needs permission, a configured request judge decides
+   in an unattended turn. In an attended turn it defers to the person
+   unless confident.
 4. **Allow.** Return `Allowed`.
 
-`require_approval` entries never grant access — they only gate tools already
-in the allow set. An entry for a tool outside `allow` is inert.
+A `require_approval` entry never grants access. A tool outside the starting
+`allow` list can still be obtained by calling it (`TurnAccess::have_tool`).
+The entry applies to that call when the session reviews calls.
 
 ### Defaults
 
@@ -1043,7 +1044,7 @@ never opens it.
 A definition's `allow` list can name what another rule withholds. Each such name
 is a `ToolWithoutEffect` `{name, reason}`
 (`swage-protocol/src/client/context.rs`), listed once for every rule that has to
-change before the agent has the tool:
+change before the agent starts with the tool:
 
 | `reason` | Withheld by | Changed in |
 |---|---|---|
@@ -1066,10 +1067,13 @@ denies is not listed, nor is anything for a definition without
 ### Effect of a restricted allow list
 
 When an agent definition sets `allow: ["tool_a", "tool_b"]`, the overlay
-intersects with the config's default `["*"]`. Since `*` on the config side
-defers to the overlay, the effective allow becomes `["tool_a", "tool_b"]`. Any configured `require_approval` entries for tools outside the
-effective allow list are inert. Setting `allow: []` yields zero permitted
-tools.
+intersects with the config's default `["*"]`. With that default the agent
+starts with `tool_a` and `tool_b`. A tool it names later is still subject
+to `require_approval` when the session reviews calls. With `allow: []` the
+agent starts with no tools. Under **No limits** or with questions skipped,
+it can use other tools by name without asking. A tool listed in `deny`
+stays unavailable under every preset. The separate
+`ask_before_changes` choice still applies.
 
 ## Dispatch-bound grant intersection
 

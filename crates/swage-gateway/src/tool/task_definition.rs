@@ -123,7 +123,7 @@ impl Tool for TaskDefinitionTool {
                 },
                 "tool_permissions":{
                     "type":["object","null"],
-                    "description":"Narrows the tools the child turn may call; the result intersects with what the delegating context grants and can only remove tools. Omit or null to leave the grants unchanged.",
+                    "description":"The allow list narrows the tools the child turn starts with to those also granted by the delegating context. A denied tool stays unavailable throughout the turn. Omit or null to leave the grants unchanged.",
                     "properties":{
                         "allow":string_array(),
                         "deny":string_array(),

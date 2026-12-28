@@ -5138,7 +5138,7 @@
       "oneOf": [
         {
           "const": "not_allowed",
-          "description": "The installation's allow rules do not grant the tool. Some tools a\n`*` rule leaves out, so a rule has to name them.",
+          "description": "The installation's allow rules leave the tool out of the starting\ngrants. Only a deny rule keeps it from the agent however it runs.",
           "type": "string"
         },
         {

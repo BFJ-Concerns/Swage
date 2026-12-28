@@ -329,8 +329,8 @@ fn without_effect_note(tools: &[ToolWithoutEffect]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "As the installation stands, an agent run under this definition is not given these \
-         tools, though the definition names them:\n{}\n\n\
+        "An agent run under this definition starts without these tools, though the \
+         definition names them:\n{}\n\n\
          Tell the person which of these names have no effect and, from every line that \
          lists a name, why and where that is changed, and do not describe the agent as \
          having them. What the installation's rules or a `config.toml` withhold is the \
@@ -458,9 +458,10 @@ impl Tool for AgentDefinitionTool {
          and, when it is selectable, the one the new-session picker offers. The built-in \
          assistant agent and the memory curator cannot be changed or deleted. \
          `tool_permissions` can only narrow what the configuration already grants, never widen \
-         it, and approval requirements are set in configuration, not here. A tool reaches an \
-         agent only where the installation's own tool rules grant it as well, and no call to \
-         this tool changes those rules, for the calling agent or for any other. Each \
+         it, and approval requirements are set in configuration, not here. An agent starts with \
+         the tools both the definition and the configuration grant. It can request other \
+         tools by name unless denied. No call to this tool changes the installation's rules \
+         for the calling agent or for any other. Each \
          definition that `create`, `update` and `list` return carries `tools_without_effect`: \
          the names in its allow list that give the agent nothing as the installation stands, \
          each listed once for every rule that has to change before it does. Beside a list \
@@ -524,9 +525,9 @@ impl Tool for AgentDefinitionTool {
                 },
                 "tool_permissions": {
                     "type": ["object", "null"],
-                    "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
+                    "description": "The allow list narrows the tools this agent starts with. The deny list keeps tools unavailable throughout the run. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
-                        "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. The agent keeps a tool only where this list and the installation's {allow_rules} both reach it. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
+                        "allow": string_array(&format!("The tools the agent starts with: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. The agent starts with a tool only where this list and the applicable {allow_rules} both reach it and no rule denies it. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
                         "deny": string_array("Tool names, bundles from this definition and patterns withheld even when allowed."),
                         "bundles": {
                             "type": "object",
