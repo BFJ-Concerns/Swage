@@ -919,7 +919,7 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
                 .to_string(),
             result: Some(json!({"output":page.to_string(),"tool":"conversation"}).to_string()),
             position: reread_position,
-            ..lookup
+            ..lookup.clone()
         })
         .await
         .unwrap();
@@ -948,6 +948,59 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
             tool.execute(search(hidden), &context).await.unwrap()["matches"],
             json!([])
         );
+    }
+
+    // Register a value after reading the branch but before focusing its
+    // result. Both the preview and the match must reflect the change.
+    let anchor = store
+        .append_message(append_message(
+            thread,
+            Role::User,
+            format!("{}amber-ending", "x".repeat(75)),
+        ))
+        .await
+        .unwrap();
+    let child = store
+        .create_branch_beside(thread, anchor.id, false, None, None)
+        .await
+        .unwrap()
+        .child_thread_id;
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: child,
+            agent_id: lookup.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: turn.id,
+            result: Some(json!("parcel amber-ending").to_string()),
+            ..lookup
+        })
+        .await
+        .unwrap();
+    let mut reply = append_message(child, Role::Assistant, "Delivered");
+    reply.turn_id = Some(turn.id);
+    let reply = store.append_message(reply).await.unwrap();
+    for text in ["parcel", "amber"] {
+        store.registered_secret_values().replace(vec![]);
+        let request = json!({"operation":"get_thread","path":{"id":child},
+            "query":{"around_message_id":reply.id,"around_call_id":"lookup-1","text":text}});
+        let result = crate::handlers::conversations::REGISTER_DURING_READ
+            .scope("amber-ending".into(), tool.execute(request, &context))
+            .await;
+        if text == "amber" {
+            assert!(result.is_err());
+        } else {
+            let detail = result.unwrap();
+            let preview = detail["branch"]["branched_from_preview"].as_str().unwrap();
+            assert!(preview.starts_with("xxx") && !preview.contains("amber"));
+            assert!(!detail.to_string().contains("amber"));
+        }
     }
 }
 

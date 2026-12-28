@@ -339,25 +339,46 @@ pub async fn get_thread_detail(
                 .into(),
         )),
     };
-    let mut resp = svc.get_thread_detail(thread_id).await?;
-    if let Some(id) = query.around_message_id {
-        let index = resp
-            .messages
-            .iter()
-            .position(|message| message.id == id)
-            .ok_or_else(|| ApiError::not_found("message", id))?;
-        if let Some((call, text)) = focus {
-            svc.focus_result(&mut resp.messages[index], &call, &text)?;
+    let registry = state.storage.registered_secret_values();
+    loop {
+        // A new value may cross either the branch preview or the focused
+        // passage. Retry the complete read, including the decision to match.
+        let secrets = registry.current();
+        let mut resp = svc.get_thread_detail(thread_id).await?;
+        #[cfg(test)]
+        let _ = REGISTER_DURING_READ.try_with(|value| registry.replace(vec![value.clone()]));
+        if let Some(id) = query.around_message_id {
+            let index = resp
+                .messages
+                .iter()
+                .position(|message| message.id == id)
+                .ok_or_else(|| ApiError::not_found("message", id))?;
+            if let Some((call, text)) = &focus {
+                let result = ConversationService::focus_result(
+                    &mut resp.messages[index],
+                    call,
+                    text,
+                    secrets.clone(),
+                );
+                if registry.current() != secrets {
+                    continue;
+                }
+                result?;
+            }
+            const NEIGHBOURS: usize = 3;
+            resp.messages.truncate(index + NEIGHBOURS + 1);
+            resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
         }
-        const NEIGHBOURS: usize = 3;
-        resp.messages.truncate(index + NEIGHBOURS + 1);
-        resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
+        let response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
+        if registry.current() == secrets {
+            return Ok(response);
+        }
     }
-    Ok(typed_response(
-        state.storage.as_ref(),
-        resp,
-        mask_thread_detail,
-    ))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static REGISTER_DURING_READ: String;
 }
 
 #[cfg(test)]

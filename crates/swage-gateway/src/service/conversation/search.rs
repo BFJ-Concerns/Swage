@@ -399,24 +399,14 @@ fn remove_previews(value: &mut Value) {
 
 impl ConversationService {
     pub(crate) fn focus_result(
-        &self,
         message: &mut MessageView,
         call_id: &str,
         text: &str,
+        secrets: Arc<Vec<String>>,
     ) -> Result<(), GatewayError> {
         validate_query(text)?;
-        let registry = self.storage.registered_secret_values();
-        loop {
-            let sought = SoughtText::new(text, registry.current())?;
-            let mut candidate = message.clone();
-            let result = focus_passage(&mut candidate, call_id, &sought.text, &sought.secrets);
-            // Retry from the complete result, including the decision to match.
-            if registry.current() == sought.secrets {
-                result?;
-                *message = candidate;
-                return Ok(());
-            }
-        }
+        let sought = SoughtText::new(text, secrets)?;
+        focus_passage(message, call_id, &sought.text, &sought.secrets)
     }
 }
 
