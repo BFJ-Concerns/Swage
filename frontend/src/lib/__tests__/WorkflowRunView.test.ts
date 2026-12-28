@@ -879,6 +879,111 @@ describe("a run's decisions", () => {
     else expect(told()).toContain("Your answer, land, did not count");
   });
 
+  function answeredByAPerson(note?: string): WorkflowRunDetailResponse {
+    const answered = parkedOnHold();
+    answered.run = { ...answered.run, state: "running" };
+    answered.holds = [{
+      ...answered.holds[0], state: "answered", verdict: "approve", note,
+      answered_by: { surface: "operator" }, answered_at: "2026-09-02T10:06:00Z",
+    }];
+    return answered;
+  }
+
+  function alerted(): string {
+    return document.querySelector('.decision [role="alert"]')?.textContent?.replace(/\s+/g, " ") ?? "";
+  }
+
+  const gatewayFault = () => new Response(
+    JSON.stringify({ code: "internal_error", message: "database is locked" }),
+    { status: 500, headers: { "Content-Type": "application/json" } },
+  );
+
+  it("does not call an answer refused, or uncounted, that the gateway took before it failed", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(gatewayFault()));
+    const updates = show(parkedOnHold());
+    write("after the changelog");
+    flushSync(() => verdictButton("approve").click());
+    // The gateway said what went wrong, and the page that it cannot tell
+    // from that whether the answer was taken.
+    await vi.waitFor(() => expect(alerted()).toContain("database is locked"));
+    expect(alerted()).not.toBe("database is locked");
+
+    flushSync(() => { updates.set(answeredByAPerson("after the changelog")); });
+    expect(document.querySelector(".decision .answered")?.textContent).toContain("Answered approve");
+    expect(told()).toBe("");
+  });
+
+  it("goes on counting an answer whose reply was lost when a second press is refused as late", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ code: "conflict", message: "This question was already answered, with approve." }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      )));
+    const updates = show(parkedOnHold());
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).toContain("already answered"));
+
+    flushSync(() => { updates.set(answeredByAPerson()); });
+    expect(told()).toBe("");
+  });
+
+  it("keeps what was written after an answer whose reply was lost, when that answer is the one taken", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const updates = show(parkedOnHold());
+    write("first thoughts");
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+    write("first thoughts, and the migration needs a second look");
+
+    flushSync(() => { updates.set(answeredByAPerson("first thoughts")); });
+    expect(told()).toContain("the migration needs a second look");
+    expect(told()).not.toContain("did not count");
+    flushSync(() => document.querySelector<HTMLButtonElement>('.decision [role="status"] button')!.click());
+    expect(told()).toBe("");
+  });
+
+  it("keeps the finding notes of a lost answer when another person's, alike but for them, is taken", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const parked = triage("1 of 5");
+    const updates = show(parked);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "The verdict is in the summary");
+    flushSync(() => verdictButton("land").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+
+    const theirs = taken("triage-2", "land");
+    if (theirs.result?.kind !== "await_event") throw new Error("missing answer");
+    theirs.result.source = { surface: "operator" };
+    theirs.result.payload = { nonce: "triage-2", verdict: "land",
+      dispositions: [{ finding: 1, disposition: "accept-with-note", note: "Agreed on the call" }] };
+    const read = { ...parked, run: { ...parked.run, state: "running" as const }, journal: [...parked.journal, theirs] };
+    flushSync(() => { updates.set(read); });
+
+    expect(document.querySelector(".decision .finding .note")?.textContent).toContain("Agreed on the call");
+    expect(told()).toContain("The verdict is in the summary");
+  });
+
+  it("says nothing was left behind where the lost answer taken is the whole of what was written", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const parked = triage("1 of 5");
+    const updates = show(parked);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "The verdict is in the summary");
+    flushSync(() => verdictButton("land").click());
+    await vi.waitFor(() => expect(alerted()).not.toBe(""));
+
+    const mine = taken("triage-2", "land");
+    if (mine.result?.kind !== "await_event") throw new Error("missing answer");
+    mine.result.source = { surface: "operator" };
+    mine.result.payload = { nonce: "triage-2", verdict: "land",
+      dispositions: [{ finding: 1, disposition: "accept-with-note", note: "The verdict is in the summary" }] };
+    flushSync(() => { updates.set({ ...parked, run: { ...parked.run, state: "running" }, journal: [...parked.journal, mine] }); });
+    expect(told()).toBe("");
+  });
+
   it("takes no answer for an event question once the run has ended, or from another poster", () => {
     const ended = detail({ ...run(emptyAccount({ ending: "cancelled" })), state: "cancelled" });
     const forged = asked("verify-9");
