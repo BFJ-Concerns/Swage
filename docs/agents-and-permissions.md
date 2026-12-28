@@ -1033,20 +1033,14 @@ two that both sides agree on survive.
 
 ### Approval demands carry forward
 
-Dispatch-bound intersection also handles approval requirements:
+When a worker names a tool, Swage checks both the worker's and the
+sender's `require_approval` lists, even if the tool was missing from one
+or both starting lists. A denial on either side still rules the tool out.
 
-- If the dispatcher's allow list is restricted, Swage keeps only the worker's
-  `require_approval` entries for tools in the resulting allow set. A wildcard
-  dispatcher leaves the worker's existing entries in place, including any for
-  tools the worker cannot call.
-- The tools the dispatcher's own `require_approval` list names carry onto
-  the worker as tools needing approval, for tools in the resulting allow
-  set that the worker's policy does not already require approval for. What
-  carries is that the tool needs approval: a timeout or timeout policy the
-  dispatcher's entry sets stays behind, and the worker's approval defaults
-  apply. No other approval requirement is added. A
-  worker nobody attends leaves its question with you, in the conversation
-  that started it.
+The worker keeps its own timers. For a tool only the sender marked for
+review, the worker's default timeout and timeout policy apply. A worker
+nobody attends leaves its question with you in the conversation that
+started it.
 
 ### Audit record
 

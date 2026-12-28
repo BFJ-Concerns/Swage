@@ -1098,14 +1098,12 @@ preventing a shared bundle label from smuggling a wider definition):
    through their respective bundles. Set-intersection produces the effective
    allow. A wildcard on either side defers to the other.
 2. **Deny union.** The bound's denies are appended.
-3. **Worker approval pruning.** A restricted bound keeps only the worker's
-   `require_approval` entries for tools in the resulting allow set. A wildcard
-   bound leaves the worker's existing entries in place.
+3. **Worker approvals.** The worker keeps its `require_approval` entries
+   and their timers, including for tools outside the starting allow list.
 4. **Bound approval carry-forward.** The bound's `require_approval` entries
-   are expanded through the bound's own bundles and carried onto the worker
-   for any tool that is (a) in the effective allow set and (b) not already
-   approval-gated by the worker. Carried entries use the worker's own
-   timeout defaults.
+   expand through its own bundles. Each tool the worker does not already
+   review carries over with the worker's timeout defaults, even if the
+   worker has to name it first.
 
 ### Audit record
 

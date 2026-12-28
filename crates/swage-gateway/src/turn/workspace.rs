@@ -638,16 +638,11 @@ pub(super) fn build_permission_config(
         &install_config.runtime.tools.permissions,
         tool_names,
     );
-    let approvals = std::mem::take(&mut permissions.require_approval);
-    if policy.reviews_calls() {
-        permissions.require_approval = approvals
-            .into_iter()
-            .filter(|entry| {
-                swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
-                    && !answers.cover_every_call_of(&entry.tool_name, tools)
-            })
-            .collect();
-    }
+    // A tool outside the starting list can still be called by name.
+    // Its call needs the same review, with the same subject and timer.
+    permissions.require_approval.retain(|entry| {
+        policy.reviews_calls() && !answers.cover_every_call_of(&entry.tool_name, tools)
+    });
     permissions
 }
 

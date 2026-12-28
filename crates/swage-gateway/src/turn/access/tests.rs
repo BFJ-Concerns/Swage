@@ -1328,41 +1328,31 @@ async fn a_run_has_a_tool_by_calling_it_and_is_offered_it_from_then_on() {
     turn.end().await;
 }
 
-/// A tool the run was not given and the person asked to be asked about is
-/// asked about at each call, whichever way the run has what it lacks. With
-/// nobody to ask, the call is refused.
+/// A direct caller with no way to ask cannot use a tool marked for
+/// review, even when the preset would otherwise let it take the tool.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tool_that_waits_for_a_yes_is_asked_about_at_each_call() {
+async fn a_tool_outside_the_starting_list_cannot_run_without_its_review() {
     let narrow = |config: &mut swage_config::ResolvedConfig| {
         let permissions = &mut config.runtime.tools.permissions;
         permissions.allow = vec!["shell".into()];
         permissions.require_approval = vec![serde_json::from_value(json!("file_write")).unwrap()];
     };
-    let once: fn() -> _ = || Ok(AnswerScope::Once);
-    let no: fn() -> _ = || Err(QuestionError::Rejected);
     for preset in [
         PermissionPreset::TakesWhatItNeeds,
+        PermissionPreset::UnrestrictedButAsks,
         PermissionPreset::Workspace,
     ] {
-        let write = |turn: &Turn| json!({ "path": turn.own.join("a"), "content": "a" });
-        let Some(allowed) = turn_with(preset, Some(once), None, narrow).await else {
+        let Some(turn) = turn_with(preset, None, None, narrow).await else {
             return;
         };
-        for _ in 0..2 {
-            allowed.call("file_write", write(&allowed)).await.unwrap();
-        }
-        let person = allowed.ctx.person.as_ref().unwrap();
-        assert_eq!(person.asked.lock().unwrap().len(), 2);
-        allowed.end().await;
-
-        for (answer, because) in [(Some(no), "declined"), (None, "nobody_to_ask")] {
-            let refused = turn_with(preset, answer, None, narrow).await.unwrap();
-            let error = refused.call("file_write", write(&refused)).await;
-            let refusal = Turn::refusal(error.unwrap_err());
-            assert_eq!(refusal["lacks"][0]["because"], because, "{refusal}");
-            assert!(!refused.own.join("a").exists());
-            refused.end().await;
-        }
+        let path = turn.own.join("a");
+        let error = turn
+            .call("file_write", json!({"path": path, "content":"a"}))
+            .await;
+        let refusal = Turn::refusal(error.unwrap_err());
+        assert_eq!(refusal["lacks"][0]["because"], "nobody_to_ask", "{refusal}");
+        assert!(!path.exists());
+        turn.end().await;
     }
 }
 

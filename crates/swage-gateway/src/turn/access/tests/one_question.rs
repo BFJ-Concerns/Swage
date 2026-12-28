@@ -449,3 +449,120 @@ async fn listing_what_a_left_question_said_ends_its_yes() {
     assert!(!working.turn.notes.join("a").exists());
     working.end().await;
 }
+
+fn reviewed_writes() -> [(&'static str, swage_config::ResolvedConfig, bool); 8] {
+    use crate::turn::{
+        apply_agent_definition, apply_dispatch_bound, apply_task_definition,
+        apply_workflow_call_tools,
+    };
+
+    let tools = ["file_read".into(), "file_write".into()].into();
+    let mut reviewed = sandboxed_turn_config();
+    reviewed.runtime.tools.permissions.allow = vec!["*".into()];
+    reviewed.runtime.tools.permissions.require_approval =
+        vec![swage_config::RequireApprovalEntry::Simple(
+            "file_write".into(),
+        )];
+    let mut narrow = sandboxed_turn_config();
+    narrow.runtime.tools.permissions.allow = vec!["file_read".into()];
+    let agent = |allow: &[&str]| {
+        let definition = serde_json::from_value(json!({
+            "id":"scribe", "display_name":"Scribe", "description":"", "instructions":"",
+            "tool_permissions":{"allow":allow,"deny":[],"bundles":{}}
+        }))
+        .unwrap();
+        apply_agent_definition(reviewed.clone(), &definition, &reviewed, &tools)
+    };
+    let task = |allow: &[&str], approvals: &[&str]| {
+        serde_json::from_value(json!({
+            "id":"edit", "instructions":"", "created_at":chrono::Utc::now(), "updated_at":chrono::Utc::now(),
+            "tool_permissions":{"allow":allow,"deny":[],"bundles":{},"require_approval":approvals}
+        })).unwrap()
+    };
+    [
+        ("wildcard agent", agent(&["*"]), true),
+        ("limited agent", agent(&["file_read"]), false),
+        ("empty agent", agent(&[]), false),
+        (
+            "task narrows",
+            apply_task_definition(reviewed.clone(), &task(&["file_read"], &[]), &tools).unwrap(),
+            false,
+        ),
+        (
+            "task reviews",
+            apply_task_definition(narrow.clone(), &task(&["*"], &["file_write"]), &tools).unwrap(),
+            false,
+        ),
+        (
+            "worker reviews",
+            apply_dispatch_bound(reviewed.clone(), &narrow, &tools),
+            false,
+        ),
+        (
+            "sender reviews",
+            apply_dispatch_bound(narrow.clone(), &reviewed, &tools),
+            false,
+        ),
+        (
+            "workflow narrows",
+            apply_workflow_call_tools(reviewed.clone(), Some(&[]), &tools),
+            false,
+        ),
+    ]
+}
+
+/// A tool may be absent from the opening and still be named by a call.
+/// Neither side of a handover can drop the other's review by narrowing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn narrowing_the_starting_tools_keeps_each_review() {
+    use PermissionPreset::{TakesWhatItNeeds, Unrestricted, UnrestrictedButAsks, Workspace};
+    let cases = reviewed_writes();
+    for (preset, skip) in [
+        (TakesWhatItNeeds, false),
+        (UnrestrictedButAsks, false),
+        (Workspace, false),
+        (Unrestricted, false),
+        (TakesWhatItNeeds, true),
+    ] {
+        for (source, resolved, offered) in &cases {
+            let adjust = |config: &mut swage_config::ResolvedConfig| {
+                config.dangerously_skip_permissions = skip;
+                config
+                    .runtime
+                    .tools
+                    .permissions
+                    .clone_from(&resolved.runtime.tools.permissions);
+            };
+            let Some(turn) = turn_with(preset, ATTENDED, None, adjust).await else {
+                return;
+            };
+            let case = format!("{source}, {preset:?}, skip={skip}");
+            assert_eq!(
+                turn.dispatcher.offered_tools().contains("file_write"),
+                *offered,
+                "{case}"
+            );
+            let working = turn
+                .at_work(vec![
+                    (Approved, AnswerScope::Once),
+                    (Rejected, AnswerScope::Once),
+                ])
+                .await;
+            let reviews = !skip && preset != Unrestricted;
+            for (name, writes) in [("first", true), ("second", !reviews)] {
+                let file = working.turn.own.join(name);
+                let result = working
+                    .call("file_write", json!({"path":file,"content":"saved"}))
+                    .await;
+                assert_eq!(file.exists(), writes, "{case} {name}: {}", result.content);
+                assert_eq!(
+                    result.is_error, !writes,
+                    "{case} {name}: {}",
+                    result.content
+                );
+            }
+            assert_eq!(working.asked().len(), if reviews { 2 } else { 0 }, "{case}");
+            working.end().await;
+        }
+    }
+}

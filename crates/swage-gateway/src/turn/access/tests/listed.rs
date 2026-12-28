@@ -230,21 +230,26 @@ async fn listing_a_site_has_the_browser_ask_about_it_again() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_the_person_lists_is_asked_about_at_the_next_call() {
-    let given = |config: &mut swage_config::ResolvedConfig| {
-        config.runtime.tools.permissions.allow = vec!["mail".into()];
-    };
-    let preset = PermissionPreset::TakesWhatItNeeds;
-    let Some(turn) = turn_with(preset, Some(ONCE), None, given).await else {
-        return;
-    };
-    turn.call("mail", json!({})).await.unwrap();
-    assert_eq!(questions(&turn), 0);
+    // The tool may have been offered at the start or taken by name.
+    for initial in ["mail", "file_read"] {
+        let given = |config: &mut swage_config::ResolvedConfig| {
+            config.runtime.tools.permissions.allow = vec![initial.into()];
+        };
+        let preset = PermissionPreset::TakesWhatItNeeds;
+        let Some(turn) = turn_with(preset, Some(ONCE), None, given).await else {
+            return;
+        };
+        turn.call("mail", json!({})).await.unwrap();
+        assert_eq!(questions(&turn), 0);
 
-    save(&turn.state, json!({ "require_approval": ["mail"] })).await;
+        save(&turn.state, json!({ "require_approval": ["mail"] })).await;
 
-    turn.call("mail", json!({})).await.unwrap();
-    assert_eq!(questions(&turn), 1);
-    turn.end().await;
+        for count in 1..=2 {
+            turn.call("mail", json!({})).await.unwrap();
+            assert_eq!(questions(&turn), count, "started with {initial}");
+        }
+        turn.end().await;
+    }
 }
 
 /// A yes the person gave while nothing waited on it is one given before.

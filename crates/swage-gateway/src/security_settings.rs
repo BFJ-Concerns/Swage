@@ -512,9 +512,10 @@ impl Reading {
 /// The tools a turn under `config` with `checks` in force asks about before
 /// each call, sorted, as a turn's dispatcher decides them
 /// (`swage_tool::dispatch::enforced_approvals`): those an approval entry
-/// names, bundles expanded. Only tools the grants reach are counted. The default preset concerns new
-/// sessions, while these approval checks also apply to existing Workspace
-/// sessions. The preset change has its own audit entry.
+/// names, bundles expanded, even if the turn must name a tool to obtain it.
+/// The default preset concerns new sessions, while these approval checks
+/// also apply to existing Workspace sessions. The preset change has its
+/// own audit entry.
 fn gated_tools(
     state: &AppState,
     config: &swage_config::ResolvedConfig,

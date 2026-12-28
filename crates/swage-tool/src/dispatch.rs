@@ -344,13 +344,24 @@ fn review_call(
 /// tool, sorted by name: each of `tools` whose call is reviewed at dispatch
 /// (at the effect of a call with no arguments), with that review's timer;
 /// and each approval entry naming no tool among `tools`, where a call of it
-/// would be reviewed — the grants reach it and the policy asks. A tool the
-/// policy asks nothing about, or refuses, is not listed.
+/// would be reviewed. A turn can name a tool outside its starting list.
+/// A tool the policy asks nothing about, or refuses, is not listed.
 pub fn enforced_approvals(
     permissions: &PermissionConfig,
     policy: Option<&TurnCallPolicy>,
     tools: &[Arc<dyn crate::tool::Tool>],
 ) -> Vec<RequireApprovalEntry> {
+    // Project the review a call would meet after naming its tool, as
+    // dispatch does in step 2. This changes only the report, never what
+    // the dispatcher offers or what a denial withholds.
+    let mut named;
+    let permissions = if policy.is_some() && !permissions.allow.iter().any(|name| name == "*") {
+        named = permissions.clone();
+        named.allow = vec!["*".into()];
+        &named
+    } else {
+        permissions
+    };
     let entry = |tool_name: &str, review| match review {
         Ok(PermissionCheckResult::RequiresApproval {
             timeout_secs,
