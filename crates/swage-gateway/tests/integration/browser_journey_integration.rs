@@ -356,6 +356,7 @@ impl CrossSiteFixture {
                 get(move || async move {
                     Html(format!(
                         r#"<button onclick="open('http://localhost:{port}/question', 'other', 'width=400,height=300')">Open question</button>
+                            <button onclick="open('http://localhost:{port}/close-after', 'other', 'width=400,height=300')">Open briefly</button>
                             <button onclick="open('http://localhost:{port}/inline', 'other', 'width=400,height=300')">Open inline</button>
                             <button onclick="open('http://localhost:{port}/empty-frame', 'other', 'width=400,height=300')">Open empty frame</button>
                             <a target="_blank" rel="noopener" href="http://localhost:{port}/question">Open apart</a>"#
@@ -377,6 +378,9 @@ impl CrossSiteFixture {
             }))
             .route("/inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
+            }))
+            .route("/close-after", get(|| async {
+                Html(r#"<title>Question</title><script>setTimeout(() => { alert('We use cookies.'); close(); }, 600)</script>"#)
             }))
             .route("/question", get({
                 let requests = Arc::clone(&landed);
@@ -1791,6 +1795,7 @@ async fn a_window_is_named_and_checked_again_when_answered() {
     let host = FixtureBrowser::new(config);
     for (button, path) in [
         ("Open question", "/question"),
+        ("Open briefly", "/close-after"),
         ("Open inline", ""),
         ("Open empty frame", ""),
     ] {
@@ -1831,7 +1836,14 @@ async fn a_window_is_named_and_checked_again_when_answered() {
         assert!(error.to_string().contains("refused here"), "{error}");
         assert_eq!(asked.lock().unwrap().len(), 2);
         assert!(error.to_string().contains("browser_hand_over"), "{error}");
-        let (_, audit) = turn.click(&ok).await.expect("still there to answer");
+        let (back, audit) = turn.click(&ok).await.expect("still there to answer");
+        assert_eq!(back.url, page.url);
+        assert_eq!(
+            audit.answered_window_open,
+            Some(path != "/close-after"),
+            "{}",
+            back.output
+        );
         assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
     }
     host.shutdown().await;

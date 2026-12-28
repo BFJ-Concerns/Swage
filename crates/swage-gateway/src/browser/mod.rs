@@ -587,6 +587,8 @@ pub struct BrowserActionAudit {
     pub title_after: String,
     pub target: Option<RefEntry>,
     pub navigated: bool,
+    /// Present after answering a box in a separate window.
+    pub answered_window_open: Option<bool>,
     pub(crate) screenshot: Option<CapturedScreenshot>,
 }
 
@@ -616,6 +618,7 @@ pub(crate) struct BrowserActionReceipt {
     pub url_after: Option<String>,
     pub title_after: Option<String>,
     pub navigated: Option<bool>,
+    pub answered_window_open: Option<bool>,
     pub pictures_withheld: bool,
     /// The message box the call left the page showing.
     pub message_box: Option<BrowserPageDialog>,
@@ -2010,19 +2013,22 @@ impl BrowserTurn {
             registered: self.registered_secrets(),
         };
         let boxes = Arc::clone(&page.boxes);
-        tokio::select! {
+        let answered = tokio::select! {
             biased;
-            done = command(&page.page) => done?,
-            // The page took it, and answered with a message box.
-            _ = boxes.opens(answering.map(|open| open.number)) => {}
-        }
+            done = command(&page.page) => {
+                done?;
+                answering
+            },
+            // Another box is no confirmation of an answer to the first.
+            _ = boxes.opens(answering.map(|open| open.number)) => None,
+        };
         navigation.receipt.acknowledged = true;
         if mask_target_after_action && let Some(target) = &target {
             page.mask_ref_target(target).await;
         }
         page.settle().await;
         navigation.observe_commits();
-        let (observation, mut audit) = self
+        let (mut observation, mut audit) = self
             .observe_action(
                 page,
                 url_before,
@@ -2031,6 +2037,18 @@ impl BrowserTurn {
             )
             .await?;
         navigation.observe_commits();
+        if observation.message_box.is_none()
+            && let Some(still_open) = answered.and_then(|open| boxes.window_still_open(open))
+        {
+            audit.answered_window_open = Some(still_open);
+            navigation.receipt.answered_window_open = Some(still_open);
+            let notice = if still_open {
+                message_box_definition::WINDOW_STILL_OPEN
+            } else {
+                message_box_definition::WINDOW_CLOSED
+            };
+            observation.output.insert_str(0, &format!("{notice}\n\n"));
+        }
         audit.navigated = navigation.receipt.navigated.unwrap_or(false);
         Ok((observation, audit))
     }
@@ -2077,6 +2095,7 @@ impl BrowserTurn {
             title_after: observation.title.clone(),
             target: receipt.target.clone(),
             navigated: navigated.unwrap_or(false),
+            answered_window_open: None,
             screenshot,
         };
         Ok((observation, audit))

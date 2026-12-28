@@ -282,6 +282,12 @@ impl MessageBoxes {
         self.open.borrow().last().cloned()
     }
 
+    /// The state of the separate window that asked, after the answer
+    /// and the resulting page changes. A frame in the main page is not one.
+    pub(super) fn window_still_open(&self, answered: &MessageBox) -> Option<bool> {
+        (answered.window != self.page).then(|| self.seen().windows.contains_key(&answered.window))
+    }
+
     /// Resolves with the box to answer next, once there is one that opened
     /// after the one numbered `after`.
     pub(super) async fn opens(&self, after: Option<u32>) -> Arc<MessageBox> {
