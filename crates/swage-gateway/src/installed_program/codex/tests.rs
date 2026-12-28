@@ -32,7 +32,7 @@ use swage_tool::dispatch::ToolDispatcher;
 
 /// The account check itself can renew both tokens. A reply or an error can
 /// repeat either generation before the next turn reads any credentials.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_codex_sign_in_check_masks_both_generations_of_tokens_before_returning() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
