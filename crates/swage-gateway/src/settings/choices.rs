@@ -83,22 +83,13 @@ fn opening_sentence(description: &str) -> String {
 }
 
 /// Every tool an agent can be offered here, Swage's own first and then each
-/// serving plugin's, each with what an agent is told it does. The tools a
-/// `*` never offers are listed apart, since they are offered only by name.
+/// serving plugin's, each with what an agent is told it does.
 fn tools(state: &AppState) -> Vec<SettingsChoice> {
     let dispatcher = state.active_tool_dispatcher();
     let registry = dispatcher.registry();
     let mut names = registry.list();
     names.sort_unstable();
-    let (named_only, built_in): (Vec<_>, Vec<_>) = names
-        .into_iter()
-        .partition(|name| swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(name));
-    own_tools(registry, built_in, "Built in")
-        .chain(own_tools(
-            registry,
-            named_only,
-            "Built in, offered only where named",
-        ))
+    own_tools(registry, names, "Built in")
         .chain(
             plugin_tools(state.plugins.serving_tools())
                 .into_iter()

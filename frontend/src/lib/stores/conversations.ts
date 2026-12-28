@@ -6,6 +6,7 @@
 import { fromStore, get, writable } from "svelte/store";
 
 import type {
+  ChosenPermissions,
   ConversationBranch,
   ConversationSummary,
   ConversationDetail,
@@ -72,6 +73,7 @@ export interface ConversationStore {
     agentId?: string | null,
     effort?: Effort | null,
     shouldInstall?: () => boolean,
+    permissions?: ChosenPermissions | null,
   ): Promise<void>;
   /**
    * Deletes the conversation, resolving once it is gone. What the gateway
@@ -210,6 +212,9 @@ export function createConversationStore(
   whenOpened(): Promise<void>;
 } {
   const drainedQueueIds = new Map<string, Map<string, number>>();
+  // Rows the gateway has deleted. A deleted row never returns, so a record
+  // that still shows one was read before it went.
+  const deletedRows = new Set<string>();
 
   // Back the custom API with real Svelte stores so async updates re-render
   // mounted components instead of leaving them stuck on initial state.
@@ -270,6 +275,18 @@ export function createConversationStore(
     });
   }
 
+  function withoutDeletedRows<T extends { messages: MessageView[] }>(record: T): T {
+    return record.messages.some((row) => row.id && deletedRows.has(row.id))
+      ? { ...record, messages: record.messages.filter((row) => !row.id || !deletedRows.has(row.id)) }
+      : record;
+  }
+
+  // A thread still working can show that a message arrived, never that one
+  // did not. What it shows is as fresh as the read.
+  function arrivalsOnly(checkMissing: SendsLookedFor | undefined): SendsLookedFor | undefined {
+    return checkMissing && Object.assign(new Set<string>(), { asOf: checkMissing.asOf });
+  }
+
   // The branch a conversation opens on, or null for its main thread. A
   // thread the caller names is the one, set aside or not, where it is the
   // main thread or one of the conversation's branches. With none named it is
@@ -300,17 +317,18 @@ export function createConversationStore(
     // thread. Capture the sends before that read, even though we don't yet
     // know which branch will open. A later takeover needs a fresher read.
     const checkMissing = waitingSendsToCheck?.(id);
-    const [detail, branches] = await Promise.all([
+    const [root, branches] = await Promise.all([
       readConversation(id),
       api.listBranches(id),
     ]);
     if (!shouldInstall()) return;
-    rememberRoot(detail);
-    const branchId = branchToOpenOn(detail, branches, thread);
+    rememberRoot(root);
+    const branchId = branchToOpenOn(root, branches, thread);
     // A branch that cannot be read is still the one shown, empty and with
     // the offer to read it again, as when a switch to it fails.
-    const branch = branchId === null ? undefined : await api.getThread(branchId).catch(() => null);
+    const branch = branchId === null ? undefined : await api.getThread(branchId).then(withoutDeletedRows, () => null);
     if (!shouldInstall()) return;
+    const detail = withoutDeletedRows(root);
     threadSelection += 1;
     // Stop may have put a message back after the root was read. Always
     // pair a transcript with the queue from its own snapshot.
@@ -327,7 +345,7 @@ export function createConversationStore(
       if (branch) {
         onRecordRead?.(
           selected, branchId,
-          branch.state === "processing" ? undefined : checkMissing,
+          branch.state === "processing" ? arrivalsOnly(checkMissing) : checkMissing,
         );
       }
     }
@@ -475,7 +493,8 @@ export function createConversationStore(
       if (!isCurrent()) return;
       const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
       threadProcessing = branch?.state === "processing";
-      record = branch ? { ...root, messages: branch.messages, queued: branch.queued, processing: threadProcessing } : root;
+      record = withoutDeletedRows(branch
+        ? { ...root, messages: branch.messages, queued: branch.queued, processing: threadProcessing } : root);
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -491,7 +510,8 @@ export function createConversationStore(
     }
 
     // A superseded read can still confirm a send, but cannot report one missing.
-    onRecordRead?.(record, branchId, canInstall(key) && !threadProcessing ? checkMissing : undefined);
+    onRecordRead?.(record, branchId, !canInstall(key) ? undefined
+      : threadProcessing ? arrivalsOnly(checkMissing) : checkMissing);
     if (!canInstall(key)) return;
     installedTranscriptReads.set(key, read);
     markIncomplete(key, false);
@@ -790,10 +810,10 @@ export function createConversationStore(
       }
     },
 
-    async createConversation(topicId, selectedModelId, agentId, effort, shouldInstall) {
+    async createConversation(topicId, selectedModelId, agentId, effort, shouldInstall, permissions) {
       // No topic means the general scope: the gateway creates the session
       // there and reports no topic on it.
-      const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort);
+      const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort, permissions);
       askSessionEffort(resp.id)(resp.effort ?? null);
       if (shouldInstall && !shouldInstall()) return;
 
@@ -927,6 +947,7 @@ export function createConversationStore(
     removeMessages(messageIds, conversationId) {
       // A read begun before the removal must not bring a queued one back.
       rememberDrained(conversationId, messageIds);
+      for (const id of messageIds) deletedRows.add(id);
       const activeConversation = get(activeConversationStore);
       if (!activeConversation || activeConversation.id !== conversationId) return;
       const removed = new Set(messageIds);

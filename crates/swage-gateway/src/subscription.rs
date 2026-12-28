@@ -179,6 +179,7 @@ impl SubscriptionState {
             | ServerEvent::SessionUpdated { .. }
             | ServerEvent::SessionMaterialsChanged { .. }
             | ServerEvent::SchedulesChanged
+            | ServerEvent::LoginsChanged
             | ServerEvent::WorkflowRunUpdated { .. }
             | ServerEvent::AgentDefinitionsChanged
             | ServerEvent::SettingsChanged
@@ -224,6 +225,7 @@ impl SubscriptionState {
             | ServerEvent::ContextCompaction { .. }
             | ServerEvent::Error { .. }
             | ServerEvent::MessageRefused { .. }
+            | ServerEvent::MessageAnswered { .. }
             | ServerEvent::TurnFailed { .. }
             | ServerEvent::TurnStarted { .. }
             | ServerEvent::TurnInterrupted { .. }

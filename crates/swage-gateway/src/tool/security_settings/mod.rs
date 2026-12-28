@@ -18,8 +18,9 @@ use swage_tool::{
 };
 use uuid::Uuid;
 
+use super::tools_question;
 use crate::config_change::ConfigChangeCaller;
-use crate::security_settings::{read_security_settings, save_security_settings};
+use crate::security_settings::{read_security_settings, save_with_previous};
 
 pub struct SecuritySettingsTool;
 
@@ -63,6 +64,10 @@ impl super::Tool for SecuritySettingsTool {
         } else {
             CallEffect::Act
         }
+    }
+
+    fn changes_limits(&self, params: &Value) -> bool {
+        self.effect(params) != CallEffect::Observe
     }
 
     async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {
@@ -113,7 +118,17 @@ impl super::Tool for SecuritySettingsTool {
                         super::invalid_configuration_call(NAME, error.to_string())
                     })?;
                 let caller = ConfigChangeCaller::from_tool(NAME, context)?;
-                save_security_settings(state, scope, request, caller).await
+                let (saved, before) = save_with_previous(state, scope, request, caller)
+                    .await
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
+                if let Some(before) = before
+                    && tools_question::no_limits(context)
+                {
+                    let notice =
+                        crate::question::wording::saved_security(state, &before, &saved).await;
+                    tools_question::tell(state, context, notice).await;
+                }
+                Ok(saved)
             }
             Some("read") => {
                 return Err(super::invalid_configuration_call(

@@ -501,9 +501,11 @@ async fn through_remembered_read(
     let root = crate::question::remembered_location_root(
         state,
         session_id,
+        gateway.answer_place(session_id).as_ref(),
         std::path::Path::new(&asked.path),
         LocationAccess::Read,
         asked.within_private.as_deref().map(std::path::Path::new),
+        gateway.handed_on(),
     )
     .await?;
     resolve_context_path(&gateway.clone().with_allowed_path(root), requested)

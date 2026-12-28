@@ -10,7 +10,7 @@ use swage_storage::{ApprovalState, SessionListing, SessionOrigin, TurnState};
 use crate::{
     channel_gateway::{ChannelStatusListResponse, list_channel_statuses},
     device::list_devices,
-    handlers::approvals::{ApprovalListResponse, ApprovalSummary},
+    handlers::approvals::ApprovalListResponse,
     presence::snapshot_presence,
     schedule::list_schedules,
     state::AppState,
@@ -295,7 +295,7 @@ async fn list_operator_runs(
     let mut names = ListedNames::new(state);
     for topic in state.topic_store.list_scopes().await? {
         for run in state.storage.list_workflow_runs(topic.id).await? {
-            if !matches!(run.state.as_str(), "running" | "parked") {
+            if crate::tool::workflow_run_status::is_terminal_run_state(&run.state) {
                 continue;
             }
             let parent_session_id = crate::workflow::dispatching_session(state, &run).await?;
@@ -329,10 +329,10 @@ async fn list_operator_runs(
                 given,
                 name,
                 questions,
-                activity: if run.state == "parked" {
-                    "Waiting"
-                } else {
-                    "Executing"
+                activity: match run.state.as_str() {
+                    "parked" => "Waiting",
+                    "interrupted" => "Interrupted",
+                    _ => "Executing",
                 }
                 .into(),
                 state: run.state,
@@ -351,17 +351,7 @@ async fn list_pending_approvals(state: &AppState) -> Result<ApprovalListResponse
     let summaries = approvals
         .into_iter()
         .filter(|approval| approval.state == ApprovalState::Pending)
-        .map(|approval| ApprovalSummary {
-            id: approval.id,
-            owner: approval.owner,
-            agent_id: approval.agent_id,
-            subject: approval.subject,
-            offered: approval.offered,
-            tool_name: approval.tool_name,
-            tool_arguments: approval.tool_arguments,
-            prompt: approval.prompt,
-            timeout_at: approval.timeout_at.map(|at| at.to_rfc3339()),
-        })
+        .map(crate::handlers::approvals::summary)
         .collect();
     Ok(ApprovalListResponse {
         approvals: summaries,

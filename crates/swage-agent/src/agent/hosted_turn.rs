@@ -13,6 +13,8 @@
 //!   goes through [`HostedTurn::review`], judged as the call of the
 //!   session's own tool it amounts to. The same hooks, grants, session
 //!   preset, remembered answers and question decide it.
+//! - **Something an action needs that a call of that tool does not say**, such
+//!   as a folder outside the session's, is settled in [`HostedTurn::settling`].
 //! - **What the program does itself**, asked about or not, is recorded and
 //!   shown as the session's calls are, through [`HostedTurn::began_itself`]
 //!   and [`HostedTurn::did_itself`].
@@ -21,7 +23,7 @@
 //!
 //! The adapter says which tool an action amounts to, and tells the program
 //! the answer. A review judges the action as that tool's call and no more, so
-//! what the call cannot express is the adapter's to refuse, before the review
+//! what the call cannot express is the adapter's to settle, before the review
 //! or after it: a wider sandbox, network access, a path outside what the
 //! session may write. It never allows what a review refused.
 //!
@@ -36,7 +38,9 @@ use std::time::Instant;
 
 use swage_core::StorageError;
 use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+use swage_protocol::client::question::AlsoOpens;
 use swage_storage::store::CANCELLED_TOOL_STATUS;
+use swage_tool::admission::Admission;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -50,7 +54,7 @@ use super::{
 use crate::approval::ApprovalGateOutcome;
 
 /// What a call or an action comes to once nobody waits for it.
-const NO_LONGER_WANTED: &str = "the program no longer wanted it";
+pub const NO_LONGER_WANTED: &str = "the program no longer wanted it";
 
 /// What something the program began itself comes to where it is still going
 /// as the turn completes.
@@ -59,6 +63,8 @@ const STOPPED_WITH_ITS_TURN: &str = "still going when the turn finished, and sto
 /// Something the program asks leave to do itself.
 #[derive(Debug, Clone)]
 pub struct ProposedAction {
+    /// The program's name for the action, by which the record knows it.
+    pub id: String,
     /// The session's tool the action amounts to: whether it is granted, and
     /// what a remembered answer about it covers, are that tool's.
     pub tool: String,
@@ -69,6 +75,9 @@ pub struct ProposedAction {
     /// What the person should know beyond the question itself, shown
     /// beneath it.
     pub note: Option<String>,
+    /// Whose questions say what else the action needs a yes for, which one
+    /// yes then opens ([`Admission::tell`]). The parts of an action share it.
+    pub admission: Admission,
 }
 
 /// Whether an action may go ahead, and why, in words for the record.
@@ -593,6 +602,76 @@ impl HostedTurn {
         Ok(ActionReview::Allowed(reasons.join("; ")))
     }
 
+    /// Run `settle`, which decides something of an action the program asks
+    /// leave for that no tool's call can express, in a context that can put a
+    /// question to the person where the turn has somebody to ask. `call_id`
+    /// is the program's name for the action. An error ends the turn, as it
+    /// does in [`Self::review`].
+    ///
+    /// Once `withdrawn` resolves nobody waits for the answer any more: a
+    /// question still open is taken back, and `None` is given.
+    pub async fn settling<T, F>(
+        &self,
+        call_id: &str,
+        withdrawn: impl Future<Output = ()>,
+        settle: impl FnOnce(AgentToolContext) -> F,
+    ) -> Result<Option<T>, AgentError>
+    where
+        F: Future<Output = T>,
+    {
+        let progress = &mut *self.progress.lock().await;
+        let wanted = self.cancel_token.child_token();
+        let settled = {
+            let scope = &mut progress.approval_scope;
+            let (questions, mut asked) = crate::tool_questions::channel();
+            let mut ctx = self.action_context(call_id);
+            ctx.questions = Some(questions);
+            let mut settling = std::pin::pin!(settle(ctx));
+            let mut withdrawn = std::pin::pin!(withdrawn);
+            loop {
+                let question = tokio::select! {
+                    biased;
+                    () = wanted.cancelled() => break Err(AgentError::Cancelled),
+                    settled = &mut settling => break Ok(settled),
+                    Some(question) = asked.recv() => question,
+                    () = &mut withdrawn => break Err(AgentError::Cancelled),
+                };
+                let mut answering = std::pin::pin!(self.agent.answer_tool_question(
+                    question,
+                    &self.execution,
+                    &self.event_tx,
+                    &wanted,
+                    scope,
+                ));
+                let answered = tokio::select! {
+                    biased;
+                    answered = &mut answering => answered,
+                    () = &mut withdrawn => {
+                        wanted.cancel();
+                        // Seen to its end, which takes the question back.
+                        answering.await
+                    }
+                };
+                if let Err(error) = answered {
+                    break Err(error);
+                }
+            }
+        };
+        match settled {
+            Err(AgentError::Cancelled) if !self.is_stopped() => {
+                self.take_question_back(progress).await?;
+                Ok(None)
+            }
+            settled => settled.map(Some),
+        }
+    }
+
+    /// The turn, as an action the program calls `call_id` is judged in it.
+    /// It asks nobody anything ([`Self::settling`]).
+    pub fn action_context(&self, call_id: &str) -> AgentToolContext {
+        self.tool_context().with_call_id(call_id)
+    }
+
     /// What a proposed action is judged in: the turn, and no call of its own.
     fn tool_context(&self) -> AgentToolContext {
         AgentToolContext::new(
@@ -620,7 +699,9 @@ impl HostedTurn {
         {
             Ok(()) => None,
             Err(swage_core::ToolError::RequiresApproval { call }) => Some(*call),
-            Err(refused) => return Err(refused.to_string()),
+            Err(refused) => {
+                return Err(refused.to_string());
+            }
         };
         let hook = match self.agent.dispatch_pre_tool_use(tool, arguments).await {
             Ok(PreToolUseOutcome::Proceed) => None,
@@ -658,9 +739,11 @@ impl HostedTurn {
         wanted: &CancellationToken,
     ) -> Result<ActionReview, AgentError> {
         let ProposedAction {
+            id,
             tool,
             arguments,
             note,
+            admission,
             ..
         } = action;
         let OpenQuestion {
@@ -673,23 +756,27 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        if progress.approval_scope.passes_review(&subject) {
+        // The review the dispatcher pauses a call for and one a hook asks for
+        // are passed alike, and neither for a call asked about every time.
+        if progress.approval_scope.allows(&subject)
+            && !dispatcher.asks_each_time(&subject, &tool, &arguments)
+        {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();
-        let (mut prompt, tool_note) = match hook_prompt {
-            Some(prompt) => (
-                prompt,
-                dispatcher.approval_note(&tool, &arguments, &ctx).await,
-            ),
-            None => (
+        let mut prompt = match hook_prompt {
+            Some(words) => {
+                dispatcher
+                    .hook_prompt(&tool, &words, &arguments, &ctx)
+                    .await
+            }
+            None => {
                 dispatcher
                     .approval_prompt(&tool, None, &arguments, &ctx)
-                    .await,
-                None,
-            ),
+                    .await
+            }
         };
-        for note in tool_note.into_iter().chain(note) {
+        if let Some(note) = note {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
@@ -704,14 +791,14 @@ impl HostedTurn {
                 .question_timer(subject.kind(), hook_timeout.or(gate_timeout), gate_policy);
         let outcome = self
             .agent
-            .handle_approval_gate(
+            .ask_about_call(
                 &self.execution,
+                Some(&id),
                 subject,
-                Some(tool),
-                Some(arguments),
-                None,
+                &tool,
+                &arguments,
                 prompt,
-                hook_context,
+                AlsoOpens::kept_in(&admission.to_tell(), hook_context),
                 timer,
                 &self.event_tx,
                 wanted,
@@ -719,7 +806,8 @@ impl HostedTurn {
             )
             .await?;
         match outcome {
-            ApprovalGateOutcome::Approved { .. } => {
+            ApprovalGateOutcome::Approved { login_marks, .. } => {
+                admission.allow(login_marks);
                 Ok(ActionReview::Allowed("allowed by the person".into()))
             }
             ApprovalGateOutcome::Rejected { .. } => {
@@ -728,6 +816,12 @@ impl HostedTurn {
             ApprovalGateOutcome::Expired { .. } => {
                 Ok(ActionReview::declined("nobody answered in time"))
             }
+            ApprovalGateOutcome::Waiting { .. } => Ok(ActionReview::declined(
+                "the person has been asked and has not answered yet",
+            )),
+            ApprovalGateOutcome::NobodyToAsk { .. } => Ok(ActionReview::declined(
+                "it needs the person's yes, and there is nobody to ask",
+            )),
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
             ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
         }
@@ -962,10 +1056,12 @@ mod tests {
 
     fn proposal(tool: &str) -> ProposedAction {
         ProposedAction {
+            id: "item".to_owned(),
             tool: tool.to_owned(),
             arguments: json!({"command": "make"}),
             confined: false,
             note: Some("The program runs it.".to_owned()),
+            admission: Admission::default(),
         }
     }
 
@@ -1068,6 +1164,16 @@ mod tests {
         assert!(matches!(nothing, ActionReview::Declined(_)), "{nothing:?}");
     }
 
+    /// Whether the record says that somebody stopped the turn, which ends
+    /// whatever was to go on from it.
+    async fn was_stopped(storage: &SqliteStorage, turn_id: Uuid) -> bool {
+        use swage_storage::AuditStore;
+        let events = storage.list_audit_events().await.unwrap();
+        events.iter().any(|event| {
+            event.event_kind == "stop_requested" && event.entity_id == turn_id.to_string()
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_question_nobody_waits_on_any_more_is_taken_back_and_the_turn_goes_on() {
         let mut hosted = hosted(true, ApprovalDecisionValue::Approved).await;
@@ -1110,6 +1216,7 @@ mod tests {
         let turn_id = turn.execution().turn_id;
         let recorded = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(recorded.state, TurnState::Processing);
+        assert!(!was_stopped(&storage, turn_id).await);
         assert!(
             std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
                 event,
@@ -1164,6 +1271,7 @@ mod tests {
         let turn_id = turn.execution().turn_id;
         let recorded = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(recorded.state, TurnState::Processing);
+        assert!(!was_stopped(&storage, turn_id).await);
         let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
         assert_eq!(calls[0].status.as_deref(), Some(CANCELLED_TOOL_STATUS));
         assert_eq!(calls[0].execution, Some(ToolExecution::cancelled(false)));

@@ -533,6 +533,7 @@ async fn a_run_the_gateway_could_not_resume_tells_its_conversation_once() {
                 delivery_grant: None,
                 captured_sources_grant: false,
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("script");

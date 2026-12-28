@@ -121,11 +121,13 @@ pub(crate) async fn queue_input_with_options(
         attendance,
         Vec::new(),
         found_holding,
+        crate::turn::Limits::NONE,
     )
     .await
 }
 
-/// Join the shared queue with durable automation or inbox attribution.
+/// Join the shared queue with durable automation or inbox attribution, and
+/// with the limits the turn the message becomes is held to.
 /// `found_holding` is the turn the caller found holding the session when it
 /// chose to queue, if any (`queue_arrival`). The row's commit and
 /// its announcement run on a task of their own, so a caller whose request
@@ -144,6 +146,7 @@ pub(crate) async fn queue_input_with_attribution(
     attendance: QueueAttendance,
     delivery_targets: Vec<crate::channel_gateway::ReplyDestination>,
     found_holding: Option<Uuid>,
+    limits: crate::turn::Limits,
 ) -> Result<QueuedMessageView, GatewayError> {
     let input = NewQueuedTurnInput {
         requested_model,
@@ -160,6 +163,7 @@ pub(crate) async fn queue_input_with_attribution(
         attachments: attachment_records(&input.attachments),
         schedule_run_id,
         channel_message_ids,
+        limits_handed_on: limits.stored(),
     };
     let state = state.clone();
     tokio::spawn(async move {
@@ -390,7 +394,7 @@ fn report_drain(session_id: Uuid, drained: Result<Option<Uuid>, GatewayError>) {
 /// waits for that turn's end, whose hand-off drains it).
 pub async fn drain_queue(state: &AppState, session_id: Uuid) -> Result<Option<Uuid>, GatewayError> {
     let claim = state.turn_ownership.session(session_id).claim().await;
-    drain_claimed(state, claim).await
+    Box::pin(drain_claimed(state, claim)).await
 }
 
 /// Drain under `claim`, the session's reservation; `None` when another
@@ -975,9 +979,8 @@ mod tests {
         .await
         .expect("queued tool turn must reach execution or approval");
         let approvals = state.storage.list_approvals().await.unwrap();
-        // Let even an unexpected prompt settle, so one assertion checks both
-        // attendance and the actual granted tool execution and reply.
-        for approval in &approvals {
+        // Only an attended turn waits for its answer.
+        for approval in approvals.iter().filter(|_| person) {
             state
                 .approval_channels
                 .lock()
@@ -1003,32 +1006,37 @@ mod tests {
             .list_tool_calls_by_turn(turn_id)
             .await
             .unwrap();
-        let results = calls
-            .iter()
-            .map(|call| {
-                serde_json::from_str::<serde_json::Value>(call.result.as_ref().unwrap()).unwrap()
-            })
-            .collect::<Vec<_>>();
+        let outcomes: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
         assert_eq!(
             serde_json::json!([
                 held_attendance,
                 approvals.len(),
                 turn.state,
                 turn.assistant_response,
-                results
+                outcomes
             ]),
-            serde_json::json!([if person { vec![false, true] } else { vec![false] }, usize::from(person), "completed", "Executed.", [{"output": "granted call"}]]),
-            "queued source attendance must survive reopening; any attended input makes the batch attended, otherwise granted calls execute without prompting"
+            serde_json::json!([
+                if person {
+                    vec![false, true]
+                } else {
+                    vec![false]
+                },
+                1,
+                "completed",
+                "Executed.",
+                [if person { "success" } else { "waiting" }]
+            ]),
+            "queued source attendance must survive reopening; any attended input makes the batch attended, otherwise the question is left and the turn goes on"
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn queued_schedule_executes_granted_calls_without_prompting() {
+    async fn a_queued_schedule_leaves_the_question_for_a_gated_call() {
         queued_tool_call_prompts(true, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn queued_channel_executes_granted_calls_without_prompting() {
+    async fn a_queued_channel_leaves_the_question_for_a_gated_call() {
         queued_tool_call_prompts(false, false).await;
     }
 
@@ -1736,6 +1744,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -2763,7 +2772,13 @@ mod tests {
             .unwrap();
         let mut snapshot = std::pin::pin!(state.turn_ownership.held());
         assert!(futures::poll!(&mut snapshot).is_pending());
-        let mut submission = std::pin::pin!(accept_submission(state.clone(), request, id, true));
+        let mut submission = std::pin::pin!(accept_submission(
+            state.clone(),
+            request,
+            id,
+            true,
+            crate::turn::Limits::NONE,
+        ));
         assert!(futures::poll!(&mut submission).is_pending());
         state
             .turn_shutdown_started
@@ -3145,6 +3160,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();

@@ -87,6 +87,8 @@ pub(crate) struct GatewayDispatcherBuild {
     /// What the session's commands may reach on this machine, or none where
     /// a remote device runs them.
     pub(super) reach: Option<Arc<dyn super::GrantedReach>>,
+    /// What the turn may use, for the work it hands on.
+    pub(crate) access: Arc<TurnAccess>,
     pub(crate) delegated_tools: Option<DelegatedTools>,
     /// The skill folders the build's calls and sandbox may read, which a
     /// caller that resolves the session's active skills after the build
@@ -216,6 +218,9 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     pub(crate) active_workspace_attachment_id: Option<Uuid>,
     pub(crate) ws_tx: mpsc::UnboundedSender<ServerEvent>,
     pub(crate) session_id: Option<Uuid>,
+    /// Whose answers the work has, where `session_id` does not say
+    /// ([`TurnAccess::place`]).
+    pub(crate) place: Option<&'a swage_protocol::client::question::QuestionPlace>,
     pub(crate) turn_id: Option<Uuid>,
     /// The hook over the model's tool calls the turn's revision attaches at
     /// `tool_call`, resolved by the turn from the revision it took at its
@@ -225,6 +230,9 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     /// build assembles itself. A `tool_surface` passed in was bound with its
     /// own position, so this applies only when that field is `None`.
     pub(crate) conversation_position: Option<ConversationPosition>,
+    /// The limits the work came with, as the turn's configuration took them
+    /// up (`Limits::hold`). None where a person asked for the work.
+    pub(crate) handed_on: Option<super::HandedOn>,
 }
 
 pub(super) struct TurnSandboxBuild {
@@ -788,6 +796,7 @@ pub(super) fn build_sandbox_config_with_placement(
         .host_network(host_network);
     let masked = masked_paths(roots);
     let policy = workspace_policy.into_iter();
+    let changes_wait = workspace_policy.is_some_and(|policy| policy.changes_wait);
     let mut attachments: Vec<_> = policy
         .clone()
         .flat_map(|policy| policy.active_workspace.iter().chain(&policy.attachments))
@@ -836,9 +845,8 @@ pub(super) fn build_sandbox_config_with_placement(
         masked_paths: &masked,
     };
     // Extra mounts for execution do not grant a choice of working directory.
-    let preset = config.permission_preset;
     if workspace_authority
-        .sandbox_access(&working_directory, preset)
+        .sandbox_access(&working_directory)
         .is_none()
     {
         return Err(swage_core::SandboxError::Unavailable {
@@ -850,9 +858,8 @@ pub(super) fn build_sandbox_config_with_placement(
     }
 
     let mut write_roots = writable.clone();
-    if preset.allows_changes()
-        && let LocationDecision::Granted(root) =
-            workspace_authority.resolve(&working_directory, LocationAccess::Write)
+    if let LocationDecision::Granted(root) =
+        workspace_authority.resolve(&working_directory, LocationAccess::Write)
     {
         write_roots.extend(
             std::iter::once(working_directory.as_path())
@@ -878,7 +885,7 @@ pub(super) fn build_sandbox_config_with_placement(
     }
 
     let mut writable_for_discovery: Vec<_> = workspace_authority
-        .sandbox_mounts(preset)
+        .sandbox_mounts()
         .into_iter()
         .filter(|(_, access)| *access == LocationAccess::Write)
         .map(|(path, _)| path.to_path_buf())
@@ -886,8 +893,17 @@ pub(super) fn build_sandbox_config_with_placement(
     writable_for_discovery.extend(write_roots.iter().cloned());
     let caches = shared_caches(roots, &writable_for_discovery, on_path);
     writable_for_discovery.extend(caches.iter().cloned());
-    write_roots.extend(caches);
-    write_roots.extend(temporary_directory(roots, &writable_for_discovery));
+    let shared = caches
+        .into_iter()
+        .chain(temporary_directory(roots, &writable_for_discovery));
+    // These are the person's and not the run's, so they open for reading
+    // alone while a change waits for a yes.
+    let mut answered = remembered.clone();
+    if changes_wait {
+        answered.extend(shared.map(|path| (path, LocationAccess::Read)));
+    } else {
+        write_roots.extend(shared);
+    }
     if let Some(directory) = &agent_config.tool_output_directory {
         let directory = sandbox_path(directory);
         write_roots.push(directory.clone());
@@ -896,16 +912,17 @@ pub(super) fn build_sandbox_config_with_placement(
 
     let authority = FilesystemAuthority {
         writable_roots: &write_roots,
+        remembered: &answered,
         ..workspace_authority
     };
     // The child uses the exact cwd mount to determine whether it can
     // write there. Resolve it again with every write root in view.
-    if authority.sandbox_access(&working_directory, preset) == Some(LocationAccess::Write) {
+    if authority.sandbox_access(&working_directory) == Some(LocationAccess::Write) {
         builder = builder.write_path(&working_directory);
     } else {
         builder = builder.read_only_path(&working_directory);
     }
-    for (path, access) in authority.sandbox_mounts(preset) {
+    for (path, access) in authority.sandbox_mounts() {
         match access {
             // A read answer inside a writable mount keeps the write
             // without opening a separate writable bind of its own.
@@ -921,11 +938,10 @@ pub(super) fn build_sandbox_config_with_placement(
                 if let LocationDecision::Granted(root) =
                     authority.resolve(path, LocationAccess::Read)
                     && (root == path
-                        || (preset.allows_changes()
-                            && matches!(
-                                authority.resolve(root, LocationAccess::Write),
-                                LocationDecision::Granted(_)
-                            ))) =>
+                        || matches!(
+                            authority.resolve(root, LocationAccess::Write),
+                            LocationDecision::Granted(_)
+                        )) =>
             {
                 builder = builder.read_only_path(path);
             }
@@ -960,7 +976,7 @@ pub(super) fn build_sandbox_config_with_placement(
     for socket in &ssh_configuration.agents {
         builder = builder.reachable_socket(socket);
     }
-    for (path, _) in workspace_authority.sandbox_mounts(preset) {
+    for (path, _) in workspace_authority.sandbox_mounts() {
         builder = builder.reachable_socket(path);
     }
     for listed in &config.sandbox.local_sockets {
@@ -981,7 +997,7 @@ pub(super) fn build_sandbox_config_with_placement(
     use swage_config::ProviderCallPlacement;
     let placement = ProviderCallPlacement::path(&roots.data_root);
     let placement_path = held_placement.map_or(placement.as_path(), swage_sandbox::HeldFile::path);
-    if let Some(access) = authority.sandbox_access(placement_path, preset) {
+    if let Some(access) = authority.sandbox_access(placement_path) {
         if access == LocationAccess::Write {
             match held_placement {
                 Some(held) => ProviderCallPlacement::check_held_file(held.path(), held.file()),
@@ -1362,6 +1378,16 @@ pub(crate) fn apply_worker_placement_permission(
     });
 }
 
+/// Have the browser decide afresh, for the turn that starts, the sites its
+/// page in `session_id` may be on. What an earlier turn took ended with that
+/// turn, and none of it was decided for work another agent hands the
+/// conversation. What the person allowed for longer stands.
+async fn forget_sites(state: &AppState, session_id: Uuid) {
+    if let Some(browser) = state.browser_runtime.host().await {
+        browser.forget_sites(&session_id.to_string());
+    }
+}
+
 /// Start a sandbox under `policy` for a turn whose configuration has the
 /// sandbox on. The policy is the turn's own derivation
 /// (turn/sandbox_policy.rs), which calls this when the turn starts and
@@ -1656,9 +1682,11 @@ pub(crate) async fn build_gateway_dispatcher(
         active_workspace_attachment_id,
         ws_tx,
         session_id,
+        place,
         turn_id,
         call_hook,
         conversation_position,
+        handed_on,
     } = request;
     #[cfg(test)]
     if state.take_dispatcher_build_failure() {
@@ -1667,8 +1695,9 @@ pub(crate) async fn build_gateway_dispatcher(
         });
     }
 
-    let remembered_answers =
-        crate::question::SessionAnswers::load(state, session_id, topic_id).await;
+    let remembered_answers = crate::question::SessionAnswers::load_for(state, session_id, place)
+        .await
+        .within(handed_on.as_ref());
     let install_config = state.active_config();
 
     let SessionToolSurface {
@@ -1711,6 +1740,21 @@ pub(crate) async fn build_gateway_dispatcher(
         &registry,
         &state.tool_names(),
     );
+    // What the turn may use, for everything here that opens something to it.
+    let access = Arc::new(TurnAccess {
+        delegated_session: Default::default(),
+        state: state.clone(),
+        config: config.clone(),
+        agent_config: agent_config.clone(),
+        session_metadata: session_metadata.cloned(),
+        topic_id,
+        active_workspace_attachment_id,
+        session_id,
+        place: place.cloned(),
+        handed_on,
+        taken: Default::default(),
+        logins: Default::default(),
+    });
     // Where the person has put sandboxed commands behind the recording
     // proxy, what they may reach and the record of it: the listed hosts,
     // then the judge, every attempt an audit event of this session and
@@ -1726,6 +1770,7 @@ pub(crate) async fn build_gateway_dispatcher(
             turn_id,
             &agent_config.agent_id,
             state.gateway_port,
+            Arc::clone(&access),
         )
     });
     let credentials = crate::git_credential::CredentialServer::start(
@@ -1734,20 +1779,6 @@ pub(crate) async fn build_gateway_dispatcher(
         turn_id,
         Some(agent_config.working_directory.clone()),
     )?;
-    // What the turn may use, for everything here that opens something to it.
-    let access = Arc::new(TurnAccess {
-        delegated_session: Default::default(),
-        state: state.clone(),
-        config: config.clone(),
-        agent_config: agent_config.clone(),
-        session_metadata: session_metadata.cloned(),
-        topic_id,
-        active_workspace_attachment_id,
-        session_id,
-        handed_on: None,
-        taken: Default::default(),
-        logins: Default::default(),
-    });
     // The turn's sandbox, and the policy its commands run under: derived
     // from the record here and again whenever the record's grants change,
     // so each tool call runs under the policy a turn starting at that call
@@ -1782,12 +1813,6 @@ pub(crate) async fn build_gateway_dispatcher(
         }
         _ => crate::tool_executor::PythonBoundary::Host,
     };
-    // A process started on the session's behalf — a plugin's brokered
-    // process — runs where the turn's commands run: inside the same sandbox
-    // policy under bubblewrap, plainly where the turn itself has no
-    // boundary (declared, disabled, or the permitted fallback), and through
-    // the same recording proxy where they reach the network by it. It is placed
-    // under the policy this build derived, and is stopped when that changes.
     let policy = turn_sandbox.policy().await?;
     let ssh = if turn_sandbox.runs_tools() && calls_sandboxed(&isolation, device.as_ref()) {
         policy
@@ -1796,30 +1821,12 @@ pub(crate) async fn build_gateway_dispatcher(
     } else {
         None
     };
-    // The process outlives the turn, and its connections do not.
-    let process_egress = egress.clone().map(|setup| swage_sandbox::TurnEgress {
-        setup,
-        ended: turn_sandbox.ended().clone(),
-    });
-    let process_placement = Arc::new(match (turn_sandbox.backend(), policy) {
-        (SandboxBackend::Bubblewrap, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::sandboxed(
-                policy.reach().clone(),
-                process_egress,
-            )
-        }
-        (SandboxBackend::Fallback, Some(policy)) => {
-            crate::plugin::process::ProcessPlacement::fallback(
-                policy.reach().clone(),
-                process_egress,
-            )
-        }
-        _ => crate::plugin::process::ProcessPlacement::plain(),
-    });
     // What a process kept from an earlier turn may reach is what this turn
     // may, from the turn's start and not from its first call to the plugin.
     if let (Some(session_id), Some(_)) = (session_id, turn_id) {
-        state.plugins.hold_to(session_id, &process_placement).await;
+        let placement = Arc::new(turn_sandbox.process_placement().await?);
+        state.plugins.hold_to(session_id, &placement).await;
+        forget_sites(state, session_id).await;
     }
     let sandbox: Option<Arc<dyn Sandbox>> = turn_sandbox
         .runs_tools()
@@ -1834,7 +1841,7 @@ pub(crate) async fn build_gateway_dispatcher(
         });
 
     let call_policy = swage_tool::session_policy::TurnCallPolicy {
-        session: super::workspace::session_policy(config, &install_config),
+        session: super::workspace::session_policy(config),
         attendance: if agent_config.approval_prompts_enabled {
             super::TurnAttendance::Attended
         } else {
@@ -1846,7 +1853,7 @@ pub(crate) async fn build_gateway_dispatcher(
         .then(|| Arc::clone(&turn_sandbox) as Arc<dyn super::GrantedReach>);
     let environment = Arc::new(DispatcherEnvironment {
         skill_files,
-        access,
+        access: Arc::clone(&access),
         call_policy,
         state: state.clone(),
         plugin_completion_config: Arc::new(config.clone()),
@@ -1856,7 +1863,6 @@ pub(crate) async fn build_gateway_dispatcher(
         advertisement_filter: build_gateway_advertisement_filter(device.as_ref(), agent_config),
         device,
         working_directory_source: agent_config.working_directory_source,
-        process_placement,
         turn_sandbox,
         inner_strategy,
         python_boundary,
@@ -1879,6 +1885,7 @@ pub(crate) async fn build_gateway_dispatcher(
         sandbox_guard,
         isolation,
         reach,
+        access,
         delegated_tools,
         skill_files: environment_skill_files,
     })
@@ -1960,11 +1967,13 @@ impl DelegatedTools {
             .bind_placement(session.id, turn_id, stop)
             .await?;
         // The build had no session to hold to its placement; this is it.
+        let placement = Arc::new(self.environment.turn_sandbox.process_placement().await?);
         self.environment
             .state
             .plugins
-            .hold_to(session.id, &self.environment.process_placement)
+            .hold_to(session.id, &placement)
             .await;
+        forget_sites(&self.environment.state, session.id).await;
         let mut registry = self.base_registry.for_agent(
             &session.agent_id,
             crate::turn::is_person_conversation(&session.origin),
@@ -2013,7 +2022,6 @@ struct DispatcherEnvironment {
     working_directory_source: Option<super::ToolRootSource>,
     call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
     advertisement_filter: Option<Arc<GatewayToolAdvertisementFilter>>,
-    process_placement: Arc<crate::plugin::process::ProcessPlacement>,
     turn_sandbox: Arc<TurnSandbox>,
     inner_strategy: Option<Arc<dyn swage_tool::dispatch::ToolExecutionStrategy>>,
     python_boundary: crate::tool_executor::PythonBoundary,
@@ -2136,18 +2144,13 @@ impl DispatcherEnvironment {
         // so they meet the `tool_call` hooks the model's own calls meet. A
         // program a plugin's call runs does not: like the plugin's other
         // calls, a hook served by the plugin's own isolate would wait on it.
-        let session_dispatcher = Arc::new(
-            session_dispatcher_base.with_execution_strategy(Arc::new(
-                strategy()
-                    .with_process_placement(Arc::clone(&self.process_placement))
-                    .with_python_execution(python_execution(None)),
-            )),
-        );
+        let session_dispatcher = Arc::new(session_dispatcher_base.with_execution_strategy(
+            Arc::new(strategy().with_python_execution(python_execution(None))),
+        ));
         Ok(dispatcher.with_execution_strategy(Arc::new(
             strategy()
                 .with_python_execution(python_execution(call_hook))
-                .with_session_dispatcher(session_dispatcher)
-                .with_process_placement(Arc::clone(&self.process_placement)),
+                .with_session_dispatcher(session_dispatcher),
         )))
     }
 }
@@ -2595,6 +2598,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -2608,6 +2612,7 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
         )
         .await
@@ -2665,13 +2670,8 @@ mod tests {
                 "gateway",
             )
             .await;
-        assert!(matches!(
-            denied_write,
-            Err(swage_core::ToolError::PermissionDenied {
-                reason: swage_core::PermissionDeniedReason::ExplicitlyDenied,
-                ..
-            })
-        ));
+        let denied_write = denied_write.unwrap_err().to_string();
+        assert!(denied_write.contains("tool:file_write"), "{denied_write}");
         assert!(
             reached_topic
                 && !offered.contains("python_execute")
@@ -2726,6 +2726,7 @@ mod tests {
         let build = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -2739,6 +2740,7 @@ mod tests {
                 turn_id: Some(turn_id),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),
@@ -2813,6 +2815,7 @@ mod tests {
         let build = build_gateway_dispatcher(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -2826,6 +2829,7 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
         )
         .await
@@ -2947,9 +2951,9 @@ mod tests {
                 &swage_config::model::PythonExecuteToolConfig::default(),
             )
             .unwrap();
-            // Outside the workspace and outside /tmp, which the policy
-            // always leaves writable.
-            let outside = tempfile::tempdir_in(deps).unwrap();
+            // Outside the workspace, /tmp and the person's caches, which the
+            // policy always leaves writable; the build may be in a cache.
+            let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
             let output = std::process::Command::new(&binary)
                 .args(["--exact", name, "--nocapture"])
                 .env("SWAGE_DEGRADED_PYTHON_CHILD", "1")
@@ -3017,6 +3021,7 @@ mod tests {
             let build = build_gateway_dispatcher(
                 &state,
                 GatewayDispatcherRequest {
+                    place: None,
                     admission: None,
                     tool_surface: None,
                     browser: None,
@@ -3030,6 +3035,7 @@ mod tests {
                     turn_id: Some(turn_id),
                     call_hook: None,
                     conversation_position: None,
+                    handed_on: None,
                 },
             )
             .await
@@ -3139,6 +3145,7 @@ mod tests {
         .unwrap();
         PolicySource {
             access: Arc::new(TurnAccess {
+                place: None,
                 delegated_session: Default::default(),
                 state: state.clone(),
                 config,
@@ -3337,21 +3344,19 @@ mod tests {
                 return;
             }
             let mut result = refused.clone();
-            crate::tool::sandbox_refusal::explain(
+            let kept = crate::tool::sandbox_refusal::explain(
                 &serde_json::json!({ "command": "docker ps" }),
                 &mut result,
                 &sandbox,
                 chrono::Utc::now(),
             )
             .await;
-            assert_eq!(
-                result
-                    .get(crate::tool::sandbox_refusal::REFUSALS_FIELD)
-                    .and_then(|said| said.as_str())
-                    .is_some_and(|said| said.contains(&socket.display().to_string())),
-                explained,
-                "{result}"
+            let named = swage_protocol::client::resource::Resource::here(
+                swage_protocol::client::resource::ResourceItem::LocalService {
+                    path: socket.display().to_string(),
+                },
             );
+            assert_eq!(kept.contains(&named), explained, "{kept:?}");
         }
     }
 
@@ -3468,6 +3473,7 @@ mod tests {
         build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -3481,6 +3487,7 @@ mod tests {
                 turn_id: Some(sender_turn),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), sender_turn),
@@ -3520,6 +3527,7 @@ mod tests {
         let result = build_gateway_dispatcher_for_unattended_execution(
             &state,
             GatewayDispatcherRequest {
+                place: None,
                 admission: None,
                 tool_surface: None,
                 browser: None,
@@ -3533,6 +3541,7 @@ mod tests {
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),
@@ -4011,6 +4020,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: None,
+            ..Default::default()
         };
         let allowed = |path: &Path, access| RememberedAnswer {
             subject: QuestionSubject::Location {
@@ -4022,7 +4032,7 @@ mod tests {
             },
             leaves_out: Vec::new(),
         };
-        let answers = crate::question::SessionAnswers::applying(
+        let answers = crate::question::SessionAnswers::applying_now(
             [
                 allowed(&reference, LocationAccess::Read),
                 allowed(&data_root, LocationAccess::Read),
@@ -4111,6 +4121,7 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: None,
+            ..Default::default()
         };
         let allowed = |path: &Path, access| RememberedAnswer {
             subject: QuestionSubject::Location {
@@ -4122,7 +4133,7 @@ mod tests {
             },
             leaves_out: Vec::new(),
         };
-        let answers = crate::question::SessionAnswers::applying(
+        let answers = crate::question::SessionAnswers::applying_now(
             [
                 allowed(&read_only.join("private"), LocationAccess::Write),
                 allowed(&writable.join("notes"), LocationAccess::Read),
@@ -4431,8 +4442,9 @@ mod tests {
         let place = QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: None,
+            ..Default::default()
         };
-        let answers = crate::question::SessionAnswers::applying(
+        let answers = crate::question::SessionAnswers::applying_now(
             [RememberedAnswer {
                 subject: QuestionSubject::Location {
                     path: packages.to_string_lossy().into_owned(),
@@ -4484,6 +4496,20 @@ mod tests {
             "a read-only attachment within the cache holds there: {:?}",
             sandbox.read_only_paths
         );
+
+        // The cache is the person's, so it closes to writing while a change
+        // waits for their yes, and the turn's own folder does not.
+        policy.changes_wait = true;
+        let sandbox = build_sandbox_config(
+            &agent_config,
+            Some(&policy),
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap();
+        assert!(sandbox.read_only_paths.contains(&sandbox_path(&cache)));
+        assert!(!sandbox.write_paths.contains(&sandbox_path(&cache)));
+        assert!(sandbox.write_paths.contains(&sandbox_path(&workspace)));
     }
 }
 

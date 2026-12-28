@@ -119,6 +119,9 @@
   const awaitingFirstSend = $derived(Boolean(
     stream?.unansweredRequest && stream.awaitingConnection.has(stream.unansweredRequest),
   ));
+  // A message can wait for its connection after the turn it was sent behind
+  // has ended, and Stop still takes it back.
+  const awaitingConnection = $derived((stream?.awaitingConnection?.size ?? 0) > 0);
   const stopping = $derived(stream?.stopRequested ?? false);
 
   // A session this composer is creating: until the creation settles, what
@@ -1047,8 +1050,8 @@
         </label>
       {/if}
       <span class="actions">
-        {#if isStreamingHere || stream?.savingSend}
-          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title="Stop this turn">
+        {#if isStreamingHere || stream?.savingSend || awaitingConnection}
+          <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title={isStreamingHere ? "Stop this turn" : "Take back what has not been sent"}>
             <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
           </button>
           {#if content.trim() || images.length > 0}
@@ -1057,7 +1060,7 @@
               class="btn small primary reactive action queue"
               onclick={send}
               disabled={!store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
-              title={awaitingFirstSend
+              title={awaitingFirstSend || (awaitingConnection && !isStreamingHere)
                 ? "Wait and send this message once the connection returns"
                 : "Hold this message and send it when the turn ends"}
             ><span>Queue</span><Icon name="send" /></button>

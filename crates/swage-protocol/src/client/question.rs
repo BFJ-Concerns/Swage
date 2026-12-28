@@ -34,6 +34,10 @@
 //! answers remembered under those go on allowing them; every other kind is
 //! asked about as [`QuestionSubject::Resource`].
 //!
+//! A question may outlive the turn that raised it: it then belongs to the
+//! session ([`QuestionOwner::Session`]), and the answer starts the work
+//! again.
+//!
 //! A new answer to "for whom" is an [`AnswerScope`] and a [`RememberedFor`]
 //! variant of the same name, the field of [`QuestionPlace`] that says which
 //! one a question is asked in, and a nullable column of its own in the
@@ -104,12 +108,13 @@ pub enum QuestionSubject {
         action: Option<String>,
     },
     /// Activation or a direct call to a bundled script. A remembered
-    /// answer covers this exact definition and all files in its directory.
+    /// answer covers the skill in this directory, however its files change.
     Skill {
         name: String,
         directory: String,
         /// The lowercase hex SHA-384 of the whole bundle, every file's path,
-        /// mode and bytes, so that a changed file is asked about again.
+        /// mode and bytes: the version that was asked about. The copy that is
+        /// run is checked against it.
         digest: String,
     },
     /// Reaching a directory outside the session's granted locations, for
@@ -137,6 +142,13 @@ pub enum QuestionSubject {
     /// Using a named thing of a kind with no subject of its own above
     /// ([`QuestionSubject::for_resource`]).
     Resource { resource: Resource },
+    /// Everything the runs of a schedule will use that waits for a yes,
+    /// asked as the schedule is made so that no run has to. A yes is
+    /// remembered as one answer for each ([`QuestionSubject::allows`]).
+    ScheduleNeeds {
+        schedule_id: Uuid,
+        needs: Vec<Resource>,
+    },
     /// Using a page of the agent's browser themselves, to do something there
     /// that is theirs alone to do, such as signing in. Allowing it says that
     /// it is done and gives the page back to the agent.
@@ -153,6 +165,14 @@ pub enum QuestionSubject {
     /// Switching a session to the unrestricted preset, where it asks
     /// nothing and runs its commands without the sandbox.
     Unrestricted,
+    /// Keeping a change an agent made to something the person may be
+    /// reaching Swage through: the model that answers, the voice, or a
+    /// linked chat. The change is in force while the question waits, and is
+    /// undone unless the person says to keep it.
+    KeepChange {
+        /// What was changed, in the person's words.
+        change: String,
+    },
 }
 
 /// The kinds of question, for a setting or a record that is kept per kind.
@@ -164,6 +184,7 @@ pub enum QuestionKind {
     Site,
     Unsandboxed,
     Unrestricted,
+    KeepChange,
 }
 
 impl QuestionKind {
@@ -174,6 +195,7 @@ impl QuestionKind {
             Self::Site => "site",
             Self::Unsandboxed => "unsandboxed",
             Self::Unrestricted => "unrestricted",
+            Self::KeepChange => "keep_change",
         }
     }
 }
@@ -238,6 +260,12 @@ pub enum AnswerScope {
     Session,
     /// Every question it covers in sessions of the same topic.
     Topic,
+    /// Every question it covers in runs of the same schedule, now and later.
+    Schedule,
+    /// Every question it covers in work done under the same task definition.
+    Task,
+    /// Every question it covers in sessions of the same agent.
+    Agent,
     /// Every question it covers in any session of the install.
     Everywhere,
 }
@@ -248,20 +276,32 @@ impl AnswerScope {
     }
 }
 
-/// Where a question is asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+/// Where a question is asked. Each field but the session is absent where
+/// there is no such thing there, and no answer can be given for one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct QuestionPlace {
     pub session_id: Uuid,
-    /// The topic the session runs under. Absent for a session with no
-    /// topic, where no answer can be given for a topic.
+    /// The topic the session runs under.
     pub topic_id: Option<Uuid>,
+    /// The schedule the work is a run of.
+    #[serde(default)]
+    pub schedule_id: Option<Uuid>,
+    /// The task definition the work is done under.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// The agent that asks.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The turn that asks, which says the thread the work goes on in.
+    #[serde(default)]
+    pub turn_id: Option<Uuid>,
 }
 
 impl QuestionPlace {
     /// Where an answer of `scope` given here is remembered, or `None` where
-    /// that scope remembers nothing here: `Once` anywhere, and `Topic` in a
-    /// session with no topic.
+    /// that scope remembers nothing here: `Once` anywhere, and a topic, a
+    /// schedule, a task or an agent where there is none.
     pub fn remembered_for(&self, scope: AnswerScope) -> Option<RememberedFor> {
         match scope {
             AnswerScope::Once => None,
@@ -271,17 +311,31 @@ impl QuestionPlace {
             AnswerScope::Topic => self
                 .topic_id
                 .map(|topic_id| RememberedFor::Topic { topic_id }),
+            AnswerScope::Schedule => self
+                .schedule_id
+                .map(|schedule_id| RememberedFor::Schedule { schedule_id }),
+            AnswerScope::Task => self
+                .task_id
+                .clone()
+                .map(|task_id| RememberedFor::Task { task_id }),
+            AnswerScope::Agent => self
+                .agent_id
+                .clone()
+                .map(|agent_id| RememberedFor::Agent { agent_id }),
             AnswerScope::Everywhere => Some(RememberedFor::Everywhere),
         }
     }
 }
 
 /// The sessions a remembered answer applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum RememberedFor {
     Session { session_id: Uuid },
     Topic { topic_id: Uuid },
+    Schedule { schedule_id: Uuid },
+    Task { task_id: String },
+    Agent { agent_id: String },
     Everywhere,
 }
 
@@ -290,6 +344,9 @@ impl RememberedFor {
         match self {
             Self::Session { .. } => AnswerScope::Session,
             Self::Topic { .. } => AnswerScope::Topic,
+            Self::Schedule { .. } => AnswerScope::Schedule,
+            Self::Task { .. } => AnswerScope::Task,
+            Self::Agent { .. } => AnswerScope::Agent,
             Self::Everywhere => AnswerScope::Everywhere,
         }
     }
@@ -302,6 +359,9 @@ impl RememberedFor {
         match self {
             Self::Session { session_id } => *session_id == place.session_id,
             Self::Topic { topic_id } => place.topic_id == Some(*topic_id),
+            Self::Schedule { schedule_id } => place.schedule_id == Some(*schedule_id),
+            Self::Task { task_id } => place.task_id.as_ref() == Some(task_id),
+            Self::Agent { agent_id } => place.agent_id.as_ref() == Some(agent_id),
             Self::Everywhere => true,
         }
     }
@@ -426,6 +486,79 @@ pub struct RememberedAnswerListResponse {
     pub answers: Vec<RememberedAnswerEntry>,
 }
 
+/// Something a yes to the question about a call opens as well: what the call
+/// needs that waits for a yes of its own. The question says it, so that the
+/// person is asked once, and keeps it in its context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlsoOpens {
+    pub resource: Resource,
+    /// For a login, how often it had been marked to wait for a yes as the
+    /// question was asked. A mark made since ends the yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times_marked: Option<u32>,
+    /// What the agent could then do and for how long, after "lets it".
+    pub words: String,
+    /// What the person should know of it before they say yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl AlsoOpens {
+    /// Where a question's context holds them.
+    const KEY: &str = "also_opens";
+
+    /// Those the question kept with `context` says.
+    pub fn told_in(context: Option<&serde_json::Value>) -> Vec<Self> {
+        context
+            .and_then(|context| context.get(Self::KEY))
+            .and_then(|told| Deserialize::deserialize(told).ok())
+            .unwrap_or_default()
+    }
+
+    /// The context of a question that says `told`, beside what its asker
+    /// gives it.
+    pub fn kept_in(told: &[Self], context: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        use serde_json::Value;
+        if told.is_empty() {
+            return context;
+        }
+        let mut kept = match context {
+            Some(Value::Object(fields)) => fields,
+            Some(other) => serde_json::Map::from_iter([("context".to_owned(), other)]),
+            None => serde_json::Map::new(),
+        };
+        kept.insert(Self::KEY.to_owned(), serde_json::json!(told));
+        Some(Value::Object(kept))
+    }
+
+    /// `question`, saying `told` right after what it asks, before anything
+    /// it says beneath.
+    pub fn said_with(told: &[Self], question: String) -> String {
+        if told.is_empty() {
+            return question;
+        }
+        let words: Vec<&str> = told.iter().map(|opens| opens.words.as_str()).collect();
+        let words = match words.as_slice() {
+            [first @ .., last] if !first.is_empty() => format!("{}, and {last}", first.join(", ")),
+            words => words.concat(),
+        };
+        let (asked, beneath) = match question.split_once("\n\n") {
+            Some((asked, beneath)) => (asked, Some(beneath)),
+            None => (question.as_str(), None),
+        };
+        std::iter::once(format!("{asked} A yes also lets it {words}."))
+            .chain(told.iter().filter_map(|opens| opens.note.clone()))
+            .chain(beneath.map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Whether a yes to a question that said this allows `asked` too.
+    pub fn allows(&self, asked: &Self) -> bool {
+        self.resource == asked.resource && self.times_marked == asked.times_marked
+    }
+}
+
 impl QuestionSubject {
     /// The question whether an agent may use `resource`.
     pub fn for_resource(resource: &Resource) -> Self {
@@ -460,9 +593,20 @@ impl QuestionSubject {
             Self::ToolCall { .. }
             | Self::Skill { .. }
             | Self::Secret { .. }
+            | Self::ScheduleNeeds { .. }
             | Self::SignIn { .. }
             | Self::Unsandboxed
-            | Self::Unrestricted => None,
+            | Self::Unrestricted
+            | Self::KeepChange { .. } => None,
+        }
+    }
+
+    /// What a yes to this question allows, each as it is remembered: the
+    /// question itself, but for one that asks for several things together.
+    pub fn allows(&self) -> Vec<Self> {
+        match self {
+            Self::ScheduleNeeds { needs, .. } => needs.iter().map(Self::for_resource).collect(),
+            _ => vec![self.clone()],
         }
     }
 
@@ -471,34 +615,54 @@ impl QuestionSubject {
             Self::ToolCall { .. }
             | Self::Skill { .. }
             | Self::Secret { .. }
+            | Self::ScheduleNeeds { .. }
             | Self::Resource { .. } => QuestionKind::ToolCall,
             Self::Location { .. } => QuestionKind::Location,
             Self::Site { .. } | Self::SignIn { .. } => QuestionKind::Site,
             Self::Unsandboxed => QuestionKind::Unsandboxed,
             Self::Unrestricted => QuestionKind::Unrestricted,
+            Self::KeepChange { .. } => QuestionKind::KeepChange,
         }
     }
 
     /// The scopes an allowing answer to this question may be given at
-    /// `place`, narrowest first. A refusal is always open as well and has
-    /// no scope. The question is raised with this list, the card shows
-    /// exactly these, and the decision route refuses any other.
+    /// `place`, the one a plain yes gives first and then the rest, narrowest
+    /// first. A refusal is always open as well and has no scope. The
+    /// question is raised with this list, the card shows exactly these, and
+    /// the decision route refuses any other.
+    ///
+    /// A plain yes is the narrowest, but in a schedule's run it is for the
+    /// schedule: whoever set work going for every night has not been asked
+    /// about one night of it, and is asked once.
     pub fn offered_scopes(&self, place: &QuestionPlace) -> Vec<AnswerScope> {
+        const EVERY_SCOPE: &[AnswerScope] = &[
+            AnswerScope::Once,
+            AnswerScope::Session,
+            AnswerScope::Schedule,
+            AnswerScope::Task,
+            AnswerScope::Topic,
+            AnswerScope::Agent,
+            AnswerScope::Everywhere,
+        ];
         let kind_offers: &[AnswerScope] = match self {
+            // Each change to what holds an agent is asked about by itself.
+            Self::Resource { resource } if resource.is_the_limits() => &[AnswerScope::Once],
             Self::ToolCall { .. }
             | Self::Skill { .. }
             | Self::Location { .. }
             | Self::Secret { .. }
-            | Self::Resource { .. } => &[
-                AnswerScope::Once,
-                AnswerScope::Session,
-                AnswerScope::Topic,
-                AnswerScope::Everywhere,
-            ],
+            | Self::Resource { .. } => EVERY_SCOPE,
             // A site is asked about once and never per action, so there is
             // no answer for one action. The browser's profile belongs to
             // the install, not to a topic.
-            Self::Site { .. } => &[AnswerScope::Session, AnswerScope::Everywhere],
+            Self::Site { .. } => &[
+                AnswerScope::Session,
+                AnswerScope::Schedule,
+                AnswerScope::Task,
+                AnswerScope::Agent,
+                AnswerScope::Everywhere,
+            ],
+            Self::ScheduleNeeds { .. } => &[AnswerScope::Schedule],
             // It is done, or not, this time: there is nothing to remember.
             Self::SignIn { .. } => &[AnswerScope::Once],
             // Asked once and kept for the session. Running a topic or the
@@ -506,12 +670,61 @@ impl QuestionSubject {
             Self::Unsandboxed => &[AnswerScope::Session],
             // Confirmed for this switch, or never asked again.
             Self::Unrestricted => &[AnswerScope::Once, AnswerScope::Everywhere],
+            Self::KeepChange { .. } => &[AnswerScope::Once],
         };
-        kind_offers
+        let mut offered: Vec<_> = kind_offers
             .iter()
             .copied()
             .filter(|scope| scope.is_once() || place.remembered_for(*scope).is_some())
-            .collect()
+            .collect();
+        if offered.contains(&AnswerScope::Schedule) {
+            offered.retain(|scope| *scope != AnswerScope::Session);
+            offered.sort_by_key(|scope| *scope != AnswerScope::Schedule);
+        }
+        offered
+    }
+
+    /// Whether a yes given for one time is for one call as it was shown, with
+    /// the arguments it was shown with, rather than for the thing the
+    /// question names, however the work comes to use it.
+    pub fn is_about_the_call(&self) -> bool {
+        match self {
+            Self::ToolCall { .. } | Self::Secret { .. } => true,
+            Self::Resource { resource } => {
+                resource.is_the_limits()
+                    || matches!(
+                        resource.item,
+                        ResourceItem::Unconfined | ResourceItem::Login { .. }
+                    )
+            }
+            Self::Skill { .. }
+            | Self::Location { .. }
+            | Self::Site { .. }
+            | Self::ScheduleNeeds { .. }
+            | Self::Unsandboxed
+            | Self::SignIn { .. }
+            | Self::Unrestricted
+            | Self::KeepChange { .. } => false,
+        }
+    }
+
+    /// Whether an answer in words, spoken, typed or sent from a linked chat,
+    /// may allow this. Every question that asks for a yes and nothing more
+    /// can be, but for the switch to unrestricted, which is confirmed where it
+    /// is made; one that asks the person to do something themselves cannot.
+    pub fn allowed_by_word(&self) -> bool {
+        match self {
+            Self::ToolCall { .. }
+            | Self::Skill { .. }
+            | Self::Location { .. }
+            | Self::Site { .. }
+            | Self::Secret { .. }
+            | Self::Resource { .. }
+            | Self::KeepChange { .. }
+            | Self::ScheduleNeeds { .. }
+            | Self::Unsandboxed => true,
+            Self::SignIn { .. } | Self::Unrestricted => false,
+        }
     }
 
     /// Whether an answer allowing `self` also allows `asked`. An answer
@@ -542,7 +755,16 @@ impl QuestionSubject {
                 // not `/srv/database`.
                 access.includes(*asked_access) && Path::new(asked_path).starts_with(Path::new(path))
             }
-            (Self::Skill { .. }, Self::Skill { .. }) => self == asked,
+            (
+                Self::Skill {
+                    name, directory, ..
+                },
+                Self::Skill {
+                    name: asked,
+                    directory: asked_directory,
+                    ..
+                },
+            ) => name == asked && directory == asked_directory,
             // The secret's name is there to be read, and can be changed.
             (
                 Self::Secret {
@@ -562,6 +784,8 @@ impl QuestionSubject {
             (Self::SignIn { .. }, Self::SignIn { .. }) => false,
             (Self::Unsandboxed, Self::Unsandboxed) => true,
             (Self::Unrestricted, Self::Unrestricted) => true,
+            (Self::KeepChange { .. }, Self::KeepChange { .. })
+            | (Self::ScheduleNeeds { .. }, Self::ScheduleNeeds { .. }) => self == asked,
             (
                 Self::ToolCall { .. }
                 | Self::Skill { .. }
@@ -569,9 +793,11 @@ impl QuestionSubject {
                 | Self::Site { .. }
                 | Self::Secret { .. }
                 | Self::Resource { .. }
+                | Self::ScheduleNeeds { .. }
                 | Self::SignIn { .. }
                 | Self::Unsandboxed
-                | Self::Unrestricted,
+                | Self::Unrestricted
+                | Self::KeepChange { .. },
                 _,
             ) => false,
         }
@@ -615,6 +841,7 @@ mod tests {
         QuestionPlace {
             session_id: Uuid::from_u128(1),
             topic_id: Some(Uuid::from_u128(2)),
+            ..Default::default()
         }
     }
 
@@ -622,7 +849,18 @@ mod tests {
         QuestionPlace {
             session_id: Uuid::from_u128(3),
             topic_id: None,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn trust_in_a_skill_outlasts_a_change_to_its_files() {
+        let skill = |digest: &str| QuestionSubject::Skill {
+            name: "demo".into(),
+            directory: "/skills/demo".into(),
+            digest: digest.into(),
+        };
+        assert!(skill("first").covers(&skill("changed")));
     }
 
     #[test]
@@ -634,11 +872,6 @@ mod tests {
                 name: "demo".into(),
                 directory: "/skills/demo".into(),
                 digest: "first".into(),
-            },
-            QuestionSubject::Skill {
-                name: "demo".into(),
-                directory: "/skills/demo".into(),
-                digest: "changed".into(),
             },
             QuestionSubject::Skill {
                 name: "demo".into(),
@@ -772,10 +1005,12 @@ mod tests {
         let elsewhere = QuestionPlace {
             session_id: Uuid::from_u128(9),
             topic_id: Some(Uuid::from_u128(8)),
+            ..Default::default()
         };
         let same_topic = QuestionPlace {
             session_id: Uuid::from_u128(9),
             topic_id: place.topic_id,
+            ..Default::default()
         };
 
         let for_session =
@@ -884,6 +1119,73 @@ mod tests {
             RememberedAnswer::given(asked, AnswerScope::Topic, &without_topic()),
             None
         );
+    }
+
+    #[test]
+    fn a_plain_yes_in_a_schedules_run_is_for_the_schedule() {
+        let scheduled = QuestionPlace {
+            schedule_id: Some(Uuid::from_u128(5)),
+            agent_id: Some("keeper".into()),
+            ..in_topic()
+        };
+        assert_eq!(
+            tool("shell").offered_scopes(&scheduled),
+            [
+                AnswerScope::Schedule,
+                AnswerScope::Once,
+                AnswerScope::Topic,
+                AnswerScope::Agent,
+                AnswerScope::Everywhere
+            ]
+        );
+        let answer =
+            RememberedAnswer::given(tool("shell"), AnswerScope::Schedule, &scheduled).unwrap();
+        let next_night = QuestionPlace {
+            session_id: Uuid::from_u128(6),
+            ..scheduled.clone()
+        };
+        assert!(answer.covers(&tool("shell"), &next_night, AskingWork::Unread));
+        assert!(!answer.covers(&tool("shell"), &in_topic(), AskingWork::Unread));
+    }
+
+    #[test]
+    fn an_answer_for_an_agent_or_a_task_applies_wherever_that_one_works() {
+        let place = QuestionPlace {
+            task_id: Some("weekly-report".into()),
+            agent_id: Some("keeper".into()),
+            ..in_topic()
+        };
+        for (scope, same) in [
+            (
+                AnswerScope::Agent,
+                QuestionPlace {
+                    agent_id: Some("keeper".into()),
+                    ..without_topic()
+                },
+            ),
+            (
+                AnswerScope::Task,
+                QuestionPlace {
+                    task_id: Some("weekly-report".into()),
+                    ..without_topic()
+                },
+            ),
+        ] {
+            let answer = RememberedAnswer::given(tool("shell"), scope, &place).unwrap();
+            assert_eq!(answer.remembered_for.scope(), scope);
+            assert!(answer.covers(&tool("shell"), &same, AskingWork::Unread));
+            assert!(!answer.covers(&tool("shell"), &without_topic(), AskingWork::Unread));
+        }
+    }
+
+    #[test]
+    fn a_change_to_the_limits_is_allowed_by_itself_and_never_for_the_next() {
+        let change = QuestionSubject::for_resource(&Resource::the_limits());
+        let everywhere = QuestionPlace {
+            schedule_id: Some(Uuid::from_u128(5)),
+            ..in_topic()
+        };
+        assert_eq!(change.offered_scopes(&everywhere), [AnswerScope::Once]);
     }
 
     #[test]

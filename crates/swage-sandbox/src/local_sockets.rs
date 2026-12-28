@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use crate::bubblewrap::OWN_FILESYSTEMS;
+use crate::bubblewrap::own_filesystems;
 use crate::config::SandboxConfig;
 
 /// The system's own lookups of host names, users and groups. A program asks
@@ -84,7 +84,10 @@ pub(crate) fn named(config: &SandboxConfig) -> Vec<PathBuf> {
         named.insert(target);
     }
     named.retain(|path| {
-        path != Path::new("/dev/shm") && !OWN_FILESYSTEMS.iter().any(|own| path == Path::new(own))
+        path != Path::new("/dev/shm")
+            && !own_filesystems(config)
+                .iter()
+                .any(|own| path == Path::new(own))
     });
     named.into_iter().collect()
 }

@@ -120,8 +120,8 @@ pub struct EffectiveToolPermissions {
     /// that kept only the rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Vec<String>>,
-    /// The tools the agent's definition names that its turns are not sent,
-    /// each with why.
+    /// Names in the agent's definition that give it no tools at the start
+    /// of the turn, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub without_effect: Vec<ToolWithoutEffect>,
@@ -129,9 +129,8 @@ pub struct EffectiveToolPermissions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub unmatched_denials: Vec<String>,
-    /// What the rules allow: `*` for every tool a wildcard grants, or tools
-    /// by name. A tool `deny` withholds is not listed, nor is `*` where
-    /// `deny` withholds every tool it stands for.
+    /// Starting grants by name or `*` for all tools, subject to `deny`.
+    /// A run can obtain other tools by name unless denied.
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub require_approval: Vec<RequireApprovalEntry>,
@@ -150,8 +149,8 @@ pub struct ToolWithoutEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolWithoutEffectReason {
-    /// The installation's allow rules do not grant the tool. Some tools a
-    /// `*` rule leaves out, so a rule has to name them.
+    /// The installation's allow rules leave the tool out of the starting
+    /// grants. Only a deny rule keeps it from the agent however it runs.
     NotAllowed,
     /// One of the installation's deny rules withholds the tool.
     Denied,

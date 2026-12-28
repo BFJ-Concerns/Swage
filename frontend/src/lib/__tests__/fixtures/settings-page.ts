@@ -237,12 +237,12 @@ export function nameField(key: string): HTMLInputElement {
 // The page a helper here opened, which closes with the installation.
 let opened: MountedComponent | undefined;
 
-export async function editingAcrossReadings(tab: "generation" | "providers" | "tools", initial: SettingsResponse) {
+export async function editingAcrossReadings(tab: "generation" | "providers" | "tools", initial: SettingsResponse, props: { provider?: string } = {}) {
   vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
   const revision = writable(0);
   const current = fromStore(revision);
   opened = mount(SettingsPage, { target: document.body, props: {
-    tab, get settingsRevision() { return current.current; },
+    ...props, tab, get settingsRevision() { return current.current; },
   } });
   await flushUi();
   return async (live: SettingsResponse) => {

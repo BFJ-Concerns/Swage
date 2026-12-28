@@ -22,7 +22,7 @@ use swage_tool::{
     session_policy::CallEffect,
 };
 
-use crate::config_change::ConfigChangeCaller;
+use crate::config_change::{AgentCaller, RouteCaller};
 use crate::error::ApiError;
 use crate::settings::{
     ModelCapabilitiesConfig, ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity,
@@ -387,10 +387,10 @@ impl super::Tool for ModelProviderTool {
                         "update names nothing to change".into(),
                     ));
                 }
-                let caller = ConfigChangeCaller::from_tool(NAME, context)?;
+                let caller = RouteCaller::from(AgentCaller::from_tool(NAME, context)?);
                 let settings = change_settings(
                     state,
-                    caller,
+                    caller.config_change(),
                     SettingsEntity::ModelProvider(&provider),
                     |document| {
                         let endpoint = document.providers.get(&provider).ok_or_else(|| {
@@ -1661,7 +1661,7 @@ mod tests {
         let model_id = config.models.entries["local:plain"].model_id.clone();
         crate::settings::change_catalogue(
             &state,
-            ConfigChangeCaller::MODEL_LISTING,
+            crate::config_change::ConfigChangeCaller::MODEL_LISTING,
             SettingsEntity::ModelProvider("local"),
             |_, listings| {
                 let listed = swage_config::ListedCapabilities {
@@ -1741,7 +1741,7 @@ mod tests {
             async move {
                 crate::settings::change_catalogue(
                     &state,
-                    ConfigChangeCaller::MODEL_LISTING,
+                    crate::config_change::ConfigChangeCaller::MODEL_LISTING,
                     SettingsEntity::ModelProvider("local"),
                     |_, listings| {
                         listings.follow("local", &provider, [("plain-wire".to_owned(), listed)]);

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-use super::conversation::recorded_message_view;
+use super::conversation::{message_view, recorded_message_view};
 
 /// What the platform is putting into the conversation.
 #[derive(Debug, Clone)]
@@ -84,7 +84,21 @@ pub(crate) async fn record_platform_message(
         None => state.storage.append_message(row).await?,
     };
 
-    let view = recorded_message_view(state.storage.as_ref(), recorded).await?;
+    // The message is recorded and is never recorded twice, so it is announced
+    // now or not at all. Where its turn cannot be read it goes out without the
+    // turn's state, which the open views then read for themselves.
+    let view = match Box::pin(recorded_message_view(
+        state.storage.as_ref(),
+        recorded.clone(),
+    ))
+    .await
+    {
+        Ok(view) => view,
+        Err(error) => {
+            tracing::warn!(message_id = %recorded.id, %error, "could not read the turn of a recorded platform message");
+            message_view(recorded, None, Vec::new())?
+        }
+    };
     announce_appended_message(state, message.session_id, view.clone());
     Ok(view)
 }
@@ -175,6 +189,60 @@ mod tests {
             }
             other => panic!("expected the announcement, got {other:?}"),
         }
+    }
+
+    /// A notice is recorded once, so one that cannot be read back after it
+    /// is recorded still reaches the open conversation then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_message_is_announced_though_its_turn_cannot_be_read() {
+        use swage_storage::{MessageStore, NewTurn, TurnState, TurnStore};
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let (state, session_id) =
+            crate::test_support::make_state_with_storage(Vec::new(), storage.clone()).await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .expect("thread");
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Cancelled,
+                user_input: Some("Research".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("turn");
+        let mut announcements = state.broadcast.subscribe();
+        storage.fail_next_turn_read();
+        let content = "The reply was stopped. The workflow run “Sweep” was still in progress.";
+        append_platform_message(
+            &state,
+            PlatformMessage {
+                session_id,
+                thread_id: thread.id,
+                turn_id: Some(turn.id),
+                agent_id: "gateway".into(),
+                origin: MessageOrigin::Workflow,
+                content: content.into(),
+            },
+        )
+        .await
+        .expect("the message was recorded");
+
+        let recorded = storage.list_messages_by_thread(thread.id).await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        match announcements.try_recv().expect("announced") {
+            ServerEvent::MessageAppended { message, .. } => {
+                assert_eq!(message.id, recorded[0].id);
+                assert_eq!(message.content, content);
+            }
+            other => panic!("expected the announcement, got {other:?}"),
+        }
+        // The view reads the conversation again for what this one lacks.
+        assert!(matches!(
+            announcements.try_recv(),
+            Ok(ServerEvent::SessionUpdated { session_id: updated }) if updated == session_id
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]

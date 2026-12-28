@@ -230,6 +230,7 @@ async fn prompt_over(
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         },
     )
     .await
@@ -237,7 +238,7 @@ async fn prompt_over(
     let registry = storage.registered_secret_values();
     registry.replace(values.iter().map(|value| (*value).to_owned()).collect());
     let storage: Arc<dyn Storage> = storage;
-    let mut digest = read_gate_inputs(&storage, &schedule).await.unwrap();
+    let mut digest = read_gate_inputs(&storage, &schedule, &[]).await.unwrap();
     digest.prepare_prompt(&registry, &schedule, &gate)
 }
 

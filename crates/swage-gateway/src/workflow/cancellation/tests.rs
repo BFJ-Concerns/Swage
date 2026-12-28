@@ -825,8 +825,8 @@ async fn an_agents_stop_is_recorded_against_its_session() {
         tool: "workflow",
         session_id,
         agent_id: "gateway".into(),
-        policy: None,
         turn_id: None,
+        access: None,
         reply_control: None,
     };
     cancel_run(State(state.clone()), caller.into(), Path(run.id))
@@ -974,4 +974,93 @@ async fn parked_cancellation_keeps_its_terminal_reading_when_the_caller_drops() 
         .unwrap();
     assert_eq!(terminal.status, "completed");
     assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
+}
+
+/// A Stop that was recorded is answered as one and told of, in the open
+/// views and in the conversation that started the run, though the run cannot
+/// be read back just after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_told_of_though_the_run_cannot_be_read_back() {
+    use swage_storage::{MessageStore, NewThread, NewTurn, ThreadStore, TurnState, TurnStore};
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(&storage, vec![]);
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("Compare the reports".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run_for_turn(
+            NewWorkflowRun {
+                dispatching_session_id: Some(session.id),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+            Some(turn.id),
+        )
+        .await
+        .unwrap()
+        .id;
+    storage
+        .update_workflow_run_state(run, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER unreadable AFTER UPDATE OF state ON workflow_runs
+                 WHEN NEW.state='cancelled'
+                 BEGIN UPDATE workflow_runs SET args_json='{' WHERE id=NEW.id; END;",
+            )
+        })
+        .await
+        .unwrap();
+    let mut events = state.broadcast.subscribe();
+
+    let Json(stopped) = cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(run),
+    )
+    .await
+    .expect("the Stop was recorded");
+    assert!(matches!(stopped.state, WorkflowRunState::Cancelled));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::WorkflowRunUpdated { run_id } if run_id == run
+        )),
+        "open views are told"
+    );
+
+    storage
+        .with_conn(|conn| conn.execute_batch("UPDATE workflow_runs SET args_json='null';"))
+        .await
+        .unwrap();
+    crate::turn::retry_workflow_notices(&state).await;
+    let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].workflow_run_id, Some(run));
 }

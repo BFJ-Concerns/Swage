@@ -1,13 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::{Mutex, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -22,6 +22,9 @@ const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 pub enum ClientError {
     #[error("Codex's app server has stopped")]
     Closed,
+    /// It was taken back before the server was sent it ([`Withdrawal`]).
+    #[error("the request was withdrawn before Codex was sent it")]
+    Withdrawn,
     #[error("app-server request timed out: {method}")]
     Timeout { method: String },
     #[error("app-server returned {code}: {message}")]
@@ -73,6 +76,9 @@ struct Routes {
     started: HashMap<String, Value>,
     /// The turns the server has said began, or ended.
     announced: HashSet<String>,
+    /// Who is told of each turn that begins on a thread
+    /// ([`AppServerClient::turns_begun_on`]).
+    begun: HashMap<String, mpsc::UnboundedSender<String>>,
     /// The sign-ins begun over this connection and not finished, with when
     /// each began. Only the server that began one can finish it.
     sign_ins: HashMap<String, Instant>,
@@ -117,6 +123,11 @@ impl Routes {
         let (Some(thread), Some(turn)) = (text("/threadId"), text("/turn/id")) else {
             return;
         };
+        if let Some(tell) = self.begun.get(thread)
+            && tell.send(turn.to_owned()).is_err()
+        {
+            self.begun.remove(thread);
+        }
         if self.listeners.contains_key(thread) {
             self.turns.insert(turn.to_owned(), thread.to_owned());
         } else if let Some(served) = text("/turn/rootTurnId").and_then(|root| self.turns.get(root))
@@ -209,8 +220,91 @@ impl Drop for ThreadEvents {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>>>;
-type Answer = oneshot::Receiver<Result<Value, ClientError>>;
+type Waiting = HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>;
+type Pending = Arc<std::sync::Mutex<Waiting>>;
+
+fn waiting(pending: &Pending) -> std::sync::MutexGuard<'_, Waiting> {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What became of a request on its way to the server. The first to say
+/// decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It is being written, so the server may act on it.
+    Sent,
+    Withdrawn,
+}
+
+/// One frame on its way to the server, and what became of it where it can be
+/// withdrawn.
+struct Frame {
+    bytes: Vec<u8>,
+    fate: Option<Arc<OnceLock<Fate>>>,
+}
+
+impl Frame {
+    /// Whether it is to be written, which from here on it is.
+    fn goes(&self) -> bool {
+        self.fate
+            .as_ref()
+            .is_none_or(|fate| *fate.get_or_init(|| Fate::Sent) == Fate::Sent)
+    }
+}
+
+/// A request that has been asked, and its answer still to come.
+pub struct Asked {
+    id: u64,
+    answer: oneshot::Receiver<Result<Value, ClientError>>,
+    fate: Arc<OnceLock<Fate>>,
+    client: AppServerClient,
+}
+
+impl Asked {
+    /// What takes the request back while it has yet to be sent.
+    pub fn withdrawal(&self) -> Withdrawal {
+        Withdrawal {
+            id: self.id,
+            fate: Arc::clone(&self.fate),
+            pending: Arc::clone(&self.client.pending),
+        }
+    }
+
+    /// The answer, waited for as long as the server runs.
+    pub async fn answered(self) -> Result<Value, ClientError> {
+        tokio::select! {
+            biased;
+            answered = self.answer => answered.unwrap_or(Err(ClientError::Closed)),
+            () = self.client.closed.cancelled() => {
+                waiting(&self.client.pending).remove(&self.id);
+                Err(ClientError::Closed)
+            }
+        }
+    }
+}
+
+/// Takes one request back, for as long as the server has not been sent it: a
+/// server that is slow to read leaves what it is asked waiting here.
+#[derive(Clone)]
+pub struct Withdrawal {
+    id: u64,
+    fate: Arc<OnceLock<Fate>>,
+    pending: Pending,
+}
+
+impl Withdrawal {
+    /// Whether the server is never sent the request. It is then answered with
+    /// [`ClientError::Withdrawn`].
+    pub fn withdraw(&self) -> bool {
+        let withdrawn = *self.fate.get_or_init(|| Fate::Withdrawn) == Fate::Withdrawn;
+        if withdrawn && let Some(answer) = waiting(&self.pending).remove(&self.id) {
+            let _ = answer.send(Err(ClientError::Withdrawn));
+        }
+        withdrawn
+    }
+}
 
 /// Multiplexed line-delimited JSON-RPC client.
 #[derive(Clone)]
@@ -218,7 +312,7 @@ pub struct AppServerClient {
     /// Frames on their way to the server. One task writes them, so a caller
     /// that is stopped never leaves half a frame behind, and none waits on a
     /// server that has stopped reading.
-    outgoing: mpsc::UnboundedSender<Vec<u8>>,
+    outgoing: mpsc::UnboundedSender<Frame>,
     pending: Pending,
     next_id: Arc<std::sync::atomic::AtomicU64>,
     routes: SharedRoutes,
@@ -226,15 +320,18 @@ pub struct AppServerClient {
     timeout: Duration,
 }
 
-fn spawn_writer<W>(mut stdin: W) -> mpsc::UnboundedSender<Vec<u8>>
+fn spawn_writer<W>(mut stdin: W) -> mpsc::UnboundedSender<Frame>
 where
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let (outgoing, mut frames) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (outgoing, mut frames) = mpsc::unbounded_channel::<Frame>();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
+            if !frame.goes() {
+                continue;
+            }
             let written = async {
-                stdin.write_all(&frame).await?;
+                stdin.write_all(&frame.bytes).await?;
                 stdin.flush().await
             };
             if let Err(error) = written.await {
@@ -255,7 +352,7 @@ impl AppServerClient {
         let closed = CancellationToken::new();
         let client = Self {
             outgoing: spawn_writer(stdin),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Pending::default(),
             next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             routes: SharedRoutes::default(),
             closed,
@@ -333,6 +430,17 @@ impl AppServerClient {
         lock(&self.routes).announced.contains(turn_id)
     }
 
+    /// The id of each turn the server says has begun on `thread_id` from now
+    /// on, whoever listens to the thread. The latest to ask is told.
+    pub fn turns_begun_on(&self, thread_id: &str) -> mpsc::UnboundedReceiver<String> {
+        let (tell, begun) = mpsc::unbounded_channel();
+        let mut routes = lock(&self.routes);
+        if !routes.closed {
+            routes.begun.insert(thread_id.to_owned(), tell);
+        }
+        begun
+    }
+
     /// Tell whoever listens to `thread_id`, among what the server sends, that
     /// it is now being asked to stop what goes on there.
     pub fn mark_stop(&self, thread_id: &str) {
@@ -352,12 +460,13 @@ impl AppServerClient {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, ClientError> {
-        let (id, answer) = self.ask(method, params).await?;
+        let asked = self.ask(method, params)?;
+        let id = asked.id;
         tokio::select! {
             biased;
-            answered = self.answer_to(id, answer) => answered,
+            answered = asked.answered() => answered,
             () = tokio::time::sleep(self.timeout) => {
-                self.pending.lock().await.remove(&id);
+                waiting(&self.pending).remove(&id);
                 Err(ClientError::Timeout {
                     method: method.to_string(),
                 })
@@ -372,34 +481,28 @@ impl AppServerClient {
         method: &str,
         params: Value,
     ) -> Result<Value, ClientError> {
-        let (id, answer) = self.ask(method, params).await?;
-        self.answer_to(id, answer).await
+        self.ask(method, params)?.answered().await
     }
 
-    async fn ask(&self, method: &str, params: Value) -> Result<(u64, Answer), ClientError> {
+    /// Ask the server something, at once: what is asked next comes after it.
+    pub fn ask(&self, method: &str, params: Value) -> Result<Asked, ClientError> {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        if let Err(error) =
-            self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
-        {
-            self.pending.lock().await.remove(&id);
+        let (tx, answer) = oneshot::channel();
+        waiting(&self.pending).insert(id, tx);
+        let fate = Arc::new(OnceLock::new());
+        let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        if let Err(error) = self.queue(&frame, Some(Arc::clone(&fate))) {
+            waiting(&self.pending).remove(&id);
             return Err(error);
         }
-        Ok((id, rx))
-    }
-
-    async fn answer_to(&self, id: u64, answer: Answer) -> Result<Value, ClientError> {
-        tokio::select! {
-            biased;
-            answered = answer => answered.unwrap_or(Err(ClientError::Closed)),
-            () = self.closed.cancelled() => {
-                self.pending.lock().await.remove(&id);
-                Err(ClientError::Closed)
-            }
-        }
+        Ok(Asked {
+            id,
+            answer,
+            fate,
+            client: self.clone(),
+        })
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<(), ClientError> {
@@ -431,10 +534,16 @@ impl AppServerClient {
     }
 
     fn send(&self, value: &Value) -> Result<(), ClientError> {
-        let mut frame =
+        self.queue(value, None)
+    }
+
+    fn queue(&self, value: &Value, fate: Option<Arc<OnceLock<Fate>>>) -> Result<(), ClientError> {
+        let mut bytes =
             serde_json::to_vec(value).map_err(|error| ClientError::Malformed(error.to_string()))?;
-        frame.push(b'\n');
-        self.outgoing.send(frame).map_err(|_| ClientError::Closed)
+        bytes.push(b'\n');
+        self.outgoing
+            .send(Frame { bytes, fate })
+            .map_err(|_| ClientError::Closed)
     }
 
     fn spawn_reader<R>(&self, stdout: R)
@@ -456,7 +565,8 @@ impl AppServerClient {
                 if let Some(id) = frame.get("id").and_then(Value::as_u64)
                     && (frame.get("result").is_some() || frame.get("error").is_some())
                 {
-                    if let Some(tx) = pending.lock().await.remove(&id) {
+                    let asked = waiting(&pending).remove(&id);
+                    if let Some(tx) = asked {
                         let result = match frame.get("error") {
                             Some(error) => serde_json::from_value::<JsonRpcError>(error.clone())
                                 .map(|error| {
@@ -495,9 +605,9 @@ impl AppServerClient {
                 let mut routes = lock(&routes);
                 routes.closed = true;
                 routes.listeners.clear();
+                routes.begun.clear();
             }
-            let mut pending = pending.lock().await;
-            for (_, tx) in pending.drain() {
+            for (_, tx) in waiting(&pending).drain() {
                 let _ = tx.send(Err(ClientError::Closed));
             }
             closed.cancel();

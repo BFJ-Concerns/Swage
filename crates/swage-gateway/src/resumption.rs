@@ -1,10 +1,10 @@
 //! Taking work up again once something it left with the person is settled.
 //!
-//! A turn that asks the person for something that may take them days ends
-//! without it. The word of their answer is then queued as a message from
-//! Swage, and the agent goes on from that. Its reply belongs where the reply
-//! of the turn that asked went: to the chat a message came from, or to where
-//! a schedule sends its output, beside the conversation itself.
+//! A turn that asks the person for a login, or for a yes that nothing waits
+//! for, ends without it. The word of their answer is then queued as a message
+//! from Swage, and the agent goes on from that. Its reply belongs where the
+//! reply of the turn that asked went: to the chat a message came from, or to
+//! where a schedule sends its output, beside the conversation itself.
 //!
 //! Work a conversation handed on, to a helper or to a workflow's worker, ends
 //! with the task it was given. What such work asked for is taken up by the
@@ -16,13 +16,15 @@
 use swage_core::{GatewayError, StorageError};
 use swage_storage::turn_input_account::QueuedInputSource;
 use swage_storage::{
-    AuditEventFilter, MessageOrigin, NewAuditEvent, NewQueuedTurnInput, QueuedTurnOptions,
-    SessionOrigin, Storage, TURN_STOP_REQUESTED, Thread, ThreadState, ThreadStore, Turn,
+    AuditEventFilter, MessageOrigin, NewAuditEvent, NewQueuedTurnInput, PendingChannelOrigin,
+    QueuedTurnOptions, SessionOrigin, Storage, TURN_STOP_REQUESTED, Thread, ThreadState,
+    ThreadStore, Turn,
 };
 use uuid::Uuid;
 
 use crate::channel_gateway::ReplyDestination;
 use crate::state::AppState;
+use crate::turn::Limits;
 
 /// The event kind that records that a turn goes on although work it had taken up
 /// was stopped: an agent working for the turn stopped it.
@@ -149,16 +151,38 @@ pub(crate) async fn stopped(
     Ok(asking_place(state, conversation, asked_in).await?.is_none())
 }
 
-/// Start the conversation again in the branch that asked. The request ID
-/// identifies this answer through retries, including a retry after its turn.
+/// The answer to something work left with the person, for that work to go on
+/// from.
+pub(crate) struct Answered<'a> {
+    /// What was answered, by its kind and its id in the record. They identify
+    /// this answer through retries, including a retry after its turn.
+    pub(crate) kind: &'static str,
+    pub(crate) id: Uuid,
+    /// The turn that asked.
+    pub(crate) asked_in: Option<Uuid>,
+    /// The schedules the work was done for.
+    pub(crate) schedules: &'a [Uuid],
+    /// The chats the question was put in. They hear the reply too, unless the
+    /// work was a schedule's, whose own destinations have it.
+    pub(crate) asked_at: Vec<PendingChannelOrigin>,
+    /// What the agent is told.
+    pub(crate) word: &'a str,
+}
+
+/// Start the conversation again in the branch that asked.
 pub(crate) async fn take_up(
     state: &AppState,
     conversation: Uuid,
-    asked_in: Option<Uuid>,
-    schedules: &[Uuid],
-    word: &str,
-    id: Uuid,
+    answered: Answered<'_>,
 ) -> Result<(), GatewayError> {
+    let Answered {
+        kind,
+        id,
+        asked_in,
+        schedules,
+        asked_at,
+        word,
+    } = answered;
     let Some(AskingPlace {
         thread,
         turn,
@@ -168,7 +192,8 @@ pub(crate) async fn take_up(
         return Ok(());
     };
     options.resume_schedules.extend_from_slice(schedules);
-    let (attended, delivery_targets) = match turn {
+    let limits = limits_of(state, turn.as_ref(), schedules).await?;
+    let (attended, mut delivery_targets) = match turn {
         Some(turn) => {
             options
                 .resume_schedules
@@ -187,13 +212,21 @@ pub(crate) async fn take_up(
     };
     options.resume_schedules.sort_unstable();
     options.resume_schedules.dedup();
+    if options.resume_schedules.is_empty() {
+        let chats: Vec<_> = asked_at.into_iter().map(ReplyDestination::linked).collect();
+        for target in crate::channel_gateway::stored_destinations(&chats)? {
+            if !delivery_targets.contains(&target) {
+                delivery_targets.push(target);
+            }
+        }
+    }
     let receipt = NewAuditEvent {
-        id: format!("login-answer-queued-{id}"),
+        id: format!("answer-queued-{id}"),
         session_id: Some(conversation),
-        entity_kind: "login_request".into(),
+        entity_kind: kind.into(),
         entity_id: id.to_string(),
-        event_kind: "login_answer_queued".into(),
-        summary: "Queued the answer to a login request".into(),
+        event_kind: "answer_queued".into(),
+        summary: "Queued the word of the person's answer".into(),
         metadata: serde_json::json!({ "turn_id": asked_in, "queued_id": id }),
     };
     let input = NewQueuedTurnInput {
@@ -211,6 +244,7 @@ pub(crate) async fn take_up(
         attachments: Vec::new(),
         schedule_run_id: None,
         channel_message_ids: Vec::new(),
+        limits_handed_on: limits.stored(),
     };
     let found_holding = state.turn_ownership.session(conversation).holder().await;
     let state = state.clone();
@@ -228,6 +262,20 @@ pub(crate) async fn take_up(
         GatewayError::RuntimeError(format!("queueing the answer failed: {error}"))
     })??;
     Ok(())
+}
+
+/// The thread of `conversation` that the work which asked in `asked_in` is in:
+/// the main one where that cannot be told, or where the work was stopped.
+pub(crate) async fn thread_of(
+    state: &AppState,
+    conversation: Uuid,
+    asked_in: Option<Uuid>,
+) -> Result<Thread, GatewayError> {
+    if let Some(place) = asking_place(state, conversation, asked_in).await? {
+        return Ok(place.thread);
+    }
+    let storage = state.storage.as_ref();
+    crate::thread_selection::resolve_thread_for_session(storage, conversation, None).await
 }
 
 struct AskingPlace {
@@ -509,6 +557,26 @@ pub(crate) async fn keep_limits(
         }
     }
     keep(state, Some(conversation), TURN, turn, &behind).await
+}
+
+/// The limits that the work an answer goes on with came with: those of `turn`,
+/// or of the schedules whose script asked outside any turn.
+async fn limits_of(
+    state: &AppState,
+    turn: Option<&Turn>,
+    schedules: &[Uuid],
+) -> Result<Limits, GatewayError> {
+    if let Some(turn) = turn {
+        return Limits::from_stored(turn.attribution.limits_handed_on.as_ref());
+    }
+    let mut limits = Limits::NONE;
+    for id in schedules {
+        if let Some(schedule) = state.storage.get_schedule(*id).await? {
+            let of_this_one = crate::question::for_schedule::limits_now(state, &schedule).await?;
+            limits = limits.within(of_this_one.for_schedule(schedule.id));
+        }
+    }
+    Ok(limits)
 }
 
 /// Whether a person attended the turn, and where its reply went: as the

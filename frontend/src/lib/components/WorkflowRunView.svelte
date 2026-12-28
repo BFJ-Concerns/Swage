@@ -75,7 +75,8 @@
   }
 
   const run = $derived(detail?.run ?? null);
-  const cancelling = $derived(cancellingRunId === run?.id && (run?.state === "running" || run?.state === "parked"));
+  const cancellable = $derived(run?.state === "running" || run?.state === "parked" || run?.state === "interrupted");
+  const cancelling = $derived(cancellingRunId === run?.id && cancellable);
   const resuming = $derived(resumingRunId === run?.id && run?.state === "interrupted");
   const account = $derived(run?.terminal_account ?? null);
   const parked = $derived(run?.state === "parked");
@@ -326,13 +327,13 @@
       <h2>{run.script_name ?? "Inline workflow"}</h2>
       <p class="state">{cancelling ? "Cancelling…" : resuming ? "Resuming…" : run.state}</p>
       <p class="identity">Run {run.id}</p>
-      {#if run.state === "running" || run.state === "parked"}
-        <button type="button" class="btn small" onclick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel run"}</button>
+      {#if cancellable}
+        <button type="button" class="btn small" onclick={cancel} disabled={cancelling || resuming}>{cancelling ? "Cancelling…" : "Cancel run"}</button>
       {/if}
       {#if cancelError}<p class="notice error" role="alert"><span>{cancelError}</span></p>{/if}
       {#if run.state === "interrupted"}
         <p class="detail">Swage stopped before this run finished.</p>
-        <button type="button" class="btn small" onclick={resume} disabled={resuming}>{resuming ? "Resuming…" : "Resume run"}</button>
+        <button type="button" class="btn small" onclick={resume} disabled={resuming || cancelling}>{resuming ? "Resuming…" : "Resume run"}</button>
         <p class="detail">Swage will repeat any work that was interrupted.</p>
       {/if}
       {#if resumeError && run.state === "interrupted"}<p class="notice error" role="alert"><span>{resumeError}</span></p>{/if}

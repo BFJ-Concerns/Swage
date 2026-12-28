@@ -291,6 +291,8 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     expect(saveState()).toBe("All changes saved");
+    // The other provider starts closed. The model was replaced in an open one.
+    if (group === "provider") flushSync(() => providerHead("proxy").click());
     expect(offerSwitch(replacement.default_model)).toBeTruthy();
     expect(document.querySelector('[aria-label^="Remove provider "]')).toBeNull();
   });
@@ -717,6 +719,7 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     }
     buttonNamed("Discard my draft").click();
     await vi.advanceTimersByTimeAsync(1000);
+    flushSync(() => providerHead("proxy").click());
     expect(offerSwitch("proxy:theirs")).toBeTruthy();
     expect(document.querySelector<HTMLSelectElement>("#light-model")!.value).toBe("proxy:theirs");
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -786,5 +789,100 @@ describe("SettingsPage: drafts held over changes made elsewhere", () => {
     expect(settingsApi.discoverModels).not.toHaveBeenCalled();
     await openProvider("proxy");
     expect(settingsApi.discoverModels).toHaveBeenCalled();
+  });
+
+  it("closes a replacement that arrived before the draft was discarded, and asks it for nothing", async () => {
+    const refresh = await heldProvider();
+    await refresh(replacementProvider());
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    buttonNamed("Discard my draft").click();
+    await flushUi();
+    expect(providerHead("proxy").getAttribute("aria-expanded")).toBe("false");
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+    await openProvider("proxy");
+    expect(settingsApi.discoverModels).toHaveBeenCalled();
+  });
+
+  // Codex as another window can leave it: gone, or another account's.
+  function codex(stateDir?: string): SettingsResponse {
+    const settings = emptySettings();
+    settings.providers.codex = { protocol: "codex", display_name: "Codex", has_credential: false, state_dir: stateDir ?? null };
+    settings.default_provider = "codex";
+    settings.models["codex:mine"] = { provider_id: "codex", model_id: "mine", aliases: [], generation_preset: null };
+    return settings;
+  }
+  const deviceCode = () => document.querySelector<HTMLInputElement>(".device-code");
+
+  it("leaves a sign-in with the provider it was for when another takes its name", async () => {
+    const begun = Promise.withResolvers<Awaited<ReturnType<typeof settingsApi.startProviderSignIn>>>();
+    vi.mocked(settingsApi.startProviderSignIn).mockReturnValue(begun.promise);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const refresh = await editingAcrossReadings("providers", codex());
+    await openProvider();
+    flushSync(() => buttonNamed("Use device code").click());
+    await refresh(emptySettings());
+    await refresh(codex("/srv/theirs"));
+    expect(providerHead("codex").getAttribute("aria-expanded")).toBe("false");
+    begun.resolve({ method: "device_code", verification_url: "https://auth.example/device", user_code: "CODE-1234", login_id: "device" });
+    await flushUi();
+    expect(providerHead("codex").textContent).not.toContain("Sign-in pending");
+    await openProvider("codex");
+    expect(deviceCode()).toBeNull();
+    open.mockRestore();
+  });
+
+  it("takes a sign-in away while its provider waits for a decision, and from the one that replaces it", async () => {
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue({ method: "device_code", verification_url: "https://auth.example/device", user_code: "CODE-1234", login_id: "device" });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const refresh = await editingAcrossReadings("providers", codex());
+    await openProvider();
+    flushSync(() => buttonNamed("Use device code").click());
+    await flushUi();
+    expect(deviceCode()).not.toBeNull();
+    // An edited model holds its provider too when both go.
+    vi.mocked(settingsApi.saveSettings).mockReturnValue(new Promise(() => {}));
+    openModelSettings("codex:mine");
+    keyIn(nameField("codex:mine"), "my name");
+    await refresh(emptySettings());
+    expect(buttonNamed("Restore provider")).toBeTruthy();
+    expect(deviceCode()).toBeNull();
+
+    vi.mocked(settingsApi.fetchProviderSignIn).mockClear();
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "subscription", email: "them@example.com", plan: null } });
+    await refresh(codex("/srv/theirs"));
+    expect(settingsApi.fetchProviderSignIn).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("them@example.com");
+
+    vi.mocked(settingsApi.discoverModels).mockClear();
+    [...document.querySelectorAll("button")].find((button) => button.textContent?.startsWith("Discard"))!.click();
+    await flushUi();
+    expect(providerHead("codex").getAttribute("aria-expanded")).toBe("false");
+    expect(deviceCode()).toBeNull();
+    expect(settingsApi.discoverModels).not.toHaveBeenCalled();
+    // Its own sign-in is asked for, as any saved provider's is.
+    expect(settingsApi.fetchProviderSignIn).toHaveBeenCalledTimes(1);
+    open.mockRestore();
+  });
+
+  it("restores a provider's model without a preset that another has taken the name of", async () => {
+    const key = "proxy:MixedCase-Model";
+    const initial = configuredProvider();
+    initial.generation_presets["preset-1"] = { max_tokens: 5, temperature: null, stop_sequences: [] };
+    initial.models[key].generation_preset = "preset-1";
+    const refresh = await editingAcrossReadings("providers", initial);
+    await openProvider();
+    type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "pending");
+    await refresh(emptySettings());
+    const replaced = emptySettings();
+    replaced.generation_presets["preset-1"] = { max_tokens: 9000, temperature: 2, stop_sequences: [] };
+    await refresh(replaced);
+    expect(document.querySelector(".draft-conflict")!.textContent).toMatch(/without .*preset-1/);
+    vi.useFakeTimers();
+    buttonNamed("Restore provider").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const [request] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(request.models[key]).toBeDefined();
+    expect(request.models[key].generation_preset ?? null).toBeNull();
+    expect(request.generation_presets["preset-1"].max_tokens).toBe(9000);
   });
 });

@@ -48,6 +48,7 @@ type MountedComponent = ReturnType<typeof mount>;
 
 vi.mock("../lib/protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/protocol/client")>(),
+  listLoginRequests: async () => ({ requests: [] }),
   selectWebActions: async () => ({ modules: {} }),
 }));
 
@@ -595,7 +596,7 @@ describe("App", () => {
   });
 
   it("starts a general-assistant session from the opening page and creates it on the first message", async () => {
-    const created: ConversationResponse = { permission_preset: "workspace",
+    const created: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "conv-general",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -636,6 +637,7 @@ describe("App", () => {
       null,
       null,
       null,
+      null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-general");
     expect(websocketHarness.client.connect).toHaveBeenCalledWith(
@@ -657,7 +659,7 @@ describe("App", () => {
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockImplementation(
       async (topicId) => topicId === topic.id ? [agent] : [],
     );
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "conv-topic-reviewer",
       topic_id: topic.id,
       agent_id: agent.id,
@@ -697,6 +699,7 @@ describe("App", () => {
 
     expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
       topic.id, null, agent.id, null,
+      null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-topic-reviewer");
     expect(document.querySelector('[aria-label="Session agent"]')?.textContent).toBe(agent.display_name);
@@ -732,13 +735,14 @@ describe("App", () => {
       null,
       null,
       null,
+      null,
     );
 
     // ...and the user moves the unstarted session out of the topic before
     // it settles.
     await chooseDraftTopic(null);
 
-    resolveCreation({ permission_preset: "workspace",
+    resolveCreation({ permission_preset: "workspace", ask_before_changes: false,
       id: "conv-late",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -759,7 +763,7 @@ describe("App", () => {
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
     vi.mocked(topicsApi.createTopic).mockResolvedValueOnce(created);
     vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
-      permission_preset: "workspace",
+      permission_preset: "workspace", ask_before_changes: false,
       id: "conv-tides",
       topic_id: created.id,
       agent_id: "gateway",
@@ -804,6 +808,7 @@ describe("App", () => {
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
       created.id, null, null, null,
+      null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-tides");
   });
@@ -889,7 +894,7 @@ describe("App", () => {
     expect(client.connect).toHaveBeenCalledWith(destination.id);
 
     finishCreation({
-      permission_preset: "workspace",
+      permission_preset: "workspace", ask_before_changes: false,
       id: "superseded",
       topic_id: topic.id,
       agent_id: "gateway",
@@ -1191,7 +1196,7 @@ describe("App", () => {
       );
 
     const deletedConversation = makeConversationSummary({ id: "deleted-id" });
-    const replacementConversation: ConversationResponse = { permission_preset: "workspace",
+    const replacementConversation: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "replacement-id",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1283,6 +1288,7 @@ describe("App", () => {
 
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(
       "proj-default",
+      null,
       null,
       null,
       null,
@@ -1719,7 +1725,7 @@ describe("App", () => {
         },
       }),
     ]);
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1737,7 +1743,7 @@ describe("App", () => {
     });
     flushSync(() => (document.querySelector(".action.send") as HTMLButtonElement).click());
     await settleUi();
-    expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
+    expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null, null);
   });
 
   const NO_MODEL_GUIDANCE = "No models are enabled.";
@@ -1765,7 +1771,7 @@ describe("App", () => {
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
     const entry = { provider_id: "local", model_id: "wire", aliases: [], generation_preset: null, default_effort: null };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(makeSettings({ global: entry }));
-    if (model) vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    if (model) vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1794,7 +1800,7 @@ describe("App", () => {
     flushSync(() => send.click());
     flushSync(() => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     await settleUi();
-    if (model) expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
+    if (model) expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null, null);
     else expect(conversationsApi.createConversation).not.toHaveBeenCalled();
   });
 
@@ -1812,7 +1818,7 @@ describe("App", () => {
     vi.mocked(settingsApi.saveSettings).mockResolvedValue(saved);
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]).mockResolvedValueOnce([{ ...topic, effective_default_model: "new-model" }]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValue([]);
-    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "created-topic-session", topic_id: topic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "2026-10-15T00:00:00Z", last_activity: "2026-10-15T00:00:00Z",
@@ -1836,7 +1842,7 @@ describe("App", () => {
     });
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
     await settleUi();
-    expect(conversationsApi.createConversation).toHaveBeenCalledWith(topic.id, null, null, null);
+    expect(conversationsApi.createConversation).toHaveBeenCalledWith(topic.id, null, null, null, null);
   });
 
   function sendDraft() {
@@ -1870,7 +1876,7 @@ describe("App", () => {
       },
     });
     vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
-      permission_preset: "workspace",
+      permission_preset: "workspace", ask_before_changes: false,
       id: "conv-with-overrides",
       topic_id: topic.id,
       agent_id: "gateway",
@@ -1900,6 +1906,7 @@ describe("App", () => {
     await vi.waitFor(() => {
       expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
         topic.id, "chosen-model", null, "high",
+        null,
       );
       expect(window.location.pathname).toBe("/conversations/conv-with-overrides");
     });
@@ -1907,7 +1914,7 @@ describe("App", () => {
 
   it("creates and navigates on the first send from a New session draft", async () => {
     const defaultTopic = makeTopic({ effective_default_model: "local:reasoning" });
-    const created: ConversationResponse = { permission_preset: "workspace",
+    const created: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "conv-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1951,6 +1958,7 @@ describe("App", () => {
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(
       defaultTopic.id, null, null, null,
+      null,
     );
     expect(websocketHarness.client.connect).toHaveBeenCalledTimes(1);
     expect(websocketHarness.client.connect).toHaveBeenCalledWith("conv-new");
@@ -1961,7 +1969,7 @@ describe("App", () => {
   it("offers the agent choice in each draft opened by New session", async () => {
     const defaultTopic = makeTopic();
     const existing = makeConversationSummary({ id: "conv-existing" });
-    const createdFromChannel: ConversationResponse = { permission_preset: "workspace",
+    const createdFromChannel: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "conv-channel-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1969,7 +1977,7 @@ describe("App", () => {
       created_at: "2026-04-07T12:03:00Z",
       last_activity: "2026-04-07T12:03:00Z",
     };
-    const createdFromSidebar: ConversationResponse = { permission_preset: "workspace",
+    const createdFromSidebar: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "conv-sidebar-new",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -2021,7 +2029,7 @@ describe("App", () => {
       await settleUi();
       expect(conversationsApi.createConversation).toHaveBeenCalledTimes(index + 1);
       expect(conversationsApi.createConversation).toHaveBeenLastCalledWith(
-        defaultTopic.id, null, "picker-witness", null,
+        defaultTopic.id, null, "picker-witness", null, null,
       );
       expect(window.location.pathname).toBe(
         `/conversations/${[createdFromChannel, createdFromSidebar][index]!.id}`,
@@ -2031,7 +2039,7 @@ describe("App", () => {
 
   it("connects exactly once when the composer auto-creates a conversation", async () => {
     const defaultTopic = makeTopic();
-    const created: ConversationResponse = { permission_preset: "workspace",
+    const created: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "conv-auto",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -2069,7 +2077,7 @@ describe("App", () => {
 
   it("creates the conversation under the agent chosen in the composer", async () => {
     const defaultTopic = makeTopic();
-    const created: ConversationResponse = { permission_preset: "workspace",
+    const created: ConversationResponse = { permission_preset: "workspace", ask_before_changes: false,
       id: "conv-agent",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -2132,6 +2140,7 @@ describe("App", () => {
       defaultTopic.id,
       null,
       "reviewer",
+      null,
       null,
     );
     expect(window.location.pathname).toBe("/conversations/conv-agent");
@@ -3598,7 +3607,7 @@ describe("App", () => {
       });
       flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
       await vi.waitFor(() => expect(conversationsApi.createConversation).toHaveBeenCalled());
-      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(null, null, null, null);
+      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(null, null, null, null, null);
     });
   });
 

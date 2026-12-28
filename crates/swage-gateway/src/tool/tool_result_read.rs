@@ -226,7 +226,9 @@ pub(crate) async fn stored_tool_call_in_current_thread(
                 .ok_or_else(|| unavailable_reference(tool_name))?
                 .thread_id
         }
-        None => return Err(unavailable_reference(tool_name)),
+        Some(crate::tool_executor::ToolInvocation::ScheduleRun(_)) | None => {
+            return Err(unavailable_reference(tool_name));
+        }
     };
     let referenced_turn = gateway_ctx
         .storage()

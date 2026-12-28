@@ -2,9 +2,9 @@
 //! At execution, write precisely the bytes hashed into a private directory.
 //! Walking from open directories keeps a replaced link out of the copy.
 //!
-//! A remembered answer for a skill is kept against this digest and covers
-//! the bundle only while the digest is the same, so the digest protects the
-//! answer and is SHA-384.
+//! A question about a skill names the version it was asked about by this
+//! digest, and what runs once it is allowed is checked against it, so the
+//! digest protects the answer and is SHA-384.
 
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read};
