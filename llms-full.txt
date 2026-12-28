@@ -4138,7 +4138,8 @@ told of it.
 
 `account/read` names what Codex is signed in with, which the sign-in state
 gives as `account.kind`. An access token in `CODEX_ACCESS_TOKEN`, where
-the gateway is started with one, is used in place of Codex's sign-in. Codex
+the gateway is started with one, is used in place of Codex's sign-in, and is
+masked from before Codex starts. Codex
 uses no key such as `OPENAI_API_KEY` from its environment, whether or not it is
 signed in, so none is kept from it.
 

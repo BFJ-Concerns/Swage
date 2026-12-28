@@ -232,3 +232,43 @@ async fn a_codex_sign_in_check_hides_renewals_in_other_account_errors() {
         );
     }
 }
+
+/// Starts nothing, and has an access token in its environment.
+struct GivenAToken(crate::installed_program::process::Installed);
+
+impl Launcher for GivenAToken {
+    fn launch(
+        &self,
+        _: crate::installed_program::process::Launch,
+    ) -> std::io::Result<crate::installed_program::process::Running> {
+        unreachable!("nothing is started")
+    }
+
+    fn variable(&self, name: &str) -> Option<std::ffi::OsString> {
+        (name == "CODEX_ACCESS_TOKEN").then(|| "given-at-the-start-7Qx".into())
+    }
+
+    fn folder(&self) -> std::io::Result<tempfile::TempDir> {
+        unreachable!("no files are written")
+    }
+
+    fn conceal(&self, value: &str) {
+        self.0.conceal(value);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_codex_is_given_in_its_environment_is_hidden_from_then_on() {
+    let (state, _) = crate::test_support::sqlite_state_with_session().await;
+    let secrets = state.storage.registered_secret_values();
+    let launcher = GivenAToken(crate::installed_program::process::Installed::new(
+        Default::default(),
+        secrets,
+    ));
+    conceal_access_token(&launcher);
+    // Reading the stored secrets again leaves it among the values.
+    state.secret_manager.refresh_registered_values().await;
+    let mut said = "refused given-at-the-start-7Qx".to_owned();
+    crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut said).await;
+    assert_eq!(said, "refused [REDACTED_SECRET]");
+}

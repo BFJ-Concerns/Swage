@@ -40,11 +40,15 @@ use self::calls::{By, Call, ModelCalls};
 use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
 use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
+use super::process::Launcher;
 use super::program::{Failure, Heard, Program, Task, Worker, count};
 use super::{CallsOf, ProgramTurn, account, record_audit};
 use crate::completion_record::turn_cost::TurnCosts;
 use crate::state::{AppState, codex_app_server};
 use crate::turn::GrantedReach;
+
+/// Holds an access token that Codex uses in place of its sign-in.
+const ACCESS_TOKEN_VARIABLE: &str = "CODEX_ACCESS_TOKEN";
 
 /// How long a turn that is ending waits to be told that what it cut off has
 /// stopped. What Codex has not said by then is recorded as not known.
@@ -63,6 +67,7 @@ const LATE_START: Duration = Duration::from_secs(10 * 60);
 /// here, once the tokens Codex keeps in the folder are among the values kept
 /// out of records.
 async fn client(state: &AppState) -> Result<AppServerClient, Failure> {
+    conceal_access_token(state.installed_programs.as_ref());
     let wanted = codex_app_server(&state.active_config(), &state.config_root);
     let supervisor = &state.codex_supervisor;
     if supervisor.differs_from(&wanted).await {
@@ -84,6 +89,14 @@ async fn client(state: &AppState) -> Result<AppServerClient, Failure> {
             error => Failure::NotStarted(error.to_string()),
         })?;
     Ok(running.client)
+}
+
+/// Keep the access token Codex takes from the gateway's environment, where it
+/// has one there, out of all that is shown and recorded.
+fn conceal_access_token(launcher: &dyn Launcher) {
+    if let Some(token) = launcher.variable(ACCESS_TOKEN_VARIABLE) {
+        launcher.conceal(&token.to_string_lossy());
+    }
 }
 
 /// [`client`], for what the person asks of Codex outside a turn.

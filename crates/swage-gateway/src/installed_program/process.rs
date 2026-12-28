@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use swage_core::secret_masking::{mask_passage, value_across};
 use swage_core::{HeldSecretValue, RegisteredSecretValues};
 use swage_sandbox::{ChildProcessManager, CommandPlacement, construct_environment};
 use tempfile::TempDir;
@@ -18,8 +19,12 @@ use tokio::task::JoinHandle;
 /// How long a program has to stop once told to.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How much of the end of a program's error output is kept.
+/// How much of the end of a program's error output is shown.
 const ERROR_OUTPUT_KEPT: usize = 4 * 1024;
+
+/// How much before that is held, to find a stored value that the cut falls
+/// inside.
+const ERROR_OUTPUT_AROUND: usize = 64 * 1024;
 
 /// How a program is started. It is found on the gateway's own path and runs
 /// as installed.
@@ -108,6 +113,7 @@ impl Launcher for Installed {
         };
         let mut running = Running::over(input, output);
         running.process = Some(process);
+        running.secrets = self.secrets.clone();
         running.keep_errors(errors);
         Ok(running)
     }
@@ -137,7 +143,9 @@ impl Launcher for Installed {
 pub(crate) struct Running {
     input: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     output: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
-    errors: Arc<Mutex<Vec<u8>>>,
+    errors: Arc<Mutex<ErrorOutput>>,
+    /// The stored values, which its error output may repeat.
+    secrets: RegisteredSecretValues,
     /// What reads the error output, until it has read all of it.
     reading_errors: Option<JoinHandle<()>>,
     process: Option<ChildProcessManager>,
@@ -152,6 +160,45 @@ pub(crate) struct Output {
     pub(crate) succeeded: bool,
 }
 
+/// What a program has written to its error output, or the end of it.
+#[derive(Default)]
+struct ErrorOutput {
+    bytes: Vec<u8>,
+    /// Whether that was all.
+    ended: bool,
+}
+
+impl ErrorOutput {
+    fn shown(&self, values: &[String]) -> String {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let mut from = text.ceil_char_boundary(text.len().saturating_sub(ERROR_OUTPUT_KEPT));
+        // Begin behind a stored value and behind a word: a key that Swage
+        // does not know can be cut as well.
+        while from > 0 {
+            if let Some(value) = value_across(&text, from, false, values) {
+                from = value.end;
+            } else if text[..from].ends_with(|last: char| last.is_ascii_whitespace()) {
+                break;
+            } else {
+                from = text[from..]
+                    .find(|next: char| next.is_ascii_whitespace())
+                    .map_or(text.len(), |space| from + space + 1);
+                if from == text.len() {
+                    break;
+                }
+            }
+        }
+        let to = match self.ended {
+            true => None,
+            false => value_across(&text, text.len(), true, values),
+        }
+        .map_or(text.len(), |value| value.start);
+        let mut shown = text[from.min(to)..to].to_owned();
+        mask_passage(&mut shown, values);
+        shown.trim().to_owned()
+    }
+}
+
 impl Running {
     /// A program reached over the given streams.
     pub(crate) fn over(
@@ -163,6 +210,7 @@ impl Running {
             input: Some(Box::new(input)),
             output: BufReader::new(output).lines(),
             errors: Arc::default(),
+            secrets: RegisteredSecretValues::default(),
             reading_errors: None,
             process: None,
         }
@@ -173,38 +221,29 @@ impl Running {
     fn keep_errors(&mut self, mut from: impl AsyncRead + Send + Unpin + 'static) {
         let kept = Arc::clone(&self.errors);
         self.reading_errors = Some(tokio::spawn(async move {
-            // A cut key's suffix is no longer recognisable to the masker.
-            // Discard it through the next separator, even across reads. Keep
-            // bytes until display so a split UTF-8 character stays intact.
-            let mut skipping_word = false;
+            const HELD: usize = ERROR_OUTPUT_AROUND + ERROR_OUTPUT_KEPT;
+            let lock = || kept.lock().unwrap_or_else(|error| error.into_inner());
             let mut piece = [0; 1024];
             while let Ok(read @ 1..) = from.read(&mut piece).await {
-                let mut kept = kept.lock().unwrap_or_else(|error| error.into_inner());
-                kept.extend_from_slice(&piece[..read]);
-                let excess = kept.len().saturating_sub(ERROR_OUTPUT_KEPT);
-                if excess > 0 {
-                    skipping_word = !kept[excess - 1].is_ascii_whitespace();
-                    kept.drain(..excess);
-                }
-                if skipping_word {
-                    if let Some(end) = kept.iter().position(u8::is_ascii_whitespace) {
-                        kept.drain(..=end);
-                        skipping_word = false;
-                    } else {
-                        kept.clear();
-                    }
+                let bytes = &mut lock().bytes;
+                bytes.extend_from_slice(&piece[..read]);
+                // Seldom, since it moves all that stays.
+                if bytes.len() > 2 * HELD {
+                    bytes.drain(..bytes.len() - HELD);
                 }
             }
+            lock().ended = true;
         }));
     }
 
-    /// The end of what the program wrote to its error output.
+    /// The end of what the program has written to its error output, with
+    /// stored values masked and none begun or ended by where it stops.
     pub(crate) fn errors(&self) -> String {
         let kept = self
             .errors
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        String::from_utf8_lossy(&kept).trim().to_owned()
+        self.secrets.with_current(|values| kept.shown(values))
     }
 
     pub(crate) async fn send(&mut self, message: &Value) -> std::io::Result<()> {
@@ -388,6 +427,71 @@ mod tests {
             running.keep_errors(std::io::Cursor::new(errors));
             assert_eq!(running.output().await.unwrap().errors, expected);
         }
+    }
+
+    /// The program's error output once `script` has written it, with `values`
+    /// stored.
+    async fn errors_of(script: &str, values: &[&str]) -> String {
+        let secrets = RegisteredSecretValues::default();
+        secrets.replace(values.iter().map(|value| (*value).to_owned()).collect());
+        let mut errors = Installed::new(PathBuf::new(), secrets.clone())
+            .launch(shell(script))
+            .unwrap()
+            .output()
+            .await
+            .unwrap()
+            .errors;
+        secrets.mask(&mut errors);
+        errors
+    }
+
+    #[tokio::test]
+    async fn none_of_a_key_of_several_lines_is_kept_where_the_cut_falls_in_it() {
+        let key = "QZJKVWXY\nJQKZWVYX\nXYWVKJZQ";
+        for of_key in 1..key.len() {
+            // The last 4 KiB begin `of_key` bytes before the key's end.
+            let after = " denied".repeat(1000)[..ERROR_OUTPUT_KEPT - of_key].to_owned();
+            let errors =
+                errors_of(&format!("printf '%s' 'refused {key}{after}' >&2"), &[key]).await;
+            assert!(!errors.contains(['Q', 'J', 'X', 'K']), "{of_key}: {errors}");
+            assert!(errors.starts_with("denied"), "{of_key}: {errors}");
+        }
+    }
+
+    /// What is written is read as it comes, so a message can be asked for
+    /// while a key in it is still on its way.
+    #[tokio::test]
+    async fn a_key_still_being_written_is_not_in_the_errors_so_far() {
+        let secrets = RegisteredSecretValues::default();
+        secrets.replace(vec!["QZJKVWXY".into()]);
+        let mut running = Installed::new(PathBuf::new(), secrets)
+            .launch(shell(
+                "printf 'refused QZJK' >&2; echo '{}'; read line; printf 'VWXY' >&2; exec 2>&-; echo '{}'; read line",
+            ))
+            .unwrap();
+        running.next().await.unwrap().unwrap();
+        for _ in 0..50 {
+            if !running.errors().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(running.errors(), "refused");
+        running.send(&json!({})).await.unwrap();
+        running.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(running.errors(), "refused [REDACTED_SECRET]");
+        running.stop().await;
+    }
+
+    /// A program that has said all it will may end on a letter that a key
+    /// happens to begin with.
+    #[tokio::test]
+    async fn a_finished_message_is_kept_to_its_last_letter() {
+        assert_eq!(
+            errors_of("printf 'no plan Q' >&2", &["QZJKVWXY"]).await,
+            "no plan Q"
+        );
     }
 
     #[tokio::test]
