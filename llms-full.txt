@@ -3925,11 +3925,17 @@ take the paths of a native turn. A program's driver is a `Worker`
 everything else is shared:
 
 - **Steps.** `model_call` before-steps run once a turn, over the whole
-  context, before anything is handed over. A step that takes out all there was
-  to answer fails the turn. Where a step changed what was said before the
-  prompt, the program's kept conversation is neither resumed nor kept. An
+  context, before the program is started. What the turn is to answer is told
+  apart from what was said before it (`request.rs`): a step that takes out all
+  there was to answer fails the turn, and no message that an earlier turn
+  answered takes its place. Where a step changed what was said before the
+  prompt, or took out a note that corrects what the program goes by, the
+  program's kept conversation is neither resumed nor kept. An
   after-step's text is held until the steps return; a required step that failed
   leaves a reply neither shown nor stored.
+- **Prompt.** A program that starts afresh is asked every message the turn
+  answers, those that waited for it together included, and is given the rest
+  as what was said before.
 - **Conversation.** `threads.program_conversation_json` keeps the program's
   conversation id, the setup it was held under (provider, command, folders and
   what the driver's `opens_with` adds), the last turn it served, and what was
@@ -3938,7 +3944,8 @@ everything else is shared:
   when that is the thread's previous turn, the setup is unchanged, the
   conversation has not [opened
   afresh](agents-and-permissions.md#what-a-conversation-opens-with) in a way
-  that leaves the program behind, and the driver can still go on with it
+  that leaves the program behind, every note of what has changed since reached
+  the context, and the driver can still go on with it
   (`kept_conversation`, `Worker::still_has`); a program that finds its
   conversations by folder (`keeps_by_folder`) never does where the session's
   tools run on a paired remote device. A resume that fails before anything
