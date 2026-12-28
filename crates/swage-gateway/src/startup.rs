@@ -874,7 +874,7 @@ async fn run_admitted(
     state.drain_sends().await;
     state.model_checks.drained().await;
     state.plugin_invocations.drained().await;
-    state.drain_workspace_changes().await;
+    state.drain_committed_changes().await;
 
     {
         state.drain_agent_message_expiry().await;

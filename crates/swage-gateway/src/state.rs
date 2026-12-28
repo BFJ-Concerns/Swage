@@ -537,8 +537,8 @@ pub struct GatewayState {
     /// turn has to say, and what a destination answered, is not lost at exit.
     pub(crate) sends: tokio_util::task::TaskTracker,
 
-    /// Workspace operations that finish after a dropped HTTP request.
-    pub(crate) workspace_changes: tokio_util::task::TaskTracker,
+    /// Settings and workspace changes that finish even if the caller leaves.
+    pub(crate) committed_changes: tokio_util::task::TaskTracker,
 
     /// Waiting gates retain their slot while a decision is being recorded.
     /// The sender is claimed under the map lock; an empty slot means another
@@ -678,10 +678,10 @@ impl AppState {
         }
     }
 
-    /// Drain admitted workspace changes after HTTP handlers have exited.
-    pub(crate) async fn drain_workspace_changes(&self) {
-        self.workspace_changes.close();
-        self.workspace_changes.wait().await;
+    /// Wait for writes and their records once callers have stopped.
+    pub(crate) async fn drain_committed_changes(&self) {
+        self.committed_changes.close();
+        self.committed_changes.wait().await;
     }
 
     /// Worktrees that must survive startup recovery for replay or integration.
@@ -864,7 +864,7 @@ impl AppState {
             restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
             sends: tokio_util::task::TaskTracker::new(),
-            workspace_changes: tokio_util::task::TaskTracker::new(),
+            committed_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
             plugin_invocations: Default::default(),

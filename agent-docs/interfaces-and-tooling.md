@@ -4761,8 +4761,10 @@ outcome.
   run. Such a wrapper blocks provider calls while in force. A save refuses to add
   one but allows it to stay. Leave it in place unless the person chooses to
   change its revision or remove it.
-- A change sends `settings_changed` and records a `configuration_change` under
-  `provider_call_placement` (action `save_provider_wrappers`).
+- Changing the list or replacing an unreadable file sends `settings_changed`
+  and records a `configuration_change` under `provider_call_placement`
+  (action `save_provider_wrappers`, against the calling session for the tool).
+  Saving the same list again does neither.
 - `GET /api/plugins` carries `provider_calls`: the file's path and each placed
   wrapper with its `problem` and `evidence` sources.
 - No file tool writes the file, under any grant or by another name. A sandbox
@@ -4772,29 +4774,36 @@ outcome.
 
 #### Saving wrappers with the `settings` tool
 
-Call `get_provider_wrappers` first. If a top-level `problem` says Swage could
-not read the file named in `file`, `saved` is `[]` even if the file contains
-wrappers. In that case, explain the problem and that saving will overwrite the
-file. Save with `replaces: []` only if the person chooses to replace it. If
-they repair the file, read it again before making the change.
-
-Send both arrays in the `body` of `save_provider_wrappers`. Each entry in
-either array has only `plugin`, `wrapper` and `revision`.
+Call `get_provider_wrappers` first. The page and the tool both send two arrays
+in the body of `save_provider_wrappers`. The tool requires `replaces` even
+though the general HTTP API makes it optional and `explain` may show it as
+such. Each entry in either array has only `plugin`, `wrapper` and `revision`.
 
 - `replaces` holds every entry from `saved` in the original order, including
-  any that cannot run. Send `[]` for an empty list.
+  any that cannot run. For a valid empty list send `replaces: []` and omit
+  `replace_unreadable`.
 - `wrappers` holds the complete list in the order requests should pass through
   it. Keep unchanged entries, take new revisions from `offered` and list each
   plugin's wrapper at most once. An empty array removes all wrappers.
 
-If the list has changed, the save is refused (HTTP 409). Read it again and
-use the fresh list for `replaces`. Build `wrappers` from that same list,
-applying only the requested change. If it conflicts with someone else's edit,
-ask the person which to keep before saving.
+With a top-level `problem`, `saved: []` means the file could not be read as a
+list. It may contain wrappers. If Swage could read the bytes, it returns an
+opaque string identifying them in `unreadable_revision`. Without that string
+the API cannot replace the file. Explain the problem and that saving would
+overwrite the file named in `file`. Only if the person chooses to replace it,
+copy that reading's `unreadable_revision` into `replace_unreadable` alongside
+`replaces: []` and the complete `wrappers` array.
 
-The page also sends `replaces`. The general HTTP API makes it optional, so
-`explain` may show it as optional even though the tool requires it. A PUT
-without `replaces` over an unreadable file is refused (HTTP 409).
+The save is refused (HTTP 409) if the list has changed, the file has become
+unreadable or the bytes marked for replacement have changed. After a refusal
+or repair, read again. For a readable list, use the fresh `saved` for
+`replaces` and rebuild `wrappers` from it with only the requested change. Ask
+the person which edit to keep if they conflict. A decision to replace an
+unreadable file covers only the bytes that reading identified.
+
+Check `restart_required` after saving. The gateway keeps using the wrappers
+in force until it restarts. Restart only with the person's agreement, since
+every running turn ends.
 
 #### Records of a wrapped call
 
@@ -4861,7 +4870,7 @@ turn fails, and its failure names the lost position record.
 | Route | Body | Errors |
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | Optional `?key=<catalogue-key>` → `PluginSettingsSectionValues` (`revision`, `values`, `overridden` for a key) | 404 unknown plugin, 422 unknown section or invalid target |
-| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, `values`, optional `baseline`) → `PluginSettingsSectionValues`. `values` is every declared field, or null to clear an override. With `baseline`, the answer that was read, it may hold only the edited fields | 409 stale plugin revision or a `baseline` overtaken by another change, 422 invalid target or values, or a value holding a registered secret (`GET` too) |
+| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, `values`, optional `baseline`) → `PluginSettingsSectionValues` | 409 stale plugin revision, removed override or stale reset, 422 invalid target or values, or a value holding a registered secret (`GET` too) |
 | `GET /api/conversations/{id}/reply-controls` | → `ReplyControlOffers`: `controls`, each `function`, `binding`, `control` | 404 conversation |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}` | `InvokeOfferedReplyControlRequest` (`binding`, optional `text`); `control_id` is the URL-encoded `function` → `ReplyControlOutcome` | As below; 409 stale `binding` |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled, shared through `variant_of`, or the conversation's own model unavailable to a handler that needs it); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
@@ -4876,6 +4885,24 @@ section's dimension when declared and returns the offered model keys
 (`models.entries`) in `keys.model`. A switched-off model's key is refused
 as unknown by both while it is off (`plugin/settings.rs`, `target`); its
 override is kept.
+
+For `plugin_settings`' `save` or an HTTP `PUT`, use the same plugin, section
+and optional key as the read. Copy the whole read result into `baseline`
+(`revision`, `values` and, for a key, `overridden`, even when false). Send
+`revision` again alongside `baseline`.
+
+- To edit, send only changed fields in `values`. Omitted fields and those
+  equal to the baseline keep their latest values. Without `baseline`, an
+  object replaces the section and must contain every declared field.
+- To clear a model override (**Use default**), send `values: null` with the
+  original baseline. Keep that reading with the draft across
+  refreshes so a reset cannot discard an edit the person never saw.
+
+A different serving plugin revision invalidates the save. With a baseline,
+Swage also refuses to recreate an override removed since the read or to
+reset a section whose values or override status have changed. Read again,
+preserve other edits and ask the person about any conflict before retrying
+with the new reading.
 
 A text field's `selector` names the `SettingsCatalogue` its value is chosen
 from (see [What Settings offers as
@@ -4892,9 +4919,12 @@ current value when editing other fields (`plugin/settings.rs`,
 `validate_settings`). Once replaced or cleared, the value must be offered
 again before it can be selected.
 
-SQLite keys settings by plugin, section, dimension and catalogue key. A save
-or reset and its `configuration_change` event commit together; one that
-changes nothing writes neither. The audit entity is `plugin_settings`
+SQLite keys settings by plugin, section, dimension and catalogue key. Saving
+an object pins the complete resulting section, including fields inherited
+after a plugin upgrade. A change to what is stored commits together with its
+`configuration_change` event, even if the effective values stay the same.
+An identical repeat writes neither. The tool records the change against the
+calling session. The audit entity is `plugin_settings`
 `{name}/{section}` for defaults or `{name}/{section}/{dimension}/{key}` for an
 override. Catalogue saves and startup discard the overrides of keys outside
 `ModelCatalogConfig::keys_with_settings`: every row, switched off included,

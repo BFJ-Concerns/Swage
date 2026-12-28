@@ -2264,13 +2264,7 @@ async fn coordinate_turn(
     }
     // What the turn's tools may do, as its dispatcher decides their calls,
     // in both the stored report and the one the live event carries.
-    let mut effective_tool_permissions = effective_tool_permissions_record(
-        dispatcher.permissions(),
-        &dispatcher.enforced_approvals(),
-        &dispatcher.offered(),
-        &config.tools_without_effect,
-        dispatcher.registry(),
-    );
+    let mut effective_tool_permissions = dispatcher_build.rule_sources.record(&dispatcher);
     assembly_report.tool_definitions =
         tool_definition_sizes(&dispatcher.tool_definitions(), &tokeniser);
     effective_tool_permissions.sent = Some(sent_names(&assembly_report.tool_definitions));

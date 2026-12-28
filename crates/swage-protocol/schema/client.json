@@ -2856,12 +2856,31 @@
         "archived": {
           "type": "boolean"
         },
+        "call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "excerpt": {
           "type": "string"
         },
         "message_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "message_preview": {
+          "description": "The session list's alternative label when there are no typed opening words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opening_message": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "session_id": {
           "format": "uuid",
@@ -4373,6 +4392,13 @@
             "$ref": "#/$defs/ToolWithoutEffect"
           },
           "type": "array"
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -4516,6 +4542,13 @@
             "array",
             "null"
           ]
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "without_effect": {
           "description": "The tools the agent's definition names that its turns are not sent,\neach with why.",
@@ -9853,6 +9886,13 @@
             "$ref": "#/$defs/PlacedProviderWrapper"
           },
           "type": "array"
+        },
+        "unreadable_revision": {
+          "description": "Opaque identifier for the bytes of a file that could be read but could not be\ninterpreted as a wrapper list. Without it an unreadable file cannot be replaced.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -11593,6 +11633,13 @@
       "additionalProperties": false,
       "description": "Replaces the list of wrappers around the install's provider calls.",
       "properties": {
+        "replace_unreadable": {
+          "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "replaces": {
           "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
           "items": {
@@ -16326,8 +16373,20 @@
     },
     "ThreadQuery": {
       "properties": {
+        "around_call_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "around_message_id": {
           "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
           "type": [
             "string",
             "null"

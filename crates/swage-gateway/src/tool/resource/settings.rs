@@ -50,18 +50,25 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         change or stop either. A conversation that runs in a maker's installed program, such as \
         Codex, passes through none.\n\n\
         Before changing the list, call `get_provider_wrappers`. It returns the list in `saved` \
-        and the choices for additions and updates in `offered`. If a top-level `problem` says \
-        Swage could not read the file, `saved` is `[]` even if the file holds wrappers. In \
-        that case tell the person what went wrong and that saving will overwrite the file. \
-        Save only if they choose to replace the unreadable file.\n\n\
+        and the choices for additions and updates in `offered`. Check for a top-level `problem` \
+        before treating `saved: []` as an empty list.\n\n\
         `save_provider_wrappers` requires both arrays in `body`, even if `explain` marks \
-        `replaces` optional. In `replaces` send every entry from `saved` in its original order \
-        (`[]` if empty). In `wrappers` send the complete list in the order requests should \
-        pass through it, including every entry to keep. In both arrays send only `plugin`, \
-        `wrapper` and `revision` per entry. If the save is refused because the list changed, \
-        read it again. Use the fresh list for `replaces` and rebuild `wrappers` by applying \
-        only the requested change to it. If that would undo someone else's edit, ask the \
-        person which to keep before saving.\n\n\
+        `replaces` optional. In `wrappers` send the complete desired list in request order, \
+        including every entry to keep. In `replaces` send every entry from `saved` in its \
+        original order. In both arrays send only `plugin`, `wrapper` and `revision` per entry. \
+        For a valid empty list send `replaces: []` and omit `replace_unreadable`.\n\n\
+        A top-level `problem` means Swage could not read the list. The file may still hold \
+        wrappers. Explain the problem and that saving will overwrite the file. Only if the \
+        person chooses to replace that file, copy `unreadable_revision` from this reading \
+        into `body.replace_unreadable` alongside `replaces: []` and `wrappers`. This opaque \
+        string identifies the bytes Swage read. Without it the file cannot be replaced here.\n\n\
+        Swage refuses the save if the list changes or becomes unreadable, or if someone \
+        edits or repairs the unreadable file. Read again. Use the fresh list, if readable, \
+        for `replaces` and rebuild `wrappers` by applying only the requested change to it. \
+        If that would undo someone else's edit, ask the person which to keep. Ask again \
+        before replacing a different unreadable revision.\n\n\
+        Changing the list or replacing an unreadable file leaves a `configuration_change` \
+        in this session. Saving an identical list leaves no such entry.\n\n\
         A saved entry's `evidence` lists the sources the gateway reads for it. A `problem` on \
         the entry means the wrapper cannot run, for instance after a plugin update, and \
         blocks every provider call while in force. A save refuses to add such a wrapper but \
