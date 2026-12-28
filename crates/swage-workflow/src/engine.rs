@@ -831,6 +831,10 @@ const HOST_SHIM: &str = r#"
                             for (const key of workerCreationOptions) delete header[key];
                             return header;
                         };
+                        // Host replies use canonical UUIDs. On a miss, ask the
+                        // same parser that reads the request about other forms.
+                        const byUuid = (index, id) => id == null ? undefined :
+                            index.get(id) ?? index.get(__callSync("canonicalUuid", String(id)));
                         // What each worker this run can go back to was opened
                         // with, by its session.
                         const openedWorkers = new Map();
@@ -881,7 +885,7 @@ const HOST_SHIM: &str = r#"
                         // the call is counted under, if it named one.
                         const buildAgentRequest = (options, turnHeader) => {
                             const session = options.session ?? null;
-                            const opened = session === null ? undefined : openedWorkers.get(session.session_id);
+                            const opened = byUuid(openedWorkers, session?.session_id);
                             const header = turnHeader ?? (session === null ? __defaults : continuedHeader(opened));
                             const merged = mergeDefaults(options, header);
                             let role = settleRole(merged, options, header);
@@ -1033,14 +1037,18 @@ const HOST_SHIM: &str = r#"
                             if (!worker || typeof worker.workerId !== "string") {
                                 throw heldWorkerError(`${caller} requires a worker from session()`);
                             }
-                            const state = heldWorkerStates.get(worker.workerId);
+                            // A script may have caught a release's exact-string
+                            // handle check before it parked.
+                            const state = replayingLegacyOptions()
+                                ? heldWorkerStates.get(worker.workerId)
+                                : byUuid(heldWorkerStates, worker.workerId);
                             if (!state) {
                                 throw heldWorkerError(`${caller} requires a worker from session()`);
                             }
                             return state;
                         };
-                        const workerForCall = options => heldWorkerStates.get(options.worker) ??
-                            openedWorkers.get(options.session?.session_id)?.held;
+                        const workerForCall = options => byUuid(heldWorkerStates, options.worker) ??
+                            byUuid(openedWorkers, options.session?.session_id)?.held;
                         const workerView = state => state.release && replayingLegacyOptions() ? state.release : state;
                         globalThis.session = async (options = {}) => {
                             // Script-wide defaults may also contain per-turn
@@ -2703,6 +2711,106 @@ mod tests {
         .await;
         assert_eq!(result, json!("HeldWorkerError"));
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saved_session_spellings_share_the_worker_before_and_after_close() {
+        let (result, requests) = replay_until_event(
+            r#"
+            export const defaults = {variables: {owner: "Ada"}};
+            const w = await session({model: "pinned"});
+            const compact = w.workerId.replaceAll("-", "");
+            let oldRefusal;
+            try { await send({workerId: compact}, "try"); }
+            catch (e) { oldRefusal = e.name; }
+            const h = agentStart("first", {worker: compact, model: "pinned", variables: null});
+            await h.result;
+            await awaitEvent({kinds: ["operator.continue"]});
+            const id = h.session.session_id;
+            const aliases = [id.toUpperCase(), id.replaceAll("-", ""), "{" + id + "}", "urn:uuid:" + id]
+                .map(session_id => ({...h.session, session_id}));
+            const next = agentStart("second", {session: aliases[0]});
+            const busy = w.busy;
+            let during;
+            try { await close(w); } catch (e) { during = e.name; }
+            await next.result;
+            await agent("third", {worker: "urn:uuid:" + w.workerId});
+            await close(w);
+            const refused = [];
+            for (const session of aliases) {
+                try { await agent("after close", {session}); }
+                catch (e) { refused.push(e.name); }
+            }
+            return [oldRefusal, busy, during, w.turns, refused];
+            "#,
+        )
+        .await;
+        assert_eq!(
+            result,
+            json!([
+                "HeldWorkerError",
+                true,
+                "HeldWorkerError",
+                3,
+                vec!["HeldWorkerError"; 4]
+            ])
+        );
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            assert_eq!(request.worker, requests[0].worker);
+            assert_eq!(
+                request.session.as_ref().unwrap().session_id,
+                uuid::Uuid::from_u128(0xA)
+            );
+            assert_eq!(request.variables.as_ref().unwrap()["owner"], "Ada");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fresh_worker_and_its_saved_session_accept_the_same_uuid_spellings_as_dispatch() {
+        let (result, requests) = replay_until_event(
+            r#"
+            await awaitEvent({kinds: ["operator.continue"]});
+            const w = await session({variables: {owner: "Ada"}});
+            const h = agentStart("first", {worker: w.workerId});
+            await h.result;
+            const sessionRef = {
+                session_id: h.session.session_id.toUpperCase(),
+                thread_id: h.session.thread_id.toUpperCase(),
+            };
+            const alias = {workerId: "{" + w.workerId + "}"};
+            let changed, closed;
+            try { await agent("change", {session: sessionRef, variables: {owner: "Eve"}}); }
+            catch (e) { changed = e.name; }
+            await send(alias, "second");
+            await close(alias);
+            try { await agentStart("after close", {session: sessionRef}).result; }
+            catch (e) { closed = e.name; }
+            return [changed, closed, w.closed, w.turns];
+            "#,
+        )
+        .await;
+        assert_eq!(
+            result,
+            json!(["HeldWorkerError", "HeldWorkerError", true, 2])
+        );
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ordinary_continuation_keeps_the_opening_skills_with_a_compact_session_id() {
+        let (_, requests) = replay_until_event(
+            r#"
+            export const defaults = {skills: ["default"]};
+            const h = agentStart("first", {skills: ["chosen"]});
+            await h.result;
+            await awaitEvent({kinds: ["operator.continue"]});
+            const session = {...h.session, session_id: h.session.session_id.replaceAll("-", "")};
+            return await agent("again", {session});
+            "#,
+        )
+        .await;
+        assert_eq!(requests[1].skills.as_ref().unwrap(), &["chosen"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
