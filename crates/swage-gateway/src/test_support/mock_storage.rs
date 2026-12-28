@@ -16,9 +16,8 @@ use swage_storage::model::{
     NewMaterial, NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun, NewSession, NewThread,
     NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment, PluginEnablementRecord,
     PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun, ScheduleRunState,
-    ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread, ThreadState,
-    ToolCallRecord, Topic, TopicSlug, Turn, TurnOpeningRecord, TurnState, UpdateSchedule,
-    WorkspaceAttachment,
+    ScheduleRunUpdate, ScheduleStatus, Session, Thread, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnOpeningRecord, TurnState, UpdateSchedule, WorkspaceAttachment,
 };
 use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
@@ -3399,7 +3398,7 @@ impl swage_storage::SurfaceAnnotationStore for MockStorage {
     }
     async fn delete_surface_annotation_with_audit(
         &self,
-        _: SurfaceAnnotation,
+        _: Uuid,
         _: NewAuditEvent,
     ) -> Result<bool, StorageError> {
         unimplemented!()

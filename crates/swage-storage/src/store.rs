@@ -2831,12 +2831,12 @@ pub trait SurfaceAnnotationStore: Send + Sync {
         tags: &[String],
         edited_by: &str,
     ) -> Result<(), StorageError>;
-    /// Delete an annotation, advance its surface timestamp, and append its
-    /// provenance event in one transaction. `false` means another writer
-    /// removed the annotation first, so no audit event was written.
+    /// Delete an annotation, advance its surface timestamp and record the
+    /// removed note in the audit event, all in one transaction. `false`
+    /// means another writer removed it first, so no event was written.
     async fn delete_surface_annotation_with_audit(
         &self,
-        annotation: SurfaceAnnotation,
+        id: Uuid,
         audit_event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
     /// Put a removed note back on its module as it was, from the last
@@ -4056,7 +4056,7 @@ mod tests {
         }
         async fn delete_surface_annotation_with_audit(
             &self,
-            _: SurfaceAnnotation,
+            _: Uuid,
             _: NewAuditEvent,
         ) -> Result<bool, StorageError> {
             unimplemented!()

@@ -1202,8 +1202,7 @@ pub async fn update_surface_annotation(
     Ok(annotation_view(updated))
 }
 
-/// Remove an annotation. The trail retains what it said, so the deletion is
-/// recoverable by re-writing the note, never by an undo mechanism.
+/// Remove an annotation. Undo restores the note from the deletion event.
 pub async fn delete_surface_annotation(
     state: &AppState,
     annotation_id: Uuid,
@@ -1236,21 +1235,19 @@ async fn delete_surface_annotation_after_read(
     let (title, session_id) = surface
         .map(|surface| (surface.title, Some(surface.session_id)))
         .unwrap_or_default();
-    let mut audit_event = annotation_change_event(
+    let audit_event = annotation_change_event(
         &title,
         existing.surface_id,
         session_id,
         &existing,
         "surface_annotation_deleted",
-        Some(&existing),
+        None,
         None,
         author,
     );
-    // The whole note, which is what it is put back from.
-    audit_event.metadata["removed"] = json!(existing);
     if !state
         .storage
-        .delete_surface_annotation_with_audit(existing.clone(), audit_event)
+        .delete_surface_annotation_with_audit(annotation_id, audit_event)
         .await?
     {
         return Err(GatewayError::Storage(StorageError::NotFound {
@@ -2460,6 +2457,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn undo_restores_the_edit_made_while_deletion_was_in_flight() {
+        let (state, storage, surface_id, module_id, _) = seeded().await;
+        let note =
+            create_surface_annotation(&state, surface_id, annotation(module_id, "draft"), "user")
+                .await
+                .unwrap();
+        let earlier = storage
+            .get_surface_annotation(note.id)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .update_surface_annotation(note.id, "final", &["ready".into()], "assistant")
+            .await
+            .unwrap();
+        let removed = storage
+            .get_surface_annotation(note.id)
+            .await
+            .unwrap()
+            .unwrap();
+        delete_surface_annotation_after_read(&state, note.id, earlier, "user".into())
+            .await
+            .unwrap();
+        restore_surface_annotation(&state, surface_id, note.id, "user")
+            .await
+            .unwrap();
+        let restored = storage
+            .get_surface_annotation(note.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(json!(restored), json!(removed));
+        let deletion = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_kind == "surface_annotation_deleted")
+            .unwrap();
+        assert_eq!(deletion.metadata["prior_body"], "final");
+        assert_eq!(deletion.metadata["prior_tags"], json!(["ready"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_deletion_audit_rolls_back_the_annotation_removal() {
         let (state, storage, surface_id, module_id, _) = seeded().await;
         let annotation = create_surface_annotation(
@@ -2505,7 +2546,7 @@ mod tests {
 
         assert!(
             storage
-                .delete_surface_annotation_with_audit(existing, audit,)
+                .delete_surface_annotation_with_audit(existing.id, audit)
                 .await
                 .is_err()
         );

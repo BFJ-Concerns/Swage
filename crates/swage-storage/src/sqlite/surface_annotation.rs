@@ -229,18 +229,26 @@ impl SurfaceAnnotationStore for SqliteStorage {
 
     async fn delete_surface_annotation_with_audit(
         &self,
-        annotation: SurfaceAnnotation,
-        audit_event: NewAuditEvent,
+        id: Uuid,
+        mut audit_event: NewAuditEvent,
     ) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let deleted = tx.execute(
-                "DELETE FROM surface_annotations WHERE id = ?1",
-                params![annotation.id.to_string()],
-            )?;
-            if deleted == 0 {
+            // A concurrent edit may have landed after the caller looked up
+            // the surface. Undo and the audit must agree with the row lost.
+            let Some(annotation) = tx
+                .query_row(
+                    &format!("DELETE FROM surface_annotations WHERE id = ?1 RETURNING {COLUMNS}"),
+                    [id.to_string()],
+                    row_to_annotation,
+                )
+                .optional()?
+            else {
                 return Ok(false);
-            }
+            };
+            audit_event.metadata["prior_body"] = serde_json::json!(annotation.body);
+            audit_event.metadata["prior_tags"] = serde_json::json!(annotation.tags);
+            audit_event.metadata["removed"] = serde_json::json!(annotation);
 
             let now = Utc::now();
             tx.execute(
@@ -472,11 +480,11 @@ mod tests {
             entity_id: annotation.id.to_string(),
             event_kind: "surface_annotation_deleted".into(),
             summary: "deleted a note".into(),
-            metadata: serde_json::json!({ "prior_body": body }),
+            metadata: serde_json::json!({}),
         };
         assert!(
             storage
-                .delete_surface_annotation_with_audit(annotation, event)
+                .delete_surface_annotation_with_audit(annotation.id, event)
                 .await
                 .unwrap()
         );
@@ -488,17 +496,16 @@ mod tests {
             .find(|event| event.id == "deleted")
             .unwrap();
         assert_eq!(recorded.metadata["prior_body"], body);
+        assert_eq!(recorded.metadata["removed"]["body"], body);
         let surface = storage.get_page(surface_id).await.unwrap().unwrap();
         assert_eq!(recorded.created_at, surface.updated_at);
-        let references: i64 = storage
+        let payloads: i64 = storage
             .with_conn(|conn| {
-                conn.query_row("SELECT count(*) FROM audit_payload_refs", [], |row| {
-                    row.get(0)
-                })
+                conn.query_row("SELECT count(*) FROM audit_payloads", [], |row| row.get(0))
             })
             .await
             .unwrap();
-        assert_eq!(references, 1);
+        assert_eq!(payloads, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
