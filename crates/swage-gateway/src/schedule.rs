@@ -299,7 +299,11 @@ pub(crate) async fn create_schedule_change(
     let schedule_id = intended.id;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("created schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
+    // Kept first: no other schedule has this one's id, so where it is then
+    // not made the record is of nothing.
+    if let Some(behind) = crate::work_behind::for_schedule(state, schedule_id, asked_in).await? {
+        state.storage.create_audit_event(behind).await?;
+    }
     state.storage.create_schedule(intended).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -415,14 +419,14 @@ pub(crate) async fn update_schedule_change(
     if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
-    let (intended, update) = resolve_update_schedule(state, schedule_id, request).await?;
+    let (intended, mut update) = resolve_update_schedule(state, schedule_id, request).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
+    update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
     let replacing_destinations = update.expected_delivery_routing.is_some();
     match state.storage.update_schedule(schedule_id, update).await {
         Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
@@ -522,6 +526,7 @@ async fn resolve_update_schedule(
         script,
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
+        beside: None,
     };
     let intended = NewSchedule {
         id: existing.id,
@@ -634,8 +639,8 @@ pub(crate) async fn resume_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("resumed schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
-    apply_schedule_resume(state, &intended).await?;
+    let behind = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
+    apply_schedule_resume(state, &intended, behind).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -806,6 +811,7 @@ async fn apply_schedule_pause(
 async fn apply_schedule_resume(
     state: &AppState,
     schedule: &NewSchedule,
+    beside: Option<swage_storage::NewAuditEvent>,
 ) -> Result<Schedule, GatewayError> {
     state
         .storage
@@ -814,6 +820,7 @@ async fn apply_schedule_resume(
             UpdateSchedule {
                 status: Some(schedule.status),
                 next_run_at: Some(schedule.next_run_at),
+                beside,
                 ..Default::default()
             },
         )

@@ -2380,6 +2380,7 @@ mod tests {
             "restart_required",
             "can_restart",
             "agent_set_addresses",
+            "provider_problems",
             "revision",
         ] {
             fields.remove(field);

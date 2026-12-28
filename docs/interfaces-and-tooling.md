@@ -414,9 +414,10 @@ how it ended; **View record** opens the call's whole record. With the session
 field left empty the list is of the calls that belong to no session. A call
 recorded before purposes were says **Not recorded**. A request the provider
 refused and Swage corrected and sent again is two calls, since the provider
-may charge for each, and a call stopped before anything was sent says **Not
-sent**. A call that the work of several sessions asked for is listed for each
-of them, and names the one it is recorded under.
+may charge for each, and a call that ended before anything was sent, as when
+it was stopped or its provider could not be reached, says **Not sent**. A call
+that the work of several sessions asked for is listed for each of them, and
+names the one it is recorded under.
 
 A turn that runs in a program installed on Swage's computer (Codex,
 Antigravity, or Claude Code on a Claude subscription) is the one kind whose
@@ -439,21 +440,34 @@ microcents for a million tokens. The model id here is the name in the call's
 own record, which is the one the provider answered with and may differ from
 the model's key, by a date for instance. Where the price for writes kept
 longer is left out, they are charged at `cache_write_price_per_mtok`. Any
-other cache price left out prices that input as any other. A turn that ran in
-an installed program is costed the same way, from the tokens and cache use the
-program reported for each call it made in the turn. Codex and Antigravity do
-not say how long a write to the cache is kept, so the price for the longer
-lifetime applies to none of theirs.
+other cache price left out prices that input as any other. A call that failed
+or was stopped part way can have cost more than it had reported, so its cost
+reads **at least**.
 
-A turn's cost, in its context, takes in every call made for the turn, the
-calls plugins make as it ends included, whether the turn finished, failed or
-was stopped. It says the cost is not final while such a call may still come.
-Where a call reported no usage, its model has no price, or its provider left
-out a cache count that your prices need, it says what the turn cost at least,
-or that the cost is unknown. The cost is worked out once, at the prices set
-when the turn started, and a price you add or change later leaves it alone.
+A turn that ran in an installed program is costed the same way, from the tokens
+and cache use the program reported for each call it made in the turn. Codex and
+Antigravity do not say how long a write to the cache is kept, so the price
+for the longer lifetime applies to none of theirs.
+
+A turn's cost, in its context, takes in every call known to have been made for
+the turn, the calls plugins make as it ends included, whether the turn
+finished, failed, was stopped or was refused before it ran. It says the cost is
+not final while such a call may still come. Where a call was cut short or
+reported no usage, its model has no price, or its provider left out a cache
+count that your prices need, it says what the turn cost at least, or that the
+cost is unknown. So does a turn that Swage itself stopped under, and one whose
+installed program ended before it had finished: they count the calls on record
+and those the program had reported. The cost is worked out once, at the prices
+set when the turn started, and a price you add or change later leaves it alone.
 The **Model calls** list prices each call as you open it, at the prices set
 now.
+
+An agent that Codex starts for a turn is paid for by that turn, so what Codex
+reports of the agent's calls is in the turn's cost. The turn says what it cost
+at least where Codex does not say which model the agent ran on, where that
+model has no price, or where the agent was cut off, as one still at work when
+the turn ends is. The turn's own token counts are those of its reply, and leave
+the agent's out.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -500,7 +514,8 @@ A call made outside a session carries no cache key.
 model over the last 30 days, or over the number of days given as `?days=`.
 It gives the calls judged, the input tokens sent and how many of those the
 cache served or stored, and counts the calls by verdict. A call that failed
-before the provider reported any usage is left out.
+before the provider reported any usage is left out. `model` is empty for the
+calls of an agent whose model Codex did not name.
 
 | Verdict | The call |
 |---|---|
@@ -863,8 +878,10 @@ images](#models-that-read-images)), and whether its provider can resolve the
 specific URL form the client submitted. A model that reads no images refuses
 the turn outright with "the selected model does not read images", so a
 text-only model behind a provider that carries images refuses an image at
-intake rather than failing the turn at the model call. A provider that reads
-images but cannot resolve the reference — for example, a web URL sent to a
+intake rather than failing the turn at the model call. Where a check of
+Swage's own found that the model reads none, the refusal says so, and that you
+can set **Reads images** on the model's row in **Settings → Providers** if it
+is wrong. A provider that reads images but cannot resolve the reference — for example, a web URL sent to a
 Google provider that only accepts inline data or Google File API URIs — is
 also refused, with a message advising a base64 `data:` URL instead. `POST
 /api/turns` answers a refusal with a 422 validation error and records no turn.
@@ -975,9 +992,10 @@ Swage already holds, and **Use no key** leaves the provider without one. A
 stored key is never shown again. When the provider refuses the key, the field
 says so in place of its stored mark, and a new key goes in the same field.
 Swage learns of a refusal as it reads the provider's models: most providers
-answer a key they do not know with HTTP 401 or 403, Google answers HTTP 400
-and says the key is not valid, and OpenRouter, which lists its models for any
-key, is asked about the key itself. An address that wants a key where the
+answer a key they do not know with HTTP 401, Google answers HTTP 400 and says
+the key is not valid, and OpenRouter, which lists its models for any key, is
+asked about the key itself. HTTP 403 alone does not count: some keys may run
+models and not list them, and the models then need adding by id. An address that wants a key where the
 provider has none says so beside the models, as a step not yet taken.
 
 Codex, Antigravity and Claude subscription run each turn in the installed
@@ -1287,7 +1305,9 @@ not asked.
 
 A model's row in **Settings → Providers** says what was found and where each
 answer came from. **Check again** asks everything afresh, for example after a
-server was upgraded. Your own answer always wins over what a check found.
+server was upgraded, and says how many requests it sent and why any of
+them failed. A failure can be an answer in itself, as from a model that takes
+no tools. Your own answer always wins over what a check found.
 Answers belong to the server and account that supplied them. Replacing
 the key starts fresh even if the name of the key stays the same. Each API
 keeps its own answers. If a check stops partway through, answers already
@@ -1295,7 +1315,10 @@ obtained still count.
 
 A check never guesses. Where the requests failed, or the replies could not
 settle a question, the model's row says **Unknown**, and the setting inside it
-**Not known**, with the answer Swage goes by meanwhile. A server that reports
+**Not known**, with the answer Swage goes by meanwhile. A provider that refuses
+the picture it is shown settles that its model reads none only where it says
+that it takes no pictures. Any other refusal may be of that one picture, so
+whether the model reads images stays **Not known**. A server that reports
 no token counts, for one, can leave the reasoning questions open. Questions
 whose requests failed are asked again when the model is used half an hour or
 more later, or a minute later for which API it answers; the rest wait for
@@ -1574,6 +1597,17 @@ again:
 - when the gateway starts, in the background, and every hour after that,
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
+
+A closed provider's heading says what last stopped Swage using it, in place of
+where its key comes from: **Key refused**, **Key needed** where it has none,
+**Key unavailable** where the key could not be read, or **Cannot connect**.
+Reading a listing and sending a message both count. Many servers list their
+models to anyone, so a key refused for a message is called good again only once
+a message is answered or the key is replaced, whatever happens to the server
+meanwhile. A listing that is slow, stopped by a plugin or not open to your key
+says nothing against the provider, as it may still answer messages. Open the
+provider to read what went wrong. Swage starts afresh each time the gateway
+does.
 
 A Google provider reads the Gemini API's listing (`GET /v1beta/models`) and
 offers the models that serve `generateContent`, with their display name and
@@ -3030,6 +3064,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_unreachable` | 502 | No connection to the upstream model provider's server could be made |
 | `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |

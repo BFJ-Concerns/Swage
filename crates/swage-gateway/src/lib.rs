@@ -89,6 +89,7 @@ pub mod presence;
 pub(crate) mod prompt_cache;
 pub mod provider_credential_exposure;
 pub(crate) mod provider_keys;
+pub(crate) mod provider_standing;
 mod question;
 pub mod recent_sessions;
 pub mod record_durability;

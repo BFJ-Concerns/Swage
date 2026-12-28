@@ -897,10 +897,11 @@ pub(crate) fn stream_failure(
     }
 }
 
-/// A forbidden listing needs authorisation. A completion's 403 may
-/// instead reject a particular feature, such as reasoning summaries.
-pub fn key_refused(status: u16, body: &str, listing: bool) -> bool {
-    if status == 401 || (listing && status == 403) {
+/// Whether an endpoint's failure reply refuses the key it was sent. A 403
+/// alone does not: it may reject a particular feature, such as reasoning
+/// summaries, or keep the model listing from a key that may run models.
+pub fn key_refused(status: u16, body: &str) -> bool {
+    if status == 401 {
         return true;
     }
     if !matches!(status, 400 | 403) {
@@ -930,7 +931,7 @@ pub(crate) fn map_http_error(
     retry_after: Option<u64>,
 ) -> ProviderError {
     match status {
-        _ if key_refused(status, &body, false) => ProviderError::Auth {
+        _ if key_refused(status, &body) => ProviderError::Auth {
             provider: provider_id.to_owned(),
         },
         // Rate limiting and upstream overload have different causes.
