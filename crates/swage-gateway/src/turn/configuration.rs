@@ -314,7 +314,8 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
             .await
-            .within(handed_on);
+            .within(handed_on)
+            .less_what_waits(&super::WaitingFolders::of(config, &answers.subjects()));
     let scratch = session_tool_output_directory(
         &state.config_root,
         &topic.location(),
@@ -1042,6 +1043,17 @@ fn expanded_allow(
         &permissions.bundles,
         tools,
     ))
+}
+
+/// The tools the approval rules of `permissions` name, bundles expanded.
+pub(crate) fn tools_named_for_approval(
+    permissions: &swage_config::model::ToolPermissionConfig,
+    tools: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    expanded_approval_entries(permissions, tools)
+        .iter()
+        .map(|entry| entry.tool_name().to_owned())
+        .collect()
 }
 
 pub(super) fn expanded_approval_entries(

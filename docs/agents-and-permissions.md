@@ -949,7 +949,8 @@ You can also put a folder, a website or a service on this machine on it. Its
 name is what it is, a colon and which one: `folder:/home/you/accounts`,
 `site:bank.example.org` or `service:/run/example.sock`. A folder is listed with
 everything inside it. Give a website's host without a port. It covers all
-ports, including when another address redirects there. The list applies to
+ports, including when another address redirects there, and the same host
+written another way, such as with a dot at its end. The list applies to
 the browser, page fetches and commands using Swage's network proxy. Only
 you can allow a listed site there, even if another setting allows it or
 a judge would approve it. **With open networking or without a sandbox,
@@ -971,8 +972,14 @@ say yes for longer than the one time. Under **Only what you gave it** it asks
 before it enters a login that does not name it, too. Any other is entered on the
 site you stored it for.
 
+A session whose own folder is on the list still starts. It works in its
+scratch folder instead, and the agent asks you when it needs the listed one.
+What you put on one topic's list leaves the other topics' schedules with what
+you allowed them.
+
 A folder an agent has never opens a private place inside it, whether or not
-`private` is on the list.
+`private` is on the list. With `private` off the list, an agent that names one
+gets it without asking you.
 
 ### Finding a tool in Settings
 

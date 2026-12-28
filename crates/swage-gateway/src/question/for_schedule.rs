@@ -385,6 +385,11 @@ struct RunsIn {
     continued: Option<swage_storage::Session>,
 }
 
+/// The topic the schedule's runs work in.
+pub(crate) async fn topic_of(state: &AppState, schedule: &Schedule) -> Result<Uuid, GatewayError> {
+    Ok(runs_in(state, schedule).await?.topic.id)
+}
+
 async fn runs_in(state: &AppState, schedule: &Schedule) -> Result<RunsIn, GatewayError> {
     let (topic_id, agent_id, continued) = match &schedule.session_policy {
         SessionPolicy::Fresh { topic_id, agent_id } => {

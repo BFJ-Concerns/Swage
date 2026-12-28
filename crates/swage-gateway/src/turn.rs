@@ -1346,7 +1346,17 @@ async fn coordinate_turn(
     // The workspace root doubles as the session's working directory in the
     // orientation baseline and as the working directory a plugin's slot or
     // hook sees, so it is resolved before the first hook runs.
-    let worker_placement = worker_placement_within(session.metadata.as_mut(), handed_on.as_ref());
+    let worker_placement = worker_placement_within(
+        session.metadata.as_mut(),
+        handed_on.as_ref(),
+        // A placed worker takes no folder from a yes.
+        &WaitingFolders::of(&config, []),
+    );
+    // Where this cannot be read, the turn is told of it below.
+    let schedule = work.behind.schedule_id;
+    let schedule = (crate::work_behind::schedule_of_turn(state, prepared_turn_id, schedule).await)
+        .unwrap_or(schedule);
+    let waits_at = crate::question::session_question_place(&session, &topic, schedule);
     let workspace_policy = if worker_placement.is_none()
         && worker_placement_metadata_present(session.metadata.as_ref())
     {
@@ -1360,6 +1370,7 @@ async fn coordinate_turn(
         )
         .await
         .within(handed_on.as_ref())
+        .less_what_waits(&WaitingFolders::at(state, &config, &waits_at).await)
     };
     let has_deliberate_tool_root = worker_placement.is_some()
         || workspace_policy.active_workspace.is_some()

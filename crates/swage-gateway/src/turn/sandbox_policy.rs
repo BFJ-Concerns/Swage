@@ -118,12 +118,14 @@ impl PolicySource {
                 policy.reachable_sockets.push(service);
             }
         }
-        shut_what_waits(&mut policy, &access, &mut absent);
+        let waiting_services = shut_what_waits(&mut policy, &access, &mut absent);
         // The gateway takes a request from its own machine as the person's.
         policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
             places: places_told_by(&policy, &folders.read_only_limits),
             absent,
+            waiting_sockets: sockets_among(&policy, &waiting_services),
+            waiting_services,
             reach: policy,
         })
     }
@@ -174,11 +176,14 @@ impl PolicySource {
 /// the home folder, a folder they have wait for their yes by name, and a
 /// service that acts as root. A folder hidden from
 /// commands stays hidden: shutting it for writing would show it for reading.
+///
+/// Returns the folders of services that wait, whose sockets are each shut and
+/// whose other files stay in sight. A service can start in one later.
 fn shut_what_waits(
     policy: &mut swage_sandbox::SandboxConfig,
     access: &swage_tool::run_access::RunAccess,
     absent: &mut Vec<std::path::PathBuf>,
-) {
+) -> Vec<std::path::PathBuf> {
     use std::os::unix::fs::FileTypeExt as _;
 
     // A path we cannot mask yet must bring the next call back here once
@@ -220,23 +225,60 @@ fn shut_what_waits(
         }
         if access.standing(&named(LocationAccess::Read)) == Standing::Has {
             policy.read_only_paths.push(folder.to_path_buf());
-        } else if !policy.masked_paths.iter().any(|masked| masked == folder) {
-            policy.masked_paths.push(folder.to_path_buf());
+        } else {
+            // Kept for reading as well, it would be shown again.
+            policy.read_only_paths.retain(|shown| shown != folder);
+            if !policy.masked_paths.iter().any(|masked| masked == folder) {
+                policy.masked_paths.push(folder.to_path_buf());
+            }
         }
     }
+    let had = |path: &std::path::Path| {
+        path.to_str().is_some_and(|path| {
+            let service = ResourceItem::LocalService { path: path.into() };
+            access.standing(&Resource::here(service)) == Standing::Has
+        })
+    };
+    let mut folders = Vec::new();
     for listed in &access.asks {
         if let ResourceItem::LocalService { path } = &listed.item
             && access.standing(listed) != Standing::Has
             && let path = std::path::Path::new(path)
             && let Some(found) = present(path)
-            // Older kernels rely on the sockets covered at sandbox start.
-            // Give a new socket its own mask even where it was never granted.
-            && (found.file_type().is_socket() || !swage_sandbox::refuses_socket(policy, path))
-            && !policy.masked_paths.iter().any(|masked| masked == path)
         {
-            policy.masked_paths.push(path.to_path_buf());
+            let shut = if found.is_dir() {
+                folders.push(path.to_path_buf());
+                sockets_among(policy, &[path.to_path_buf()])
+                    .iter()
+                    .map(|socket| socket.path().to_path_buf())
+                    .filter(|socket| !had(socket))
+                    .collect()
+            } else if found.file_type().is_socket() {
+                // Older kernels rely on the sockets covered at sandbox start.
+                // Give a new socket its own mask even where it was never
+                // granted.
+                vec![path.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+            for path in shut {
+                if !policy.masked_paths.contains(&path) {
+                    policy.masked_paths.push(path);
+                }
+            }
         }
     }
+    folders
+}
+
+/// The sockets in `folders` that commands under `policy` could connect to.
+fn sockets_among(
+    policy: &swage_sandbox::SandboxConfig,
+    folders: &[std::path::PathBuf],
+) -> Vec<swage_sandbox::ShownSocket> {
+    (folders.iter())
+        .flat_map(|folder| swage_sandbox::granted_sockets_in(policy, folder))
+        .collect()
 }
 
 /// One derivation from the record.
@@ -244,6 +286,8 @@ struct Derived {
     reach: swage_sandbox::SandboxConfig,
     places: Vec<Place>,
     absent: Vec<std::path::PathBuf>,
+    waiting_services: Vec<std::path::PathBuf>,
+    waiting_sockets: Vec<swage_sandbox::ShownSocket>,
 }
 
 /// A path the record names, and where it led when the policy was derived.
@@ -356,6 +400,10 @@ struct Live {
     places: Vec<Place>,
     /// Missing folders and services the policy must reconsider once present.
     absent: Vec<std::path::PathBuf>,
+    /// The folders of services that wait for the person's yes, and the
+    /// sockets in them that were shut.
+    waiting_services: Vec<std::path::PathBuf>,
+    waiting_sockets: Vec<swage_sandbox::ShownSocket>,
     /// The sockets of hidden places the sandbox was started with
     /// ([`swage_sandbox::reopened_sockets`]).
     shown_sockets: Vec<swage_sandbox::ShownSocket>,
@@ -381,6 +429,7 @@ impl Live {
             .all(|place| led_elsewhere(&place.path) == place.led_to)
             && !self.absent.iter().any(|path| path.exists())
             && self.shown_sockets == swage_sandbox::reopened_sockets(self.policy.sandbox())
+            && self.waiting_sockets == sockets_among(self.policy.reach(), &self.waiting_services)
     }
 }
 
@@ -451,6 +500,8 @@ impl TurnSandbox {
             reach,
             places,
             absent,
+            waiting_services,
+            waiting_sockets,
         } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
@@ -471,6 +522,8 @@ impl TurnSandbox {
             live: Some(RwLock::new(Live {
                 places,
                 absent,
+                waiting_services,
+                waiting_sockets,
                 shown_sockets,
                 revision,
                 policy,
@@ -635,6 +688,8 @@ impl TurnSandbox {
             reach,
             places,
             absent,
+            waiting_services,
+            waiting_sockets,
         } = self.source.derive().await?;
         let same_reach = same_reach(&reach, current.policy.reach());
         let policy = if same_reach {
@@ -643,7 +698,11 @@ impl TurnSandbox {
             Arc::new(self.source.policy(reach).await?)
         };
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
-        if same_reach && shown_sockets == current.shown_sockets {
+        if same_reach
+            && shown_sockets == current.shown_sockets
+            && waiting_sockets == current.waiting_sockets
+        {
+            current.waiting_services = waiting_services;
             current.places = places;
             current.absent = absent;
             current.revision = revision;
@@ -695,6 +754,8 @@ impl TurnSandbox {
         current.places = places;
         current.absent = absent;
         current.shown_sockets = shown_sockets;
+        current.waiting_services = waiting_services;
+        current.waiting_sockets = waiting_sockets;
         current.policy = policy;
         current.revision = revision;
         if let Some(replaced) = replaced
@@ -1014,6 +1075,13 @@ mod tests {
         );
         access.own.push(service);
         assert_eq!(shut(&access), (documents, vec![private.clone()]));
+        // One the person has wait by name is out of sight, not shown for
+        // reading.
+        access.asks.push(folder(&home.join("Documents")));
+        assert_eq!(
+            shut(&access),
+            (Vec::new(), vec![private.clone(), home.join("Documents")])
+        );
     }
 
     #[cfg(unix)]
@@ -1092,6 +1160,42 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(&service).unwrap();
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().masked_paths.contains(&service));
+    }
+
+    /// A folder listed for its services has each of them shut, one that starts
+    /// later too, and its ordinary files stay in sight.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_folder_of_sockets_is_shut_socket_by_socket() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let services = work.join("run");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::write(services.join("notes.txt"), "ordinary").unwrap();
+        let bind =
+            |name: &str| std::os::unix::net::UnixListener::bind(services.join(name)).unwrap();
+        let _first = bind("first.sock");
+        let mut config = sandboxed_turn_config();
+        config
+            .waits_for_yes
+            .0
+            .push(format!("service:{}", services.display()).parse().unwrap());
+        let sandbox = turn_in_writable_folder(&root, &work, config).await;
+        let shut = async || {
+            let policy = sandbox.policy().await.unwrap().unwrap();
+            let masked = policy.reach().masked_paths.iter();
+            masked
+                .filter(|path| path.starts_with(&work))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shut().await, [services.join("first.sock")]);
+        let _second = bind("second.sock");
+        assert_eq!(
+            shut().await,
+            ["first.sock", "second.sock"].map(|name| services.join(name))
+        );
     }
 
     /// Nothing tells of a folder replaced by a link while a turn runs, so the

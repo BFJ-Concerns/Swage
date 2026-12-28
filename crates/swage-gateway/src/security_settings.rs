@@ -151,7 +151,7 @@ pub(crate) async fn save_under_lock(
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     let (source, session_id) = caller.audit_fields();
-    end_yeses_to_what_is_listed(state, &file.scope, &before, &current, source).await?;
+    end_yeses_to_what_is_listed(state, &file.scope, &prior, &current, source).await?;
     hold_kept_processes(state, &file.scope, &prior, &current).await;
     record_config_change(
         state,
@@ -174,7 +174,9 @@ pub(crate) async fn save_under_lock(
 }
 
 /// End the yeses given before to what `current` has wait for the person's yes
-/// and `prior` did not.
+/// and `prior` did not. `prior` is the reading last recorded: a file can have
+/// been edited by hand since, and what it lists counts from when Swage reads
+/// it.
 async fn end_yeses_to_what_is_listed(
     state: &AppState,
     scope: &SettingsScope,
@@ -188,6 +190,14 @@ async fn end_yeses_to_what_is_listed(
     entries.retain(|entry| !before.contains(entry));
     let mut tools = current.gated_tools.clone();
     tools.retain(|tool| !prior.gated_tools.contains(tool));
+    // Some of a tool's actions can wait before the person names the tool,
+    // which has every call of it wait.
+    let named_before = prior.tools_named_for_approval(state);
+    for tool in current.tools_named_for_approval(state) {
+        if !named_before.contains(&tool) && !tools.contains(&tool) {
+            tools.push(tool);
+        }
+    }
     crate::turn::access::listed::put_on_the_list(state, scope, entries, tools, source).await
 }
 
@@ -506,6 +516,17 @@ impl Reading {
             .filter(|(name, _)| self.bundles.contains_key(*name))
             .map(|(name, distance)| (name.clone(), *distance))
             .collect()
+    }
+
+    /// The tools its approval rules name, bundles expanded, so that every
+    /// call of each waits.
+    fn tools_named_for_approval(&self, state: &AppState) -> std::collections::BTreeSet<String> {
+        let rules = swage_config::ToolPermissionConfig {
+            require_approval: self.response.effective.require_approval.clone(),
+            bundles: self.bundles.clone(),
+            ..Default::default()
+        };
+        crate::turn::tools_named_for_approval(&rules, &state.tool_names())
     }
 
     fn skip_override(&self) -> Option<bool> {
@@ -1877,7 +1898,7 @@ mod tests {
     mod bundle_tests;
     use std::sync::Arc;
 
-    use swage_storage::store::{AuditStore, TopicStore};
+    use swage_storage::store::{ApprovalStore, AuditStore, TopicStore};
     use swage_storage::{NewTopic, SqliteStorage, Storage};
 
     use super::*;
@@ -3277,6 +3298,46 @@ mod tests {
                 "security settings saved for the install: unconfined now waits for a yes",
             ]
         );
+    }
+
+    /// An entry written into the file by hand counts from when Swage reads it,
+    /// and a save of something else can be the first to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thing_listed_by_hand_ends_earlier_yeses_whichever_setting_is_saved_next() {
+        use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+
+        let (state, storage, root) = fixture().await;
+        let orchard = NewTopic {
+            name: "Orchard".into(),
+            slug: "orchard".into(),
+        };
+        let topic = TopicStore::create(storage.as_ref(), orchard).await.unwrap();
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let saves = async |change: serde_json::Value| {
+            let change = serde_json::from_value(change).unwrap();
+            (save_security_settings(&state, scope.clone(), change).await).expect("save");
+        };
+        saves(serde_json::json!({"sandbox_enabled": true})).await;
+        let answer = RememberedAnswer {
+            subject: QuestionSubject::Site {
+                host: "bank.example.org".into(),
+            },
+            remembered_for: RememberedFor::Topic { topic_id: topic.id },
+            leaves_out: Vec::new(),
+        };
+        storage.remember_answer(answer, None).await.unwrap();
+
+        let file = topic.location().data_dir(root.path()).join("config.toml");
+        let written = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            format!("waits_for_yes = ['private', 'site:bank.example.org']\n{written}"),
+        )
+        .unwrap();
+        saves(serde_json::json!({"egress_hosts": ["news.example.org"]})).await;
+
+        let left = storage.every_remembered_answer().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

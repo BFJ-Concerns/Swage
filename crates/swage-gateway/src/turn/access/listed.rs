@@ -66,9 +66,9 @@ fn things(state: &AppState, entries: &[WaitsForYes], tools: &[String]) -> Vec<Re
 /// wait for a yes given from now on. `source` is what listed them, which the
 /// record of each answer forgotten says.
 ///
-/// A yes for one topic, or for a conversation in one, stands where another
-/// topic's list changed; a yes that reaches past the scope is forgotten whole,
-/// since nothing says of a part of it that it is over.
+/// A yes for one topic, or for a conversation or a schedule in one, stands
+/// where another topic's list changed; a yes that reaches past the scope is
+/// forgotten whole, since nothing says of a part of it that it is over.
 pub(crate) async fn put_on_the_list(
     state: &AppState,
     scope: &SettingsScope,
@@ -127,10 +127,11 @@ pub(crate) async fn put_on_the_list(
     // A site can be open by a page the person handed back, with no answer
     // kept about it.
     if let Some(browser) = state.browser_runtime.host().await {
-        browser.forget_sites_among(|host| {
-            let site = Resource::here(ResourceItem::Site { host: host.into() });
-            listed.iter().any(|thing| thing.covers(&site))
-        });
+        let sites: Vec<Resource> = listed
+            .into_iter()
+            .filter(|thing| matches!(thing.item, ResourceItem::Site { .. }))
+            .collect();
+        browser.forget_sites_among(&sites);
     }
     Ok(())
 }
@@ -162,7 +163,18 @@ async fn reaches_into(state: &AppState, answer: &RememberedAnswer, scope: &Setti
         RememberedFor::Session { session_id } => {
             is_asked_within(state, Some(*session_id), scope).await
         }
-        _ => true,
+        RememberedFor::Schedule { schedule_id } => {
+            match state.storage.get_schedule(*schedule_id).await {
+                Ok(Some(schedule)) => crate::question::for_schedule::topic_of(state, &schedule)
+                    .await
+                    .map_or(true, |of| of == *topic_id),
+                // One that cannot be read is taken to run in the topic.
+                _ => true,
+            }
+        }
+        RememberedFor::Task { .. } | RememberedFor::Agent { .. } | RememberedFor::Everywhere => {
+            true
+        }
     }
 }
 

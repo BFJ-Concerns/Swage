@@ -11306,7 +11306,7 @@
           "type": "object"
         },
         {
-          "description": "A site, by its host name in lower case. `*.example.org` is that\nsite and every one beneath it.",
+          "description": "A site, by its host as [`site_host`] writes it. `*.example.org` is\nthat site and every one beneath it.",
           "properties": {
             "host": {
               "type": "string"

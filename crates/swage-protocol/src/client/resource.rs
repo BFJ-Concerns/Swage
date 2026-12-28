@@ -72,8 +72,8 @@ pub enum ResourceItem {
     },
     /// Something a person can change in Swage.
     Setting { name: String },
-    /// A site, by its host name in lower case. `*.example.org` is that
-    /// site and every one beneath it.
+    /// A site, by its host as [`site_host`] writes it. `*.example.org` is
+    /// that site and every one beneath it.
     Site { host: String },
     /// A service listening on this machine, by the path of its socket or of
     /// a folder of sockets.
@@ -166,6 +166,13 @@ impl Resource {
         })
     }
 
+    /// The site at `host`, however an address spells it.
+    pub fn site(host: &str) -> Self {
+        Self::here(ResourceItem::Site {
+            host: site_host(host),
+        })
+    }
+
     /// What holds agents: how freely each runs, and what waits for the
     /// person's yes.
     pub fn the_limits() -> Self {
@@ -184,6 +191,20 @@ impl Resource {
     pub fn covers(&self, asked: &Self) -> bool {
         self.machine == asked.machine && self.item.covers(&asked.item)
     }
+}
+
+/// `host` in the one spelling a site is known by, so that a name leads to the
+/// same site however an address writes it: in lower case, an international
+/// name and an IP address as a browser writes them, and without the dot that
+/// may end a full name.
+pub fn site_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return format!("[{ip}]");
+    }
+    let (pattern, name) = (host.strip_prefix("*.")).map_or(("", host), |name| ("*.", name));
+    let name = url::Host::parse(name).map_or_else(|_| name.to_lowercase(), |name| name.to_string());
+    format!("{pattern}{}", name.trim_end_matches('.'))
 }
 
 impl ResourceItem {
@@ -302,7 +323,7 @@ impl FromStr for Resource {
                     },
                     "setting" => ResourceItem::Setting { name: which },
                     "site" => ResourceItem::Site {
-                        host: which.to_ascii_lowercase(),
+                        host: site_host(&which),
                     },
                     "service" => ResourceItem::LocalService { path: which },
                     _ => return Err(unreadable()),
@@ -406,8 +427,6 @@ impl FromStr for WaitsForYes {
                 Ok(Self::Resource(resource))
             }
             (None, ResourceItem::Site { host }) => {
-                // Use the same host a browser or fetch will ask about, including
-                // internationalised names and the short form of IPv6 addresses.
                 let (prefix, name) = host
                     .strip_prefix("*.")
                     .map_or(("", host.as_str()), |name| ("*.", name));
@@ -418,9 +437,7 @@ impl FromStr for WaitsForYes {
                 {
                     return Err(UnreadableWaitsForYes::Site(text.to_owned()));
                 }
-                Ok(Self::Resource(Resource::here(ResourceItem::Site {
-                    host: format!("{prefix}{parsed}"),
-                })))
+                Ok(Self::Resource(resource))
             }
             // An entry would say that something asks about these, and nothing
             // does.
@@ -491,9 +508,19 @@ mod tests {
             ("site:BÜCHER.example", "site:xn--bcher-kva.example"),
             ("site:*.bücher.example", "site:*.xn--bcher-kva.example"),
             ("site:[0:0:0:0:0:0:0:1]", "site:[::1]"),
+            ("site:Bank.example.", "site:bank.example"),
+            ("site:*.bank.example.", "site:*.bank.example"),
         ] {
             let listed: WaitsForYes = serde_json::from_value(entry.into()).unwrap();
             assert_eq!(listed.to_string(), host);
+        }
+        for (site, host) in [
+            ("bank.example.org", "bank.example.org."),
+            ("bank.example.org", "BANK.example.org"),
+            ("127.0.0.1", "0x7f.1"),
+            ("[::1]", "::1"),
+        ] {
+            assert_eq!(Resource::site(host).to_string(), format!("site:{site}"));
         }
     }
 

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use serde_json::{Value, json};
 use swage_core::{ToolError, tool_result_reference};
-use swage_protocol::client::resource::{Resource, ResourceItem};
+use swage_protocol::client::resource::Resource;
 use swage_tool::context::ToolContext;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
@@ -196,9 +196,7 @@ impl UrlFetchTool {
                 None => Ok(Destination::Public),
             };
         };
-        let site = Resource::here(ResourceItem::Site {
-            host: host.to_ascii_lowercase(),
-        });
+        let site = Resource::site(host);
         let destination = match blocked {
             None if !access.now().await.waits_for_a_yes(&site) => return Ok(Destination::Public),
             None => Destination::Public,

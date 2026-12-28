@@ -8,6 +8,7 @@ mod sandbox;
 
 pub(crate) use command::own_filesystems;
 pub use command::{
-    ShownSocket, build_bwrap_command_for, find_bwrap, policy_command, probe_host, reopened_sockets,
+    ShownSocket, build_bwrap_command_for, find_bwrap, granted_sockets_in, policy_command,
+    probe_host, reopened_sockets,
 };
 pub use sandbox::BubblewrapSandbox;

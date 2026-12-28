@@ -1142,7 +1142,11 @@ When the turn reviews calls, three things make a call wait, whoever attends:
   adds `the_limits()`, and with `administrator` the root sockets of Docker
   and Podman. A `folder:`, `site:` or `service:` entry names one such place,
   and takes precedence over grants. [Open command networking](#sandbox-configuration)
-  cannot enforce a site restriction. A `tool:` entry is refused in favour of
+  cannot enforce a site restriction. Sites are compared by `site_host`, which
+  drops a final dot and letter case and writes an address one way. A site in
+  `tools.browser.allow_hosts` that is also listed is put to the run like any
+  other (`Hop::decide`), and the network judge's yes is checked against the list
+  as it stands once the judge has answered. A `tool:` entry is refused in favour of
   `require_approval`, and any other kind because nothing would hold an agent to
   it (`WaitsForYes::from_str`). A login's own mark says
   whether it waits (`LoginDetails::waits_for_yes`, read by `login::add_to`),
@@ -1159,11 +1163,22 @@ turn that has it loses it at its next use. What is listed while a turn runs is
 kept in `AppState::listed_meanwhile`, since the turn goes on under the
 configuration it began with. A listed tool is met by
 `TurnAccess::granted_tool_waits`, for a call of the session's tools as for what
-a program does itself. A login's mark does the same for the login.
+a program does itself. A login's mark does the same for the login. A topic's
+list ends a schedule's yeses only where the schedule runs in that topic. An
+entry written into the file by hand counts as listed at the next save of any
+security setting, or at the next turn, whichever is first.
+
+A listed folder a turn could otherwise reach is masked, never also bound
+read-only (`shut_what_waits`, `turn/sandbox_policy.rs`). Where the listed folder
+holds services the turn may connect to, each of those sockets is masked and the
+folder's ordinary files stay as they were. A turn whose own workspace is
+listed starts in Swage's scratch folder (`WaitingFolders`,
+`turn/workspace.rs`).
 
 `RunAccess::asks` holds the list as a turn reads it. `RunAccess::apart` holds
 the private places whether or not they are listed, so a folder around one
-never opens it.
+never opens it. One that is not listed is taken by naming it, under the presets
+that take what they need.
 
 ### Tools a definition names without effect
 

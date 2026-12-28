@@ -331,18 +331,13 @@ impl Limits {
         // What the conversation lists is open to the browser, to commands and
         // to the proxy between them with nothing asked, so only what the
         // handing run could have had that way stays listed.
-        let open = |item| access.standing(&Resource::here(item)) <= Standing::CanTake;
-        let site = |host: &String| {
-            open(ResourceItem::Site {
-                host: host.trim().to_ascii_lowercase(),
-            })
-        };
+        let open = |thing: &Resource| access.standing(thing) <= Standing::CanTake;
+        let site = |host: &String| open(&Resource::site(host));
         config.runtime.tools.browser.allow_hosts.retain(&site);
         config.sandbox.egress_hosts.retain(&site);
-        config
-            .sandbox
-            .local_sockets
-            .retain(|listed| super::access::listed_service(listed).is_some_and(&open));
+        config.sandbox.local_sockets.retain(|listed| {
+            super::access::listed_service(listed).is_some_and(|item| open(&Resource::here(item)))
+        });
         config.sandbox.network = config.sandbox.network.narrower(access.network);
         if access.standing(&Resource::here(ResourceItem::Unconfined)) != Standing::Has {
             config.sandbox.enabled = true;

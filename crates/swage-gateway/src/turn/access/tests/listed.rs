@@ -300,3 +300,117 @@ async fn listing_a_thing_ends_the_yes_no_work_has_taken_up() {
     assert_eq!(left, [other]);
     turn.end().await;
 }
+
+/// Some of a tool's actions wait for a yes before the person asks to be asked
+/// about the tool, and then all of them do.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_a_tool_some_of_whose_actions_wait_has_every_action_wait() {
+    let preset = PermissionPreset::TakesWhatItNeeds;
+    let Some(turn) = turn(preset, Some(ONCE)).await else {
+        return;
+    };
+    let list = json!({ "action": "list" });
+    turn.call("plugin_package", list.clone()).await.unwrap();
+    assert_eq!(questions(&turn), 0);
+
+    save(
+        &turn.state,
+        json!({ "require_approval": ["plugin_package"] }),
+    )
+    .await;
+
+    turn.call("plugin_package", list).await.unwrap();
+    assert_eq!(questions(&turn), 1);
+    turn.end().await;
+}
+
+/// What one topic lists ends the yeses of the schedules that run there, and
+/// of no others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topics_list_leaves_the_yeses_of_schedules_that_run_elsewhere() {
+    let gateway = crate::question::fixture::started().await;
+    let state = &gateway.state;
+    let general = state.topic_store.general_scope().await.unwrap().id;
+    let orchard = swage_storage::NewTopic {
+        name: "Orchard".into(),
+        slug: "orchard".into(),
+    };
+    let orchard = state.topic_store.create(orchard).await.unwrap().id;
+    let bank = QuestionSubject::Site {
+        host: "bank.example.org".into(),
+    };
+    let mut schedules = Vec::new();
+    for topic_id in [general, orchard] {
+        let schedule = swage_storage::NewSchedule {
+            id: Uuid::new_v4(),
+            message: "Check the balance".into(),
+            status: swage_storage::ScheduleStatus::Active,
+            kind: swage_storage::ScheduleKind::Cron,
+            expression: "0 9 * * *".into(),
+            session_policy: swage_storage::SessionPolicy::Fresh {
+                topic_id: Some(topic_id),
+                agent_id: "gateway".into(),
+            },
+            creator: swage_storage::ScheduleCreator::User,
+            delivery_routing: json!({}),
+            gate: None,
+            script: None,
+            next_run_at: None,
+            last_run_at: None,
+            limits_handed_on: None,
+        };
+        let id = state.storage.create_schedule(schedule).await.unwrap().id;
+        let answer = RememberedAnswer {
+            subject: bank.clone(),
+            remembered_for: RememberedFor::Schedule { schedule_id: id },
+            leaves_out: Vec::new(),
+        };
+        state.storage.remember_answer(answer, None).await.unwrap();
+        schedules.push(id);
+    }
+    let allowed = async |schedule: Uuid| {
+        let allowed = crate::question::for_schedule::allowed(state, schedule).await;
+        !allowed.unwrap().is_empty()
+    };
+    let list_in = async |topic_id: Uuid| {
+        crate::security_settings::save_security_settings(
+            state,
+            SettingsScope::Topic { topic_id },
+            serde_json::from_value(json!({ "waits_for_yes": ["site:bank.example.org"] })).unwrap(),
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+    };
+
+    list_in(orchard).await;
+    assert!(allowed(schedules[0]).await);
+    assert!(!allowed(schedules[1]).await);
+    list_in(general).await;
+    assert!(!allowed(schedules[0]).await);
+}
+
+/// The private places taken off the list wait for nobody, and are still out of
+/// a command's sight until it names the one it needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_place_off_the_list_opens_to_the_command_that_names_it() {
+    for preset in [
+        PermissionPreset::TakesWhatItNeeds,
+        PermissionPreset::UnrestrictedButAsks,
+    ] {
+        let off = |config: &mut swage_config::ResolvedConfig| config.waits_for_yes.0.clear();
+        let Some(turn) = turn_with(preset, None, None, off).await else {
+            return;
+        };
+        let private = turn.state.config_root.canonicalize().unwrap();
+        std::fs::write(private.join("kept"), "a kept word").unwrap();
+        let mut read = json!({ "command": format!("cat '{}'", private.join("kept").display()) });
+        let result = turn.call("shell", read.clone()).await.unwrap();
+        assert_eq!(result["success"], false, "{preset:?}: {result}");
+        read[NEEDS] = json!([format!("folder.read:{}", private.display())]);
+        let result = turn.call("shell", read).await.unwrap();
+        assert_eq!(result["success"], true, "{preset:?}: {result}");
+        assert!(result["output"].as_str().unwrap().contains("a kept word"));
+        turn.end().await;
+    }
+}

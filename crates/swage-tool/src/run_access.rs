@@ -322,6 +322,20 @@ impl RunAccess {
         listed
     }
 
+    /// The sites that wait for the person's yes, here or in the limits
+    /// handed to the run.
+    pub fn waiting_sites(&self) -> Vec<Resource> {
+        let mut sites = (self.handed_on.as_deref())
+            .map(Self::waiting_sites)
+            .unwrap_or_default();
+        if self.preset != PermissionPreset::Unrestricted {
+            let listed = (self.asks.iter())
+                .filter(|listed| matches!(listed.item, ResourceItem::Site { .. }));
+            once(&mut sites, listed.cloned());
+        }
+        sites
+    }
+
     /// Whether `asked` is among what waits for the person's yes.
     pub fn lists(&self, asked: &Resource) -> bool {
         self.asks
@@ -421,6 +435,13 @@ impl RunAccess {
             return Standing::Has;
         }
         let waits = self.lists(asked);
+        // A private place that waits for nobody is still out of a command's
+        // sight until the run names it.
+        let apart = matches!(
+            &asked.item,
+            ResourceItem::Folder { path, .. } if asked.machine.is_none()
+                && folders(&self.apart).iter().any(|(place, _)| Path::new(path).starts_with(place))
+        );
         // A command reads the whole machine but the private places, so a run
         // that takes what it needs has nothing to name to read a folder.
         let to_read = matches!(
@@ -428,8 +449,13 @@ impl RunAccess {
             ResourceItem::Folder { access: LocationAccess::Read, .. } if asked.machine.is_none()
         );
         match (self.preset, waits) {
-            (PermissionPreset::Unrestricted, _)
-            | (PermissionPreset::UnrestrictedButAsks, false) => Standing::Has,
+            (PermissionPreset::Unrestricted, _) => Standing::Has,
+            (PermissionPreset::TakesWhatItNeeds | PermissionPreset::UnrestrictedButAsks, false)
+                if apart =>
+            {
+                Standing::CanTake
+            }
+            (PermissionPreset::UnrestrictedButAsks, false) => Standing::Has,
             (PermissionPreset::TakesWhatItNeeds, false) if to_read => Standing::Has,
             (PermissionPreset::TakesWhatItNeeds, false) => Standing::CanTake,
             (PermissionPreset::TakesWhatItNeeds | PermissionPreset::UnrestrictedButAsks, true)

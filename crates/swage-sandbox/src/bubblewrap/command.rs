@@ -432,26 +432,53 @@ pub struct ShownSocket {
     file: Option<(u64, u64)>,
 }
 
+impl ShownSocket {
+    fn at(path: PathBuf) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            file: std::fs::metadata(&path)
+                .ok()
+                .map(|found| (found.dev(), found.ino())),
+            path,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// The local sockets `config` names that a mask, or a filesystem of the
 /// sandbox's own, would hide: what a sandbox started now shows a command of
 /// those places. A folder named for its sockets is shown by the sockets in
 /// it, never by its other files, so one made in it later is shown by the next
 /// sandbox to start.
 pub fn reopened_sockets(config: &SandboxConfig) -> Vec<ShownSocket> {
-    use std::os::unix::fs::MetadataExt as _;
     reopened_sockets_among(
         config,
         &shown_and_masked(config, &[], None),
         &crate::local_sockets::named(config),
     )
     .into_iter()
-    .map(|path| ShownSocket {
-        file: std::fs::metadata(&path)
-            .ok()
-            .map(|found| (found.dev(), found.ino())),
-        path,
-    })
+    .map(ShownSocket::at)
     .collect()
+}
+
+/// The sockets in `folder` that `config` lets a command connect to by what it
+/// names, as they are now.
+pub fn granted_sockets_in(config: &SandboxConfig, folder: &Path) -> Vec<ShownSocket> {
+    let granted: Vec<PathBuf> = (config.reachable_sockets.iter())
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    crate::local_sockets::sockets_in(folder)
+        .into_iter()
+        .filter(|socket| !socket.is_symlink())
+        .filter(|socket| {
+            (socket.canonicalize())
+                .is_ok_and(|target| granted.iter().any(|path| target.starts_with(path)))
+        })
+        .map(ShownSocket::at)
+        .collect()
 }
 
 /// The sockets that `named` holds, as themselves or in a folder, and `mounts`

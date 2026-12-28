@@ -20,7 +20,7 @@ use swage_tool::run_access::NEEDS;
 
 use super::access::tool_named;
 use super::configuration::resolve_turn_tool_root;
-use super::workspace::worker_placement_within;
+use super::workspace::{WaitingFolders, worker_placement_within};
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
     GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, TrustedWorkspacePolicy, Uuid,
@@ -367,7 +367,12 @@ async fn resolve(
     {
         // Its directory, or its own folder where the work may not have
         // that, and never a folder of the topic's.
-        let placement = worker_placement_within(session.metadata.as_mut(), handed_on.as_ref());
+        let placement = worker_placement_within(
+            session.metadata.as_mut(),
+            handed_on.as_ref(),
+            // A placed worker takes no folder from a yes.
+            &WaitingFolders::of(&config, []),
+        );
         let (root, _) = resolve_turn_tool_root(
             &state.config_root,
             &TrustedWorkspacePolicy::default(),

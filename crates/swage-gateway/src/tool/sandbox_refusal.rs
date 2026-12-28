@@ -74,8 +74,7 @@ pub(crate) async fn explain(
         if !account.said.contains(&reason) {
             said.push(reason);
         }
-        let host = host.to_ascii_lowercase();
-        kept.push(Resource::here(ResourceItem::Site { host }));
+        kept.push(Resource::site(&host));
     }
     if !said.is_empty()
         && let Some(result) = result.as_object_mut()

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use swage_agent::{JudgeRequest, JudgeVerdict, RequestedReach, SharedRequestJudge};
-use swage_protocol::client::resource::{Resource, ResourceItem};
+use swage_protocol::client::resource::{Resource, site_host};
 use swage_sandbox::{
     EgressConnection, EgressPolicy, EgressRecorder, EgressRequest, EgressSetup, EgressVerdict,
 };
@@ -52,15 +52,6 @@ impl HostPattern {
             }
         }
     }
-}
-
-/// The proxy strips brackets from IPv6. Match the host as a URL and
-/// the person's site list spell it.
-fn site_host(host: &str) -> String {
-    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-        return format!("[{ip}]");
-    }
-    url::Host::parse(host).map_or_else(|_| host.to_ascii_lowercase(), |host| host.to_string())
 }
 
 /// The policy a turn's sandbox runs under: the sites the turn has, then the
@@ -118,27 +109,25 @@ impl SessionEgressPolicy {
 #[async_trait]
 impl EgressPolicy for SessionEgressPolicy {
     async fn decide(&self, request: &EgressRequest) -> EgressVerdict {
-        let listed = self.listed(&request.host);
+        let listed = self.listed(&site_host(&request.host));
         // A turn has the listed hosts among the rest of what it may use, and
         // none that the limits its work came with leave shut.
-        let host = site_host(&request.host);
         let open = match &self.access {
-            Some(access) => access.reaches_site(&host).await,
+            Some(access) => access.reaches_site(&request.host).await,
             None => listed,
         };
         if !open {
             // The judge may decide only where the person left it to them.
             // A command can ask the person by naming the site in its needs.
-            if self.judge.is_some()
-                && let Some(access) = &self.access
-                && access
-                    .now()
-                    .await
-                    .waits_for_a_yes(&Resource::here(ResourceItem::Site { host }))
-            {
+            if self.waits_for_the_person(&request.host).await {
                 return Self::unjudged();
             }
-            return self.judged(request).await;
+            let verdict = self.judged(request).await;
+            // They may have listed the site while the judge was thinking.
+            if verdict.is_allowed() && self.waits_for_the_person(&request.host).await {
+                return Self::unjudged();
+            }
+            return verdict;
         }
         let basis = if listed {
             "the install's reachable hosts"
@@ -152,6 +141,13 @@ impl EgressPolicy for SessionEgressPolicy {
 }
 
 impl SessionEgressPolicy {
+    async fn waits_for_the_person(&self, host: &str) -> bool {
+        match &self.access {
+            Some(access) => (access.now().await).waits_for_a_yes(&Resource::site(host)),
+            None => false,
+        }
+    }
+
     fn unjudged() -> EgressVerdict {
         EgressVerdict::Refused {
             reason: "the host is on no standing list of reachable hosts and no judge can \
@@ -571,12 +567,10 @@ mod tests {
                 .await
                 .is_allowed()
         );
-        assert!(
-            !policy
-                .decide(&request("bank.example.org"))
-                .await
-                .is_allowed()
-        );
+        for spelling in ["bank.example.org", "bank.example.org.", "BANK.example.org"] {
+            let verdict = policy.decide(&request(spelling)).await;
+            assert!(!verdict.is_allowed(), "{spelling}: {verdict:?}");
+        }
         let asked = judge.asked.lock().unwrap();
         assert_eq!(asked.len(), 1);
         assert_eq!(
@@ -586,6 +580,58 @@ mod tests {
                 port: 443,
             }
         );
+    }
+
+    /// The judge answers for the person only where they left it to it, and
+    /// they can take a site back while it is thinking.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_site_listed_while_the_judge_is_thinking_stays_shut() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        struct ListsMeanwhile(crate::state::AppState);
+
+        #[async_trait]
+        impl RequestJudge for ListsMeanwhile {
+            async fn judge(&self, _request: JudgeRequest) -> Judgement {
+                crate::security_settings::save_security_settings(
+                    &self.0,
+                    swage_protocol::client::security_settings::SettingsScope::Install,
+                    serde_json::from_value(
+                        serde_json::json!({ "waits_for_yes": ["site:bank.example.org"] }),
+                    )
+                    .unwrap(),
+                    crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+                )
+                .await
+                .unwrap();
+                Judgement {
+                    verdict: JudgeVerdict::Allowed,
+                    confident: true,
+                    reason: "scripted".into(),
+                    judge: Some("judge".into()),
+                }
+            }
+        }
+
+        let (state, session) = crate::test_support::make_state_with_config(
+            Vec::new(),
+            swage_config::ResolvedConfig::default(),
+        )
+        .await;
+        let access =
+            crate::turn::TurnAccess::for_tests(&state, session, PermissionPreset::Workspace);
+        let policy = SessionEgressPolicy::new(
+            &[],
+            Some(Arc::new(ListsMeanwhile(state.clone()))),
+            state.storage.clone(),
+            Some(session),
+            Some(Uuid::new_v4()),
+            "agent",
+        )
+        .for_turn(Arc::new(access));
+
+        let verdict = policy.decide(&request("bank.example.org")).await;
+        assert!(!verdict.is_allowed(), "{verdict:?}");
     }
 
     /// Work handed to a conversation that lists more hosts than the agent

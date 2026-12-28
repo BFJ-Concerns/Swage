@@ -51,6 +51,7 @@ use swage_core::secret_masking::{
 };
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::client::browser_page::{BrowserPageDialog, BrowserPageDialogKind};
+use swage_protocol::client::resource::{Resource, site_host};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
 use swage_tool::session_policy::TurnCallPolicy;
@@ -183,6 +184,8 @@ enum SiteAuthority {
         generation: Arc<()>,
         policy: TurnCallPolicy,
         asker: Option<tokio::sync::mpsc::UnboundedSender<SiteRequest>>,
+        /// The sites that wait for the person's yes, which no setting opens.
+        waiting: Vec<Resource>,
     },
 }
 
@@ -196,6 +199,8 @@ pub(crate) enum SiteDecisions {
         asker: tokio::sync::mpsc::UnboundedSender<SiteRequest>,
         fresh: bool,
         policy: TurnCallPolicy,
+        /// The sites that wait for the person's yes in the call's run.
+        waiting: Vec<Resource>,
     },
 }
 
@@ -1007,6 +1012,7 @@ impl BrowserHost {
                 generation: Arc::new(()),
                 policy,
                 asker: Some(asker.clone()),
+                waiting: Vec::new(),
             },
         );
         SiteHold {
@@ -1057,8 +1063,13 @@ impl BrowserHost {
             .unwrap_or_default()
     }
 
-    /// Reconsider, in every session, each host `forgotten` says so of.
-    pub(crate) fn forget_sites_among(&self, forgotten: impl Fn(&str) -> bool) {
+    /// Reconsider, in every session, each site among `listed`, which wait
+    /// for the person's yes from now on.
+    pub(crate) fn forget_sites_among(&self, listed: &[Resource]) {
+        let forgotten = |host: &str| {
+            let site = Resource::site(host);
+            listed.iter().any(|thing| thing.covers(&site))
+        };
         for given in (self.given_sites.lock())
             .unwrap_or_else(|e| e.into_inner())
             .values_mut()
@@ -1070,9 +1081,13 @@ impl BrowserHost {
             .values_mut()
         {
             if let SiteAuthority::Decided {
-                hosts, generation, ..
+                hosts,
+                generation,
+                waiting,
+                ..
             } = authority
             {
+                waiting.extend_from_slice(listed);
                 hosts.retain(|host| !forgotten(host));
                 *generation = Arc::new(());
             }
@@ -1124,7 +1139,17 @@ impl BrowserHost {
                 asker,
                 fresh,
                 policy,
-            } => Some(self.hold_sites(session_id, asker, fresh, policy)),
+                waiting,
+            } => {
+                let hold = self.hold_sites(session_id, asker, fresh, policy);
+                if let Some(SiteAuthority::Decided { waiting: kept, .. }) = (self.sites.lock())
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(session_id)
+                {
+                    *kept = waiting;
+                }
+                Some(hold)
+            }
         }
     }
 }
@@ -2428,7 +2453,7 @@ impl BrowserTurn {
     pub(crate) fn host_configured(&self, host: &str) -> bool {
         self.allow_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            .any(|allowed| site_host(allowed) == site_host(host))
     }
 
     fn refresh_site_settings(&self, page: &PageSession) {
@@ -3060,10 +3085,7 @@ async fn refused_during(gate: &Arc<std::sync::Mutex<SiteGate>>, call: u64) {
 }
 
 fn host_of(url: &str) -> Option<String> {
-    Url::parse(url)
-        .ok()?
-        .host_str()
-        .map(str::to_ascii_lowercase)
+    Url::parse(url).ok()?.host_str().map(site_host)
 }
 
 /// The address of the document holding the element `reference` names. A
@@ -3155,7 +3177,7 @@ impl Hop {
         let reason = self.own_port.refusal(&parsed).await?;
         Some(StoppedNavigation {
             url: url.to_string(),
-            host: parsed.host_str()?.to_ascii_lowercase(),
+            host: site_host(parsed.host_str()?),
             refusal: SiteRefusal::Rejected(reason),
             frame: false,
             opened_by_call: false,
@@ -3173,18 +3195,16 @@ impl Hop {
         if let Some(stopped) = self.refuse_own_address(url).await {
             return Some(stopped);
         }
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        {
+        let host = site_host(parsed.host_str()?);
+        let configured = {
             let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
-            if gate.with_person
-                || gate
-                    .configured
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(&host))
-            {
+            if gate.with_person {
                 return None;
             }
-        }
+            gate.configured
+                .iter()
+                .any(|allowed| site_host(allowed) == host)
+        };
         let stopped = |refusal| {
             Some(StoppedNavigation {
                 url: url.to_string(),
@@ -3195,14 +3215,21 @@ impl Hop {
                 call: None,
             })
         };
+        // The settings open no site that waits for the person's yes, so its
+        // run is asked about that one while a call works.
+        let site = Resource::site(&host);
         let authority = match self
             .authorities
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.session_id)
         {
+            None | Some(SiteAuthority::Open) if configured => return None,
             None | Some(SiteAuthority::Open) => HopAuthority::Check,
-            Some(SiteAuthority::Decided { hosts, .. }) if hosts.contains(&host) => {
+            Some(SiteAuthority::Decided { hosts, waiting, .. })
+                if hosts.contains(&host)
+                    || configured && !waiting.iter().any(|listed| listed.covers(&site)) =>
+            {
                 return None;
             }
             Some(SiteAuthority::Decided {
@@ -4357,8 +4384,8 @@ pub(crate) mod tests {
         use std::time::Duration;
 
         use super::super::{
-            BrowserConfig, BrowserHost, CallOnPage, Hop, SiteGate, SiteRefusal, SiteRequest,
-            StoppedNavigation, host_of, refused_during,
+            BrowserConfig, BrowserHost, CallOnPage, Hop, SiteDecisions, SiteGate, SiteRefusal,
+            SiteRequest, StoppedNavigation, host_of, refused_during,
         };
 
         /// A public address literal, so the address checks pass without a
@@ -4600,6 +4627,50 @@ pub(crate) mod tests {
                     (expected, 1)
                 );
             }
+        }
+
+        /// A site the settings let the browser open is still the run's to
+        /// decide, which has it unless it waits for the person's yes. With no
+        /// call to ask through, such a site is refused.
+        #[tokio::test]
+        async fn a_listed_site_opens_only_on_a_yes_though_the_settings_open_it() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let page = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate {
+                    configured: vec!["bank.invalid".into(), "wiki.invalid".into()],
+                    ..Default::default()
+                })),
+                session_id: "page".into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel::<SiteRequest>();
+            let hold = browser.install_site_decisions(
+                "page",
+                SiteDecisions::Ask {
+                    asker,
+                    fresh: false,
+                    policy: policy(PermissionPreset::Workspace, TurnAttendance::Attended),
+                    waiting: vec!["site:bank.invalid".parse().unwrap()],
+                },
+            );
+            for address in ["https://bank.invalid/", "https://bank.invalid./login"] {
+                let mut decided = std::pin::pin!(page.decide(address));
+                let asked = tokio::select! {
+                    _ = &mut decided => panic!("nobody was asked about {address}"),
+                    asked = requests.recv() => asked.unwrap(),
+                };
+                assert_eq!(asked.host, "bank.invalid");
+                asked.answer(Err("the person said no".into()));
+                assert!(decided.await.is_some(), "{address}");
+            }
+            drop(hold);
+            assert!(page.decide("https://bank.invalid/").await.is_some());
+            assert!(page.decide("https://wiki.invalid/").await.is_none());
+            browser.forget_sites_among(&["site:wiki.invalid".parse().unwrap()]);
+            assert!(page.decide("https://wiki.invalid/").await.is_some());
         }
 
         #[tokio::test]

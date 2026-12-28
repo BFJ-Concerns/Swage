@@ -228,6 +228,7 @@ async fn turn_built(
             Arc::new(handed_on::Named("mail")),
             Arc::new(handed_on::Named("settings")),
             Arc::new(crate::turn::test_support::SecretEchoTool),
+            Arc::new(crate::tool::plugin_package::PluginPackageTool),
         ]),
         None,
         data_root,

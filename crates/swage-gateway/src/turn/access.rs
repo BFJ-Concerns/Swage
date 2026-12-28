@@ -950,9 +950,7 @@ impl TurnAccess {
     /// Whether a command may connect to `host`, for the proxy its network
     /// goes through.
     pub(crate) async fn reaches_site(&self, host: &str) -> bool {
-        let site = Resource::here(ResourceItem::Site {
-            host: host.to_ascii_lowercase(),
-        });
+        let site = Resource::site(host);
         self.now().await.standing(&site) == Standing::Has
     }
 
@@ -1059,11 +1057,7 @@ impl TurnAccess {
             }
             // A host as an address gives it, and not an address or a pattern.
             ResourceItem::Site { host } => match url::Host::parse(host) {
-                Ok(host) if !host.to_string().contains('*') => {
-                    Ok(Resource::here(ResourceItem::Site {
-                        host: host.to_string(),
-                    }))
-                }
+                Ok(parsed) if !parsed.to_string().contains('*') => Ok(Resource::site(host)),
                 _ => Err(RefusedBecause::NotFound),
             },
             ResourceItem::LocalService { path } => {
@@ -1483,11 +1477,7 @@ impl TurnAccess {
             .allow_hosts
             .iter()
             .chain(&self.config.sandbox.egress_hosts)
-            .map(|host| {
-                Resource::here(ResourceItem::Site {
-                    host: host.trim().to_ascii_lowercase(),
-                })
-            })
+            .map(|host| Resource::site(host))
             .filter(let_through);
         let listed_services = self
             .config

@@ -4,7 +4,9 @@ use super::{
 };
 use crate::service::WorkspacePlace;
 use crate::turn::managed_scratch_workspace;
-use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::resource::{ResourceItem, WaitsForYes};
 pub(crate) use swage_tool::filesystem_authority::WorkspacePathAccess as TrustedWorkspacePath;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
@@ -241,6 +243,68 @@ pub(crate) async fn session_folders(
     }
 }
 
+/// The folders the person has wait for their yes, for work that begins, less
+/// those it has a yes to.
+#[derive(Debug, Default)]
+pub(crate) struct WaitingFolders {
+    listed: Vec<PathBuf>,
+    given: Vec<PathBuf>,
+}
+
+impl WaitingFolders {
+    /// Those of work under `config` that the person has allowed `answers`.
+    pub(crate) fn of<'a>(
+        config: &swage_config::ResolvedConfig,
+        answers: impl IntoIterator<Item = &'a QuestionSubject>,
+    ) -> Self {
+        // Nothing waits in a conversation without limits.
+        if config.permission_preset == PermissionPreset::Unrestricted {
+            return Self::default();
+        }
+        let listed = (config.waits_for_yes.iter()).filter_map(|listed| match listed {
+            WaitsForYes::Resource(named) => match super::access::placed(named).item {
+                ResourceItem::Folder { path, .. } => Some(path.into()),
+                _ => None,
+            },
+            WaitsForYes::PrivatePlaces => None,
+        });
+        let given = answers.into_iter().filter_map(|subject| match subject {
+            QuestionSubject::Location { path, .. } => Some(path.into()),
+            _ => None,
+        });
+        Self {
+            listed: listed.collect(),
+            given: given.collect(),
+        }
+    }
+
+    /// Those of work at `place`, by what the person has allowed there.
+    pub(crate) async fn at(
+        state: &crate::state::AppState,
+        config: &swage_config::ResolvedConfig,
+        place: &swage_protocol::client::question::QuestionPlace,
+    ) -> Self {
+        let waiting = Self::of(config, []);
+        if waiting.listed.is_empty() {
+            return waiting;
+        }
+        let answers = crate::question::SessionAnswers::load_at(state, place).await;
+        Self::of(config, &answers.subjects())
+    }
+
+    pub(crate) fn holds(&self, folder: &Path) -> bool {
+        if self.listed.is_empty() {
+            return false;
+        }
+        let folder = super::dispatcher::sandbox_path(folder);
+        self.listed.iter().any(|listed| {
+            folder.starts_with(listed)
+                && !(self.given.iter())
+                    .any(|given| folder.starts_with(given) && given.starts_with(listed))
+        })
+    }
+}
+
 impl TrustedWorkspacePolicy {
     /// This policy less the folders that the run which handed on the work, held
     /// by `handed_on`, could not read: the work is neither done in one nor
@@ -254,6 +318,17 @@ impl TrustedWorkspacePolicy {
             self.missing
                 .retain(|missing| handed_on.reads(&missing.path));
         }
+        self
+    }
+
+    /// This policy less the folders in `waiting`. The conversation starts
+    /// without them, in Swage's own folder where one was its working folder,
+    /// and its agent asks for each by name.
+    pub(crate) fn less_what_waits(mut self, waiting: &WaitingFolders) -> Self {
+        self.active_workspace
+            .take_if(|grant| waiting.holds(&grant.path));
+        self.attachments.retain(|grant| !waiting.holds(&grant.path));
+        self.missing.retain(|missing| !waiting.holds(&missing.path));
         self
     }
 
@@ -648,12 +723,13 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
 
 /// The directory the placed worker whose `metadata` this is works in, or none
 /// where the run that handed on its work, held by `handed_on`, could not read
-/// that directory. The work is then done in the folder Swage makes for the
+/// that directory, or it is among those in `waiting`. The work is then done in the folder Swage makes for the
 /// session, which `metadata`, the turn's own copy, says may be written in. A
 /// worktree made for the worker is its own whoever hands it work.
 pub(super) fn worker_placement_within(
     metadata: Option<&mut serde_json::Value>,
     handed_on: Option<&super::HandedOn>,
+    waiting: &WaitingFolders,
 ) -> Option<PathBuf> {
     let metadata = metadata?;
     let path = super::worker_placement_path(Some(metadata))?;
@@ -661,7 +737,9 @@ pub(super) fn worker_placement_within(
         .ok()
         .flatten()
         .is_some_and(|placement| !path.starts_with(placement.authority_path));
-    if is_worktree || handed_on.is_none_or(|handed_on| handed_on.reads(&path)) {
+    if is_worktree
+        || (handed_on.is_none_or(|handed_on| handed_on.reads(&path)) && !waiting.holds(&path))
+    {
         return Some(path);
     }
     metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] = true.into();

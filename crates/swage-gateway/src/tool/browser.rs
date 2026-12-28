@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_core::secret_masking::{REDACTED_SECRET, mask_record_text};
 use swage_protocol::client::question::QuestionSubject;
-use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
+use swage_protocol::client::resource::{Resource, ResourceItem, Standing, site_host};
 use swage_storage::Decision;
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
@@ -142,7 +142,7 @@ async fn reach_site(
     browser: &BrowserTurn,
     ctx: &dyn ToolContext,
 ) -> Result<SiteReach, ToolError> {
-    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+    let Some(host) = parsed.host_str().map(site_host) else {
         return Ok(SiteReach::Decided);
     };
     let Some((access, policy)) = turn_access(ctx) else {
@@ -153,11 +153,12 @@ async fn reach_site(
     let mut reported_url = reported_url.to_owned();
     mask_record_text(&mut reported_host, &secrets);
     mask_record_text(&mut reported_url, &secrets);
-    let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
     let call = RecordedCall::new(tool_name, ctx);
     let account = access.now().await;
-    let standing = account.standing(&site(&host));
-    let reported = site(&reported_host);
+    let standing = account.standing(&Resource::site(&host));
+    let reported = Resource::here(ResourceItem::Site {
+        host: reported_host.clone(),
+    });
     let refuse = async |because, reason: &str| {
         access
             .record(&reported, standing, &Decision::Refused(because), &call)
@@ -199,7 +200,7 @@ async fn reach_site(
             access
                 .record(&reported, standing, &Decision::Taken, &call)
                 .await?;
-            access.keep(site(&host), &Decision::Taken).await;
+            access.keep(Resource::site(&host), &Decision::Taken).await;
             Ok(SiteReach::Decided)
         }
         Standing::CannotHave => {
@@ -262,23 +263,23 @@ async fn have_site_handed_back(
     let Some((access, _)) = turn_access(ctx) else {
         return Ok(());
     };
-    let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
-    let standing = access.now().await.standing(&site(host));
+    let standing = access.now().await.standing(&Resource::site(host));
     if matches!(standing, Standing::Has | Standing::CannotHave) {
         return Ok(());
     }
     let mut reported = host.to_owned();
     mask_record_text(&mut reported, &browser.registered_values());
+    let reported = Resource::here(ResourceItem::Site { host: reported });
     let decision = Decision::Allowed(swage_protocol::client::question::AnswerScope::Once);
     access
         .record(
-            &site(&reported),
+            &reported,
             standing,
             &decision,
             &RecordedCall::new(tool_name, ctx),
         )
         .await?;
-    access.keep(site(host), &decision).await;
+    access.keep(Resource::site(host), &decision).await;
     Ok(())
 }
 
@@ -336,6 +337,7 @@ async fn with_site_decisions<T>(
     let Some((access, policy)) = turn_access(ctx) else {
         return action(SiteDecisions::Open).await;
     };
+    let waiting = access.now().await.waiting_sites();
     let (asker, mut requests) =
         tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
     let decisions = async {
@@ -406,7 +408,7 @@ async fn with_site_decisions<T>(
     };
     tokio::select! {
         biased;
-        result = action(SiteDecisions::Ask { asker, fresh, policy }) => result,
+        result = action(SiteDecisions::Ask { asker, fresh, policy, waiting }) => result,
         finished = decisions => match finished {},
     }
 }

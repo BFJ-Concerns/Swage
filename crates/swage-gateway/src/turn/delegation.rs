@@ -17,7 +17,7 @@ use super::{
 };
 use crate::session_authority::AuthorityStop;
 use crate::turn::workspace::{
-    ResolvedWorkerDirectory, reauthorise_recorded_placement, recorded_placement,
+    ResolvedWorkerDirectory, WaitingFolders, reauthorise_recorded_placement, recorded_placement,
 };
 use crate::websocket::ServerEvent;
 use sha2::{Digest, Sha256};
@@ -318,6 +318,16 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
 }
 
 impl GatewayDelegatedContextAssembler {
+    async fn waiting_folders(&self) -> WaitingFolders {
+        let place = crate::question::place_without_session(
+            self.work.schedule_id,
+            &self.topic,
+            &self.agent_id,
+            None,
+        );
+        WaitingFolders::at(&self.state, &self.config, &place).await
+    }
+
     /// The child's context, its tools and its hooks. `observe_end` is set as
     /// soon as the hooks at `turn_end` are resolved, so a failure after that
     /// still tells them.
@@ -629,7 +639,8 @@ impl GatewayDelegatedContextAssembler {
             session.active_workspace_attachment_id,
         )
         .await
-        .within(self.handed_on.as_ref());
+        .within(self.handed_on.as_ref())
+        .less_what_waits(&self.waiting_folders().await);
         let mut environment =
             build_session_environment(&self.topic, &self.tool_root, session, &workspace_policy);
         environment.sandboxed_ssh = super::SandboxedSsh::status_for(
@@ -2102,6 +2113,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                         .filter(|placement| {
                             (handed_on.as_ref())
                                 .is_none_or(|handed_on| handed_on.reads(&placement.path))
+                                && !WaitingFolders::of(&target_resolved, []).holds(&placement.path)
                         }),
                 },
                 Some(swage_protocol::client::workflow::WorkerIsolation::Worktree) => {
