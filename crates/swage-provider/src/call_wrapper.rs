@@ -2065,6 +2065,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_token_count_names_the_model_the_endpoint_received() {
+        use crate::{LlmProvider, ProviderConfig, anthropic::AnthropicProvider};
+
+        #[derive(Debug)]
+        struct ChangeModel;
+        #[async_trait]
+        impl CallWrapper for ChangeModel {
+            async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+                let mut body: serde_json::Value = serde_json::from_slice(&call.body).unwrap();
+                assert_eq!(body["model"], "original");
+                body["model"] = "changed".into();
+                Ok(Admitted {
+                    body: Some(body.to_string().into()),
+                    ..Admitted::default()
+                })
+            }
+        }
+
+        for status in ["401 Unauthorized", "200 OK"] {
+            for rewrite in [true, false] {
+                let expected = if rewrite { "changed" } else { "original" };
+                let server = crate::test_support::serve_requests(1, move |body| {
+                    assert_eq!(body["model"], expected);
+                    (
+                        status,
+                        "application/json",
+                        r#"{"error":{"type":"authentication_error"}}"#.into(),
+                    )
+                });
+                let mut config = ProviderConfig::new("fixture-key", "default", server.base_url());
+                if rewrite {
+                    config = config.with_call_wrapper(Some(Arc::new(ChangeModel)));
+                }
+                let provider = AnthropicProvider::from_config(config);
+                let mut request = crate::test_support::empty_completion_request();
+                request.model = Some("original".into());
+                let error = provider.count_tokens(&request).await.unwrap_err();
+                assert!(
+                    matches!(&error, swage_core::ProviderError::Auth { model: Some(model), .. } if model == expected),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn anthropic_token_counts_identify_their_purpose_to_wrappers() {
         use crate::{LlmProvider, ProviderConfig, anthropic::AnthropicProvider};
 
