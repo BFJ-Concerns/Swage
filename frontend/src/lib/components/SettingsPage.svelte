@@ -494,7 +494,8 @@
       // Runtime pickers edit membership. Keep additions and removals
       // made elsewhere when adopting a refresh or a save response.
       const field = path === undefined ? undefined : path ? `${path}.${key}` : key;
-      const members = path === "tools.bundles" || field === "tools.browser.allow_hosts" || field === "connections.old_servers"
+      const members = path === "tools.bundles" || field === "tools.allow" || field === "tools.deny"
+        || field === "tools.browser.allow_hosts" || field === "connections.old_servers"
         || field === "attachments.accepted_schemes";
       if (members && Array.isArray(value) && Array.isArray(live)
         && (before === undefined || Array.isArray(before)) && requestKey(live) !== requestKey(before)) {
@@ -1015,7 +1016,9 @@
       });
       takeAnswer(sent, response);
       if (response.rules_renamed?.length) {
-        ruleChanges.push(`The bundle's new name is now in the tool rules of ${response.rules_renamed.join(", ")} too.`);
+        const moves = Object.entries(sentRules.renames()).map(([from, to]) => `“${from}” to “${to}”`);
+        const renamed = moves.length ? `Renamed ${moves.join(", ")}. ` : "";
+        ruleChanges.push(`${renamed}Updated the tool rules of ${response.rules_renamed.join(", ")}.`);
       }
       if (response.rules_taking_hold?.length) {
         ruleChanges.push(`A deny rule already named this bundle and now withholds its tools: ${response.rules_taking_hold.join(", ")}.`);

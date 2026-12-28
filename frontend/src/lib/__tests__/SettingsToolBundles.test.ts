@@ -191,14 +191,14 @@ describe("SettingsPage: tool bundles", () => {
     await flushUi();
     const live = emptySettings();
     live.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
-    live.tools.deny = ["reading"];
+    live.tools.deny = ["reading", "browser_*"];
     save.mockClear();
     await refresh(live);
     expect(document.querySelector('[aria-label="Tools in reading"]')).toBeNull();
     await waitForSaveCall();
     expect(save.mock.calls[0][0]).toMatchObject({
       renamed_bundles: { reading: "looking" },
-      tools: { deny: ["looking"], bundles: { looking: ["file_read"], writing: ["file_edit"] } },
+      tools: { deny: ["looking", "browser_*"], bundles: { looking: ["file_read"], writing: ["file_edit"] } },
     });
     expect(save.mock.calls[0][0].tools?.bundles).not.toHaveProperty("reading");
   });
