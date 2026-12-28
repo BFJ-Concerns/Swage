@@ -715,6 +715,40 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
         })
         .await
         .unwrap();
+    let explain = json!({"operation":"get_thread","explain":true});
+    let explanation = tool.execute(explain.clone(), &context).await.unwrap();
+    for (position, id, name, arguments, result, status) in [
+        (3, "guide", "conversation", explain, explanation, "success"),
+        (
+            4,
+            "missing",
+            "conversation",
+            json!({"operation":"get_thread"}),
+            json!({"error":"The requested thread is unavailable"}),
+            "error",
+        ),
+        (
+            5,
+            "failed-read",
+            "tool_result_read",
+            json!({}),
+            json!("The reference was malformed"),
+            "error",
+        ),
+    ] {
+        store
+            .create_tool_call(NewToolCall {
+                call_id: id.into(),
+                tool: name.into(),
+                arguments: arguments.to_string(),
+                result: Some(result.to_string()),
+                status: Some(status.into()),
+                position,
+                ..lookup.clone()
+            })
+            .await
+            .unwrap();
+    }
     let mut reply = append_message(thread, Role::Assistant, "Expected Monday");
     reply.turn_id = Some(turn.id);
     let reply = store.append_message(reply).await.unwrap();
@@ -753,9 +787,21 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     };
     // A value registered since the search now crosses the edge of the
     // longer passage. Neither a partial quote nor a hit may reveal it.
-    store.registered_secret_values().replace(vec![
-        "parcel-secret".into(), "hidden-ending".into(),
-    ]);
+    store
+        .registered_secret_values()
+        .replace(vec!["parcel-secret".into(), "hidden-ending".into()]);
+    for (id, words) in [
+        ("guide", "around_message_id"),
+        ("missing", "thread is unavailable"),
+        ("failed-read", "reference was malformed"),
+    ] {
+        let page = tool.execute(search(words), &context).await.unwrap();
+        let hits = page["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{page}");
+        assert_eq!(hits[0]["call_id"], id);
+        let opened = tool.execute(open(id, words), &context).await.unwrap();
+        assert!(opened.to_string().contains(words));
+    }
     let detail = tool
         .execute(open("lookup-1", "monday"), &context)
         .await
@@ -796,6 +842,10 @@ async fn search_finds_the_reply_and_its_visible_tool_result_only() {
     // The whole reads include an earlier search answer inside the reply.
     store
         .update_response(turn.id, "Expected Monday")
+        .await
+        .unwrap();
+    store
+        .update_structured_output(turn.id, &json!({"day":"Monday"}))
         .await
         .unwrap();
     let reader = store

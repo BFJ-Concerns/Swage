@@ -380,6 +380,7 @@ impl TurnAccounts {
         let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
         let mut loaded = storage.loaded_skills(&ids).await?;
         for turn in turns {
+            tokio::task::consume_budget().await;
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
                 if let Some(names) = loaded.remove(&turn_id)
@@ -1334,6 +1335,11 @@ impl ConversationService {
             None => None,
         };
 
+        let mut views = Vec::with_capacity(messages.len());
+        for message in messages {
+            tokio::task::consume_budget().await;
+            views.push(accounts.view(message)?);
+        }
         Ok(ConversationThreadDetail {
             queued: waiting
                 .iter()
@@ -1343,10 +1349,7 @@ impl ConversationService {
             session_id: thread.session_id,
             agent_id: thread.agent_id,
             state: thread.state.to_string(),
-            messages: messages
-                .into_iter()
-                .map(|message| accounts.view(message))
-                .collect::<Result<Vec<_>, _>>()?,
+            messages: views,
             branch,
         })
     }

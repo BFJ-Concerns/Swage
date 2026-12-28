@@ -154,6 +154,9 @@ impl ConversationService {
                 None => HashSet::new(),
             };
             for mut message in detail.messages.into_iter().rev() {
+                // The only hit can be the oldest reply in a long thread.
+                // Give Stop a turn even on a miss or an inherited message.
+                tokio::task::yield_now().await;
                 let key = (session_key, thread_key, message.position);
                 if inherited.contains(&(message.position, message.timestamp))
                     || cursor.is_some_and(|(start, _)| key > start)
@@ -326,14 +329,38 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             Some(actual) => (&actual.tool, &actual.arguments),
             None => (&call.tool, &call.arguments),
         };
+        // An explanation describes the operation without performing it.
+        // A failed call reports its own error, even for a history reader.
+        if arguments.get("explain") == Some(&Value::Bool(true))
+            || call
+                .status
+                .as_deref()
+                .is_some_and(|status| status != "success")
+        {
+            continue;
+        }
         let operation = arguments.get("operation").and_then(Value::as_str);
         if tool == crate::tool::tool_result_read::TOOL_RESULT_READ_TOOL {
-            call.result = None;
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("output");
+            }
         } else if tool == CONVERSATION.kind() {
             match operation {
-                Some(
-                    "search_conversations" | "get_thread" | "get_conversation" | "abandon_thread",
-                ) => call.result = None,
+                Some("search_conversations") => {
+                    if let Some(fields) = result.as_object_mut() {
+                        fields.remove("matches");
+                        fields.remove("next_cursor");
+                    }
+                }
+                Some("get_thread" | "get_conversation" | "abandon_thread") => {
+                    if let Some(fields) = result.as_object_mut() {
+                        fields.remove("messages");
+                        fields.remove("queued");
+                        if let Some(branch) = fields.get_mut("branch") {
+                            remove_previews(branch);
+                        }
+                    }
+                }
                 Some(
                     "list_recent_sessions"
                     | "list_conversations"
@@ -350,6 +377,7 @@ fn exclude_transcript_copies(message: &mut MessageView) {
             && let Some(fields) = result.as_object_mut()
         {
             fields.remove("assistant_response");
+            fields.remove("structured_output");
         }
     }
 }
