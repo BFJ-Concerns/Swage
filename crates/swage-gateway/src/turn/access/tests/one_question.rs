@@ -1,0 +1,681 @@
+//! One question for one call: where the call itself waits for the person's
+//! yes, the question about it says what else it needs a yes for, and that yes
+//! gives it all. Each call here is made by an agent at work, and the person
+//! answers as they would.
+
+use swage_agent::approval::{ApprovalDecision, ApprovalDecisionValue, ApprovalDecisionValue::*};
+use swage_agent::{AgentEvent, HostedToolResult, HostedTurn};
+use swage_core::ToolCall;
+use swage_storage::ApprovalRequest;
+use swage_storage::model::{NewTurn, SessionQuestionDecision, TurnState};
+
+use super::*;
+
+/// The agent of a [`Turn`] at work, and what the person was asked.
+struct Working {
+    turn: Turn,
+    hosted: HostedTurn,
+    asked: Arc<Mutex<Vec<ApprovalRequest>>>,
+}
+
+impl Turn {
+    /// Its agent at work, whose questions the person answers with `answers`,
+    /// in order. Nobody attends it where the turn has no person.
+    async fn at_work(mut self, answers: Vec<(ApprovalDecisionValue, AnswerScope)>) -> Working {
+        let state = self.state.clone();
+        let session_id = self.ctx.session_id().parse().unwrap();
+        let threads = state.storage.list_by_session(session_id).await.unwrap();
+        let thread = match threads.into_iter().next() {
+            Some(thread) => thread,
+            None => swage_storage::ThreadStore::create(
+                &*state.storage,
+                swage_storage::NewThread {
+                    session_id,
+                    agent_id: "gateway".into(),
+                },
+            )
+            .await
+            .unwrap(),
+        };
+        let turn = state
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("work".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let mut config = AgentConfig::new("gateway").with_tool_root(
+            &self.own,
+            self.ctx.allowed_paths().to_vec(),
+            ToolRootSource::ManagedScratch,
+        );
+        config.approval_prompts_enabled = self.ctx.person.is_some();
+        let dispatcher = std::mem::replace(
+            &mut self.dispatcher,
+            ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
+        );
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let agent = swage_agent::AgentBuilder::new()
+            .config(config)
+            .provider(Arc::new(MockProvider::new(Vec::new())))
+            .storage(state.storage.clone())
+            .tool_dispatcher(dispatcher)
+            .approval_registrar(crate::turn::build_approval_registrar(
+                state.approval_channels.clone(),
+            ))
+            .build()
+            .unwrap();
+        let execution = swage_agent::context::TurnExecutionContext {
+            session_id,
+            thread_id: thread.id,
+            turn_id: turn.id,
+            topic_id: None,
+        };
+        let hosted = HostedTurn::new(
+            agent,
+            execution,
+            Vec::new(),
+            event_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let mut answers = answers.into_iter();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let AgentEvent::ApprovalRequired { approval_id, .. } = event else {
+                    continue;
+                };
+                let question = state.storage.get_approval(approval_id).await;
+                let question = question.unwrap().unwrap();
+                seen.lock().unwrap().push(question.clone());
+                let (decision, scope) = answers.next().unwrap_or((Rejected, AnswerScope::Once));
+                let answer = ApprovalDecision {
+                    decision,
+                    scope,
+                    reason: None,
+                };
+                crate::approval_scope::decide_approval(&state, &question, answer)
+                    .await
+                    .unwrap_or_else(|_| panic!("the answer is taken"));
+            }
+        });
+        Working {
+            turn: self,
+            hosted,
+            asked,
+        }
+    }
+}
+
+impl Working {
+    async fn call(&self, tool: &str, arguments: Value) -> HostedToolResult {
+        let call = ToolCall {
+            call_id: Uuid::new_v4().to_string(),
+            name: tool.into(),
+            arguments,
+        };
+        self.hosted
+            .call_tool(&call, 0, std::future::pending())
+            .await
+            .unwrap()
+    }
+
+    /// What each question said, in order.
+    fn asked(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        asked
+            .iter()
+            .map(|question| question.prompt.clone())
+            .collect()
+    }
+
+    async fn end(self) {
+        self.turn.end().await;
+    }
+}
+
+/// The person is asked about each call of `shell`.
+fn asks_about_commands(config: &mut swage_config::ResolvedConfig) {
+    config.runtime.tools.permissions.require_approval =
+        vec![serde_json::from_value(json!("shell")).unwrap()];
+}
+
+fn writes(turn: &Turn, name: &str, needs: Value) -> Value {
+    let command = format!("echo written > '{}'", turn.notes.join(name).display());
+    json!({ "command": command, NEEDS: needs })
+}
+
+const ATTENDED: Option<fn() -> Result<AnswerScope, QuestionError>> =
+    Some(|| Err(QuestionError::Unavailable));
+
+/// What the folder is called in a question, which may shorten the way to it.
+fn folder_name(turn: &Turn) -> String {
+    let name = turn.notes.file_name().unwrap();
+    name.to_str().unwrap().to_owned()
+}
+
+/// The question's first paragraph is what the person reads first.
+#[track_caller]
+fn assert_says(question: &str, said: &[&str]) {
+    let first = question.split("\n\n").next().unwrap();
+    for said in said {
+        assert!(first.contains(said), "{said} is missing from: {question}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_command_asks_for_the_folder_it_names_too() {
+    type Adjust = fn(&mut swage_config::ResolvedConfig);
+    let ways: [(PermissionChoice, Adjust, bool); 4] = [
+        (ASKS_BEFORE_CHANGES, |_| {}, true),
+        (ASKS_BEFORE_CHANGES, |_| {}, false),
+        (
+            PermissionPreset::Workspace.into(),
+            asks_about_commands,
+            false,
+        ),
+        // The run has no `shell` until the person says it may.
+        (
+            PermissionPreset::Workspace.into(),
+            |config| config.runtime.tools.permissions.allow = vec!["file_read".into()],
+            false,
+        ),
+    ];
+    for (at, (choice, adjust, attached)) in ways.into_iter().enumerate() {
+        for answer in [Approved, Rejected] {
+            let Some(turn) = turn_with(choice, ATTENDED, None, adjust).await else {
+                return;
+            };
+            if attached {
+                attach_notes(&turn).await;
+            }
+            let working = turn.at_work(vec![(answer, AnswerScope::Once)]).await;
+            let needs = json!([working.turn.notes_name()]);
+            let command = writes(&working.turn, "a", needs);
+
+            let result = working.call("shell", command).await;
+
+            let asked = working.asked();
+            assert_eq!(asked.len(), 1, "way {at}: {asked:?} {}", result.content);
+            let notes = folder_name(&working.turn);
+            assert_says(&asked[0], &[&notes, "until it has finished this turn"]);
+            let allowed = answer == Approved;
+            assert_eq!(result.is_error, !allowed, "way {at}: {}", result.content);
+            assert_eq!(working.turn.notes.join("a").exists(), allowed, "way {at}");
+            working.end().await;
+        }
+    }
+}
+
+/// Whatever a command names is asked for with it, all of it in one question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_command_asks_for_everything_it_names() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn_with(
+        PermissionPreset::Workspace,
+        ATTENDED,
+        None,
+        asks_about_commands,
+    )
+    .await
+    else {
+        return;
+    };
+    turn.store_login("Mail", "a-stored-password", None, true)
+        .await;
+    let (listener, service, mut command) = turn.service();
+    let connects = command["command"].as_str().unwrap().to_owned();
+    let written = turn.notes.join("a");
+    command["command"] = json!(format!(
+        "{connects} && echo x > '{}' && {ASK_FOR_LOGIN} mail username",
+        written.display()
+    ));
+    command[NEEDS] = json!([turn.notes_name(), service, "login:mail"]);
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+
+    let result = working.call("shell", command).await;
+
+    let asked = working.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let notes = folder_name(&working.turn);
+    let said = [
+        notes.as_str(),
+        "engine.sock",
+        "the login “Mail” for this command",
+    ];
+    assert_says(&asked[0], &said);
+    assert!(
+        result.content.contains("ada@example.org"),
+        "{}",
+        result.content
+    );
+    assert!(written.exists());
+    assert!(listener.accept().is_ok());
+    working.end().await;
+}
+
+/// Leaving Swage's limits is one of the things that waits. The yes is for
+/// that command alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_command_says_that_it_would_leave_the_limits() {
+    let Some(turn) = turn_with(
+        PermissionPreset::TakesWhatItNeeds,
+        ATTENDED,
+        None,
+        asks_about_commands,
+    )
+    .await
+    else {
+        return;
+    };
+    let working = turn
+        .at_work(vec![(Approved, AnswerScope::Session); 2])
+        .await;
+    for (name, questions) in [("a", 1), ("b", 2)] {
+        let command = writes(&working.turn, name, json!(["unconfined"]));
+        let result = working.call("shell", command).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(working.turn.notes.join(name).exists());
+        assert_eq!(working.asked().len(), questions);
+    }
+    // The second is not about the command, which the first allowed for the
+    // conversation.
+    let asked = working.asked();
+    assert_says(&asked[0], &["run this command", "outside Swage’s limits"]);
+    assert_says(&asked[1], &["outside Swage’s limits"]);
+    assert!(!asked[1].contains("run this command"), "{asked:?}");
+    working.end().await;
+}
+
+/// A file tool finds for itself that a folder is shut, and the question about
+/// the change says so as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_file_asks_for_the_folder_it_is_in_too() {
+    let reads = |config: &mut swage_config::ResolvedConfig| {
+        config.runtime.tools.permissions.require_approval =
+            vec![serde_json::from_value(json!("file_read")).unwrap()];
+    };
+    let Some(turn) = turn_with(ASKS_BEFORE_CHANGES, ATTENDED, None, |_| {}).await else {
+        return;
+    };
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    let file = working.turn.notes.join("made");
+    let write = json!({ "path": file, "content": "written" });
+    let result = working.call("file_write", write).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(file.exists());
+    let asked = working.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_says(&asked[0], &["write the file", "read and change"]);
+    working.end().await;
+
+    let turn = turn_with(PermissionPreset::Workspace, ATTENDED, None, reads)
+        .await
+        .unwrap();
+    let working = turn.at_work(vec![(Approved, AnswerScope::Once)]).await;
+    let file = working.turn.notes.join("kept");
+    std::fs::write(&file, "what it holds").unwrap();
+    let result = working.call("file_read", json!({ "path": file })).await;
+    assert!(
+        result.content.contains("what it holds"),
+        "{}",
+        result.content
+    );
+    assert_eq!(working.asked().len(), 1);
+    working.end().await;
+}
+
+/// Where the tool needs no question any more, a folder is asked about by
+/// itself, and what was opened for the turn is asked about no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_to_the_tool_for_longer_opens_only_what_its_question_said() {
+    let Some(turn) = turn_with(
+        PermissionPreset::Workspace,
+        ATTENDED,
+        None,
+        asks_about_commands,
+    )
+    .await
+    else {
+        return;
+    };
+    let other = turn.notes.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let inside = format!("folder:{}", other.display());
+    let answers = vec![
+        (Approved, AnswerScope::Session),
+        (Rejected, AnswerScope::Once),
+    ];
+    let working = turn.at_work(answers).await;
+    let command = |name: &str, needs: &str| writes(&working.turn, name, json!([needs]));
+
+    let first = working.call("shell", command("other/a", &inside)).await;
+    assert!(!first.is_error, "{}", first.content);
+    let again = working.call("shell", command("other/b", &inside)).await;
+    assert!(!again.is_error, "{}", again.content);
+    assert_eq!(working.asked().len(), 1);
+
+    let wider = working.turn.notes_name();
+    let refused = working.call("shell", command("c", &wider)).await;
+    assert!(refused.is_error, "{}", refused.content);
+    assert_eq!(working.asked().len(), 2);
+    assert!(!working.turn.notes.join("c").exists());
+    working.end().await;
+}
+
+/// Work nobody attends leaves the one question, and the yes to it lets the
+/// call run when it is made again, however long it was given for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_with_the_person_is_one_and_so_is_its_yes() {
+    for scope in [AnswerScope::Once, AnswerScope::Session] {
+        let Some(turn) =
+            turn_with(PermissionPreset::Workspace, None, None, asks_about_commands).await
+        else {
+            return;
+        };
+        let state = turn.state.clone();
+        let session_id: Uuid = turn.ctx.session_id().parse().unwrap();
+        let command = writes(&turn, "a", json!([turn.notes_name()]));
+        let working = turn.at_work(vec![]).await;
+        let waits = working.call("shell", command.clone()).await;
+        assert!(waits.is_error, "{}", waits.content);
+
+        let left = async || {
+            state
+                .storage
+                .list_pending_by_session(session_id)
+                .await
+                .unwrap()
+        };
+        let questions = left().await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert_says(&questions[0].prompt, &[&folder_name(&working.turn)]);
+        let remember = crate::question::answers_to_remember(&state, &questions[0], scope)
+            .await
+            .unwrap_or_else(|_| panic!("it can be kept"));
+        let yes = SessionQuestionDecision::Allow {
+            scope,
+            remember,
+            reason: None,
+        };
+        let decided = state
+            .storage
+            .decide_session_question(session_id, questions[0].id, yes);
+        decided.await.unwrap();
+
+        let result = working.call("shell", command.clone()).await;
+        assert!(!result.is_error, "{scope:?}: {}", result.content);
+        assert!(working.turn.notes.join("a").exists());
+        assert!(left().await.is_empty(), "{scope:?}");
+        working.end().await;
+    }
+}
+
+/// What was opened beside the call waits again once the person lists it,
+/// though the work has not taken up their yes yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_what_a_left_question_said_ends_its_yes() {
+    let Some(turn) = turn_with(PermissionPreset::Workspace, None, None, asks_about_commands).await
+    else {
+        return;
+    };
+    let state = turn.state.clone();
+    let session_id: Uuid = turn.ctx.session_id().parse().unwrap();
+    let name = turn.notes_name();
+    let command = writes(&turn, "a", json!([name]));
+    let working = turn.at_work(vec![]).await;
+    working.call("shell", command.clone()).await;
+    let left = state.storage.list_pending_by_session(session_id).await;
+    let yes = SessionQuestionDecision::Allow {
+        scope: AnswerScope::Once,
+        remember: Vec::new(),
+        reason: None,
+    };
+    let question = left.unwrap().remove(0);
+    let decided = state
+        .storage
+        .decide_session_question(session_id, question.id, yes);
+    decided.await.unwrap();
+
+    super::listed::put_on_the_list(&state, &name).await;
+
+    let result = working.call("shell", command).await;
+    assert!(result.is_error, "{}", result.content);
+    assert!(!working.turn.notes.join("a").exists());
+    working.end().await;
+}
+
+fn reviewed_writes() -> [(&'static str, swage_config::ResolvedConfig, bool); 8] {
+    use crate::turn::{
+        apply_agent_definition, apply_dispatch_bound, apply_task_definition,
+        apply_workflow_call_tools,
+    };
+
+    let tools = ["file_read".into(), "file_write".into()].into();
+    let mut reviewed = sandboxed_turn_config();
+    reviewed.runtime.tools.permissions.allow = vec!["*".into()];
+    reviewed.runtime.tools.permissions.require_approval =
+        vec![swage_config::RequireApprovalEntry::Simple(
+            "file_write".into(),
+        )];
+    let mut narrow = sandboxed_turn_config();
+    narrow.runtime.tools.permissions.allow = vec!["file_read".into()];
+    let agent = |allow: &[&str]| {
+        let definition = serde_json::from_value(json!({
+            "id":"scribe", "display_name":"Scribe", "description":"", "instructions":"",
+            "tool_permissions":{"allow":allow,"deny":[],"bundles":{}}
+        }))
+        .unwrap();
+        apply_agent_definition(reviewed.clone(), &definition, &reviewed, &tools)
+    };
+    let task = |allow: &[&str], approvals: &[&str]| {
+        serde_json::from_value(json!({
+            "id":"edit", "instructions":"", "created_at":chrono::Utc::now(), "updated_at":chrono::Utc::now(),
+            "tool_permissions":{"allow":allow,"deny":[],"bundles":{},"require_approval":approvals}
+        })).unwrap()
+    };
+    [
+        ("wildcard agent", agent(&["*"]), true),
+        ("limited agent", agent(&["file_read"]), false),
+        ("empty agent", agent(&[]), false),
+        (
+            "task narrows",
+            apply_task_definition(reviewed.clone(), &task(&["file_read"], &[]), &tools).unwrap(),
+            false,
+        ),
+        (
+            "task reviews",
+            apply_task_definition(narrow.clone(), &task(&["*"], &["file_write"]), &tools).unwrap(),
+            false,
+        ),
+        (
+            "worker reviews",
+            apply_dispatch_bound(reviewed.clone(), &narrow, &tools),
+            false,
+        ),
+        (
+            "sender reviews",
+            apply_dispatch_bound(narrow.clone(), &reviewed, &tools),
+            false,
+        ),
+        (
+            "workflow narrows",
+            apply_workflow_call_tools(reviewed.clone(), Some(&[]), &tools),
+            false,
+        ),
+    ]
+}
+
+/// A tool may be absent from the opening and still be named by a call.
+/// Neither side of a handover can drop the other's review by narrowing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn narrowing_the_starting_tools_keeps_each_review() {
+    use PermissionPreset::{TakesWhatItNeeds, Unrestricted, UnrestrictedButAsks, Workspace};
+    let cases = reviewed_writes();
+    for (preset, skip) in [
+        (TakesWhatItNeeds, false),
+        (UnrestrictedButAsks, false),
+        (Workspace, false),
+        (Unrestricted, false),
+        (TakesWhatItNeeds, true),
+    ] {
+        for (source, resolved, offered) in &cases {
+            let adjust = |config: &mut swage_config::ResolvedConfig| {
+                config.dangerously_skip_permissions = skip;
+                config
+                    .runtime
+                    .tools
+                    .permissions
+                    .clone_from(&resolved.runtime.tools.permissions);
+            };
+            let Some(turn) = turn_with(preset, ATTENDED, None, adjust).await else {
+                return;
+            };
+            let case = format!("{source}, {preset:?}, skip={skip}");
+            assert_eq!(
+                turn.dispatcher.offered_tools().contains("file_write"),
+                *offered,
+                "{case}"
+            );
+            let working = turn
+                .at_work(vec![
+                    (Approved, AnswerScope::Once),
+                    (Rejected, AnswerScope::Once),
+                ])
+                .await;
+            let reviews = !skip && preset != Unrestricted;
+            for (name, writes) in [("first", true), ("second", !reviews)] {
+                let file = working.turn.own.join(name);
+                let result = working
+                    .call("file_write", json!({"path":file,"content":"saved"}))
+                    .await;
+                assert_eq!(file.exists(), writes, "{case} {name}: {}", result.content);
+                assert_eq!(
+                    result.is_error, !writes,
+                    "{case} {name}: {}",
+                    result.content
+                );
+            }
+            assert_eq!(working.asked().len(), if reviews { 2 } else { 0 }, "{case}");
+            working.end().await;
+        }
+    }
+}
+
+/// A command can ask for a tool the agent plans to use afterwards. The
+/// permission is for that tool, even though the command raised the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_asking_for_another_tool_names_the_tool_it_would_get() {
+    for (tool, answer, scope) in [
+        ("file_write", Approved, AnswerScope::Once),
+        ("mail", Approved, AnswerScope::Session),
+        ("file_write", Rejected, AnswerScope::Once),
+    ] {
+        let Some(turn) = turn_with(PermissionPreset::Workspace, ATTENDED, None, |config| {
+            config.runtime.tools.permissions.allow = vec!["shell".into()];
+            config.runtime.tools.permissions.require_approval.clear();
+        })
+        .await
+        else {
+            return;
+        };
+        let working = turn.at_work(vec![(answer, scope)]).await;
+        let result = working
+            .call(
+                "shell",
+                json!({
+                    "command": "echo ready", NEEDS: [format!("tool:{tool}")]
+                }),
+            )
+            .await;
+        let allowed = answer == Approved;
+        assert_eq!(result.is_error, !allowed, "{}", result.content);
+        let questions = working.asked();
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        let question = &questions[0];
+        assert_says(question, &[tool]);
+        assert!(!question.contains("run this command"), "{question}");
+        assert!(question.contains("turn"), "{question}");
+        if allowed {
+            let file = working.turn.own.join("later");
+            for _ in 0..2 {
+                let arguments = if tool == "file_write" {
+                    json!({"path":file,"content":"written"})
+                } else {
+                    json!({})
+                };
+                let result = working.call(tool, arguments).await;
+                assert!(!result.is_error, "{}", result.content);
+            }
+            assert_eq!(working.asked().len(), 1);
+            assert_eq!(file.exists(), tool == "file_write");
+        }
+        let kept = working
+            .turn
+            .state
+            .storage
+            .every_remembered_answer()
+            .await
+            .unwrap();
+        if scope.is_once() {
+            assert!(kept.is_empty());
+        } else {
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                kept[0].answer.subject,
+                QuestionSubject::for_resource(&tool_named(tool))
+            );
+        }
+        working.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_left_about_another_tool_only_names_the_command_when_it_too_waits() {
+    for command_waits in [false, true] {
+        let Some(turn) = turn_with(PermissionPreset::Workspace, None, None, |config| {
+            config.runtime.tools.permissions.allow = vec!["shell".into()];
+            config.runtime.tools.permissions.require_approval.clear();
+            if command_waits {
+                asks_about_commands(config);
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let working = turn.at_work(Vec::new()).await;
+        let result = working
+            .call(
+                "shell",
+                json!({
+                    "command": "echo ready", NEEDS: ["tool:file_write"]
+                }),
+            )
+            .await;
+        assert!(result.is_error, "{}", result.content);
+        let [question] = working
+            .turn
+            .state
+            .storage
+            .list_all_pending()
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(question.tool_name.as_deref(), Some("shell"));
+        assert_says(&question.prompt, &["file_write"]);
+        assert_eq!(
+            question.prompt.contains("echo ready"),
+            command_waits,
+            "{}",
+            question.prompt
+        );
+        working.end().await;
+    }
+}

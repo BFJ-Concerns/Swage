@@ -161,6 +161,10 @@ pub struct WorkflowRunEvent {
 pub struct WorkflowRunEventSource {
     pub surface: String,
     pub agent_id: Option<String>,
+    /// What that agent is called where it acted. A run's detail gives it;
+    /// absent elsewhere, and for a source that is no agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_display_name: Option<String>,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
 }

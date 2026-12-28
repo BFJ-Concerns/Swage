@@ -22,10 +22,34 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         be set aside, a running conversation to be stopped, a conversation to be deleted, \
         moved to another model or run with more or less reasoning, or text to be attached to \
         one or taken out of it. Starting a \
-        conversation here makes an empty one, on the agent, model and effort given or the \
-        topic's defaults. Sending a message to one, and running a plugin's control on a \
-        reply, are `conversation_turn`'s. Its permission preset is the \
-        person's to change, from the Permissions menu in the conversation.\n\n\
+        conversation here makes an empty one, on the agent, model, effort and way of running \
+        given or the topic's defaults. You can give one no freer than this conversation's. \
+        Sending a message to one, and running a plugin's control on a \
+        reply, are `conversation_turn`'s. It applies too when they \
+        ask for an agent, you or another conversation's, to work more freely or more \
+        strictly.\n\n\
+        How freely a conversation's agent works is its permission preset, which \
+        `get_permission_preset` reads. From the strictest, each with the name the person \
+        sees:\n\
+        - `workspace`, “Only what you gave it”: it has what the person gave it, and asks for \
+        anything else.\n\
+        - `takes_what_it_needs`, “Gets what it needs”: it has anything else for a turn as soon \
+        as it names it, and asks for what is on the person's list of things that wait for their \
+        yes.\n\
+        - `unrestricted_but_asks`, “No limits, but asks about the short list”: it has \
+        everything, and asks for what is on that list.\n\
+        - `unrestricted`, “No limits”: it runs commands outside the sandbox and asks nothing, \
+        even before changing the limits or the list. Swage tells the person afterwards what \
+        changed. The other presets ask before changing limits unless questions are skipped.\n\
+        With any preset, `ask_before_changes` separately makes each change wait for the \
+        person's yes.\n\n\
+        Use `switch_permission_preset` only when the person asks for a change. Do not suggest \
+        a freer way past a question or a refusal. Send both `preset` and `ask_before_changes`, \
+        keeping whichever they did not ask to change. Omitting `ask_before_changes` turns it \
+        off. Swage asks for any permission the calling turn needs, so you need not ask first. \
+        A change applies from the conversation's next turn, and making another \
+        conversation stricter stops the turn it is running. The list, and the way new \
+        conversations run, are changed with `security_settings`.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \
         the one before it where `before` is true, and continues separately from there; the \
         thread it came from is unchanged. Setting a branch aside keeps its messages and stops \
@@ -37,7 +61,11 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         reply.\n\n\
         A conversation's model applies from its next turn; a turn already running keeps its \
         own. The next request on another model cannot reuse what a provider cached for the \
-        last one, so it can cost more; say so where the person may not expect it.\n\n\
+        last one, so it can cost more; say so where the person may not expect it. When you \
+        change the model of this conversation, or of one the person reaches from a linked \
+        chat, Swage asks them to keep it and puts the old model back after ten minutes unless \
+        they do, so tell them it is on trial until they say \"keep it\", and do not report it \
+        as settled.\n\n\
         A conversation's effort is how hard its model is asked to reason on each turn. \
         `get_conversation_effort` returns the level chosen for it as `effort` and nothing else, \
         and leaves `effort` out where none is chosen and each turn takes its model's default. \
@@ -81,11 +109,14 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         "set_conversation_model",
         "get_conversation_effort",
         "set_conversation_effort",
+        "get_permission_preset",
+        "switch_permission_preset",
         "list_session_materials",
         "create_material",
         "archive_material",
     ],
     admits: &[],
+    limits: |operation, _| operation == "switch_permission_preset",
 };
 
 #[cfg(test)]

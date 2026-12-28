@@ -19,7 +19,8 @@ tool: string,
 action?: string | null, } | { "kind": "skill", name: string, directory: string,
 /**
  * The lowercase hex SHA-384 of the whole bundle, every file's path,
- * mode and bytes, so that a changed file is asked about again.
+ * mode and bytes: the version that was asked about. The copy that is
+ * run is checked against it.
  */
 digest: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "secret", secret_id: string,
 /**
@@ -30,7 +31,7 @@ name: string,
  * The site's origin: its scheme, host and any port of its own,
  * such as `https://example.org`.
  */
-site: string, } | { "kind": "resource", resource: Resource, } | { "kind": "sign_in",
+site: string, } | { "kind": "resource", resource: Resource, } | { "kind": "schedule_needs", schedule_id: string, needs: Array<Resource>, } | { "kind": "sign_in",
 /**
  * The origin of the page: its scheme, host and any port of its own,
  * such as `https://example.org`.
@@ -40,4 +41,8 @@ site: string,
  * The session whose page it is, which a client asks for the page by
  * (`browser_page::OpenBrowserPageRequest`).
  */
-session_id: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
+session_id: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" } | { "kind": "keep_change",
+/**
+ * What was changed, in the person's words.
+ */
+change: string, };

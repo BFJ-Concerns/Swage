@@ -43,10 +43,12 @@ use super::staged_pauses::workflow_cleanup_test_hook;
 /// active-run lock, so from the moment it is accepted the engine is halted,
 /// and a generation whose engine has not started yet never starts it.
 /// `result_taken` is set, under the same lock, once the supervisor has taken
-/// the engine's result: a Stop after it halts the work still draining and
-/// leaves the run's ending the engine's own. The Stop's requester is kept
-/// with it, so a cancelled ending names who stopped the run even where the
-/// request's own record could not be written.
+/// an ending the script came to itself: a Stop after it halts the work still
+/// draining and leaves the run's ending the script's own. A run that parked,
+/// or that the gateway's shutdown halted, has come to no ending, and a Stop
+/// ends it however late it comes. The Stop's requester is kept with it, so
+/// the ending names who stopped the run even where the request's own record
+/// could not be written.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveWorkflowRun {
     stop: CancellationToken,
@@ -66,6 +68,54 @@ impl PartialEq for ActiveWorkflowRun {
     fn eq(&self, other: &Self) -> bool {
         self.stop == other.stop
     }
+}
+
+/// Whether a run may start, settled in one place: under the active-run lock.
+///
+/// A generation is installed before anything of the run is read or started,
+/// in the same hold of the lock that claims the run where it was parked or
+/// interrupted. A Stop is accepted under that lock too. So of a start and a
+/// Stop one always finds the other: a run claimed first has a generation for
+/// the Stop to halt, and a run stopped first is not claimed.
+pub(super) async fn claim_run(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<Option<ActiveWorkflowRun>, swage_core::StorageError> {
+    let mut active = state.active_workflow_runs.lock().await;
+    // The generation that parked may not have let go yet. Its Stop is its
+    // supervisor's to write as the run's ending.
+    if active
+        .get(&run.id)
+        .is_some_and(ActiveWorkflowRun::is_stopped)
+    {
+        return Ok(None);
+    }
+    // The transition is a compare-and-swap on the state the caller read:
+    // losing it means someone else moved the run first, by ending it or by
+    // waking it, and launching would resurrect what they settled.
+    if !state
+        .storage
+        .try_transition_workflow_run_state(run.id, &run.state, "running")
+        .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(install_generation(state, &mut active, run.id)))
+}
+
+fn install_generation(
+    state: &AppState,
+    active: &mut std::collections::HashMap<Uuid, ActiveWorkflowRun>,
+    run_id: Uuid,
+) -> ActiveWorkflowRun {
+    // The engine's halt is a child of the gateway's shutdown, so the gateway
+    // stopping halts each engine at once (see `AppState::workflow_shutdown`);
+    // a person's Stop halts it through the generation. Parking halts it too,
+    // without marking a Stop: the park guard admits no in-flight work or
+    // armed timers, so a park halts nothing else alive.
+    let generation = ActiveWorkflowRun::new(state.workflow_shutdown.child_token());
+    active.insert(run_id, generation.clone());
+    generation
 }
 
 impl ActiveWorkflowRun {
@@ -128,14 +178,6 @@ fn engine_termination_event(run_id: Uuid, reason: swage_workflow::Termination) -
     }
 }
 
-/// What the engine handed back, and whether its halt had been signalled by
-/// the time it did: an engine that returned unhalted ended on its own,
-/// whatever stops the gateway afterwards.
-struct EngineReturn {
-    result: Result<String, swage_workflow::WorkflowEngineError>,
-    halted: bool,
-}
-
 pub(super) async fn launch_existing_run(
     state: AppState,
     record: WorkflowRunRecord,
@@ -145,12 +187,13 @@ pub(super) async fn launch_existing_run(
     launch_existing_run_for_start(state, record, source, delivery_grant, None).await
 }
 
-/// Launch a generation of a run its record already holds as running.
+/// Launch the first generation of a run its record already holds as running.
 ///
 /// The launch runs apart from its caller, so a caller that goes away while
 /// the journal is read cannot leave the run recorded as running with nothing
-/// to run it; and a launch that fails before its engine is installed ends
-/// the run as failed rather than leaving it so.
+/// to run it. A launch that fails before its engine starts ends the run as
+/// failed: its caller is told that the run did not start, so nothing runs
+/// its script later.
 pub(super) async fn launch_existing_run_for_start(
     state: AppState,
     record: WorkflowRunRecord,
@@ -158,73 +201,59 @@ pub(super) async fn launch_existing_run_for_start(
     delivery_grant: Option<Value>,
     served: Option<ServedTurn>,
 ) -> Result<WorkflowRun, ApiError> {
-    launch_detached(
-        state,
-        record,
-        source,
-        delivery_grant,
-        served,
-        UnlaunchedRun::Ends,
-    )
-    .await
-}
-
-/// Launch again a run claimed back to running from `interrupted` or
-/// `parked`, as [`launch_existing_run`] does, except that a launch which
-/// fails before its engine is installed returns the run to `interrupted`
-/// for the next wake pass rather than ending it: its script ran before and
-/// the failure is the launch's, not the run's.
-pub(super) async fn relaunch_existing_run(
-    state: AppState,
-    record: WorkflowRunRecord,
-    source: String,
-    delivery_grant: Option<Value>,
-) -> Result<WorkflowRun, ApiError> {
-    launch_detached(
-        state,
-        record,
-        source,
-        delivery_grant,
-        None,
-        UnlaunchedRun::ReturnsToInterrupted,
-    )
-    .await
-}
-
-/// What becomes of a run whose launch failed before its engine was installed.
-#[derive(Clone, Copy)]
-enum UnlaunchedRun {
-    Ends,
-    ReturnsToInterrupted,
-}
-
-async fn launch_detached(
-    state: AppState,
-    record: WorkflowRunRecord,
-    source: String,
-    delivery_grant: Option<Value>,
-    served: Option<ServedTurn>,
-    unlaunched: UnlaunchedRun,
-) -> Result<WorkflowRun, ApiError> {
     tokio::spawn(async move {
-        let prepared = match prepare_generation(&state, &record).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                match unlaunched {
-                    UnlaunchedRun::Ends => {
-                        fail_unlaunched_run(&state, &record, error.message()).await;
-                    }
-                    UnlaunchedRun::ReturnsToInterrupted => {
-                        return_unlaunched_run(&state, record.id).await;
-                    }
-                }
-                return Err(error);
-            }
+        let generation = {
+            let mut active = state.active_workflow_runs.lock().await;
+            install_generation(&state, &mut active, record.id)
         };
-        Ok(start_generation(state, record, source, delivery_grant, served, prepared).await)
+        match prepare_generation(&state, &record, &generation).await {
+            Ok(prepared) => Ok(start_generation(
+                state,
+                record,
+                source,
+                delivery_grant,
+                served,
+                generation,
+                prepared,
+            )
+            .await),
+            Err(error) => {
+                fail_unlaunched_run(&state, &record, generation, error.message()).await;
+                Err(error)
+            }
+        }
     })
     .await
     .map_err(internal)?
+}
+
+/// Launch again a run claimed by [`claim_run`]. A launch that fails before
+/// its engine starts returns the run to `interrupted` for the next wake pass
+/// rather than ending it: its script ran before, and the failure is the
+/// launch's, not the run's.
+pub(super) async fn relaunch_claimed_run(
+    state: AppState,
+    record: WorkflowRunRecord,
+    source: String,
+    delivery_grant: Option<Value>,
+    generation: ActiveWorkflowRun,
+) -> Result<WorkflowRun, ApiError> {
+    match prepare_generation(&state, &record, &generation).await {
+        Ok(prepared) => Ok(start_generation(
+            state,
+            record,
+            source,
+            delivery_grant,
+            None,
+            generation,
+            prepared,
+        )
+        .await),
+        Err(error) => {
+            return_unlaunched_run(&state, record.id, generation).await;
+            Err(error)
+        }
+    }
 }
 
 /// What a generation reads from the record before anything of it runs.
@@ -238,6 +267,7 @@ struct PreparedGeneration {
 async fn prepare_generation(
     state: &AppState,
     record: &WorkflowRunRecord,
+    generation: &ActiveWorkflowRun,
 ) -> Result<PreparedGeneration, ApiError> {
     let captured_sources_grant = captured_sources_grant_for_run(state, record).await?;
     let started = run_wire(record.clone())?;
@@ -266,6 +296,11 @@ async fn prepare_generation(
         .list_workflow_journal(record.id)
         .await
         .map_err(internal)?;
+    // A composed child whose parent was stopped before this never starts.
+    // One whose parent is stopped after it finds the child's generation.
+    if let Some(stop) = super::child_run::stop_of_its_parent(state, record).await? {
+        generation.request_stop(stop, false);
+    }
     Ok(PreparedGeneration {
         started,
         captured_sources_grant,
@@ -278,9 +313,17 @@ async fn prepare_generation(
 /// takes it up again, rather than leave it recorded as running with no
 /// engine. A write that fails is tried again apart from the caller, so the
 /// wake pass is not held up, until it succeeds; a gateway that stops first
-/// leaves the run `running`, and the next start marks it interrupted.
-pub(super) async fn return_unlaunched_run(state: &AppState, run_id: Uuid) {
+/// leaves the run `running`, and the next start marks it interrupted. The
+/// generation is kept until then, so a Stop meanwhile is accepted, and the
+/// wake pass ends the run with it.
+pub(super) async fn return_unlaunched_run(
+    state: &AppState,
+    run_id: Uuid,
+    generation: ActiveWorkflowRun,
+) {
+    let active = Arc::clone(&state.active_workflow_runs);
     if try_return_unlaunched_run(state, run_id).await {
+        remove_active_workflow_generation(&active, run_id, &generation).await;
         return;
     }
     let state = state.clone();
@@ -288,14 +331,15 @@ pub(super) async fn return_unlaunched_run(state: &AppState, run_id: Uuid) {
         let mut pause = ENDING_RETRY_FIRST;
         loop {
             tokio::select! {
-                () = state.workflow_shutdown.cancelled() => return,
+                () = state.workflow_shutdown.cancelled() => break,
                 () = tokio::time::sleep(pause) => {}
             }
             if try_return_unlaunched_run(&state, run_id).await {
-                return;
+                break;
             }
             pause = (pause * 2).min(ENDING_RETRY_LONGEST);
         }
+        remove_active_workflow_generation(&active, run_id, &generation).await;
     });
 }
 
@@ -322,33 +366,53 @@ async fn try_return_unlaunched_run(state: &AppState, run_id: Uuid) -> bool {
     }
 }
 
-/// End a run whose generation could not be prepared. Where even this write
-/// fails, the run is returned to `interrupted` for the wake pass.
-async fn fail_unlaunched_run(state: &AppState, record: &WorkflowRunRecord, problem: &str) {
+/// End a run whose generation could not be prepared. Where that cannot be
+/// written yet it is tried again apart from the caller, as any ending is, so
+/// a start that was refused is never taken up later.
+async fn fail_unlaunched_run(
+    state: &AppState,
+    record: &WorkflowRunRecord,
+    generation: ActiveWorkflowRun,
+    problem: &str,
+) {
+    {
+        let _active = state.active_workflow_runs.lock().await;
+        generation.result_taken.store(true, Ordering::SeqCst);
+    }
     let error = format!("the workflow run could not be launched: {problem}");
     let handover = serde_json::to_value(degraded_failed_run_handover(Some(&error)))
         .expect("workflow handover serialises to JSON");
-    let ended = finalise_workflow_run(
-        state,
-        record.id,
-        &budget_wire(&record.budget),
-        WorkflowRunOutcome {
-            expected_state: "running",
-            state: "failed",
-            output: None,
-            handover: Some(handover),
-            error: Some(error),
-            cancellation: None,
-            events: Vec::new(),
-        },
-    )
-    .await;
-    match ended {
-        Ok(true) => announce_ending(state, record.id).await,
-        Ok(false) => {}
+    let outcome = WorkflowRunOutcome {
+        expected_state: "running",
+        state: "failed",
+        output: None,
+        handover: Some(handover),
+        error: Some(error),
+        cancellation: None,
+        events: Vec::new(),
+    };
+    let budget = budget_wire(&record.budget);
+    let settle = {
+        let state = state.clone();
+        let run_id = record.id;
+        async move |written: bool| {
+            remove_active_workflow_generation(&state.active_workflow_runs, run_id, &generation)
+                .await;
+            if written {
+                announce_ending(&state, run_id).await;
+            }
+        }
+    };
+    match finalise_workflow_run(state, record.id, &budget, outcome.clone()).await {
+        Ok(written) => settle(written).await,
         Err(problem) => {
-            tracing::warn!(run_id = %record.id, %problem, "could not end a workflow run that failed to launch");
-            return_unlaunched_run(state, record.id).await;
+            tracing::warn!(run_id = %record.id, %problem, "could not end a workflow run that failed to launch; trying again");
+            let state = state.clone();
+            let run_id = record.id;
+            tokio::spawn(async move {
+                let written = write_ending_until_written(&state, run_id, &budget, outcome).await;
+                settle(written).await;
+            });
         }
     }
 }
@@ -441,15 +505,15 @@ pub(super) async fn announce_ending(state: &AppState, run_id: Uuid) {
     }
 }
 
-/// Install a generation and start its engine and supervisor. Nothing here
-/// fails: from the moment the generation is installed, its supervisor is
-/// what ends the run.
+/// Start the engine and supervisor of an installed generation. Nothing here
+/// fails: from here on its supervisor is what ends the run.
 async fn start_generation(
     state: AppState,
     record: WorkflowRunRecord,
     source: String,
     delivery_grant: Option<Value>,
     served: Option<ServedTurn>,
+    generation: ActiveWorkflowRun,
     prepared: PreparedGeneration,
 ) -> WorkflowRun {
     let PreparedGeneration {
@@ -460,18 +524,7 @@ async fn start_generation(
     } = prepared;
     let topic_id = record.topic_id;
     let run_budget = budget_wire(&record.budget);
-    // The engine's halt is a child of the gateway's shutdown, so the gateway
-    // stopping halts each engine at once (see `AppState::workflow_shutdown`);
-    // a person's Stop halts it through the generation. Parking halts it too,
-    // without marking a Stop: the park guard admits no in-flight work or
-    // armed timers, so a park halts nothing else alive.
-    let halt = state.workflow_shutdown.child_token();
-    let generation = ActiveWorkflowRun::new(halt.clone());
-    state
-        .active_workflow_runs
-        .lock()
-        .await
-        .insert(record.id, generation.clone());
+    let halt = generation.halt.clone();
     let _ = state.broadcast.send(ServerEvent::WorkflowRunStarted {
         event: swage_protocol::client::workflow::WorkflowRunStartedEvent {
             run: started.clone(),
@@ -497,7 +550,7 @@ async fn start_generation(
             }
         });
     }
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<EngineReturn>();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let (host_tx, host_rx) = mpsc::unbounded_channel();
     // Terminal budget rows are audit records, not script commands. Keeping
     // them out of positional replay preserves the command sequence when a
@@ -625,8 +678,7 @@ async fn start_generation(
                     ),
                 )
             };
-            let halted = engine_halt.is_cancelled();
-            let _ = result_tx.send(EngineReturn { result, halted });
+            let _ = result_tx.send(result);
         });
     if let Err(problem) = spawned {
         // The thread's closure, and with it the result sender, is dropped:
@@ -650,10 +702,13 @@ async fn start_generation(
 
 /// Settle one generation once its engine hands back its result.
 ///
-/// A Stop accepted before the result ends the run as cancelled. One accepted
-/// while unfinished work still drains halts that work and leaves the run's
-/// ending the engine's own. The generation stays open to Stop until the run's
-/// ending is written, a park is recorded, or the run is left to resume.
+/// A Stop accepted before the result is taken here ends the run as cancelled,
+/// and so does one accepted while a run that was to go on later, parked or
+/// halted by the gateway stopping, winds down. One accepted while unfinished
+/// work still drains behind a script that came to its own ending halts that
+/// work and leaves the ending the script's own. The generation stays open to
+/// Stop until the run's ending is written, a park is recorded, or the run is
+/// left to resume.
 async fn supervise_generation(
     state: AppState,
     run_id: Uuid,
@@ -662,7 +717,7 @@ async fn supervise_generation(
     generation: ActiveWorkflowRun,
     park: CancellationToken,
     generation_ended: CancellationToken,
-    result_rx: tokio::sync::oneshot::Receiver<EngineReturn>,
+    result_rx: tokio::sync::oneshot::Receiver<Result<String, swage_workflow::WorkflowEngineError>>,
     host_task: tokio::task::JoinHandle<()>,
     failed_agent_calls: Arc<
         Mutex<std::collections::HashMap<String, super::handover::FailedAgentCallRef>>,
@@ -671,10 +726,13 @@ async fn supervise_generation(
     let _generation_ended = generation_ended.drop_guard();
     let storage = Arc::clone(&state.storage);
     let active = Arc::clone(&state.active_workflow_runs);
-    let (engine_result, halted) = match result_rx.await {
-        Ok(EngineReturn { result, halted }) => (Ok(result), halted),
-        Err(problem) => (Err(problem), false),
-    };
+    let engine_result = result_rx.await;
+    // An engine halted before its script came to an ending says so, whatever
+    // else was happening: any other result is the script's own.
+    let halted = matches!(
+        &engine_result,
+        Ok(Err(swage_workflow::WorkflowEngineError::Cancelled))
+    );
     #[cfg(test)]
     super::staged_pauses::workflow_pause_test_hook::pause(
         super::staged_pauses::PAUSE_AFTER_ENGINE_RESULT,
@@ -685,7 +743,9 @@ async fn supervise_generation(
     // reading it under the same lock sees a Stop whole or not at all.
     let mut stopped = {
         let _active = active.lock().await;
-        generation.result_taken.store(true, Ordering::SeqCst);
+        generation
+            .result_taken
+            .store(!halted && !park.is_cancelled(), Ordering::SeqCst);
         generation.is_stopped()
     };
     // The engine drops its host sender before producing the result. Drain the
@@ -698,16 +758,19 @@ async fn supervise_generation(
     )
     .await;
     let _ = host_task.await;
-    // A parked run is not terminal: the loop already recorded state `parked`
-    // and its wake time, the engine halted on the park token, and the waker
-    // will relaunch by replay. The generation gives the run up under the
-    // active-run lock, so a Stop that came while it parked is seen here and
-    // ends the parked run, and a later one finds the run parked and no
-    // generation, and ends it in its record.
+    // A run that goes on later has not ended. One that parked is recorded so
+    // with its wake time, and the waker relaunches it by replay. One the
+    // gateway's shutdown halted stays `running`, its in-flight entries
+    // `started`, and the next start marks it interrupted and resumes it from
+    // the journal, as it would after a hard stop. The generation gives the
+    // run up under the active-run lock, so a Stop accepted until then is seen
+    // here and ends the run, and a later one of a parked run finds no
+    // generation and ends it in its record.
     let parked = park.is_cancelled();
-    if parked && !stopped {
-        stopped = release_parked_generation(&active, run_id, &generation).await;
-        if !stopped {
+    let left_to_resume = parked || (halted && state.workflow_shutdown.is_cancelled());
+    if left_to_resume && !stopped {
+        stopped = release_generation(&active, run_id, &generation, true).await;
+        if !stopped && parked {
             let _ = storage
                 .create_audit_event(NewAuditEvent {
                     id: Uuid::new_v4().to_string(),
@@ -722,18 +785,11 @@ async fn supervise_generation(
             let _ = state
                 .broadcast
                 .send(ServerEvent::WorkflowRunUpdated { run_id });
+        }
+        if !stopped {
+            tracing::info!(%run_id, parked, "workflow run left to go on later");
             return;
         }
-    }
-    // A run the gateway's shutdown halted has not ended: it stays `running`,
-    // its in-flight entries `started`, and the next start marks it
-    // interrupted and resumes it from the journal, as it would after a hard
-    // stop. A person's Stop, or an engine that returned before its halt, an
-    // error included, still settles below.
-    if halted && !stopped && !parked && state.workflow_shutdown.is_cancelled() {
-        tracing::info!(%run_id, "workflow run left to resume after the gateway stopped");
-        remove_active_workflow_generation(&active, run_id, &generation).await;
-        return;
     }
     let mut events = Vec::new();
     if let Ok(Err(swage_workflow::WorkflowEngineError::Terminated(reason))) = &engine_result {
@@ -801,20 +857,20 @@ async fn supervise_generation(
     let handover = handover.map(|handover| {
         serde_json::to_value(&handover).expect("workflow handover serialises to JSON")
     });
-    // A cancelled ending names who stopped the run. Where that request's own
-    // record could not be written, it is written with the ending.
+    // A cancelled ending names who stopped the run. Where a Stop's own record
+    // could not be written, it is written with the ending, whichever it is.
     let mut cancellation = None;
-    if run_state == "cancelled"
-        && let Some(requester) = generation.requester()
-    {
+    if let Some(requester) = generation.requester() {
+        let cancelled = run_state == "cancelled";
         if !requester.recorded {
-            events.push(super::cancellation::cancellation_request_event(
-                run_id,
-                dispatched_from,
-                &requester.cancellation,
-            ));
+            let event = if cancelled {
+                super::cancellation::cancellation_request_event
+            } else {
+                super::cancellation::drain_stop_event
+            };
+            events.push(event(run_id, dispatched_from, &requester.cancellation));
         }
-        cancellation = Some(requester.cancellation);
+        cancellation = cancelled.then_some(requester.cancellation);
     }
     let outcome = WorkflowRunOutcome {
         expected_state: if parked { "parked" } else { "running" },
@@ -859,22 +915,11 @@ async fn remove_active_workflow_generation(
     release_generation(active, run_id, generation, false).await;
 }
 
-/// Give the run up from a generation that has parked, unless a Stop was
-/// accepted for it first. Returns whether one was, the generation then kept
-/// until the parked run's cancellation is written.
-async fn release_parked_generation(
-    active: &Mutex<std::collections::HashMap<Uuid, ActiveWorkflowRun>>,
-    run_id: Uuid,
-    generation: &ActiveWorkflowRun,
-) -> bool {
-    release_generation(active, run_id, generation, true).await
-}
-
 /// Remove this generation from the active runs, where it is still the one
 /// installed — a resumed run's replacement is left alone. With
-/// `keep_if_stopped`, a generation a Stop was accepted for is kept, and the
-/// answer is whether one was; the check and the removal share the lock a
-/// Stop is accepted under.
+/// `keep_if_stopped`, a generation a Stop was accepted for is kept until the
+/// run's cancellation is written, and the answer is whether one was; the
+/// check and the removal share the lock a Stop is accepted under.
 async fn release_generation(
     active: &Mutex<std::collections::HashMap<Uuid, ActiveWorkflowRun>>,
     run_id: Uuid,

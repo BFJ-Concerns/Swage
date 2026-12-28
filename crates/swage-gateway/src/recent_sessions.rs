@@ -49,16 +49,7 @@ pub async fn list_recent_sessions(
             .get(&activity.session.topic_id)
             .cloned()
             .unwrap_or((None, "General".to_string()));
-        let workflow_worker = match activity.session.origin {
-            SessionOrigin::WorkflowWorker { run_id } => {
-                let turn = activity
-                    .active_turn
-                    .as_ref()
-                    .or(activity.latest_turn.as_ref());
-                names.worker(run_id, turn.map(|turn| turn.id)).await?
-            }
-            _ => None,
-        };
+        let workflow_worker = names.worker_of(activity).await?;
         Ok(RecentSession {
             id: activity.session.id,
             topic_id,
@@ -165,14 +156,16 @@ pub async fn list_recent_sessions(
                     .map(|schedule| schedule.message)
                     .unwrap_or_else(|| "(schedule removed)".to_string()),
             },
-            Root::WorkflowRun(id) => RecentSessionsSource::WorkflowRun {
-                id,
-                label: state
-                    .storage
-                    .get_workflow_run(id)
-                    .await?
-                    .and_then(|run| run.script_name.or(run.task)),
-            },
+            Root::WorkflowRun(id) => {
+                let run = state.storage.get_workflow_run(id).await?;
+                RecentSessionsSource::WorkflowRun {
+                    id,
+                    given: run
+                        .as_ref()
+                        .and_then(|run| crate::workflow::RunName::of(state, run).given),
+                    label: run.and_then(|run| run.script_name.or(run.task)),
+                }
+            }
         };
         let last_activity = automated
             .iter()
@@ -512,6 +505,91 @@ mod tests {
             panic!("a conversation")
         };
         assert_eq!(session.workflow_worker, None);
+
+        // The topic's own list of sessions, and the list of model calls, tell
+        // the two apart in the same way.
+        let in_topic = crate::service::ConversationService::new(
+            state.storage.clone(),
+            state.topic_store.clone(),
+        )
+        .list_sessions_by_topic(general.id)
+        .await
+        .unwrap();
+        for (worker, (run_id, place, label)) in &expected {
+            let listed = in_topic
+                .iter()
+                .find(|session| session.id == *worker)
+                .expect("the worker is among the topic's sessions");
+            let calls = crate::model_calls::list(
+                &state,
+                swage_protocol::hosting::ModelCallQuery {
+                    session_id: Some(*worker),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let called = calls
+                .sessions
+                .iter()
+                .find(|session| session.id == *worker)
+                .expect("the worker is among the sessions of its calls");
+            for named in [&listed.workflow_worker, &called.workflow_worker] {
+                let named = named.as_ref().expect("it names its run");
+                assert_eq!(named.run_id, *run_id);
+                assert_eq!(named.run_name, "survey");
+                assert_eq!(named.run_given.as_deref(), Some(*place));
+                assert_eq!(named.label.as_deref(), *label);
+            }
+        }
+        let own = in_topic
+            .iter()
+            .find(|session| session.id == conversation)
+            .expect("the conversation");
+        assert_eq!(own.workflow_worker, None);
+    }
+
+    /// Two runs of one script that no conversation started head a group
+    /// each, and the groups are told apart by what each run was given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_nobody_s_conversation_started_are_told_apart_by_what_each_was_given() {
+        let (state, storage) = make_state();
+        let general = storage.general_scope().await.unwrap();
+        let mut given = std::collections::HashMap::new();
+        for place in ["Bath", "Wells"] {
+            let run = storage
+                .create_workflow_run(NewWorkflowRun {
+                    inline_workflow_name: Some("survey".into()),
+                    args: serde_json::json!({ "place": place }),
+                    ..swage_storage::fixtures::new_workflow_run(general.id)
+                })
+                .await
+                .expect("run");
+            open(
+                &storage,
+                general.id,
+                SessionOrigin::WorkflowWorker { run_id: run.id },
+            )
+            .await;
+            given.insert(run.id, place);
+        }
+
+        let response = list_recent_sessions(&state, SessionListing::default())
+            .await
+            .unwrap();
+        assert_eq!(response.entries.len(), 2, "{:?}", entry_ids(&response));
+        for entry in &response.entries {
+            let RecentSessionsSource::WorkflowRun {
+                id,
+                label,
+                given: started_with,
+            } = &entry.source
+            else {
+                panic!("a run heads each group: {:?}", entry_ids(&response));
+            };
+            assert_eq!(label.as_deref(), Some("survey"));
+            assert_eq!(started_with.as_deref(), Some(given[id]));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -567,6 +645,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
@@ -848,6 +927,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap()

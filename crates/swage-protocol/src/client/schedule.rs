@@ -13,6 +13,7 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::delivery::{DeliveryRoutingRequest, DeliveryTarget};
+use super::question::QuestionSubject;
 
 /// When a schedule fires.
 ///
@@ -156,6 +157,14 @@ pub struct ScheduleScript {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number | null")]
     pub timeout_secs: Option<u64>,
+    /// What the script needs that its agent does not have, each thing by its
+    /// name, such as `folder:/srv/notes`. A script has no model behind it to
+    /// name what it lacks, so it is named here once, and each run asks for it
+    /// before the script starts. A run that cannot have one of them fails
+    /// with none of the script run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub needs: Vec<String>,
 }
 
 /// What a schedule does once its script has ended well.
@@ -522,6 +531,11 @@ pub struct Schedule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub gate_warnings: Vec<GateWarning>,
+    /// What the person has allowed every run of it. A change to its
+    /// instructions takes nothing from this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub allowed: Vec<QuestionSubject>,
     pub script: Option<ScheduleScript>,
     /// The latest run of this schedule's script: when it ran, whether it
     /// failed, and the opening of what it wrote. A running script stays visible

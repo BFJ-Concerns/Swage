@@ -51,6 +51,26 @@ pub(crate) async fn announce_expiry(
         )
         .await;
     crate::service::announce_session_updated(&state.broadcast, session_id);
+    super::waiting::follow_up(state, question.id).await;
+}
+
+/// Take `question` off every view: it was closed with no answer because
+/// another takes its place.
+pub(crate) async fn announce_closed(
+    state: &AppState,
+    session_id: Uuid,
+    question: &ApprovalRequest,
+) {
+    state
+        .send_to_session(
+            session_id,
+            &crate::websocket::ServerEvent::ApprovalExpired {
+                approval_id: question.id,
+                timeout_policy: question.timeout_policy.to_string(),
+            },
+        )
+        .await;
+    crate::service::announce_session_updated(&state.broadcast, session_id);
 }
 
 /// Wake a pending question at its persisted deadline. The transaction also
@@ -94,7 +114,16 @@ pub(crate) fn arm(state: &AppState, question: &ApprovalRequest) {
     });
 }
 
+/// Start the timers of the open questions as the gateway starts, and do what
+/// the answers to settled ones still call for.
 pub(crate) async fn restore_timers(state: &AppState) -> Result<(), swage_core::StorageError> {
+    let due = state.storage.questions_to_follow_up().await?;
+    let following = state.clone();
+    tokio::spawn(async move {
+        for question in due {
+            super::waiting::follow_up(&following, question.id).await;
+        }
+    });
     for question in state.storage.list_all_pending().await? {
         arm(state, &question);
     }

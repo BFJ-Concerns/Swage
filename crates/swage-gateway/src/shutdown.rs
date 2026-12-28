@@ -234,6 +234,23 @@ pub async fn shutdown_active_turns(state: &AppState) {
     // distinguish shutdown from failure.
     state.turn_endings_sealed.cancel();
     state.workflow_shutdown.cancel();
+    // A question a turn waits on goes on waiting without it.
+    for held in &turns {
+        let kept = async {
+            for question in state
+                .storage
+                .list_pending_by_session(held.session_id)
+                .await?
+            {
+                crate::question::waiting::keep_through_restart(state.storage.as_ref(), &question)
+                    .await?;
+            }
+            Ok::<_, swage_core::StorageError>(())
+        };
+        if let Err(error) = kept.await {
+            warn!(session_id = %held.session_id, %error, "failed to keep a waiting question through shutdown");
+        }
+    }
     for held in &turns {
         held.token.cancel();
     }
@@ -664,6 +681,7 @@ async fn resume_delegating_parent(
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids,
+                limits_handed_on: parent.attribution.limits_handed_on.clone(),
             },
         )
         .await?;
@@ -709,6 +727,8 @@ pub struct ApprovalRecoveryCounts {
     /// Questions still waiting for an answer when the gateway stopped,
     /// with no timer or one that had not run out (turn set to Interrupted).
     pub unanswered_at_restart: u64,
+    /// Questions left open to their conversations, their turns ended.
+    pub left_waiting: u64,
     /// Approvals cleaned up because their parent turn no longer exists
     /// (deleted during downtime).
     pub orphaned_cleaned: u64,
@@ -716,7 +736,9 @@ pub struct ApprovalRecoveryCounts {
 
 /// Expire questions whose turn or reply action stopped with the gateway,
 /// interrupt any waiting turn and clean up questions whose parent was lost.
-/// A session question remains pending across a restart until its deadline.
+/// A session question is left as it is, also past its deadline: the timers
+/// [`crate::question::deadline::restore_timers`] starts settle it, with what
+/// follows from its running out.
 ///
 /// Errors during individual approval/turn updates are logged and skipped
 /// (fail-open) — a single storage problem should not prevent the rest of
@@ -734,22 +756,7 @@ pub async fn recover_expired_approvals(
 
     for approval in pending {
         let timed_out = approval.timeout_at.is_some_and(|deadline| deadline <= now);
-        if let QuestionOwner::Session(session_id) = approval.owner {
-            match storage
-                .refresh_session_question(session_id, approval.id)
-                .await
-            {
-                Ok(swage_storage::model::SessionQuestionResult::ExpiredNow) => {
-                    match approval.timeout_policy {
-                        ApprovalTimeoutPolicy::Reject => counts.rejected_by_timeout += 1,
-                        ApprovalTimeoutPolicy::Interrupt => counts.interrupted_by_timeout += 1,
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!(approval_id = %approval.id, %error, "failed to expire a session question during startup recovery")
-                }
-            }
+        if matches!(approval.owner, QuestionOwner::Session(_)) {
             continue;
         }
         let reason = if timed_out {
@@ -757,6 +764,31 @@ pub async fn recover_expired_approvals(
         } else {
             "the gateway restarted before the question was answered"
         };
+
+        // A question that can go on waiting is left to its conversation; the
+        // turn that asked it still ends here.
+        if !timed_out && let QuestionOwner::Turn(turn_id) = approval.owner {
+            match crate::question::waiting::keep_through_restart(storage, &approval).await {
+                Ok(true) => {
+                    counts.left_waiting += 1;
+                    if let Err(error) = storage
+                        .end_turn_with_reason(
+                            turn_id,
+                            TurnState::Interrupted,
+                            "the gateway restarted while the turn waited for an answer; the question is still open",
+                        )
+                        .await
+                    {
+                        warn!(approval_id = %approval.id, %turn_id, %error, "failed to interrupt the turn whose question is still open");
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(approval_id = %approval.id, %error, "failed to keep a question through the restart")
+                }
+            }
+        }
 
         // Attempt to mark the approval as Expired. Returns false if it was
         // already in a terminal state (e.g., decided just before shutdown).
@@ -1054,6 +1086,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1677,6 +1710,7 @@ mod tests {
                     attachments: Vec::new(),
                     schedule_run_id: None,
                     channel_message_ids: Vec::new(),
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
@@ -1928,6 +1962,7 @@ mod tests {
                     attachments: Vec::new(),
                     schedule_run_id: None,
                     channel_message_ids,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
@@ -2027,6 +2062,7 @@ mod tests {
             attachments: Vec::new(),
             schedule_run_id: None,
             channel_message_ids: vec![rows[0].id],
+            limits_handed_on: Some(serde_json::json!({"preset": "workspace"})),
         };
         storage.enqueue_turn_input(input).await.unwrap();
         let original = storage
@@ -2131,6 +2167,11 @@ mod tests {
         assert_eq!(
             continued.channel_origins, original.channel_origins,
             "the continuation's reply must reach the originating chat"
+        );
+        assert!(original.turn.attribution.limits_handed_on.is_some());
+        assert_eq!(
+            continued.turn.attribution.limits_handed_on, original.turn.attribution.limits_handed_on,
+            "the continuation is held to the limits its work came with"
         );
         let linked = storage
             .list_channel_messages_by_turn(continued.turn.id)
@@ -2511,6 +2552,7 @@ mod tests {
                     attachments: Vec::new(),
                     schedule_run_id: None,
                     channel_message_ids: Vec::new(),
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
@@ -3525,6 +3567,7 @@ mod tests {
                 context: None,
                 timeout_at,
                 timeout_policy,
+                place: None,
             })
             .await
             .unwrap();
@@ -3610,10 +3653,10 @@ mod tests {
     }
 
     /// A question still waiting when the gateway stopped — within its timer
-    /// or with none — has no gate left to answer: it is settled, saying the
-    /// gateway restarted, and its turn interrupted.
+    /// or with none — has no gate left to answer: its turn is interrupted, and
+    /// it goes on waiting in its conversation.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_question_left_waiting_is_settled_at_restart() {
+    async fn a_question_left_waiting_is_still_open_after_a_restart() {
         use swage_core::ApprovalTimeoutPolicy;
         use swage_storage::model::{ApprovalState, TurnState};
         use swage_storage::store::{ApprovalStore, TurnStore};
@@ -3635,21 +3678,22 @@ mod tests {
                 .expect("recovery should not fail");
 
             let approval = storage.get_approval(approval_id).await.unwrap().unwrap();
-            assert_eq!(approval.state, ApprovalState::Expired);
-            assert_eq!(
-                approval.decision_reason.as_deref(),
-                Some("the gateway restarted before the question was answered")
-            );
+            assert_eq!(approval.state, ApprovalState::Pending);
+            assert!(matches!(
+                approval.owner,
+                swage_protocol::client::question::QuestionOwner::Session(_)
+            ));
             let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
             assert_eq!(turn.state, TurnState::Interrupted);
             assert_interruption_audit(
                 &storage,
                 turn_id,
-                "the gateway restarted before the question was answered",
+                "the gateway restarted while the turn waited for an answer; the question is still open",
             )
             .await;
 
-            assert_eq!(counts.unanswered_at_restart, 1);
+            assert_eq!(counts.left_waiting, 1);
+            assert_eq!(counts.unanswered_at_restart, 0);
             assert_eq!(counts.rejected_by_timeout, 0);
         }
     }

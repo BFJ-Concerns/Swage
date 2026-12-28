@@ -268,20 +268,6 @@ async fn deleting_the_conversation_between_leaves_the_work_the_agents() {
             "{error}"
         );
     }
-    let agent: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
-        tool: "pending_question",
-        session_id,
-        agent_id: "gateway".into(),
-        policy: None,
-        turn_id: None,
-        reply_control: None,
-    }
-    .into();
-    assert!(
-        crate::stand_in::refuse_own_work(&state, &agent, Some(last))
-            .await
-            .is_err()
-    );
     resource_tool("workflow_question")
         .execute(answer(&run, hold, "ship"), &context(&state, stranger))
         .await
@@ -337,4 +323,149 @@ async fn nobody_is_asked_to_allow_an_answer_to_the_agents_own_run() {
     .expect("and told what it answers");
     assert!(told.contains("Ship it?"), "{told}");
     assert!(told.contains("Which birds sing at night?"), "{told}");
+}
+
+/// A question `run` asked by event: "Land it?", answered `land` or `park`
+/// by an event that repeats the nonce `triage-1`.
+async fn asked_by_event(state: &AppState, run: &WorkflowRunRecord) {
+    let entry = journal_entry(state, run, 2, "event", json!({})).await;
+    state
+        .storage
+        .complete_workflow_journal_entry(entry, Value::Null)
+        .await
+        .expect("the question is posted");
+    state
+        .storage
+        .create_workflow_run_event(swage_storage::NewWorkflowRunEvent {
+            run_id: run.id,
+            journal_entry_id: entry,
+            kind: "decision.needed".into(),
+            payload: json!({"nonce": "triage-1", "content": "Land it?",
+                            "options": ["land", "park"]}),
+            source_surface: "script".into(),
+            source_agent_id: None,
+            source_session_id: None,
+            source_turn_id: None,
+        })
+        .await
+        .expect("a question asked by event");
+}
+
+async fn journal_entry(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+    seq: u64,
+    kind: &str,
+    request: Value,
+) -> Uuid {
+    state
+        .storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id: run.id,
+            seq,
+            kind: kind.into(),
+            args_hash: swage_workflow::journal_args_hash(&request),
+            request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("a journal entry")
+        .id
+}
+
+fn sent(run: &WorkflowRunRecord, kind: &str, payload: Value) -> Value {
+    json!({"operation": "post_workflow_run_event", "path": {"id": run.id},
+           "body": {"kind": kind, "payload": payload}})
+}
+
+/// What the person asked to allow `call` is told beneath the question.
+async fn told(state: &AppState, session_id: Uuid, call: Value) -> String {
+    put_to_the_person(state, session_id, "workflow_question", call)
+        .await
+        .expect("the person is asked")
+        .expect("and told what the call does")
+}
+
+/// The person allows an answer for what the run asked. An event the run's
+/// script would not take as that answer is not presented as one, whatever
+/// it repeats of the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_event_the_run_takes_as_the_answer_is_called_one() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = persons_conversation(&state).await;
+    let run = run_elsewhere(&state, Some(other)).await;
+    asked_by_event(&state, &run).await;
+    journal_entry(
+        &state,
+        &run,
+        3,
+        "await_event",
+        json!({"kinds": ["decision.answer"]}),
+    )
+    .await;
+
+    let answer = sent(
+        &run,
+        "decision.answer",
+        json!({"nonce": "triage-1", "verdict": "land", "note": "Go on"}),
+    );
+    assert!(told(&state, session_id, answer).await.contains("Land it?"));
+
+    for (kind, payload) in [
+        // Another kind of event that happens to carry the nonce.
+        (
+            "report.ready",
+            json!({"nonce": "triage-1", "verdict": "land"}),
+        ),
+        // An answer the question does not offer, which the script passes over.
+        (
+            "decision.answer",
+            json!({"nonce": "triage-1", "verdict": "ship"}),
+        ),
+        (
+            "decision.answer",
+            json!({"nonce": "triage-1", "verdict": "land", "note": 7}),
+        ),
+        (
+            "decision.answer",
+            json!({"nonce": "another", "verdict": "land"}),
+        ),
+    ] {
+        let told = told(&state, session_id, sent(&run, kind, payload.clone())).await;
+        assert!(
+            !told.contains("Land it?"),
+            "{kind} {payload} is no answer: {told}"
+        );
+        assert!(told.contains(kind), "{told}");
+        assert!(told.contains("Which birds sing at night?"), "{told}");
+    }
+}
+
+/// An event goes to a run whether or not the run is waiting for one of its
+/// kind, and the person is told which.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_is_told_whether_the_run_is_waiting_for_an_event() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let other = persons_conversation(&state).await;
+    let run = run_elsewhere(&state, Some(other)).await;
+    let report = sent(&run, "report.ready", json!({"pages": 3}));
+
+    let unawaited = told(&state, session_id, report.clone()).await;
+    journal_entry(
+        &state,
+        &run,
+        1,
+        "await_event",
+        json!({"kinds": ["report.ready", "report.failed"]}),
+    )
+    .await;
+    let awaited = told(&state, session_id, report).await;
+
+    assert!(unawaited.contains("not waiting"), "{unawaited}");
+    assert!(!awaited.contains("not waiting"), "{awaited}");
+    for told in [&unawaited, &awaited] {
+        assert!(told.contains("report.ready"), "{told}");
+    }
 }

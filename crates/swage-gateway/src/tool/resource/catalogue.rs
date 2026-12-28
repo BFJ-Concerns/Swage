@@ -6,6 +6,8 @@
 //! [`SERVED_BY_A_SIBLING`], where a sibling route in a resource makes the
 //! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`] or
 //! [`THE_PERSONS_ALONE`], each with the reason; or [`WITHOUT_A_RESOURCE`].
+//! What an agent may not decide for itself waits for the person's yes, so
+//! none is kept from agents but what is itself the person's answer.
 //! A route added to the manifest therefore cannot be left out unnoticed.
 
 use super::ResourceRoutes;
@@ -55,16 +57,15 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
     ),
 ];
 
-/// Changes the person makes that no agent makes for them, whatever it is
-/// granted, each with why. None is owed a resource, and none may be reached
+/// What the person says or does in answer to an agent, which no agent does
+/// for them, each with why. None is owed a resource, and none may be reached
 /// through a tool written by hand either.
 #[cfg(test)]
 const THE_PERSONS_ALONE: &[(&str, &str)] = &[
     (
-        "switch_permission_preset",
-        "The preset is what holds a conversation's agent to what the person allowed. \
-         One an agent could lift, from its own conversation or from another's, \
-         would check nothing.",
+        "answer_setup",
+        "A new install asks the person how its agents run, and an agent's \
+         answer would leave them unasked.",
     ),
     (
         "store_requested_login",
@@ -214,34 +215,14 @@ mod tests {
     }
 
     /// What [`crate::stand_in`] asks of a resource before any handler
-    /// runs: no wildcard and no shipped bundle grants it, and a session
-    /// that reviews calls asks before every change it makes.
+    /// runs: every change it makes waits for the person's yes.
     #[test]
-    fn a_resource_that_stands_in_for_the_person_is_granted_by_name_and_asked_about_each_change() {
+    fn a_resource_that_stands_in_for_the_person_is_asked_about_each_change() {
         let manifest = routes();
-        let bundles = swage_config::ResolvedConfig::default()
-            .runtime
-            .tools
-            .permissions
-            .bundles;
-        assert!(
-            bundles.contains_key("configuration"),
-            "the shipped bundles were not read"
-        );
         for resource in RESOURCES {
             let kind = resource.resource.kind();
             if !swage_tool::configuration::STAND_INS.contains(&resource.resource) {
                 continue;
-            }
-            assert!(
-                swage_tool::permission::EXPLICIT_GRANT_TOOLS.contains(&kind),
-                "{kind} would be granted by a wildcard"
-            );
-            for (bundle, tools) in &bundles {
-                assert!(
-                    !tools.iter().any(|tool| tool == kind),
-                    "{kind} is in the shipped bundle {bundle}"
-                );
             }
             let tool = ResourceTool::new(resource, &manifest);
             for route in tool.operations.iter().filter(|route| !reads(route)) {

@@ -13,7 +13,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::ipc::message::IpcMessage;
 
-const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Room for a tool's largest output, and for what a result says of the text
+/// around its cuts.
+const MAX_IPC_MESSAGE_BYTES: usize = (1024 + 256) * 1024;
 
 // ---------------------------------------------------------------------------
 // IpcTransport

@@ -3,7 +3,13 @@ import type { AnswerScope } from "./AnswerScope";
 import type { QuestionSubject } from "./QuestionSubject";
 import type { ReplyActionRef } from "./ReplyActionRef";
 
-export type ApprovalSummary = { id: string, agent_id: string,
+export type ApprovalSummary = { id: string,
+/**
+ * The conversation whose work asks, whichever part of it waits for the
+ * answer. Absent where that conversation is no longer stored, and in a
+ * turn's own stream, which is read from its conversation.
+ */
+conversation_id?: string | null, agent_id: string,
 /**
  * What the person is asked to allow.
  */
@@ -15,4 +21,13 @@ offered: Array<AnswerScope>, tool_name?: string | null,
 /**
  * That call's parsed arguments, shown with the question.
  */
-tool_arguments?: unknown, prompt: string, timeout_at?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });
+tool_arguments?: unknown, prompt: string, timeout_at?: string | null,
+/**
+ * The turn whose call met the question, which it keeps when the question
+ * is left to its conversation.
+ */
+asked_in_turn?: string | null,
+/**
+ * The schedule whose work asks.
+ */
+schedule_id?: string | null, } & ({ "turn_id": string } | { "reply_action": ReplyActionRef } | { "session_id": string });

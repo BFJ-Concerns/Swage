@@ -33,6 +33,7 @@ async fn workflow_composition_resolves_a_shipped_carried_child() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent");
@@ -116,6 +117,7 @@ async fn composed_shipped_workflow_retains_embedded_source_and_skill_attribution
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent");
@@ -170,6 +172,7 @@ async fn composed_run_executes_the_child_and_journals_its_output() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -182,6 +185,7 @@ async fn composed_run_executes_the_child_and_journals_its_output() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -273,6 +277,7 @@ async fn a_child_run_cannot_compose_further() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("grandchild script");
@@ -286,6 +291,7 @@ async fn a_child_run_cannot_compose_further() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -298,6 +304,7 @@ async fn a_child_run_cannot_compose_further() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -337,6 +344,7 @@ return { got: args.target };"#
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -357,6 +365,7 @@ return { got: args.target };"#
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -480,6 +489,7 @@ return workerModel("reviewer");"#;
                 delivery_grant: None,
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits_handed_on: None,
             })
             .await
             .expect("primary child");
@@ -496,6 +506,7 @@ return workerModel("reviewer");"#;
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("fallback child");
@@ -685,6 +696,7 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -697,6 +709,7 @@ async fn a_parked_child_is_waited_for_and_ends_with_its_stopped_parent() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -790,6 +803,7 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -802,6 +816,7 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -855,6 +870,7 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -867,6 +883,7 @@ async fn a_child_whose_stop_fails_to_write_is_stopped_before_its_parent_ends() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -1160,6 +1177,7 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("child script");
@@ -1172,6 +1190,7 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("parent script");
@@ -1256,5 +1275,140 @@ async fn a_running_child_whose_stop_cannot_be_recorded_ends_in_its_parent_s_name
         workflow_audit_kinds(&storage, child.id)
             .await
             .contains(&"cancellation_requested".to_string())
+    );
+}
+
+/// A child launched as its parent's Stop is accepted never runs its script:
+/// it ends in its parent's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_launched_after_its_parent_was_stopped_never_runs() {
+    let (state, storage) = workflow_test_state();
+    let (_parent, child) = recorded_parent_and_child(&storage, "cancelled").await;
+    let source = child.source.clone().expect("source");
+    crate::workflow::engine_supervision::launch_existing_run(
+        state.clone(),
+        child.clone(),
+        source,
+        None,
+    )
+    .await
+    .expect("launch");
+    wait_for_terminal(&state, child.id).await;
+
+    let ended = storage.get_workflow_run(child.id).await.unwrap().unwrap();
+    assert_ended_for_its_parent(
+        &ended,
+        &storage.list_workflow_journal(child.id).await.unwrap(),
+    );
+}
+
+/// Stopping an interrupted parent stops the child the gateway took up again
+/// before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_an_interrupted_parent_stops_its_child_already_running_again() {
+    let (state, storage) = workflow_test_state();
+    let (parent, child) = recorded_parent_and_child(&storage, "interrupted").await;
+    let request = serde_json::json!({"name": "child", "args": {}});
+    storage
+        .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+            run_id: parent.id,
+            seq: 0,
+            kind: "workflow_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&request),
+            request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("the parent's call");
+    crate::workflow::engine_supervision::launch_existing_run(
+        state.clone(),
+        child.clone(),
+        "for (;;) await wait({ timerMs: 25 });".into(),
+        None,
+    )
+    .await
+    .expect("the child goes on first");
+
+    crate::workflow::cancellation::cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(parent.id),
+    )
+    .await
+    .expect("stop the parent");
+    let ended = crate::workflow::test_support::wait_for_run_state_in(
+        &storage,
+        child.id,
+        &["cancelled", "completed", "failed"],
+    )
+    .await;
+    assert_eq!(ended.state, "cancelled", "{:?}", ended.error_message);
+}
+
+/// What a script heard of its child's failure is in its journal, so a script
+/// that caught it and went on hears the same when it is taken up again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_child_failure_is_journalled() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    let script = async |name: &str, source: &str| {
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic.id,
+                name: name.into(),
+                description: String::new(),
+                source: source.into(),
+                delivery_grant: None,
+                captured_sources_grant: Default::default(),
+                authoring_session_id: None,
+                limits_handed_on: None,
+            })
+            .await
+            .expect("script")
+            .0
+    };
+    script("child", "throw new Error('no luck');").await;
+    let parent = script(
+        "parent",
+        "try { return await workflow('child', {}); } catch (error) { return error.message; }",
+    )
+    .await;
+    let Json(started) = start_saved_run(
+        State(state.clone()),
+        Path(parent.id),
+        Json(StartWorkflowRunRequest {
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_terminal(&state, started.id).await;
+
+    let heard = storage
+        .get_workflow_run(started.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .final_output
+        .expect("the parent caught the failure");
+    let journal = storage.list_workflow_journal(started.id).await.unwrap();
+    let call = journal
+        .iter()
+        .find(|entry| entry.kind == "workflow_call")
+        .expect("workflow_call entry");
+    assert!(
+        call.termination.is_none(),
+        "the call ended before the run did"
+    );
+    assert!(
+        call.error_message
+            .as_deref()
+            .is_some_and(|error| error.ends_with(heard.as_str().expect("message"))),
+        "{:?}",
+        call.error_message
     );
 }

@@ -18,8 +18,7 @@
 //! records the change under the kind.
 //!
 //! A domain through which an agent acts with the person's authority in a
-//! session that is not its own is also listed in [`STAND_INS`], which is
-//! what holds it to a grant made by name.
+//! session that is not its own is also listed in [`STAND_INS`].
 
 /// One configurable domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,14 +118,11 @@ pub const RESOURCES: &[ConfigurationResource] = &[
 /// The resources through which an agent stands in for the person in a
 /// session that is not its own. What the agent does there runs on that
 /// session's authority and not on the agent's: a turn it starts has the
-/// other conversation's agent and grants, and a question it answers lets
-/// through a call the other session's checks held back. A question it
-/// answers for a workflow run decides what that run's workers do. No wildcard grants
-/// one ([`crate::permission::EXPLICIT_GRANT_TOOLS`]) and no shipped bundle
-/// holds one, so an agent has one only where a person named it. What else
-/// each is held to, and where, is `swage_gateway::stand_in`'s to say.
-pub const STAND_INS: &[ConfigurationResource] =
-    &[CONVERSATION_TURN, PENDING_QUESTION, WORKFLOW_QUESTION];
+/// other conversation's agent and grants, and a question it answers for a
+/// workflow run decides what that run's workers do. So each change made
+/// through one waits for the person's yes. What else each is held to, and
+/// where, is `swage_gateway::stand_in`'s to say.
+pub const STAND_INS: &[ConfigurationResource] = &[CONVERSATION_TURN, WORKFLOW_QUESTION];
 
 #[cfg(test)]
 mod tests {

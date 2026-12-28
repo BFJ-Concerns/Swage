@@ -17,6 +17,141 @@ use crate::subscription::SubscriptionState;
 use crate::test_support::{MultiRoundMockProvider, SwageHomeGuard};
 use crate::turn::process_turn;
 
+/// The person says yes, once, to each change of what limits agents. Returns
+/// the questions they allowed.
+async fn says_yes_until_the_turn_ends(
+    state: &AppState,
+    storage: &swage_storage::SqliteStorage,
+    thread_id: Uuid,
+) -> Vec<String> {
+    let mut allowed = Vec::new();
+    loop {
+        for question in storage.list_all_pending().await.unwrap() {
+            let decision =
+                serde_json::from_value(json!({"decision": "approved", "scope": "once"})).unwrap();
+            if crate::approval_scope::decide_approval(state, &question, decision)
+                .await
+                .is_ok()
+            {
+                allowed.push(question.prompt);
+            }
+        }
+        if storage.list_turns_by_thread(thread_id).await.unwrap()[..]
+            .iter()
+            .any(|turn| turn.state == TurnState::Completed)
+        {
+            return allowed;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Someone who can only speak to a conversation that asks before every change
+/// has it stop asking by telling its agent and saying yes, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_that_asks_before_changes_stops_by_the_persons_yes() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let home = SwageHomeGuard::new();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(new_session(general.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let call = |id: &str, tool: &str, arguments| StreamChunk::ToolUse {
+        call_id: id.into(),
+        name: tool.into(),
+        arguments,
+    };
+    let done = || StreamChunk::Done {
+        finish_reason: None,
+    };
+    let provider = Arc::new(MultiRoundMockProvider::new(vec![
+        vec![
+            call(
+                "loosen",
+                "conversation",
+                json!({
+                    "operation": "switch_permission_preset",
+                    "path": {"id": session.id},
+                    "body": {"preset": "workspace"},
+                }),
+            ),
+            done(),
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "This conversation can change things now.".into(),
+            },
+            done(),
+        ],
+    ]));
+    let config = swage_config::ResolvedConfig {
+        permission_preset: PermissionPreset::Workspace,
+        ask_before_changes: true,
+        ..Default::default()
+    };
+    let dispatcher =
+        crate::startup::build_tool_dispatcher_with_browser(&config, storage.clone(), false);
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        provider,
+        config,
+        dispatcher,
+        None,
+        home.path().to_path_buf(),
+    )
+    .with_test_sandbox();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (turn, allowed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            Box::pin(process_turn(
+                &state,
+                session.id,
+                None,
+                "Let yourself change things here.",
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )),
+            Box::pin(says_yes_until_the_turn_ends(&state, &storage, thread.id)),
+        )
+    })
+    .await
+    .expect("the turn ends");
+    turn.unwrap();
+
+    let [question] = allowed.as_slice() else {
+        panic!("the switch is asked about once: {allowed:?}");
+    };
+    assert!(question.contains("this conversation"), "{question}");
+    assert!(
+        question.contains("does not ask you before each change"),
+        "{question}"
+    );
+    let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
+    let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
+    let status = &calls[0].status;
+    assert_eq!(status.as_deref(), Some("success"));
+    let now = crate::permission_preset::read(&state, session.id)
+        .await
+        .unwrap();
+    let now = serde_json::to_value(now).unwrap();
+    assert_eq!(now["preset"], "workspace");
+    assert_eq!(now["ask_before_changes"], false, "{now}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_the_person() {
     let home = SwageHomeGuard::new();
@@ -132,7 +267,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
         StreamChunk::ToolUse {
             call_id: "tighten".into(),
             name: "security_settings".into(),
-            arguments: json!({"action": "save", "scope": "session", "permission_preset": "read_only"}),
+            arguments: json!({"action": "save", "scope": "session", "ask_before_changes": true}),
         },
         StreamChunk::ToolUse {
             call_id: "later".into(),
@@ -174,25 +309,34 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
     .with_test_sandbox();
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        process_turn(
-            &state,
-            session.id,
-            None,
-            "Switch this session to read-only.",
-            tx,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-            None,
-        ),
-    )
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            Box::pin(process_turn(
+                &state,
+                session.id,
+                None,
+                "Switch this session to read-only.",
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )),
+            Box::pin(says_yes_until_the_turn_ends(&state, &storage, thread.id)),
+        )
+    })
     .await;
     if result.is_err() {
         let pending = storage.list_all_pending().await.unwrap();
         let subjects: Vec<_> = pending.iter().map(|question| &question.subject).collect();
         panic!("configuration turn did not finish, pending questions: {subjects:?}");
     }
-    result.unwrap().unwrap();
+    let (turn_result, allowed) = result.unwrap();
+    turn_result.unwrap();
+    assert!(
+        allowed
+            .iter()
+            .any(|question| question.contains("the topic “Research”")),
+        "{allowed:?}"
+    );
 
     let turn = storage
         .list_turns_by_thread(thread.id)
@@ -260,7 +404,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
                 .model_result
                 .as_deref()
                 .unwrap()
-                .contains("is the person's to change"),
+                .contains("`switch_permission_preset` of `conversation`"),
             "{id}: {refused:?}"
         );
     }

@@ -1,8 +1,9 @@
+use swage_protocol::client::permission::PermissionPreset;
 use swage_storage::fixtures::new_session;
 use uuid::Uuid;
 
 use super::{
-    EffectiveAgentDefinitionSourceScope, Json, effective_agent_definition_response,
+    EffectiveAgentDefinitionSourceScope, Json, SessionStart, effective_agent_definition_response,
     effective_agent_definitions_for_scope,
 };
 
@@ -32,12 +33,12 @@ fn effective_agent_response_maps_each_source_scope() {
     }
 
     assert_eq!(
-        effective_agent_definition_response(effective(None, true), vec![], vec![], None)
+        effective_agent_definition_response(effective(None, true), vec![], None, vec![], None)
             .source_scope,
         EffectiveAgentDefinitionSourceScope::BuiltIn
     );
     assert_eq!(
-        effective_agent_definition_response(effective(None, false), vec![], vec![], None)
+        effective_agent_definition_response(effective(None, false), vec![], None, vec![], None)
             .source_scope,
         EffectiveAgentDefinitionSourceScope::Global
     );
@@ -45,6 +46,7 @@ fn effective_agent_response_maps_each_source_scope() {
         effective_agent_definition_response(
             effective(Some(Uuid::new_v4()), false),
             vec![],
+            None,
             vec![],
             None
         )
@@ -82,6 +84,31 @@ async fn offers_catalogues_for_existing_workers_and_deleted_agents() {
         let catalogue = agent.model_catalogue.as_ref().unwrap();
         assert_eq!(catalogue.default_model.as_deref(), Some("codex"));
         assert!(catalogue.offered.contains_key("codex"));
+    }
+}
+
+/// A draft shows how a session opened with an agent would run before it is
+/// opened, so each definition says so as its scope's settings give it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_says_how_a_session_opened_with_it_starts() {
+    let mut config = crate::test_support::codex_turn_config();
+    config.permission_preset = PermissionPreset::TakesWhatItNeeds;
+    config.sandbox.enabled = false;
+    let (state, _) = crate::test_support::make_state_with_config(vec![], config).await;
+    let scope = state.topic_store.general_scope().await.unwrap();
+    let Json(response) = effective_agent_definitions_for_scope(&state, scope.id)
+        .await
+        .unwrap();
+    assert!(!response.definitions.is_empty());
+    for definition in response.definitions {
+        assert_eq!(
+            definition.session_start,
+            Some(SessionStart {
+                permission_preset: PermissionPreset::TakesWhatItNeeds,
+                ask_before_changes: false,
+                sandbox_enabled: false,
+            })
+        );
     }
 }
 
@@ -137,13 +164,9 @@ async fn a_definition_is_listed_with_the_tools_it_names_without_effect() {
             .collect()
     }
 
-    assert_eq!(without_effect(&["*"]).await, ["channel", "settings"]);
-    assert_eq!(without_effect(&["*", "settings"]).await, ["channel"]);
-    assert!(
-        without_effect(&["*", "settings", "channel"])
-            .await
-            .is_empty()
-    );
+    assert_eq!(without_effect(&["shell"]).await, ["channel", "settings"]);
+    assert_eq!(without_effect(&["shell", "settings"]).await, ["channel"]);
+    assert!(without_effect(&["*"]).await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

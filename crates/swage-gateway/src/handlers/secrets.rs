@@ -23,6 +23,7 @@ use swage_protocol::hosting::{
 use crate::{
     config_change::RouteCaller,
     error::{ApiError, Json, Path},
+    login::announce_logins_changed,
     secret::{
         ChangeSecretRequest, CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest,
         SecretListResponse, SecretManager, SecretRemovalResponse, SecretResponse,
@@ -32,6 +33,7 @@ use crate::{
 };
 
 fn saved(state: &AppState, secret: SecretResponse) -> Json<SecretResponse> {
+    announce_logins_changed(state);
     if secret.material_kind == "provider_key" {
         let _ = state
             .broadcast
@@ -131,15 +133,15 @@ pub async fn remove_secret(
     caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretRemovalResponse>, ApiError> {
-    Ok(Json(
-        crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
-            secrets
-                .made_for(caller.config_change())
-                .remove_secret(id)
-                .await
-        })
-        .await?,
-    ))
+    let removed = crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
+        secrets
+            .made_for(caller.config_change())
+            .remove_secret(id)
+            .await
+    })
+    .await?;
+    announce_logins_changed(&state);
+    Ok(Json(removed))
 }
 
 /// `POST /api/secrets/:id/rotate` — rotate a governed secret.

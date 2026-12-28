@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::process_tests::write_package;
 use crate::config_change::{ConfigChangeCaller, RouteCaller};
 use crate::state::AppState;
+use crate::test_support::ASKS_BEFORE_CHANGES;
 use crate::tool::ToolDispatcher;
 
 /// Starts a process as it is, under a boundary of its own name. A test's
@@ -320,9 +321,11 @@ async fn a_switched_preset_stops_the_conversations_processes() {
 
     crate::permission_preset::switch(
         &on.state,
+        &crate::config_change::RouteCaller::PERSON,
         session,
         SwitchPermissionPresetRequest {
-            preset: PermissionPreset::ReadOnly,
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: Some(true),
         },
     )
     .await
@@ -380,7 +383,7 @@ async fn a_turn_that_may_not_run_stops_its_conversations_processes() {
     let on = Kept::new().await;
     let session = on.conversation(on.general().await).await;
     on.storage
-        .set_session_permission_preset(session, PermissionPreset::ReadOnly)
+        .set_session_permission_preset(session, ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     on.state.fail_next_dispatcher_builds(1);
@@ -408,7 +411,7 @@ async fn a_helpers_turn_that_may_not_run_stops_its_processes() {
         .unwrap()
         .id;
     crate::test_support::register_test_agent(on.storage.as_ref(), "helper").await;
-    let handler = crate::turn::GatewayDelegationHandler::new(on.state.clone());
+    let handler = crate::turn::GatewayDelegationHandler::unlimited_for_tests(on.state.clone());
     let delegate = |call: &'static str| {
         handler.handle_delegation(
             "helper",

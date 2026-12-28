@@ -88,6 +88,7 @@ pub fn session(topic_id: Uuid) -> Session {
         active_workspace_attachment_id: None,
         archived_at: None,
         permission_preset: None,
+        ask_before_changes: false,
         created_at: now,
         updated_at: now,
     }
@@ -185,6 +186,7 @@ pub fn new_workflow_run(topic_id: Uuid) -> NewWorkflowRun {
         dispatch_bound_task_definition_ids: vec![],
         workflow_call_tools: None,
         inherited_worker_placement: None,
+        limits_handed_on: None,
     }
 }
 

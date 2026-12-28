@@ -29,6 +29,7 @@ use crate::turn_graph::steps::StepFailure;
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
+use crate::turn::Limits;
 
 /// Whether `args` satisfy the arguments a workflow declares, checked before
 /// any run is created: by a top-level start, and by a script's
@@ -99,7 +100,8 @@ impl SessionRunBounds {
 /// where the script threw. A run for a session holds no
 /// more authority than a run that session dispatched, and a step abandoned
 /// before its run ends — the turn stopped — cancels the run. A run for a
-/// session runs in that session's topic. A run serving the step `graph_step`
+/// session runs in that session's topic, and one for the turn `turn_id` is
+/// held to the limits that turn's work came with. A run serving the step `graph_step`
 /// records it, and its workers' turns run without that step.
 pub(crate) async fn run_saved_workflow_for_slot(
     state: AppState,
@@ -107,6 +109,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     args: Value,
     wait: std::time::Duration,
     session_id: Option<Uuid>,
+    turn_id: Option<Uuid>,
     catalogue_topic_id: Option<Uuid>,
     inherited_model: Option<String>,
     graph_step: Option<&str>,
@@ -171,6 +174,25 @@ pub(crate) async fn run_saved_workflow_for_slot(
         ),
         None => (workflow.topic_id, SessionRunBounds::default()),
     };
+    let turn = match turn_id {
+        Some(turn_id) => state
+            .storage
+            .get_turn(turn_id)
+            .await
+            .map_err(|error| host(error.to_string()))?,
+        None => None,
+    };
+    let limits = Limits::from_stored(
+        turn.as_ref()
+            .and_then(|turn| turn.attribution.limits_handed_on.as_ref()),
+    )
+    .map_err(|error| host(error.to_string()))?;
+    let limits = limits.within(
+        workflow
+            .limits(&state, topic_id)
+            .await
+            .map_err(|error| host(error.to_string()))?,
+    );
     // The step runs for the turn that holds the session.
     let asker = match session_id {
         Some(session_id) => state
@@ -217,6 +239,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
                     ..run_models
                 }),
                 Some(served),
+                limits,
             )
             .await;
             #[cfg(test)]
@@ -363,6 +386,7 @@ pub(super) async fn start_run(
     inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
     model_context: Option<WorkflowRunModels>,
     served: Option<ServedTurn>,
+    limits: Limits,
 ) -> Result<WorkflowRun, ApiError> {
     validate_budget(&budget)?;
     check_workflow_arguments(argument_schema.as_ref(), &args).map_err(ApiError::validation)?;
@@ -440,6 +464,7 @@ pub(super) async fn start_run(
                 dispatch_bound_task_definition_ids,
                 workflow_call_tools,
                 inherited_worker_placement,
+                limits_handed_on: limits.stored(),
             }, starting_turn)
             .await
             .map_err(internal)?;
@@ -499,6 +524,7 @@ pub async fn start_inline_run(
             None,
             None,
             None,
+            Limits::NONE,
         )
         .await?,
     ))
@@ -513,6 +539,11 @@ pub async fn start_saved_run(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("workflow script", id))?;
+    // An agent wrote it, so it runs as that agent could, whoever starts it.
+    let limits = script
+        .limits(&state, script.topic_id)
+        .await
+        .map_err(ApiError::from)?;
     Ok(Json(
         start_run(
             state,
@@ -535,6 +566,7 @@ pub async fn start_saved_run(
             None,
             None,
             None,
+            limits,
         )
         .await?,
     ))

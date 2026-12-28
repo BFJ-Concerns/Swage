@@ -1214,6 +1214,10 @@ impl Round {
                 calls.keep(state, heard).await;
             }
             heard => {
+                if let Heard::Did { item, .. } = &heard {
+                    requests::note_what_stopped(&request.turn, request.reach.as_deref(), item)
+                        .await;
+                }
                 if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
                     self.credit(request);
                     self.own_calls.insert(call.id.clone());

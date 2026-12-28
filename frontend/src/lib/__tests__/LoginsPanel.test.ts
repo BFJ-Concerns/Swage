@@ -4,6 +4,7 @@ import { mount, unmount } from "svelte";
 import LoginsPanel from "../components/settings/LoginsPanel.svelte";
 import { createSeparateLogin, changeLogin } from "../api/operator";
 import type { ServerEvent } from "../types";
+import { loginDrafts } from "../login-drafts.svelte";
 import * as generated from "../protocol/client";
 import { emptySettings } from "./fixtures/settings";
 
@@ -48,7 +49,13 @@ beforeEach(() => {
   vi.mocked(generated.getSecret).mockResolvedValue(secret());
   vi.mocked(changeLogin).mockResolvedValue(secret());
 });
-afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.clearAllMocks(); });
+afterEach(() => {
+  unmount(component);
+  document.body.innerHTML = "";
+  vi.clearAllMocks();
+  // As a reload of the page does.
+  for (const key of Object.keys(loginDrafts)) delete loginDrafts[key];
+});
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
@@ -296,7 +303,7 @@ it("lets the agent that asked use the login the person has", async () => {
   asks({
     id: "r1", session_id: "s1", agent_id: "writer", name: "library card", purpose: "To renew a book",
     material_kind: "password", state: "waiting", created_at: "2026-12-01T00:00:00Z",
-    already_stored: secret({ details: { agents: ["tidier"] } }),
+    already_stored: secret({ details: { agents: ["tidier"] } }), already_stored_fits: true,
   });
   vi.mocked(generated.allowStoredLogin).mockResolvedValue({} as never);
   await open();
@@ -442,6 +449,35 @@ it("keeps the answer being typed when its request is settled elsewhere, to be st
   expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
   expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({ name: "mail", value: "hunter2" }));
   expect(document.querySelector('[aria-label="Logins agents are waiting for"]')).toBeNull();
+});
+
+it("keeps the answer being typed when the agent puts right what it asks for", async () => {
+  const mail = {
+    id: "r1", session_id: "s1", agent_id: "writer", name: "mail", purpose: "To send the newsletter",
+    material_kind: "password", state: "waiting", created_at: "2026-12-01T00:00:00Z",
+  };
+  asks(mail);
+  await open();
+  button("Enter mail").click();
+  await settle();
+  type(field("Password"), "hunter2");
+  await settle();
+  asks({ ...mail, id: "r2", site: "https://mail.example.org" });
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  expect(field("Password").value).toBe("hunter2");
+  expect(document.body.textContent).toContain("Writer has changed what it asks for");
+  button("Store login").click();
+  await settle();
+  expect(generated.storeRequestedLogin).toHaveBeenCalledWith("r2", expect.objectContaining({ value: "hunter2", site: "https://mail.example.org" }));
+});
+
+it("reads the list again when a login changes elsewhere", async () => {
+  await open();
+  holds(secret({ name: "Allotment gate" }));
+  signal({ type: "logins_changed" });
+  await settle();
+  expect(document.body.textContent).toContain("Allotment gate");
 });
 
 it("restores a credential of Swage's own that was revoked here", async () => {
