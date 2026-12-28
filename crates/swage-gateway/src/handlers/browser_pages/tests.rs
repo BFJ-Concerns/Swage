@@ -157,6 +157,7 @@ async fn an_unused_page_releases_a_reply_buttons_sign_in_question() {
         None,
     );
     let session_id = Uuid::new_v4();
+    let page_id = Uuid::new_v4();
     let question = state
         .storage
         .create_approval(NewApprovalRequest {
@@ -174,7 +175,7 @@ async fn an_unused_page_releases_a_reply_buttons_sign_in_question() {
             tool_arguments: None,
             hook_name: None,
             prompt: "Sign in".into(),
-            context: None,
+            context: Some(json!({"tool_question":{"browser_page_id":page_id}})),
             timeout_at: None,
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         })
@@ -186,7 +187,18 @@ async fn an_unused_page_releases_a_reply_buttons_sign_in_question() {
         .lock()
         .unwrap()
         .insert(question.id, send.into());
-    super::answer_the_agent(&state, session_id, super::Ending::LeftUnused).await;
+    super::answer_the_agent(
+        &state,
+        session_id,
+        Uuid::new_v4(),
+        super::Ending::HandedBack,
+    )
+    .await;
+    assert!(matches!(
+        answer.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    super::answer_the_agent(&state, session_id, page_id, super::Ending::LeftUnused).await;
     assert_eq!(
         state
             .storage

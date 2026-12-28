@@ -3883,6 +3883,11 @@ async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
         assert_eq!(status, StatusCode::OK, "{page}");
         let page = page["id"].as_str().expect("page id").to_owned();
 
+        swage_gateway::handlers::browser_pages::close_unseen_pages(
+            &state,
+            std::time::Instant::now(),
+        )
+        .await;
         tokio::time::sleep(TIME_TO_ANSWER * 2).await;
         // Nor does a yes from elsewhere say that they have finished.
         let question = asked["approval_id"].as_str().expect("the question's id");
@@ -3937,58 +3942,95 @@ async fn stopping_the_browser_releases_the_pending_sign_in() {
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
-    let site = SignInSite::spawn().await;
-    let temp = TempDir::new().unwrap();
-    let mut config = swage_config::ResolvedConfig::default();
-    config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
-    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
-    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
-    let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
-    let state = browser_tool_state(
-        temp.path(),
-        ChannelProvider::new(
-            "browser-channel-model",
-            vec![navigate_round, hand_over_round, finish_round],
-        ),
-        config,
-        Arc::new(SqliteStorage::in_memory().unwrap()),
-    );
-    let (router, addr, host) = serve_browser_tools(state.clone()).await;
-    let (conversation, _kept_up, mut ws_read) =
-        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
-    let asked = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
-    let (status, page) = send_json(
-        &router,
-        "/api/browser-pages",
-        json!({"session_id":conversation}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    host.shutdown().await;
-    let (status, _) = http(
-        &router,
-        "GET",
-        &format!("/api/browser-pages/{}/view", page["id"].as_str().unwrap()),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK);
-    swage_gateway::handlers::browser_pages::close_unseen_pages(&state, std::time::Instant::now())
+    for replace in [false, true] {
+        let site = SignInSite::spawn().await;
+        let temp = TempDir::new().unwrap();
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+        let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let state = browser_tool_state(
+            temp.path(),
+            ChannelProvider::new(
+                "browser-channel-model",
+                vec![navigate_round, hand_over_round, finish_round],
+            ),
+            config,
+            Arc::new(SqliteStorage::in_memory().unwrap()),
+        );
+        let (router, addr, host) = serve_browser_tools(state.clone()).await;
+        let (conversation, _kept_up, mut ws_read) =
+            agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over)
+                .await;
+        let asked = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id":conversation}),
+        )
         .await;
-    let (_, waiting) = http(&router, "GET", "/api/approvals").await;
-    assert!(
-        !waiting
-            .to_string()
-            .contains(asked["approval_id"].as_str().unwrap()),
-        "{waiting}"
-    );
-    let result = soon(
-        "the sign-in call",
-        ws_recv_until(&mut ws_read, |event| {
-            event["type"] == "tool_end" && event["call_id"] == "ask-person"
-        }),
-    )
-    .await;
-    assert_ne!(result["status"], "success");
+        assert_eq!(status, StatusCode::OK, "{page}");
+        if replace {
+            let pid = host.browser_pid_for_tests().await.expect("a browser");
+            unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let (status, replacement) = send_json(
+                &router,
+                "/api/browser-pages",
+                json!({"session_id": conversation, "address": site.url("/fields")}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{replacement}");
+            let (status, body) = send_json(
+                &router,
+                &format!(
+                    "/api/browser-pages/{}/close",
+                    replacement["id"].as_str().unwrap()
+                ),
+                json!({"finished": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+            assert!(
+                waiting
+                    .to_string()
+                    .contains(asked["approval_id"].as_str().unwrap()),
+                "{waiting}"
+            );
+        } else {
+            host.shutdown().await;
+            let (status, _) = http(
+                &router,
+                "GET",
+                &format!("/api/browser-pages/{}/view", page["id"].as_str().unwrap()),
+            )
+            .await;
+            assert_ne!(status, StatusCode::OK);
+        }
+        swage_gateway::handlers::browser_pages::close_unseen_pages(
+            &state,
+            std::time::Instant::now(),
+        )
+        .await;
+        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+        assert!(
+            !waiting
+                .to_string()
+                .contains(asked["approval_id"].as_str().unwrap()),
+            "{waiting}"
+        );
+        let result = soon(
+            "the sign-in call",
+            ws_recv_until(&mut ws_read, |event| {
+                event["type"] == "tool_end" && event["call_id"] == "ask-person"
+            }),
+        )
+        .await;
+        assert_ne!(result["status"], "success");
+        host.shutdown().await;
+    }
 }
 
 /// An agent that needs nobody's leave still cannot sign in for the person, so

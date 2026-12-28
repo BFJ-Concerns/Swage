@@ -108,6 +108,7 @@ impl Size {
 /// the page.
 pub(crate) struct PersonPage {
     pub(super) id: Uuid,
+    page_id: Uuid,
     pub(super) session_id: Option<Uuid>,
     opened_at: chrono::DateTime<chrono::Utc>,
     opened: Instant,
@@ -259,6 +260,7 @@ struct Pressed {
 
 /// A page the person used, now that they no longer have it.
 pub(crate) struct ClosedPage {
+    pub(crate) page_id: Uuid,
     pub(crate) id: Uuid,
     pub(crate) session_id: Option<Uuid>,
     pub(crate) site: Option<String>,
@@ -342,6 +344,7 @@ impl PersonPage {
         let typed = Typed::continuing(session.no_pictures);
         let person = Arc::new(Self {
             id: Uuid::new_v4(),
+            page_id: session.id,
             session_id,
             opened_at: chrono::Utc::now(),
             opened: now,
@@ -1746,6 +1749,7 @@ impl PersonPage {
         self.slot.return_from_person(session, idle).await;
         let site = self.now().site.clone();
         ClosedPage {
+            page_id: self.page_id,
             id: self.id,
             session_id: self.session_id,
             site,

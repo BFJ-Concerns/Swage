@@ -793,6 +793,9 @@ impl BrowserProcess {
 }
 
 struct PageSession {
+    /// Stable while the page passes between agent and person, never
+    /// inherited by a new page in the same conversation.
+    id: uuid::Uuid,
     page: Page,
     /// The sites the page's own navigations may reach; shared with the
     /// task that holds each top-level request until it is decided.
@@ -3258,6 +3261,7 @@ impl PageSession {
         )
         .await?;
         Ok(Self {
+            id: uuid::Uuid::new_v4(),
             page,
             sites,
             _site_watch: site_watch,

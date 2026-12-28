@@ -176,7 +176,11 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
         return;
     };
     for (session_id, question) in pending {
-        if !browser.has_sign_in_page(session_id).await
+        let present = match sign_in_page(&question) {
+            Some(id) => browser.has_sign_in_page(session_id, id).await,
+            None => false,
+        };
+        if !present
             && let Err(error) = crate::approval_scope::leave_unanswered(
                 state,
                 &question,
@@ -194,7 +198,7 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
 async fn settle_closed(state: &AppState, closed: &ClosedPage) {
     record_closed(state.storage.as_ref(), closed).await;
     if let Some(session_id) = closed.session_id {
-        answer_the_agent(state, session_id, closed.ending).await;
+        answer_the_agent(state, session_id, closed.page_id, closed.ending).await;
     }
 }
 
@@ -202,15 +206,22 @@ async fn settle_closed(state: &AppState, closed: &ClosedPage) {
 /// its page, where one is waiting. The page is closed whatever comes of this,
 /// so a question that cannot be answered here is left on the conversation,
 /// where the person can still answer it.
-async fn answer_the_agent(state: &AppState, session_id: Uuid, ending: Ending) {
+async fn answer_the_agent(state: &AppState, session_id: Uuid, page_id: Uuid, ending: Ending) {
     for (asker, question) in pending_sign_ins(state).await {
-        if asker != session_id {
+        if asker != session_id || sign_in_page(&question) != Some(page_id) {
             continue;
         }
         if let Err(error) = crate::approval_scope::end_sign_in(state, &question, ending).await {
             warn!(%error, "the agent could not be told that the person is done with its page");
         }
     }
+}
+
+/// Reply controls keep the tool's context under their own plugin details.
+fn sign_in_page(question: &swage_storage::ApprovalRequest) -> Option<Uuid> {
+    let context = question.context.as_ref()?;
+    let detail = context.get("tool_question").unwrap_or(context);
+    detail.get("browser_page_id")?.as_str()?.parse().ok()
 }
 
 async fn pending_sign_ins(state: &AppState) -> Vec<(Uuid, swage_storage::ApprovalRequest)> {

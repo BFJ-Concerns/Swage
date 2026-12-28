@@ -23,6 +23,7 @@ pub(super) struct SessionPages {
 
 struct Slot {
     page: Option<PageSession>,
+    lent: Option<uuid::Uuid>,
     last_used: Instant,
     idle: Duration,
 }
@@ -55,6 +56,7 @@ impl SessionPages {
             .or_insert_with(|| PageUse {
                 slot: Arc::new(Mutex::new(Slot {
                     page: None,
+                    lent: None,
                     last_used: Instant::now(),
                     idle: Duration::ZERO,
                 })),
@@ -148,7 +150,13 @@ impl PageUse {
     pub(super) async fn lend_to_person(&self) -> Option<PageSession> {
         let mut slot = self.slot.lock().await;
         self.with_person.send_replace(true);
+        slot.lent = slot.page.as_ref().map(|page| page.id);
         slot.page.take()
+    }
+
+    pub(super) async fn holds(&self, id: uuid::Uuid) -> bool {
+        let slot = self.slot.lock().await;
+        slot.lent == Some(id) || slot.page.as_ref().is_some_and(|page| page.id == id)
     }
 
     /// Whether the person has the page, as it changes.
@@ -178,6 +186,7 @@ impl PageUse {
     pub(super) async fn return_from_person(&self, page: Option<PageSession>, idle: Duration) {
         let mut slot = self.slot.lock().await;
         self.with_person.send_replace(false);
+        slot.lent = None;
         slot.page = page;
         slot.idle = slot.idle.max(idle);
         slot.last_used = Instant::now();
