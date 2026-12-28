@@ -303,6 +303,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Option<serde_json::Value>,
         _: Option<bool>,
         _: Option<Uuid>,
+        _: Option<Option<serde_json::Value>>,
     ) -> Result<swage_storage::WorkflowScriptRecord, StorageError> {
         unimplemented!()
     }
@@ -1479,6 +1480,7 @@ impl SessionStore for MockStorage {
             unmatched_model_choice: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
             permission_preset: None,
+            ask_before_changes: false,
         };
         self.db.lock().await.sessions.insert(s.id, s.clone());
         Ok(s)
@@ -1824,7 +1826,7 @@ impl SessionStore for MockStorage {
     async fn change_session_model(
         &self,
         id: Uuid,
-        model: String,
+        model: Option<String>,
         metadata: Vec<(&'static str, Option<serde_json::Value>)>,
         records: Vec<swage_storage::NewAuditEvent>,
     ) -> Result<Session, StorageError> {
@@ -1837,7 +1839,7 @@ impl SessionStore for MockStorage {
                 None => self.clear_session_metadata_key(id, key).await?,
             };
         }
-        let session = self.set_session_selected_model(id, Some(model)).await?;
+        let session = self.set_session_selected_model(id, model).await?;
         for record in records {
             swage_storage::AuditStore::create_audit_event(self, record).await?;
         }
@@ -1847,7 +1849,7 @@ impl SessionStore for MockStorage {
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError> {
         let mut db = self.db.lock().await;
         let session = db
@@ -1857,14 +1859,15 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
-        session.permission_preset = Some(preset);
+        session.permission_preset = Some(choice.preset);
+        session.ask_before_changes = choice.ask_before_changes;
         Ok(session.clone())
     }
 
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError> {
         let mut db = self.db.lock().await;
         let session = db
@@ -1874,7 +1877,10 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
-        session.permission_preset.get_or_insert(preset);
+        if session.permission_preset.is_none() {
+            session.permission_preset = Some(choice.preset);
+            session.ask_before_changes = choice.ask_before_changes;
+        }
         Ok(session.clone())
     }
 
@@ -2231,6 +2237,7 @@ impl ScheduleStore for MockStorage {
             last_run_at: schedule.last_run_at,
             created_at: now,
             updated_at: now,
+            limits_handed_on: schedule.limits_handed_on,
         };
         self.db
             .lock()
@@ -2318,6 +2325,9 @@ impl ScheduleStore for MockStorage {
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
         }
+        if let Some(limits) = update.limits_handed_on {
+            schedule.limits_handed_on = limits;
+        }
         schedule.updated_at = chrono::Utc::now();
         let updated = schedule.clone();
         drop(db);
@@ -2362,6 +2372,18 @@ impl ScheduleStore for MockStorage {
 
     async fn get_schedule_run(&self, id: Uuid) -> Result<Option<ScheduleRun>, StorageError> {
         Ok(self.db.lock().await.schedule_runs.get(&id).cloned())
+    }
+
+    async fn schedule_at_work(&self, session_id: Uuid) -> Result<Option<Uuid>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .schedule_runs
+            .values()
+            .find(|run| {
+                run.session_id == Some(session_id)
+                    && run.state == swage_storage::ScheduleRunState::Running
+            })
+            .map(|run| run.schedule_id))
     }
 
     async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
@@ -4169,6 +4191,7 @@ impl MessageStore for MockStorage {
                     client_id: None,
                     automation_owned: draining.attribution.automation_owned,
                     delivery_targets: Vec::new(),
+                    limits_handed_on: draining.attribution.limits_handed_on.clone(),
                 },
             )
             .await?;
@@ -4732,6 +4755,35 @@ impl ApprovalStore for MockStorage {
         unimplemented!("session decisions require SQLite in these tests")
     }
 
+    async fn replace_session_questions(
+        &self,
+        replaced: Vec<(Uuid, Uuid)>,
+        reason: &str,
+        question: NewApprovalRequest,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        {
+            let mut db = self.db.lock().await;
+            let open = replaced.iter().all(|(_, id)| {
+                db.approvals
+                    .get(id)
+                    .is_some_and(|earlier| earlier.state == ApprovalState::Pending)
+            });
+            if !open {
+                return Ok(None);
+            }
+            for (_, id) in replaced {
+                if let Some(earlier) = db.approvals.get_mut(&id) {
+                    earlier.state = ApprovalState::Expired;
+                    earlier.decision_reason = Some(reason.to_owned());
+                    earlier.decided_at = Some(chrono::Utc::now());
+                }
+            }
+        }
+        self.create_approval_as(Uuid::new_v4(), question)
+            .await
+            .map(Some)
+    }
+
     async fn refresh_session_question(
         &self,
         session_id: Uuid,
@@ -4795,6 +4847,9 @@ impl ApprovalStore for MockStorage {
             state: ApprovalState::Pending,
             decision_reason: None,
             decided_at: None,
+            used_at: None,
+            allowed_for: None,
+            place: approval.place,
             created_at: chrono::Utc::now(),
         };
         db.approvals.insert(approval_req.id, approval_req.clone());
@@ -4849,6 +4904,15 @@ impl ApprovalStore for MockStorage {
         Ok(result)
     }
 
+    async fn list_session_approvals(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let mut asked = self.list_approvals().await?;
+        asked.retain(|question| question.session_id == Some(session_id));
+        Ok(asked)
+    }
+
     async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
         let db = self.db.lock().await;
         let mut result: Vec<_> = db
@@ -4887,7 +4951,11 @@ impl ApprovalStore for MockStorage {
         match db.approvals.get_mut(&id) {
             None => Ok(false),
             Some(approval) => {
-                if approval.state != ApprovalState::Pending {
+                let left_to_a_session = matches!(
+                    approval.owner,
+                    swage_protocol::client::question::QuestionOwner::Session(_)
+                );
+                if approval.state != ApprovalState::Pending || left_to_a_session {
                     return Ok(false);
                 }
                 approval.state = state;
@@ -4896,6 +4964,108 @@ impl ApprovalStore for MockStorage {
                 Ok(true)
             }
         }
+    }
+
+    async fn leave_question_waiting(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        Ok(db
+            .approvals
+            .get_mut(&id)
+            .filter(|question| {
+                question.state == ApprovalState::Pending && question.owner.turn_id().is_some()
+            })
+            .map(|question| {
+                question.owner = QuestionOwner::Session(session_id);
+                question.session_id = Some(session_id);
+                question.clone()
+            }))
+    }
+
+    async fn allow_after_all(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        scope: swage_protocol::client::question::AnswerScope,
+        remember: Vec<swage_protocol::client::question::RememberedAnswer>,
+    ) -> Result<bool, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        {
+            let mut db = self.db.lock().await;
+            let Some(question) = db.approvals.get_mut(&id).filter(|question| {
+                matches!(
+                    question.state,
+                    ApprovalState::Rejected | ApprovalState::Expired
+                ) && !matches!(question.owner, QuestionOwner::ReplyAction(_))
+            }) else {
+                return Ok(false);
+            };
+            question.owner = QuestionOwner::Session(session_id);
+            question.session_id = Some(session_id);
+            question.state = ApprovalState::Approved;
+            question.allowed_for = Some(scope);
+            question.decided_at = Some(chrono::Utc::now());
+        }
+        for answer in remember {
+            self.remember_answer(answer, Some(id)).await?;
+        }
+        Ok(true)
+    }
+
+    async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let db = self.db.lock().await;
+        Ok(db
+            .approvals
+            .values()
+            .filter(|answer| {
+                answer.state == ApprovalState::Approved
+                    && answer.used_at.is_none()
+                    && matches!(answer.owner, QuestionOwner::Session(_))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        for id in ids {
+            if let Some(answer) = db.approvals.get_mut(&id) {
+                answer.used_at.get_or_insert_with(chrono::Utc::now);
+            }
+        }
+        Ok(())
+    }
+
+    async fn use_answer(
+        &self,
+        sessions: Vec<Uuid>,
+        _turn_id: Option<Uuid>,
+        asked: swage_protocol::client::question::QuestionSubject,
+        call: Option<(String, serde_json::Value)>,
+        also_opens: Vec<swage_protocol::client::question::AlsoOpens>,
+    ) -> Result<Option<ApprovalRequest>, StorageError> {
+        use swage_protocol::client::question::QuestionOwner;
+        let mut db = self.db.lock().await;
+        let mut unused: Vec<_> = db
+            .approvals
+            .values_mut()
+            .filter(|answer| {
+                answer.state == ApprovalState::Approved
+                    && answer.used_at.is_none()
+                    && matches!(answer.owner, QuestionOwner::Session(id) if sessions.contains(&id))
+                    && answer.allows_once(&asked, call.as_ref(), &also_opens)
+            })
+            .collect();
+        unused.sort_by_key(|answer| answer.created_at);
+        Ok(unused.into_iter().next().map(|answer| {
+            answer.used_at = Some(chrono::Utc::now());
+            answer.clone()
+        }))
     }
 
     async fn set_approval_deadline(
@@ -5664,6 +5834,7 @@ fn enqueue_mock_turn_input(
         schedule_run_id: input.schedule_run_id,
         channel_message_ids: input.channel_message_ids,
         created_at: chrono::Utc::now(),
+        limits_handed_on: input.limits_handed_on,
     };
     db.turn_queue.push(queued.clone());
     queued
@@ -5686,12 +5857,8 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input, Uuid::new_v4());
-        if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
-            self.enqueue_committed.notify_one();
-            self.enqueue_release.notified().await;
-        }
-        Ok(queued)
+        self.enqueue_reserved_turn_input(Uuid::new_v4(), input)
+            .await
     }
 
     async fn enqueue_reserved_turn_input(
@@ -5699,11 +5866,12 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         id: Uuid,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        Ok(enqueue_mock_turn_input(
-            &mut *self.db.lock().await,
-            input,
-            id,
-        ))
+        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input, id);
+        if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
+            self.enqueue_committed.notify_one();
+            self.enqueue_release.notified().await;
+        }
+        Ok(queued)
     }
 
     async fn enqueue_turn_input_once(

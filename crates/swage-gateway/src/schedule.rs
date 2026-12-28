@@ -28,13 +28,16 @@ use uuid::Uuid;
 
 use std::sync::{Arc, OnceLock};
 use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
+use swage_protocol::client::question::LocationAccess;
+use swage_protocol::client::resource::{RefusedBecause, Resource, Standing};
 use swage_protocol::client::schedule as wire;
 
 use swage_storage::{
-    GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule, NewScheduleRun, Schedule,
-    ScheduleCreator, ScheduleKind, ScheduleRun, ScheduleRunState, ScheduleRunTrigger,
-    ScheduleRunUpdate, ScheduleScript, ScheduleStatus, ScheduleTrouble, ScriptFollowUp,
-    ScriptResult, ScriptRun, SessionPolicy, SkipReason, Storage, UpdateSchedule,
+    DecidedFor, Decision, GateConfig, GateDecision, GateVerdict, NewAuditEvent, NewSchedule,
+    NewScheduleRun, ResourceDecision, Schedule, ScheduleCreator, ScheduleKind, ScheduleRun,
+    ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleScript, ScheduleStatus,
+    ScheduleTrouble, ScriptFollowUp, ScriptResult, ScriptRun, SessionPolicy, SkipReason, Storage,
+    UpdateSchedule,
 };
 
 use crate::channel_gateway::{
@@ -43,6 +46,7 @@ use crate::channel_gateway::{
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
+use crate::turn::{HandedWork, Limits};
 use crate::work_behind::{AskedIn, Behind};
 use delivery::{SendingRun, Sends, Until};
 pub(crate) use script::RunningScripts;
@@ -269,23 +273,29 @@ pub async fn create_schedule(
     request: wire::CreateScheduleRequest,
     creator: ScheduleCreator,
 ) -> Result<wire::Schedule, GatewayError> {
-    create_schedule_change(state, request, creator, "operator_http", None)
+    create_schedule_change(state, request, creator, "operator_http", None, Limits::NONE)
         .await
         .map_err(GatewayError::from)
 }
 
+/// Create a schedule whose runs are held to `limits`, those of the agent
+/// that makes it.
 pub(crate) async fn create_schedule_change(
     state: &AppState,
     request: wire::CreateScheduleRequest,
     creator: ScheduleCreator,
     source: &str,
     asked_in: Option<AskedIn>,
+    limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     if let Some(script) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
-    let intended = resolve_create_schedule(state, request, creator).await?;
+    let intended = NewSchedule {
+        limits_handed_on: limits.stored_for_later(),
+        ..resolve_create_schedule(state, request, creator).await?
+    };
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
     if state.storage.get_schedule(intended.id).await?.is_some() {
@@ -374,6 +384,7 @@ pub(crate) async fn resolve_create_schedule(
         script: request.script,
         next_run_at: parsed.initial_next_run_at(now),
         last_run_at: None,
+        limits_handed_on: None,
     })
 }
 
@@ -394,9 +405,19 @@ pub async fn update_schedule(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
 ) -> Result<wire::Schedule, GatewayError> {
-    update_schedule_change(state, schedule_id, request, "operator_http", None)
-        .await
-        .map_err(GatewayError::from)
+    let schedule = update_schedule_change(
+        state,
+        schedule_id,
+        request,
+        "operator_http",
+        None,
+        Limits::NONE,
+    )
+    .await
+    .map_err(GatewayError::from)?;
+    let changed = get_schedule(state, schedule_id).await?;
+    crate::question::for_schedule::ask_as_it_now_is(state, &changed).await?;
+    Ok(schedule)
 }
 
 pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), GatewayError> {
@@ -408,25 +429,31 @@ pub(crate) fn validate_schedule_agent_update(has_agent_id: bool) -> Result<(), G
     Ok(())
 }
 
+/// Change what a schedule does. Its runs are then held to `limits`, those of
+/// the agent that changed it, and to what the schedule kept already; a
+/// person's change lifts both.
 pub(crate) async fn update_schedule_change(
     state: &AppState,
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
     source: &str,
     asked_in: Option<AskedIn>,
+    limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
     validate_schedule_agent_update(request.agent_id.is_some())?;
     if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
-    let (intended, mut update) = resolve_update_schedule(state, schedule_id, request).await?;
+    let (intended, mut update) =
+        resolve_update_schedule(state, schedule_id, request, limits).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
+    let before = get_schedule(state, schedule_id).await?;
     update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
     let replacing_destinations = update.expected_delivery_routing.is_some();
     match state.storage.update_schedule(schedule_id, update).await {
@@ -458,6 +485,12 @@ pub(crate) async fn update_schedule_change(
     )
     .await
     .map_err(ScheduleChangeError::Applied)?;
+    let changed = get_schedule(state, schedule_id)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
+    crate::question::for_schedule::say_kept(state, session_id, &before, &changed)
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
     get_schedule_wire(state, schedule_id)
         .await
         .map_err(ScheduleChangeError::Applied)
@@ -471,8 +504,10 @@ async fn resolve_update_schedule(
     state: &AppState,
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
+    limits: Limits,
 ) -> Result<(NewSchedule, UpdateSchedule), GatewayError> {
     let existing = get_schedule(state, schedule_id).await?;
+    let limits = crate::question::for_schedule::keep_limits(state, &existing, limits).await?;
 
     let now = Utc::now();
     let parsed = request.spec.as_ref().map(ParsedSpec::parse).transpose()?;
@@ -524,6 +559,7 @@ async fn resolve_update_schedule(
             .as_ref()
             .map(|_| existing.delivery_routing.clone()),
         gate,
+        limits_handed_on: Some(limits.clone()),
         script,
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
@@ -545,6 +581,7 @@ async fn resolve_update_schedule(
         script: update.script.clone().unwrap_or(existing.script),
         next_run_at: update.next_run_at.unwrap_or(existing.next_run_at),
         last_run_at: existing.last_run_at,
+        limits_handed_on: limits,
     };
     Ok((intended, update))
 }
@@ -621,19 +658,28 @@ pub async fn resume_schedule(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::Schedule, GatewayError> {
-    resume_schedule_change(state, schedule_id, "operator_http", None)
+    resume_schedule_change(state, schedule_id, "operator_http", None, Limits::NONE)
         .await
         .map_err(GatewayError::from)
 }
 
+/// Resume a schedule. An agent that sets one going again hands on its work,
+/// so its runs are held to that agent's `limits` too; a person who does
+/// leaves the schedule's as they are, having changed nothing it does.
 pub(crate) async fn resume_schedule_change(
     state: &AppState,
     schedule_id: Uuid,
     source: &str,
     asked_in: Option<AskedIn>,
+    limits: Limits,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
     let session_id = asked_in.map(|asked_in| asked_in.session_id);
-    let intended = resolve_resume_schedule(state, schedule_id).await?;
+    let mut intended = resolve_resume_schedule(state, schedule_id).await?;
+    if limits != Limits::NONE {
+        let existing = get_schedule(state, schedule_id).await?;
+        intended.limits_handed_on =
+            crate::question::for_schedule::keep_limits(state, &existing, limits).await?;
+    }
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
@@ -695,6 +741,7 @@ fn new_schedule_from_existing(schedule: Schedule) -> NewSchedule {
         script: schedule.script,
         next_run_at: schedule.next_run_at,
         last_run_at: schedule.last_run_at,
+        limits_handed_on: schedule.limits_handed_on,
     }
 }
 
@@ -837,6 +884,7 @@ async fn apply_schedule_resume(
             UpdateSchedule {
                 status: Some(schedule.status),
                 next_run_at: Some(schedule.next_run_at),
+                limits_handed_on: Some(schedule.limits_handed_on.clone()),
                 beside,
                 ..Default::default()
             },
@@ -867,6 +915,9 @@ pub(crate) async fn delete_schedule_change(
         return Ok(false);
     }
     notify_schedules_changed(state);
+    crate::question::for_schedule::withdraw_about(state, &[schedule_id])
+        .await
+        .map_err(ScheduleChangeError::Applied)?;
     let summary = format!("deleted schedule {schedule_id}");
 
     record_schedule_change(
@@ -949,11 +1000,23 @@ pub(crate) async fn fire_now(
 ) -> Result<Firing, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
     let fired_in = crate::work_behind::of_caller(state, &caller).await?;
+    let limits = caller.limits().await;
     let trigger = match caller.agent() {
         Some(_) => ScheduleRunTrigger::Agent,
         None => ScheduleRunTrigger::Manual,
     };
-    fire(state, schedule, trigger, None, FiredBy { caller, fired_in }).await
+    fire(
+        state,
+        schedule,
+        trigger,
+        None,
+        FiredBy {
+            caller,
+            fired_in,
+            limits,
+        },
+    )
+    .await
 }
 
 /// Stop the script a schedule is running, for `caller`, and leave the
@@ -1298,6 +1361,7 @@ async fn validate_gate(
         last_run_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
+        limits_handed_on: None,
     };
     if scheduled_session_workspace(&state.storage, &probe)
         .await?
@@ -1599,6 +1663,9 @@ struct FiredBy {
     caller: RouteCaller,
     /// The work an agent fired it in.
     fired_in: Behind,
+    /// What that agent hands on. The run is held to these and to the
+    /// schedule's own.
+    limits: Limits,
 }
 
 impl FiredBy {
@@ -1606,6 +1673,7 @@ impl FiredBy {
     const CLOCK: Self = Self {
         caller: RouteCaller::PERSON,
         fired_in: Behind::NOTHING,
+        limits: Limits::NONE,
     };
 }
 
@@ -1708,7 +1776,7 @@ async fn fire(
         let _ = recorded_sender.send(run.clone());
         let (schedule_id, run_id) = (schedule.id, run.id);
         // Whoever fired it may be gone by now, so it is said here.
-        carry_run(&state, schedule, run, by.fired_in, begun_sender)
+        carry_run(&state, schedule, run, by.fired_in, by.limits, begun_sender)
             .await
             .inspect_err(|error| {
                 tracing::warn!(%schedule_id, %run_id, %error, "a schedule run's ending was not recorded");
@@ -1791,6 +1859,7 @@ async fn carry_run(
     schedule: Schedule,
     run: ScheduleRun,
     fired_in: Behind,
+    limits: Limits,
     begun: oneshot::Sender<ScheduleRun>,
 ) -> Result<ScheduleRun, GatewayError> {
     let run_id = run.id;
@@ -1799,7 +1868,12 @@ async fn carry_run(
         let state = state.clone();
         let schedule = schedule.clone();
         let opened = Arc::clone(&opened);
-        async move { run_body(&state, &schedule, &run, fired_in, begun, &opened).await }
+        async move {
+            Box::pin(run_body(
+                &state, &schedule, &run, fired_in, limits, begun, &opened,
+            ))
+            .await
+        }
     });
     let outcome = match work.await {
         Ok(result) => result,
@@ -1900,6 +1974,7 @@ async fn run_body(
     schedule: &Schedule,
     run: &ScheduleRun,
     fired_in: Behind,
+    limits: Limits,
     begun: oneshot::Sender<ScheduleRun>,
     opened: &OnceLock<OpenedTurn>,
 ) -> Result<RunOutcome, RunFailure> {
@@ -1912,12 +1987,19 @@ async fn run_body(
     // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
     refuse_missing_agent(state, schedule, run.id).await?;
+    let work = HandedWork {
+        limits: crate::question::for_schedule::limits_now(state, schedule)
+            .await?
+            .within(limits)
+            .for_schedule(schedule.id),
+        behind,
+    };
 
     // The script comes before the gate, since it costs no model call and
     // what it wrote is something for the gate to go by.
     let script_output = match &schedule.script {
         None => None,
-        Some(script) => match script::run_script(state, schedule, script, run.id, &behind).await? {
+        Some(script) => match script::run_script(state, schedule, script, run.id, &work).await? {
             ScriptOutcome::Wake { output } => Some(output),
             ScriptOutcome::NothingToDo => {
                 return Ok(RunOutcome::Skipped {
@@ -1943,8 +2025,9 @@ async fn run_body(
     };
 
     if let Some(gate) = &schedule.gate {
+        let withheld = withheld_from_gate(state, schedule, gate, run.id, &work).await?;
         let mut gate_sessions = fired_sessions;
-        for session_id in behind.requested() {
+        for session_id in work.behind.requested() {
             if !gate_sessions.contains(session_id) {
                 gate_sessions.push(*session_id);
             }
@@ -1953,6 +2036,7 @@ async fn run_body(
             state,
             schedule,
             gate,
+            &withheld,
             script_output.as_deref(),
             &gate_sessions,
         )
@@ -1999,7 +2083,7 @@ async fn run_body(
             let service =
                 ConversationService::new(state.storage.clone(), state.topic_store.clone())
                     .with_config(state.active_config(), state.config_root.clone())
-                    .held_to(crate::permission_preset::limit_of(state, &behind).await?);
+                    .held_to(crate::permission_preset::limit_of(state, &work.behind).await?);
             let conversation = service
                 .create_session_in_topic_for_agent(
                     topic_id.expect("stored fresh policy has a scope id"),
@@ -2015,7 +2099,7 @@ async fn run_body(
                 Some(conversation.id),
                 "session",
                 conversation.id,
-                &behind,
+                &work.behind,
             )
             .await?;
             // A retry can settle an earlier run while the script or gate
@@ -2055,7 +2139,14 @@ async fn run_body(
     let claim = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        crate::automated_turn::create_placeholder_turn(state, session_id, &agent_id, &input).await
+        crate::automated_turn::create_placeholder_turn_within(
+            state,
+            session_id,
+            &agent_id,
+            &input,
+            &work.limits,
+        )
+        .await
     };
     let turn_id = match claim {
         Ok(turn_id) => turn_id,
@@ -2070,8 +2161,14 @@ async fn run_body(
                 None,
             )
             .await?;
-            crate::work_behind::keep(state, Some(session_id), "schedule_run", run.id, &behind)
-                .await?;
+            crate::work_behind::keep(
+                state,
+                Some(session_id),
+                "schedule_run",
+                run.id,
+                &work.behind,
+            )
+            .await?;
             crate::turn_queue::queue_input_with_attribution(
                 state,
                 session_id,
@@ -2084,6 +2181,7 @@ async fn run_body(
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
                 found_holding,
+                work.limits,
             )
             .await?;
             return Ok(RunOutcome::Queued);
@@ -2111,7 +2209,7 @@ async fn run_body(
         Some(session_id),
         crate::work_behind::TURN,
         turn_id,
-        &behind,
+        &work.behind,
     )
     .await?;
     let _ = begun.send(fetch_run(state, run.id).await?);
@@ -2831,7 +2929,8 @@ enum FileObservationStatus {
     /// The path leaves the trusted workspace (a symlink out, a parent
     /// segment), so it is not read.
     OutsideWorkspace,
-    /// The session has no trusted, readable workspace to read it from.
+    /// The session has no trusted, readable workspace to read it from, or the
+    /// agent that made the schedule was not given it to read.
     Unobservable,
     /// Present but not a regular file, or unreadable; `detail` says why.
     Unreadable,
@@ -3060,9 +3159,11 @@ async fn digest_transition_hook(storage: &Arc<dyn Storage>, schedule_id: Uuid) {
 }
 
 /// Read the gate's state digest and acknowledge the workflow endings it includes.
+/// The files in `withheld` are not looked at ([`withheld_from_gate`]).
 async fn read_gate_inputs(
     storage: &Arc<dyn Storage>,
     schedule: &Schedule,
+    withheld: &[String],
 ) -> Result<GateStateDigest, GatewayError> {
     let runs = storage.list_schedule_runs(schedule.id).await?;
     let recent_runs = runs
@@ -3178,16 +3279,24 @@ async fn read_gate_inputs(
         let workspace = scheduled_session_workspace(storage, schedule).await?;
         for observation in declared {
             let swage_storage::GateObservation::File { path } = observation;
+            let unobservable = |detail| DigestObservation::File {
+                path: path.clone(),
+                status: FileObservationStatus::Unobservable,
+                size_bytes: None,
+                modified_at: None,
+                excerpt: None,
+                detail,
+            };
             observations.push(match &workspace {
+                _ if withheld.contains(path) => unobservable(Some(
+                    "this schedule may not read the file, so whether it exists and what it holds \
+                     are not known"
+                        .into(),
+                )),
                 Some(root) => observe_file(root, path).await,
-                None => DigestObservation::File {
-                    path: path.clone(),
-                    status: FileObservationStatus::Unobservable,
-                    size_bytes: None,
-                    modified_at: None,
-                    excerpt: None,
-                    detail: Some("the scheduled session has no trusted, readable workspace".into()),
-                },
+                None => unobservable(Some(
+                    "the scheduled session has no trusted, readable workspace".into(),
+                )),
             });
         }
     }
@@ -3277,10 +3386,74 @@ fn excerpt(text: &str, limit: usize) -> String {
     excerpt
 }
 
+/// Of the files `gate` looks at, those that whoever handed on the schedule
+/// was not given to read and could not have had by naming them: nobody is
+/// there to ask. Each is recorded on the run as refused.
+async fn withheld_from_gate(
+    state: &AppState,
+    schedule: &Schedule,
+    gate: &GateConfig,
+    run_id: Uuid,
+    work: &HandedWork,
+) -> Result<Vec<String>, GatewayError> {
+    if gate.observations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let place = script::command_place(schedule);
+    let Some((handed_on, permission)) = crate::turn::handed_on_at(state, place, work).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(root) = scheduled_session_workspace(&state.storage, schedule).await? else {
+        return Ok(Vec::new());
+    };
+    let mut withheld = Vec::new();
+    for swage_storage::GateObservation::File { path } in &gate.observations {
+        let file = root.join(path);
+        let resolved = file
+            .canonicalize()
+            .ok()
+            .or_else(|| crate::tool::workspace::resolve_missing(&file));
+        // One that leads out of the workspace is not read for anybody.
+        let Some(resource) = resolved
+            .filter(|_| gate_observation_path_is_relative(path))
+            .and_then(|file| Some(Resource::folder(file.to_str()?, LocationAccess::Read)))
+        else {
+            continue;
+        };
+        let standing = handed_on.standing(&resource);
+        if standing <= Standing::CanTake {
+            continue;
+        }
+        let because = (standing == Standing::MustAsk).then_some(RefusedBecause::NobodyToAsk);
+        state
+            .storage
+            .create_audit_event(
+                ResourceDecision {
+                    session_id: continued_session(&schedule.session_policy),
+                    owner: DecidedFor::ScheduleRun {
+                        schedule_run_id: run_id,
+                    },
+                    tool: "schedule",
+                    call_id: None,
+                    resource: Some(&resource),
+                    standing,
+                    decision: &Decision::Refused(because),
+                    permission,
+                    limits_handed_on: Some(true),
+                }
+                .into(),
+            )
+            .await?;
+        withheld.push(path.clone());
+    }
+    Ok(withheld)
+}
+
 async fn run_gate_check(
     state: &AppState,
     schedule: &Schedule,
     gate: &GateConfig,
+    withheld: &[String],
     script_output: Option<&str>,
     caused_by: &[Uuid],
 ) -> Result<GateDecision, GatewayError> {
@@ -3295,7 +3468,7 @@ async fn run_gate_check(
                 ))
             })?;
 
-    let mut digest = read_gate_inputs(&state.storage, schedule).await?;
+    let mut digest = read_gate_inputs(&state.storage, schedule, withheld).await?;
     digest.script_output = script_output.map(str::to_owned);
     // The check runs before any turn of the schedule's, so in no session:
     // keep it with the target conversation and every cause of this firing,
@@ -3394,9 +3567,10 @@ fn build_gate_prompt(schedule: &Schedule, gate: &GateConfig, digest: &GateStateD
          again.\n\
          - `observations`: where this gate declares files to observe, each file as it stands in \
          the session's workspace right now. Its status is found (with its size and opening \
-         excerpt), empty, missing, outside_workspace, unobservable or unreadable, with the \
-         reason where there is one. A criterion about a file is decided against that reading, \
-         never assumed.\n\
+         excerpt), empty, missing, outside_workspace, unobservable (it was not looked at, so \
+         nothing is known of it, not even whether it exists) or unreadable, with the reason \
+         where there is one. A criterion about a file is decided against that reading, never \
+         assumed.\n\
          - `script_output`: where this schedule has a script, what it wrote when it ran just \
          before this check. A criterion about something it reports is decided against what it \
          says. An empty string means that it wrote nothing, which by itself shows neither that \
@@ -3512,6 +3686,7 @@ async fn map_schedule(
             run
         });
     Ok(wire::Schedule {
+        allowed: crate::question::for_schedule::allowed(state, schedule.id).await?,
         id: schedule.id,
         message: schedule.message,
         status: schedule.status,
@@ -3709,6 +3884,9 @@ fn map_run(run: ScheduleRun) -> wire::ScheduleRun {
 }
 
 #[cfg(test)]
+mod gate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3776,6 +3954,7 @@ mod tests {
                 message: Some("Read again".into()),
                 ..Default::default()
             },
+            Limits::NONE,
         )
         .await
         .unwrap();
@@ -3889,7 +4068,7 @@ mod tests {
         storage: &Arc<dyn Storage>,
         schedule: &Schedule,
     ) -> Result<GateStateDigest, GatewayError> {
-        let mut digest = read_gate_inputs(storage, schedule).await?;
+        let mut digest = read_gate_inputs(storage, schedule, &[]).await?;
         storage
             .registered_secret_values()
             .with_current(|secrets| digest.prepare(secrets));
@@ -3972,6 +4151,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
@@ -4032,7 +4212,7 @@ mod tests {
             .await
             .expect("pending run");
 
-        let mut digest = read_gate_inputs(&dyn_storage, &schedule)
+        let mut digest = read_gate_inputs(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
         // Register after even the last storage read, before preparing the request.
@@ -4110,6 +4290,7 @@ mod tests {
             command: "cat inbox/todo.txt".into(),
             then: ScriptFollowUp::WakeAgent,
             timeout_secs: None,
+            needs: Vec::new(),
         };
         assert!(gate_declaration_warnings(&blind, Some(&script)).is_empty());
         let no_criteria = GateConfig {
@@ -4141,6 +4322,7 @@ mod tests {
             last_run_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            limits_handed_on: None,
         };
         let schedule = schedule_with(blind.clone());
         let digest = GateStateDigest::default();
@@ -4239,6 +4421,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
@@ -4407,6 +4590,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -4474,6 +4658,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -4617,11 +4802,12 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .expect("schedule");
 
-        let mut digest = read_gate_inputs(&dyn_storage, &schedule)
+        let mut digest = read_gate_inputs(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
         let registry = dyn_storage.registered_secret_values();
@@ -4844,6 +5030,7 @@ mod tests {
                 content: "Is it dry?".into(),
                 attachments: Vec::new(),
                 schedule_run_id: None,
+                limits_handed_on: None,
                 channel_message_ids: Vec::new(),
             }])
             .await

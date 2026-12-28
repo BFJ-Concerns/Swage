@@ -222,8 +222,20 @@ pub(crate) fn build_bwrap_command_for_with_path(
 /// sandbox's own `/tmp`.
 const RUNTIME_DIRECTORY: &str = "/tmp/runtime";
 
-/// Where every sandbox has a filesystem of its own in place of the host's.
-pub(crate) const OWN_FILESYSTEMS: &[&str] = &["/dev", "/tmp"];
+/// Where this sandbox has a filesystem of its own in place of the host's.
+pub(crate) fn own_filesystems(config: &SandboxConfig) -> &'static [&'static str] {
+    if gives_the_machine(config) {
+        &["/dev"]
+    } else {
+        &["/dev", "/tmp"]
+    }
+}
+
+/// Whether `config` gives the whole machine for writing, so that only what
+/// it masks or holds read-only is kept from a command.
+fn gives_the_machine(config: &SandboxConfig) -> bool {
+    config.write_paths.iter().any(|path| path == Path::new("/"))
+}
 
 /// Construct the shared namespace and filesystem boundary for a child.
 pub fn policy_command(
@@ -280,9 +292,12 @@ fn policy_command_covering(
     // orphaned sandbox processes when the daemon crashes or is killed.
     cmd.arg("--die-with-parent");
 
-    // Read-only root — must come before every overlay mount, including the
-    // minimal /dev and /tmp filesystems below.
-    cmd.args(["--ro-bind", "/", "/"]);
+    // The root, read-only unless the policy gives the whole machine for
+    // writing — must come before every overlay mount, including the minimal
+    // /dev and /tmp filesystems below.
+    let whole_machine = gives_the_machine(config);
+    let root = if whole_machine { "--bind" } else { "--ro-bind" };
+    cmd.args([root, "/", "/"]);
 
     // Minimal virtual filesystem. These mounts must overlay the read-only
     // root: mounting the root afterwards exposes the host's nodev /dev, and
@@ -290,12 +305,18 @@ fn policy_command_covering(
     // /proc/<pid>/root walks around every mask below.
     cmd.args(["--dev", "/dev"]);
     cmd.args(["--proc", "/proc"]);
-    cmd.args(["--tmpfs", "/tmp"]);
+    // Given the whole machine, a command shares its /tmp as well.
+    let runtime_directory = if whole_machine {
+        "/dev/shm/runtime"
+    } else {
+        cmd.args(["--tmpfs", "/tmp"]);
+        RUNTIME_DIRECTORY
+    };
     // A runtime directory of the command's own, private to it as a
     // session's is: pnpm and others keep their locks there, and the host's,
     // holding the operator's session sockets, is not the command's to use.
-    cmd.args(["--perms", "0700", "--dir", RUNTIME_DIRECTORY]);
-    cmd.args(["--setenv", "XDG_RUNTIME_DIR", RUNTIME_DIRECTORY]);
+    cmd.args(["--perms", "0700", "--dir", runtime_directory]);
+    cmd.args(["--setenv", "XDG_RUNTIME_DIR", runtime_directory]);
 
     if let Some(egress) = egress_socket {
         cmd.arg("--setenv")
@@ -313,17 +334,19 @@ fn policy_command_covering(
     // process holds a checked file for shows that file, read from its
     // descriptor and not from the path (`crate::held_file`).
     let reopened = reopened_sockets_among(
+        config,
         &shown_and_masked(config, sockets, egress_socket),
         &crate::local_sockets::named(config),
     );
-    for (path, kind) in policy_mounts(
+    let mounts = policy_mounts(
         config,
         sockets,
         executables,
         egress_socket,
         &reopened,
         covered_sockets,
-    ) {
+    );
+    for (path, kind) in &mounts {
         let p = path.as_os_str();
         match kind {
             PolicyMount::Write => cmd.arg("--bind").arg(p).arg(p),
@@ -340,6 +363,17 @@ fn policy_command_covering(
             PolicyMount::MaskFile => cmd.arg("--ro-bind").arg("/dev/null").arg(p),
             PolicyMount::Substitute(source) => cmd.arg("--ro-bind").arg(source).arg(p),
         };
+    }
+    // The empty directory in place of a masked one is thrown away with the
+    // sandbox, so a write to it fails and is not lost unsaid. It is closed
+    // once every grant inside it has its place, and closing it leaves those
+    // as they are.
+    for (path, kind) in &mounts {
+        if matches!(kind, PolicyMount::MaskDirectory)
+            && hidden_by(config, &mounts, path) == Some(*path)
+        {
+            cmd.arg("--remount-ro").arg(path);
+        }
     }
 
     let mut inside = config.clone();
@@ -398,33 +432,65 @@ pub struct ShownSocket {
     file: Option<(u64, u64)>,
 }
 
+impl ShownSocket {
+    fn at(path: PathBuf) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            file: std::fs::metadata(&path)
+                .ok()
+                .map(|found| (found.dev(), found.ino())),
+            path,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// The local sockets `config` names that a mask, or a filesystem of the
 /// sandbox's own, would hide: what a sandbox started now shows a command of
 /// those places. A folder named for its sockets is shown by the sockets in
 /// it, never by its other files, so one made in it later is shown by the next
 /// sandbox to start.
 pub fn reopened_sockets(config: &SandboxConfig) -> Vec<ShownSocket> {
-    use std::os::unix::fs::MetadataExt as _;
     reopened_sockets_among(
+        config,
         &shown_and_masked(config, &[], None),
         &crate::local_sockets::named(config),
     )
     .into_iter()
-    .map(|path| ShownSocket {
-        file: std::fs::metadata(&path)
-            .ok()
-            .map(|found| (found.dev(), found.ino())),
-        path,
-    })
+    .map(ShownSocket::at)
     .collect()
+}
+
+/// The sockets in `folder` that `config` lets a command connect to by what it
+/// names, as they are now.
+pub fn granted_sockets_in(config: &SandboxConfig, folder: &Path) -> Vec<ShownSocket> {
+    let granted: Vec<PathBuf> = (config.reachable_sockets.iter())
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    crate::local_sockets::sockets_in(folder)
+        .into_iter()
+        .filter(|socket| !socket.is_symlink())
+        .filter(|socket| {
+            (socket.canonicalize())
+                .is_ok_and(|target| granted.iter().any(|path| target.starts_with(path)))
+        })
+        .map(ShownSocket::at)
+        .collect()
 }
 
 /// The sockets that `named` holds, as themselves or in a folder, and `mounts`
 /// hide.
-fn reopened_sockets_among(mounts: &[(&Path, PolicyMount)], named: &[PathBuf]) -> Vec<PathBuf> {
+fn reopened_sockets_among(
+    config: &SandboxConfig,
+    mounts: &[(&Path, PolicyMount)],
+    named: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut reopened = Vec::new();
     for path in named {
-        let Some(overlay) = hidden_by(mounts, path) else {
+        let Some(overlay) = hidden_by(config, mounts, path) else {
             // Already visible, and left as it is: a folder the turn may
             // write to stays writable.
             continue;
@@ -434,9 +500,11 @@ fn reopened_sockets_among(mounts: &[(&Path, PolicyMount)], named: &[PathBuf]) ->
             reopened.extend(
                 crate::local_sockets::sockets_in(path)
                     .into_iter()
-                    .filter(|socket| hidden_by(mounts, socket) == Some(overlay)),
+                    .filter(|socket| hidden_by(config, mounts, socket) == Some(overlay)),
             );
-        } else {
+        } else if overlay != path {
+            // A named socket may show through its containing folder, but
+            // a mask on the socket itself means it still waits for a yes.
             reopened.push(path.clone());
         }
     }
@@ -468,7 +536,7 @@ fn policy_mounts<'a>(
     // A socket the sandbox does not show is not there to be covered.
     let shown_sockets: Vec<_> = covered_sockets
         .iter()
-        .filter(|socket| hidden_by(&mounts, socket).is_none())
+        .filter(|socket| hidden_by(config, &mounts, socket).is_none())
         .map(|socket| (socket.as_path(), PolicyMount::MaskFile))
         .collect();
     mounts.extend(shown_sockets);
@@ -477,7 +545,7 @@ fn policy_mounts<'a>(
     // such as /usr/bin/python3. An exact mask still wins over an executable.
     let executable_mounts: Vec<_> = executables
         .iter()
-        .filter(|path| hidden_by(&mounts, path).is_some_and(|overlay| overlay != **path))
+        .filter(|path| hidden_by(config, &mounts, path).is_some_and(|overlay| overlay != **path))
         .map(|path| (*path, PolicyMount::ReadOnly))
         .collect();
     mounts.extend(executable_mounts);
@@ -505,6 +573,8 @@ fn shown_and_masked<'a>(
         config
             .write_paths
             .iter()
+            // The machine itself is mounted before everything here.
+            .filter(|path| path.parent().is_some())
             .map(|path| (path.as_path(), PolicyMount::Write)),
     );
     mounts.extend(
@@ -522,7 +592,7 @@ fn shown_and_masked<'a>(
     for path in &config.masked_paths {
         if path.is_dir() {
             mounts.push((path.as_path(), PolicyMount::MaskDirectory));
-        } else if path.is_file() {
+        } else if path.exists() {
             mounts.push((path.as_path(), PolicyMount::MaskFile));
         }
     }
@@ -533,7 +603,11 @@ fn shown_and_masked<'a>(
 /// file at `path`; `None` where the sandbox shows it. The mount over a path
 /// is the one that binds last over it, so a path beneath a grant that
 /// reopens its mask is visible.
-fn hidden_by<'a>(mounts: &[(&'a Path, PolicyMount)], path: &Path) -> Option<&'a Path> {
+fn hidden_by<'a>(
+    config: &SandboxConfig,
+    mounts: &[(&'a Path, PolicyMount)],
+    path: &Path,
+) -> Option<&'a Path> {
     match mounts
         .iter()
         .filter(|(parent, _)| path.starts_with(parent))
@@ -542,7 +616,7 @@ fn hidden_by<'a>(mounts: &[(&'a Path, PolicyMount)], path: &Path) -> Option<&'a 
         Some((parent, kind)) => {
             matches!(kind, PolicyMount::MaskDirectory | PolicyMount::MaskFile).then_some(*parent)
         }
-        None => OWN_FILESYSTEMS
+        None => own_filesystems(config)
             .iter()
             .map(Path::new)
             .find(|own| path.starts_with(own)),
@@ -599,6 +673,59 @@ mod tests {
     // -----------------------------------------------------------------------
     // Local sockets and the gateway's port
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_whole_machine_command_covers_refused_sockets_in_the_hosts_tmp() {
+        let socket = PathBuf::from("/tmp/service.sock");
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .write_path("/")
+            .build()
+            .unwrap();
+        // Exercise the mount fallback independently of this kernel's Landlock.
+        let command = policy_command_covering(
+            Path::new("/usr/bin/bwrap"),
+            &config,
+            &[],
+            &[],
+            None,
+            std::slice::from_ref(&socket),
+        )
+        .unwrap();
+        assert!(
+            args_of(&command).windows(3).any(|args| {
+                args == [
+                    OsStr::new("--ro-bind"),
+                    OsStr::new("/dev/null"),
+                    socket.as_os_str(),
+                ]
+            }),
+            "a whole-machine command shares the host's /tmp"
+        );
+    }
+
+    #[test]
+    fn a_named_socket_with_its_own_mask_stays_closed() {
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let closed = root.join("closed.sock");
+        let open = root.join("open.sock");
+        let _listeners =
+            [&closed, &open].map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
+        let config = SandboxConfig::builder()
+            .working_directory("/")
+            .masked_path(&root)
+            .masked_path(&closed)
+            .reachable_socket(&root)
+            .reachable_socket(&closed)
+            .build()
+            .unwrap();
+        let shown = reopened_sockets(&config);
+        assert_eq!(
+            shown.iter().map(|socket| &socket.path).collect::<Vec<_>>(),
+            [&open]
+        );
+    }
 
     /// The mount layer's own refusal, which a kernel without Landlock's
     /// falls back on: the socket's name shows, and connecting fails.
@@ -784,6 +911,51 @@ mod tests {
         );
     }
 
+    /// Given the whole machine, a command writes anywhere, the host's `/tmp`
+    /// included, but in what is held read-only or masked; and it has a
+    /// runtime directory of its own all the same.
+    #[tokio::test]
+    async fn a_policy_that_gives_the_machine_keeps_only_what_it_names() {
+        if probe_host().is_err() {
+            return;
+        }
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        let root = outside.path().canonicalize().unwrap();
+        for folder in ["open", "kept", "masked"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("masked/secret"), "secret").unwrap();
+        let config = SandboxConfig::builder()
+            .working_directory(root.join("open"))
+            .write_path("/")
+            .read_only_path(root.join("kept"))
+            .masked_path(root.join("masked"))
+            .build()
+            .unwrap();
+        let output = policy_command(&find_bwrap().unwrap(), &config, &[], &[], None)
+            .unwrap()
+            .args(["--", "sh", "-c"])
+            .arg(
+                "cd \"$0\"; for folder in open kept; do\n\
+                 (echo x > $folder/written) 2>/dev/null && echo $folder written || echo $folder refused\n\
+                 done\n\
+                 cat masked/secret 2>/dev/null || echo masked hidden\n\
+                 echo x > \"$XDG_RUNTIME_DIR/lock\" && echo runtime \"$XDG_RUNTIME_DIR\"",
+            )
+            .arg(&root)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "open written\nkept refused\nmasked hidden\nruntime /dev/shm/runtime\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join("open/written").exists());
+        assert!(!root.join("kept/written").exists());
+    }
+
     /// A folder the turn may write to stays writable though its sockets are
     /// reachable too.
     #[test]
@@ -796,7 +968,8 @@ mod tests {
             .unwrap();
         let reachable = [workspace.to_path_buf(), workspace.join("engine")];
         assert!(
-            reopened_sockets_among(&shown_and_masked(&config, &[], None), &reachable).is_empty()
+            reopened_sockets_among(&config, &shown_and_masked(&config, &[], None), &reachable)
+                .is_empty()
         );
     }
 
@@ -1480,6 +1653,11 @@ mod tests {
             write < dir_mask && write < file_mask,
             "masks follow the write set"
         );
+        let closed = args
+            .windows(2)
+            .position(|w| w == [OsStr::new("--remount-ro"), ssh.as_os_str()])
+            .expect("nothing can be written where it would be lost");
+        assert!(dir_mask < closed);
         assert!(
             !args.contains(&absent.as_os_str()),
             "a masked path that does not exist needs no mask; args: {args:?}"

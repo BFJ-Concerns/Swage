@@ -346,14 +346,14 @@ async fn config_deny_list_blocks_tool_through_unified_turn_loop() {
         );
         let tool_end = tool_end.unwrap();
         assert_eq!(
-            tool_end["status"], "error",
+            tool_end["status"], "refused",
             "echo tool should be denied by config permissions; got status={}, events: {events:?}",
             tool_end["status"]
         );
-        let result_text = tool_end["result"].as_str().unwrap_or("");
-        assert!(
-            result_text.contains("denied") || result_text.contains("permission"),
-            "denial reason should mention permissions; got: {result_text}"
+        assert_eq!(
+            tool_end["result"]["refused"]["lacks"],
+            json!([{"name": "tool:echo", "standing": "cannot_have"}]),
+            "{tool_end}"
         );
     })
     .await;

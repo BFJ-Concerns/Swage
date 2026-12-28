@@ -85,7 +85,7 @@ describe("SettingsPage: automation", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
     const newer = { available_tools: [], scope: { kind: "install" as const },
-      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: ["shell"], permission_preset: "workspace" as const, questions_skipped: false },
+      effective: { waits_for_yes: ["administrator", "unconfined", "private"], local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: ["shell"], permission_preset: "workspace" as const, ask_before_changes: false, questions_skipped: false },
       overrides: { sandbox_enabled: true, require_approval: ["shell"] }, relaxed: [] };
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockResolvedValue(newer);
     await settingsApi.saveInstallSecuritySettings(newer.overrides);
@@ -103,7 +103,7 @@ describe("SettingsPage: automation", () => {
   it("leaves an unsaved edit elsewhere on the page as it was when Security saves", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell"], scope: { kind: "install" as const },
-      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { waits_for_yes: ["administrator", "unconfined", "private"], local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], permission_preset: "workspace", ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -129,6 +129,30 @@ describe("SettingsPage: automation", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
   });
 
+  it("keeps the browser's sites Security saved when another page's edit saves after it", async () => {
+    const reading: SecuritySettingsResponse = {
+      available_tools: [], scope: { kind: "install" as const },
+      effective: { local_sockets: [], egress_hosts: [], browser_hosts: ["wiki.example.org"], environment_passthrough: [], permission_preset: "workspace", waits_for_yes: [], ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      overrides: { browser_hosts: ["wiki.example.org"] }, relaxed: [],
+    };
+    vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
+    vi.mocked(settingsApi.saveInstallSecuritySettings).mockResolvedValue(reading);
+    const page = createClassComponent({ component: SettingsPage, target: document.body, props: { tab: "security" as "tools" | "security" } });
+    await flushUi();
+    try {
+      const saved = emptySettings();
+      saved.tools.browser.allow_hosts = ["wiki.example.org"];
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(saved);
+      buttonNamed("Save security settings").click(); await flushUi();
+      page.$set({ tab: "tools" }); await flushUi();
+      addBundle("inspect");
+      pick("Add to Tools in inspect", "file_read");
+      await waitForSaveCall();
+    } finally { page.$destroy(); }
+    const body = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(body.tools?.browser.allow_hosts).toEqual(["wiki.example.org"]);
+  });
+
   it("opens Security from the Automation link without leaving the app", async () => {
     const onNavigate = vi.fn();
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", onNavigate } });
@@ -144,7 +168,7 @@ describe("SettingsPage: automation", () => {
     expect(parseRoute("/settings/security").settingsTab).toBe("security");
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell", "file_write"], scope: { kind: "install" as const },
-      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { waits_for_yes: ["administrator", "unconfined", "private"], local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], permission_preset: "workspace", ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
@@ -196,7 +220,7 @@ describe("SettingsPage: automation", () => {
   it("refuses an approval timeout too large to save instead of saving without it", async () => {
     const reading: SecuritySettingsResponse = {
       available_tools: ["shell"], scope: { kind: "install" as const },
-      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
+      effective: { waits_for_yes: ["administrator", "unconfined", "private"], local_sockets: [], egress_hosts: [], browser_hosts: [], environment_passthrough: [], permission_preset: "workspace", ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const, require_approval: [] },
       overrides: {}, relaxed: [],
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);

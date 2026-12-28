@@ -156,17 +156,18 @@ fn only_a_location_allowed_for_writing_joins_the_allowed_paths() {
     let place = QuestionPlace {
         session_id: Uuid::new_v4(),
         topic_id: None,
+        ..Default::default()
     };
     let remembered_for = RememberedFor::Session {
         session_id: place.session_id,
     };
     let readable = std::path::Path::new("/srv/readable");
     let writable = std::path::Path::new("/srv/writable");
-    let answers = crate::question::SessionAnswers::applying(
+    let answers = crate::question::SessionAnswers::applying_now(
         [
             RememberedAnswer {
                 subject: location_question(readable, LocationAccess::Read),
-                remembered_for,
+                remembered_for: remembered_for.clone(),
                 leaves_out: Vec::new(),
             },
             RememberedAnswer {
@@ -203,6 +204,7 @@ fn agent_workspace_uses_active_workspace_and_attachment_grants() {
         missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
+        changes_wait: false,
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,

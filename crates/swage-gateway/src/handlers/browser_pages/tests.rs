@@ -185,6 +185,7 @@ async fn sweep_during_close(ending: super::Ending) {
             context: Some(json!({"tool_question":{"browser_page_id":page_id}})),
             timeout_at: None,
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();

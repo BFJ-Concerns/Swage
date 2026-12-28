@@ -75,6 +75,11 @@ pub struct ApprovalSummary {
     pub tool_arguments: Option<serde_json::Value>,
     pub prompt: String,
     pub timeout_at: Option<String>,
+    /// The turn whose call met the question, which it keeps when the question
+    /// is left to its conversation.
+    pub asked_in_turn: Option<Uuid>,
+    /// The schedule whose work asks.
+    pub schedule_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -87,6 +92,13 @@ pub struct ApprovalListResponse {
 #[ts(optional_fields = nullable)]
 pub struct ApprovalListQuery {
     pub agent_id: Option<String>,
+    /// List the questions asked in this session that were refused, or ran
+    /// out, and that the person may allow after all, in place of the ones
+    /// that wait.
+    pub refused_in: Option<Uuid>,
+    /// List, in the same way, what schedules asked for and may still be
+    /// allowed: the latest question for each thing they do not have.
+    pub refused_to_schedules: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1036,7 +1048,23 @@ pub struct EffectiveAgentDefinitionResponse {
     #[ts(optional, as = "Option<_>")]
     pub is_default: bool,
     pub model_catalogue: Option<ConversationModelCatalogue>,
+    /// How a session started as this agent here runs. Absent where its
+    /// configuration cannot be read.
+    pub session_start: Option<SessionStart>,
     pub source_scope: EffectiveAgentDefinitionSourceScope,
+}
+
+/// What a new session takes from the install's, its topic's and its agent's
+/// configuration that decides how freely its agent runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct SessionStart {
+    /// The preset it starts under where the request names none.
+    pub permission_preset: crate::client::permission::PermissionPreset,
+    /// Whether what its agent would change then waits for the person's yes.
+    pub ask_before_changes: bool,
+    /// Whether its commands are to run in the sandbox. A preset holds
+    /// commands to no limit where they do not.
+    pub sandbox_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

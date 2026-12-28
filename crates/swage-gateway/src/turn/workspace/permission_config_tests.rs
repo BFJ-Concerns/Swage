@@ -140,6 +140,7 @@ fn a_tool_asked_about_by_action_keeps_its_review_whatever_is_remembered_under_it
     let place = QuestionPlace {
         session_id: Uuid::new_v4(),
         topic_id: None,
+        ..Default::default()
     };
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval =
@@ -191,11 +192,12 @@ fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
         let place = QuestionPlace {
             session_id: Uuid::new_v4(),
             topic_id,
+            ..Default::default()
         };
         build_permission_config(
             &config,
             &config,
-            &answers_at(&place, tool_question("file_write"), remembered_for),
+            &answers_at(&place, tool_question("file_write"), remembered_for.clone()),
             dispatcher.registry(),
             &Default::default(),
         )
@@ -230,11 +232,12 @@ fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
         let place = QuestionPlace {
             session_id,
             topic_id: None,
+            ..Default::default()
         };
         build_permission_config(
             &config,
             &config,
-            &answers_at(&place, tool_question("file_write"), remembered_for),
+            &answers_at(&place, tool_question("file_write"), remembered_for.clone()),
             dispatcher.registry(),
             &Default::default(),
         )
@@ -253,6 +256,7 @@ fn allowing_a_location_leaves_every_tool_gate_in_place() {
     let place = QuestionPlace {
         session_id: Uuid::new_v4(),
         topic_id: None,
+        ..Default::default()
     };
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval =

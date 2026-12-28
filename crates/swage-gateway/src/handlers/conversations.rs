@@ -63,8 +63,11 @@ pub async fn create_conversation(
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = service_opening_for(&state, &caller).await?;
-    let request = payload.map(|Json(request)| request).unwrap_or_default();
-    let resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
+    let mut request = payload.map(|Json(request)| request).unwrap_or_default();
+    crate::permission_preset::admit_start(&state, &caller, &mut request).await?;
+    let chosen = (request.permission_preset, request.ask_before_changes);
+    let mut resp: ConversationResponse = svc.create_conversation_from_request(request).await?;
+    crate::permission_preset::finish_start(&state, &caller, chosen, &mut resp).await?;
     Ok((
         StatusCode::CREATED,
         typed_response(state.storage.as_ref(), resp, mask_conversation_created),
@@ -150,11 +153,12 @@ pub async fn get_permission_preset(
 /// answer with the confirmation the switch waits on.
 pub async fn switch_permission_preset(
     State(state): State<AppState>,
+    caller: RouteCaller,
     Path(id): Path<Uuid>,
     Json(request): Json<SwitchPermissionPresetRequest>,
 ) -> Result<Json<PermissionPresetResponse>, ApiError> {
     Ok(Json(
-        crate::permission_preset::switch(&state, id, request).await?,
+        crate::permission_preset::switch(&state, &caller, id, request).await?,
     ))
 }
 
@@ -190,9 +194,9 @@ pub async fn set_conversation_model(
     Path(id): Path<Uuid>,
     Json(request): Json<SetConversationModelRequest>,
 ) -> Result<Json<ConversationModelResponse>, ApiError> {
-    let model =
-        crate::conversation_model::select(&state, id, request.model.trim(), caller.config_change())
-            .await?;
+    let (_, after) =
+        crate::conversation_model::select(&state, id, request.model.trim(), caller).await?;
+    let model = after.model;
     Ok(Json(ConversationModelResponse { model }))
 }
 
@@ -225,10 +229,13 @@ pub async fn create_topic_session(
     payload: Option<Json<CreateConversationRequest>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let svc = service_opening_for(&state, &caller).await?;
-    let request = payload.map(|Json(request)| request).unwrap_or_default();
-    let resp = svc
+    let mut request = payload.map(|Json(request)| request).unwrap_or_default();
+    crate::permission_preset::admit_start(&state, &caller, &mut request).await?;
+    let chosen = (request.permission_preset, request.ask_before_changes);
+    let mut resp = svc
         .create_session_in_topic_from_request(topic_id, request)
         .await?;
+    crate::permission_preset::finish_start(&state, &caller, chosen, &mut resp).await?;
     Ok((
         StatusCode::CREATED,
         typed_response(state.storage.as_ref(), resp, mask_conversation_created),

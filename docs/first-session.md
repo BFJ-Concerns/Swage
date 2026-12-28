@@ -19,12 +19,18 @@ that. Two optional steps give its agent more to work with:
 
 1. Configure a provider and choose its default model in
    [Provider setup](interfaces-and-tooling.md#provider-setup).
-2. Open the web UI. It opens on **Sessions** with a new session ready:
+2. Open the web UI. A new install first asks how your agents should run. The
+   way offered first is already chosen, so you can take it, choose another or
+   skip the question; [Permission
+   presets](agents-and-permissions.md#permission-presets) says what each
+   means, and you can change it later.
+3. Swage opens on **Sessions** with a new session ready:
    leave **Topic** at **General (default)** above the page, and keep
    **Assistant** as the agent in the composer. To run the conversation
    under another agent, choose it now: see [Choose an
-   agent](#choose-an-agent).
-3. Send “Use the shell to print your working directory.” The first send
+   agent](#choose-an-agent). **Permissions**, beside the topic, says how the
+   agent will run and lets you choose differently for this session.
+4. Send “Use the shell to print your working directory.” The first send
    creates the conversation. If Swage asks to run `shell`, review the
    command and approve it. The reply can now tell you which directory the
    command ran in.
@@ -120,14 +126,12 @@ was the working folder, tools use the session's scratch directory until it is
 found. Put the folder back and your next message uses it again, or
 [say where it is now](interfaces-and-tooling.md#workspace-relinking).
 
-Agents have the folder you attached and not wherever its path is later made to
-lead. If the folder, or one above it, is replaced by a link to somewhere else,
-the notice says where the path leads now, and the attachment gives agents no
-access there until you accept that place in the topic's **Folders** tab, or
-approve an agent that asks to use it. An agent working where nobody can be
-asked, as on a schedule, cannot take the new place itself, unless its session
-is **Unrestricted** or [skips
-questions](agents-and-permissions.md#skipping-questions).
+Agents have the folder you attached and not wherever its path is later made
+to lead. If the folder, or one above it, is replaced by a link to somewhere
+else, the notice says where the path leads now, and the attachment gives
+agents no access there until you accept that place in the topic's **Folders**
+tab, or approve an agent that asks to use it. An agent working on a schedule
+asks you too, and goes on without the folder until you answer.
 
 A folder that agents may only read stays read-only at the place its path leads
 to, before you accept that place and after. So if you move a project with such

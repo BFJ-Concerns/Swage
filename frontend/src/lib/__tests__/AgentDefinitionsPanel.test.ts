@@ -44,7 +44,7 @@ describe("AgentDefinitionsPanel", () => {
     expect(document.querySelector('[role="status"]')).toBeNull();
   });
 
-  it("says which tools a definition names that the agent does not get, and why", async () => {
+  it("distinguishes tools missing at the start from tools denied throughout", async () => {
     const definitions = [makeAgentDefinition("steward", "global", {
       display_name: "Steward",
       unmatched_denials: ["former-group", "old-group"],
@@ -63,14 +63,17 @@ describe("AgentDefinitionsPanel", () => {
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await vi.waitFor(() => expect(document.querySelector("article li")).not.toBeNull());
 
-    expect(document.querySelector("article")?.textContent).toMatch(/former-group, old-group.*withhold no tools/);
-    const said = Array.from(document.querySelectorAll("article li"), (item) => item.textContent);
-    expect(said).toEqual([
-      "scheduling: one of the Tool bundles under Settings → Tools, which an agent cannot be allowed by bundle name — list its tools individually.",
-      "settings: not allowed on this installation. Add it to Tool allow rules under Settings → Tools. Also denied by Tool deny rules under Settings → Tools.",
-      "shell: denied by Tool deny rules under Settings → Tools.",
-      "topic: blocked by the tool rules in this topic or agent's configuration file.",
-    ]);
+    const details = document.querySelector("article")!;
+    expect(details.textContent).toMatch(/former-group, old-group.*withhold no tools/);
+    expect(details.textContent).toMatch(/start/i);
+    const rules = Array.from(details.querySelectorAll("li"), (item) => item.textContent);
+    expect(rules).toHaveLength(4);
+    expect(rules).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^scheduling: .*Tool bundles.*individually/),
+      expect.stringMatching(/^settings: .*Tool allow rules.*denied.*Tool deny rules/),
+      expect.stringMatching(/^shell: .*denied.*Tool deny rules/),
+      expect.stringMatching(/^topic: .*configuration file/),
+    ]));
   });
 
   it("lists effective definitions with source labels and opens complete details", async () => {

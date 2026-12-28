@@ -14,7 +14,6 @@
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
-  import { allowLabel, refuseLabel } from "../question-words";
   import { conversationPath, type ModelCallsAddress } from "../router";
   import { momentWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
   import { workedRun } from "../session-origin-label";
@@ -29,6 +28,7 @@
   import type { OperatorOverview } from "../types";
   import ActivityRecord from "./ActivityRecord.svelte";
   import Icon from "./Icon.svelte";
+  import QuestionAnswers from "./QuestionAnswers.svelte";
   import QuestionArguments from "./QuestionArguments.svelte";
   import StatusBadge, { type Register } from "./StatusBadge.svelte";
 
@@ -523,34 +523,26 @@
               {@const asking = askingSession(approval)}
               <li class="question">
                 <p class="question-head">
-                  <span class="mono">{approval.tool_name ?? approval.subject.kind}</span>
                   <span class="by">asked by {asking?.agent_display_name ?? approval.agent_id}</span>
                   {#if asking?.workflow_worker}{@render partOf(asking.workflow_worker)}{/if}
                   {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open session</a>{/if}
                 </p>
                 <p class="question-prompt">{approval.prompt}</p>
-                <QuestionArguments args={approval.tool_arguments} />
-                <div class="actions">
-                  {#each approval.offered as scope, index (scope)}
-                    {@const key = `approve-${approval.id}-${scope}`}
-                    <button
-                      type="button"
-                      class={["btn", "small", index === 0 && "primary"]}
-                      onclick={() => runAction(key, () => allow(approval, scope))}
-                      disabled={activeActionKey !== null}
-                    >
-                      {actionBusy(key) ? (approval.subject.kind === "sign_in" ? "Opening…" : "Allowing…") : allowLabel(approval.subject, scope)}
-                    </button>
-                  {/each}
-                  <button
-                    type="button"
-                    class="btn small"
-                    onclick={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
-                    disabled={activeActionKey !== null}
-                  >
-                    {refuseLabel(approval.subject, actionBusy(`reject-${approval.id}`))}
-                  </button>
-                </div>
+                {#if approval.tool_arguments != null && approval.subject.kind !== "sign_in"}
+                  <details class="call">
+                    <summary>The call{approval.tool_name ? `: ${approval.tool_name}` : ""}</summary>
+                    <QuestionArguments args={approval.tool_arguments} />
+                  </details>
+                {/if}
+                <QuestionAnswers
+                  small
+                  subject={approval.subject}
+                  offered={approval.offered}
+                  busy={actionBusy(`approve-${approval.id}`) ? "allow" : actionBusy(`reject-${approval.id}`) ? "deny" : null}
+                  disabled={activeActionKey !== null}
+                  onAllow={(scope) => runAction(`approve-${approval.id}`, () => allow(approval, scope))}
+                  onDeny={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
+                />
               </li>
             {/each}
             {#each askingRuns as run (run.id)}
@@ -707,12 +699,6 @@
     font-size: var(--font-body-sm);
   }
 
-  .mono {
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-  }
-
   .by {
     color: var(--ink-mute);
   }
@@ -724,11 +710,10 @@
     white-space: pre-line;
   }
 
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    padding-top: var(--space-1);
+  .call summary {
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+    cursor: pointer;
   }
 
   .row {

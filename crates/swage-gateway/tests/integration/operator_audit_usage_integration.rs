@@ -218,6 +218,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -235,6 +236,7 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();
@@ -345,6 +347,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             context: None,
             timeout_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
             timeout_policy: ApprovalTimeoutPolicy::Reject,
+            place: None,
         })
         .await
         .unwrap();
@@ -381,6 +384,7 @@ async fn audit_trail_survives_restart_for_approvals_deliveries_and_runs() {
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();
@@ -527,6 +531,7 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();
@@ -668,6 +673,7 @@ async fn operator_usage_tells_a_missing_figure_from_zero() {
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();

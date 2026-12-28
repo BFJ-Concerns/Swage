@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
 use swage_protocol::client::question::{
-    AnswerScope, QuestionOwner, QuestionSubject, RememberedAnswer,
+    AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
 };
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
@@ -387,8 +387,25 @@ pub struct Session {
     /// resolved from its scope's default and when the person switches it.
     /// `None` until then.
     pub permission_preset: Option<swage_protocol::client::permission::PermissionPreset>,
+    /// Whether what the session's agent would change waits for the person's
+    /// yes. Kept with the preset, and says nothing while there is none.
+    pub ask_before_changes: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Session {
+    /// How the session runs, once its preset has been settled.
+    pub fn permission_choice(
+        &self,
+    ) -> Option<swage_protocol::client::permission::PermissionChoice> {
+        self.permission_preset.map(
+            |preset| swage_protocol::client::permission::PermissionChoice {
+                preset,
+                ask_before_changes: self.ask_before_changes,
+            },
+        )
+    }
 }
 
 /// Dispatch authority stored with the session so each turn can resolve its
@@ -2785,6 +2802,10 @@ pub struct Schedule {
     /// Delivery routing configuration serialised as JSON.
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// What the agent that last made or changed the schedule could use, as
+    /// the gateway's `RunAccess`, which its runs are held to; `None` where a
+    /// person did.
+    pub limits_handed_on: Option<serde_json::Value>,
     /// What each run starts with, before the gate or the agent.
     pub script: Option<ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
@@ -2879,8 +2900,17 @@ pub enum SessionQuestionDecision {
     Reject {
         reason: Option<String>,
     },
+    /// Allowed for the work that asked, which is no longer waiting: it uses
+    /// the answer once when it is taken up again
+    /// (`ApprovalStore::use_answer`), and each of `remember` beyond that.
+    Allow {
+        /// How far the yes reaches, kept with the question.
+        scope: AnswerScope,
+        remember: Vec<swage_protocol::client::question::RememberedAnswer>,
+        reason: Option<String>,
+    },
     AllowPreset {
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
         remember: Option<swage_protocol::client::question::RememberedAnswer>,
         reason: Option<String>,
     },
@@ -2926,6 +2956,55 @@ pub struct ApprovalRequest {
     pub created_at: DateTime<Utc>,
     /// Set when the request reaches a terminal state.
     pub decided_at: Option<DateTime<Utc>>,
+    /// When the work used a yes that nothing was waiting on as it was given
+    /// (`ApprovalStore::use_answer`).
+    pub used_at: Option<DateTime<Utc>>,
+    /// How far the yes to a question that belongs to its session reaches.
+    pub allowed_for: Option<AnswerScope>,
+    /// Where it was asked, kept where the session alone does not say it.
+    pub place: Option<QuestionPlace>,
+}
+
+impl ApprovalRequest {
+    /// Whether this question, once allowed, allows `asked` this one time. A
+    /// question about a call is allowed for that call as it was shown, tool
+    /// and arguments; any other for the thing it names. What it said a yes
+    /// opens beside is allowed for the call it was raised by.
+    ///
+    /// `also_opens` is what the question now to be asked would say so. A yes
+    /// allows nothing where its own question left one of those out.
+    pub fn allows_once(
+        &self,
+        asked: &QuestionSubject,
+        call: Option<&(String, serde_json::Value)>,
+        also_opens: &[AlsoOpens],
+    ) -> bool {
+        let raised_by_it = call.is_some_and(|(tool, arguments)| {
+            self.tool_name.as_deref() == Some(tool)
+                && self.tool_arguments.as_ref() == Some(arguments)
+        });
+        let told = AlsoOpens::told_in(self.context.as_ref());
+        let covers = if self.subject.covers(asked) {
+            raised_by_it || !self.subject.is_about_the_call()
+        } else {
+            raised_by_it
+                && (told.iter())
+                    .any(|opens| QuestionSubject::for_resource(&opens.resource).covers(asked))
+        };
+        covers
+            && also_opens
+                .iter()
+                .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+    }
+
+    /// What a yes to this question allows, what it opens beside its subject
+    /// included.
+    pub fn allows(&self) -> Vec<QuestionSubject> {
+        let told = AlsoOpens::told_in(self.context.as_ref());
+        let mut allows = self.subject.allows();
+        allows.extend((told.iter()).map(|opens| QuestionSubject::for_resource(&opens.resource)));
+        allows
+    }
 }
 
 /// Input for creating a new approval request.
@@ -2945,6 +3024,8 @@ pub struct NewApprovalRequest {
     pub context: Option<serde_json::Value>,
     pub timeout_at: Option<DateTime<Utc>>,
     pub timeout_policy: swage_core::ApprovalTimeoutPolicy,
+    /// Where it is asked, where the session alone does not say it.
+    pub place: Option<QuestionPlace>,
 }
 
 /// An allowing answer as the store keeps it: what it allows, the sessions
@@ -3150,6 +3231,10 @@ pub struct TurnAttribution {
     /// Where the turn's reply is delivered, as the inputs named it; empty
     /// for a turn that delivers nowhere.
     pub delivery_targets: Vec<serde_json::Value>,
+    /// What the run that handed this turn its work could use, as the
+    /// gateway's `RunAccess`; `None` for a person's own turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 impl TurnAttribution {
@@ -3167,6 +3252,11 @@ impl TurnAttribution {
                 .iter()
                 .flat_map(|input| input.delivery_targets.clone())
                 .collect(),
+            // One turn's inputs all came under the same limits
+            // (`QueuedTurnInput::shares_turn_with`).
+            limits_handed_on: queued
+                .first()
+                .and_then(|input| input.limits_handed_on.clone()),
         }
     }
 }
@@ -3200,6 +3290,8 @@ pub struct NewSchedule {
     pub creator: ScheduleCreator,
     pub delivery_routing: serde_json::Value,
     pub gate: Option<GateConfig>,
+    /// See `Schedule::limits_handed_on`.
+    pub limits_handed_on: Option<serde_json::Value>,
     /// What each run starts with, before the gate or the agent.
     pub script: Option<ScheduleScript>,
     pub next_run_at: Option<DateTime<Utc>>,
@@ -3221,6 +3313,8 @@ pub struct UpdateSchedule {
     pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
+    /// `Some(None)` lifts the limits its runs are held to.
+    pub limits_handed_on: Option<Option<serde_json::Value>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.
     pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
@@ -3417,6 +3511,10 @@ pub struct QueuedTurnInput {
     pub schedule_run_id: Option<Uuid>,
     /// Inbox rows owned by this input, presented only when the drain claims it.
     pub channel_message_ids: Vec<Uuid>,
+    /// What the run that handed on this work could use, as the gateway's
+    /// `RunAccess`; `None` for a person's own.
+    #[serde(default)]
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 impl QueuedTurnInput {
@@ -3437,6 +3535,9 @@ impl QueuedTurnInput {
         };
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
+            // Work handed on keeps its limits, and what a person wrote has
+            // none, so the two never run as one turn.
+            && self.limits_handed_on == other.limits_handed_on
             && (self.id == other.id || (batchable(self) && batchable(other)))
     }
 }
@@ -3474,6 +3575,9 @@ pub struct NewQueuedTurnInput {
     pub schedule_run_id: Option<Uuid>,
     /// Inbox rows owned by this input, presented only when the drain claims it.
     pub channel_message_ids: Vec<Uuid>,
+    /// See `QueuedTurnInput::limits_handed_on`.
+    #[serde(default)]
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 /// The queue's first consecutive group of inputs that can run together.
@@ -3539,6 +3643,10 @@ pub struct WorkflowScriptRecord {
     /// rather than an operator. Its presence is the durable mark that the
     /// script's authority is the authoring session's and no more.
     pub authoring_session_id: Option<Uuid>,
+    /// What the agent that last wrote the script could use, as the gateway's
+    /// `RunAccess`, which every run of it is held to; `None` where a person
+    /// did.
+    pub limits_handed_on: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -3571,6 +3679,8 @@ pub struct NewWorkflowScript {
     /// Set when a model authored the script; see
     /// [`WorkflowScriptRecord::effective_delivery_grant`].
     pub authoring_session_id: Option<Uuid>,
+    /// See [`WorkflowScriptRecord::limits_handed_on`].
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3716,6 +3826,10 @@ pub struct WorkflowRunRecord {
     /// workers are grouped beneath in the recent-sessions list. `None` for a
     /// run started by the operator API or a schedule.
     pub dispatching_session_id: Option<Uuid>,
+    /// What the run's workers are held to, as the gateway's `RunAccess`:
+    /// what the turn that started it could use, and what the script itself
+    /// carries. `None` for a person's run of a script with none.
+    pub limits_handed_on: Option<serde_json::Value>,
     /// Every gateway interruption the run lived through, oldest first.
     /// Generic JSON; the contract is
     /// `swage_protocol::client::workflow::WorkflowRunInterruption`.
@@ -3762,6 +3876,8 @@ pub struct NewWorkflowRun {
     pub workflow_call_tools: Option<Vec<String>>,
     /// See `WorkflowRunRecord::inherited_worker_placement`.
     pub inherited_worker_placement: Option<WorkflowRunWorkerPlacement>,
+    /// See `WorkflowRunRecord::limits_handed_on`.
+    pub limits_handed_on: Option<serde_json::Value>,
 }
 
 /// One entry in a run's durable event queue. Events are namespaced data from
