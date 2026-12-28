@@ -1275,6 +1275,7 @@ mod tests {
                 _: Option<DelegationAdmission>,
             ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
                 Err(AgentError::ProviderFailed(ProviderError::Auth {
+                    model: Some("child-reader".into()),
                     provider: "child-provider".into(),
                 })
                 .into())
@@ -1290,7 +1291,7 @@ mod tests {
         .await;
         let failure = turn.provider_failure.expect("the child's recorded cause");
         assert_eq!(failure.provider_id.as_deref(), Some("child-provider"));
-        assert_eq!(failure.model, "child-model");
+        assert_eq!(failure.model, "child-reader");
         assert!(
             failure.cause.contains("refused the key"),
             "{}",

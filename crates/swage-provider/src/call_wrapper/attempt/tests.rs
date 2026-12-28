@@ -554,6 +554,7 @@ async fn a_refusal_while_a_wrapper_prepares_a_shared_request_prevents_dispatch()
         preparing.started.notified().await;
         shared.include(&second);
         second.refused(&ProviderError::Auth {
+            model: None,
             provider: "another name".into(),
         });
         preparing.release.notify_one();

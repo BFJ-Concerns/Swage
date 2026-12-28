@@ -464,6 +464,7 @@ async fn permanent_error_bypasses_retry_and_failover() {
     let primary = Arc::new(CountingMockProvider::new(
         "primary",
         vec![Err(ProviderError::Auth {
+            model: None,
             provider: "primary".into(),
         })],
     ));

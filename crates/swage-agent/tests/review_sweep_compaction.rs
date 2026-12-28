@@ -110,6 +110,7 @@ async fn run_counted_turn(refuse_count: bool) {
         calls: AtomicUsize::new(0),
         counts: if refuse_count {
             vec![Err(ProviderError::Auth {
+                model: None,
                 provider: "office: backup".into(),
             })]
         } else {

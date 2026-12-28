@@ -359,6 +359,20 @@ impl CompletionAccount {
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
     }
 
+    // Carry the request with the failure through preparation and any
+    // subsequent refusal to resend. A response can name a different model.
+    fn identify_refusal(&self, error: &mut ProviderError) {
+        if let ProviderError::Auth { model, .. } = error {
+            model.get_or_insert_with(|| {
+                self.sent_request
+                    .as_ref()
+                    .and_then(Self::sent_model)
+                    .unwrap_or(&self.requested_model)
+                    .to_owned()
+            });
+        }
+    }
+
     fn sent_model(request: &Value) -> Option<&str> {
         request["body"]["model"]
             .as_str()
@@ -1002,14 +1016,17 @@ impl Stream for RecordingStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamChunk>> {
         let this = &mut *self;
         this.read = true;
-        let polled = this.inner.as_mut().poll_next(cx);
-        match &polled {
+        let mut polled = this.inner.as_mut().poll_next(cx);
+        match &mut polled {
             Poll::Ready(Some(chunk)) => {
-                if let StreamChunk::ProviderFailure(error) = chunk
-                    && let Some(checks) = &this.checks
-                {
+                if let StreamChunk::ProviderFailure(error) = chunk {
+                    if let Some(account) = this.pending.account() {
+                        account.identify_refusal(error);
+                    }
                     this.work.refused(error);
-                    checks.failed(error);
+                    if let Some(checks) = &this.checks {
+                        checks.failed(error);
+                    }
                 }
                 match chunk {
                     StreamChunk::ProviderFailure(error) => {
@@ -1089,10 +1106,19 @@ impl LlmProvider for RecordingProvider {
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
         let work = self.work()?;
-        work.clone()
-            .within(self.inner.count_tokens(request))
-            .await
-            .inspect_err(|error| self.failed(&work, error))
+        let mut result = work.clone().within(self.inner.count_tokens(request)).await;
+        if let Err(error) = &mut result {
+            if let ProviderError::Auth { model, .. } = error {
+                model.get_or_insert_with(|| {
+                    request
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| self.model_id().to_owned())
+                });
+            }
+            self.failed(&work, error);
+        }
+        result
     }
 
     async fn complete(
@@ -1129,8 +1155,7 @@ impl LlmProvider for RecordingProvider {
             .clone()
             .within(self.inner.complete_reporting(request, &report))
             .await
-            .inspect(|_| self.answered())
-            .inspect_err(|error| self.failed(&work, error));
+            .inspect(|_| self.answered());
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -1139,6 +1164,8 @@ impl LlmProvider for RecordingProvider {
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
                 Err(error) => {
+                    account.identify_refusal(error);
+                    self.failed(&work, error);
                     if matches!(
                         error,
                         ProviderError::CallStopped { sent: false, .. }
@@ -1194,8 +1221,7 @@ impl LlmProvider for RecordingProvider {
             .clone()
             .within(self.inner.complete_with_tools_reporting(request, &report))
             .await
-            .inspect(|_| self.answered())
-            .inspect_err(|error| self.failed(&work, error));
+            .inspect(|_| self.answered());
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -1204,6 +1230,8 @@ impl LlmProvider for RecordingProvider {
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
                 Err(error) => {
+                    account.identify_refusal(error);
+                    self.failed(&work, error);
                     if matches!(
                         error,
                         ProviderError::CallStopped { sent: false, .. }

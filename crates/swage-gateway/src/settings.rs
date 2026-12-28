@@ -2981,7 +2981,7 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
                 },
             )
         }
-        ProviderError::Auth { provider } => {
+        ProviderError::Auth { provider, .. } => {
             listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
         }
         ProviderError::NotConnected(_) => listing_call::unreachable(error.to_string()),

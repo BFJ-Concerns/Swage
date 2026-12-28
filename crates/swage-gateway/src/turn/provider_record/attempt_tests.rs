@@ -454,6 +454,7 @@ async fn reopened_key_failure_keeps_the_rewritten_request_even_after_an_ending_r
         let storage = Arc::new(crate::test_support::MockStorage::new());
         let store: Arc<dyn swage_storage::Storage> = storage.clone();
         let refused = ProviderError::Auth {
+            model: None,
             provider: "west".into(),
         };
         let cause = refused.to_string();

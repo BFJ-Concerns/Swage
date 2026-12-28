@@ -1335,6 +1335,7 @@ mod tests {
                 assert_eq!(
                     chunks,
                     vec![StreamChunk::ProviderFailure(ProviderError::Auth {
+                        model: None,
                         provider: format!("office: backup {adapter}"),
                     })],
                     "the error names the configured route, not the response body"
@@ -1399,7 +1400,7 @@ mod tests {
                     "{adapter}: {chunks:?}"
                 );
                 assert!(
-                    matches!(chunks.last(), Some(StreamChunk::ProviderFailure(ProviderError::Auth { provider })) if provider == &format!("office: backup {adapter}")),
+                    matches!(chunks.last(), Some(StreamChunk::ProviderFailure(ProviderError::Auth { provider, .. })) if provider == &format!("office: backup {adapter}")),
                     "{chunks:?}"
                 );
                 assert!(
@@ -1838,6 +1839,7 @@ mod tests {
     async fn complete_permanent_error_returned_without_retry() {
         // Auth errors are permanent — the decorator must not retry.
         let inner = AlwaysFail::new(ProviderError::Auth {
+            model: None,
             provider: "mock".into(),
         });
         // Borrow the call_count Arc before moving `inner` into RetryProvider.

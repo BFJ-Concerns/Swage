@@ -2095,6 +2095,7 @@ mod tests {
         let provider: Arc<dyn LlmProvider> =
             Arc::new(swage_provider::UnsupportedLlmProvider::unavailable(
                 swage_core::ProviderError::Auth {
+                    model: None,
                     provider: "local".into(),
                 },
                 "chat",

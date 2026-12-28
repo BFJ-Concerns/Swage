@@ -3122,15 +3122,14 @@ impl Agent {
                                     None,
                                     request.model.clone().unwrap_or_else(|| self.provider.model_id().to_owned()),
                                 ));
-                                let provider_id = provider_id.or_else(|| match &failure {
-                                    AgentError::ProviderFailed(ProviderError::Auth { provider }) => Some(provider.clone()),
-                                    _ => self.provider.configured_provider_id().map(str::to_owned),
-                                });
-                                AgentEvent::ProviderFailure(swage_protocol::client::conversation::ProviderFailure {
-                                    cause: message.clone(),
-                                    provider_id,
-                                    model,
-                                })
+                                let provider_id = provider_id.or_else(|| self.provider.configured_provider_id().map(str::to_owned));
+                                AgentEvent::ProviderFailure(failure.key_failure(&model, provider_id.as_deref()).unwrap_or(
+                                    swage_protocol::client::conversation::ProviderFailure {
+                                        cause: message.clone(),
+                                        provider_id,
+                                        model,
+                                    }
+                                ))
                             } else {
                                 AgentEvent::Error { message: message.clone(), provider_failure: true }
                             };

@@ -233,6 +233,7 @@ pub(crate) async fn completion_json<R: DeserializeOwned>(
 pub(crate) fn check_reply_key(reply: &Value, provider: &str) -> Result<(), ProviderError> {
     if reply_error(reply).is_some_and(identifies_key_failure) {
         return Err(ProviderError::Auth {
+            model: None,
             provider: provider.to_owned(),
         });
     }
@@ -980,6 +981,7 @@ pub(crate) fn stream_failure(
 ) -> StreamChunk {
     if identifies_key_failure(error) {
         StreamChunk::ProviderFailure(ProviderError::Auth {
+            model: None,
             provider: provider.to_owned(),
         })
     } else {
@@ -1024,6 +1026,7 @@ pub(crate) fn map_keyed_http_error(
     // such as `invalid_api_key`. Classify before masking it.
     if key_refused(status, &body) {
         return ProviderError::Auth {
+            model: None,
             provider: provider_id.to_owned(),
         };
     }
@@ -1616,7 +1619,7 @@ mod tests {
     fn map_401_to_auth_error() {
         let err = map_http_error("test-provider", 401, "Unauthorized".into(), None);
         assert!(
-            matches!(&err, ProviderError::Auth { provider } if provider == "test-provider"),
+            matches!(&err, ProviderError::Auth { provider, .. } if provider == "test-provider"),
             "the error names the configured provider, not the response body: {err}"
         );
     }

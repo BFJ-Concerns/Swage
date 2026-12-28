@@ -1313,6 +1313,7 @@ mod tests {
             match self.outcome {
                 CountOutcome::Count(count) => Ok(Some(count)),
                 CountOutcome::Refused => Err(ProviderError::Auth {
+                    model: None,
                     provider: "office: backup".into(),
                 }),
                 CountOutcome::Unavailable => Ok(None),
@@ -2424,6 +2425,7 @@ mod tests {
     async fn a_summary_refusing_the_key_stops_before_falling_back_to_truncation() {
         let storage = stub_storage();
         let provider = ErrorProvider(ProviderError::Auth {
+            model: None,
             provider: "office: backup".into(),
         });
         let result = compact_with_model(
