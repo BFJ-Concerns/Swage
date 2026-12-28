@@ -1040,9 +1040,15 @@ tells you what to check.
 
 A save that changes your providers, models or generation presets is refused if
 it would break a topic's or an agent's own `config.toml` that loads today, for
-example by removing a provider it uses or switching off the model it names as
-its default. The refusal names each such file and setting, so you can correct
-them first.
+example by removing a provider it uses, switching off the model it names as
+its default, or choosing a diagnosis model that the file switches off. The
+refusal names each such file and setting, so you can correct them first.
+
+**Settings → Security** shows what is running under **In force now**. If
+`config.toml` holds other checks, because you edited it by hand, the page lists
+what each becomes at the next restart, and the controls below show what the
+file holds. A save that is refused says so beside the button and changes
+nothing in force.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or

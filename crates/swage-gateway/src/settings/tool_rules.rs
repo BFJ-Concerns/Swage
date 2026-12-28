@@ -21,11 +21,20 @@ pub(super) use self::renames::{Renames, RuleChanges};
 use self::renames::{RuleDefinition, RuleFile, Stored};
 
 type Bundles = BTreeMap<String, Vec<String>>;
+/// The bundles a save says it renames, old name to new.
+type Said = BTreeMap<String, String>;
 
 /// The draft gives us the resulting table. A name present on both
 /// sides may have been reused, even in a swap where no key disappears.
-/// Independent membership edits can still merge in place.
-fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
+/// Independent membership edits can still merge in place. A caller that
+/// says which bundles it renames leaves nothing to infer from the rest.
+fn affected_bundles(read: &Bundles, edited: &Bundles, said: Option<&Said>) -> BTreeSet<String> {
+    if let Some(said) = said {
+        let gone = read.keys().filter(|name| !edited.contains_key(*name));
+        let new = edited.keys().filter(|name| !read.contains_key(*name));
+        let moved = said.iter().flat_map(|(from, to)| [from, to]);
+        return gone.chain(new).chain(moved).cloned().collect();
+    }
     let mut names = BTreeSet::new();
     // A whole bundle can move without the destination gaining a tool.
     // Keep the previous members of every changed name, since another
@@ -79,6 +88,7 @@ pub(super) fn check_bundle_edits(
     read: &Bundles,
     edited: &Bundles,
     held: &Bundles,
+    said: Option<&Said>,
 ) -> Result<(), ApiError> {
     // A membership edit needs a bundle to apply to. Replaying the
     // whole list against a missing name would undo a deletion or rename.
@@ -89,7 +99,7 @@ pub(super) fn check_bundle_edits(
             )));
         }
     }
-    for name in affected_bundles(read, edited) {
+    for name in affected_bundles(read, edited, said) {
         if read.get(&name) != held.get(&name) {
             return Err(ApiError::conflict(format!(
                 "Bundle '{name}' changed elsewhere. Nothing was saved. Reload Settings and check its tools before renaming or removing it."
@@ -107,6 +117,7 @@ pub(super) async fn check_tool_rules(
     next: &Rules,
     file: &Rules,
     written: &Rules,
+    said: Option<&Said>,
 ) -> Result<(Option<tokio::sync::OwnedMutexGuard<()>>, RuleChanges), ApiError> {
     // A pattern kept by an older installation must not block unrelated saves.
     for entry in &next.deny {
@@ -119,14 +130,14 @@ pub(super) async fn check_tool_rules(
             )));
         }
     }
-    check_bundle_edits(&before.bundles, &next.bundles, &file.bundles)?;
-    let names = affected_bundles(&before.bundles, &next.bundles);
+    check_bundle_edits(&before.bundles, &next.bundles, &file.bundles, said)?;
+    let names = affected_bundles(&before.bundles, &next.bundles, said);
     if names.is_empty() {
         return Ok((None, RuleChanges::default()));
     }
     let catalogue = state.plugins.hold_installs().await;
     let tools = choices::rule_tool_names(state).await?;
-    let renames = Renames::between(state, &before.bundles, &next.bundles).await?;
+    let renames = Renames::between(state, &before.bundles, &next.bundles, said).await?;
     let scopes = scopes(state, &renames).await?;
     let definitions = definitions(state, &renames, &scopes).await?;
     let install = super::global_config_path(&state.config_root);
@@ -137,12 +148,27 @@ pub(super) async fn check_tool_rules(
         readings.push((file, written));
     }
     for (before, after) in readings {
+        // The rules follow a renamed bundle. What its tools become in the
+        // same save is an edit of its own, as it is without the rename. An
+        // empty bundle keeps its new tools here: with none, a rule already
+        // waiting under the new name would seem to gain nothing.
+        let mut after = after.clone();
+        for (from, to) in renames.iter() {
+            if let (Some(members), Some(moved)) =
+                (before.bundles.get(from), after.bundles.get_mut(to))
+                && !members.is_empty()
+            {
+                moved.clone_from(members);
+            }
+        }
+        let after = &after;
         let save = Save {
             install: &install,
             stored: file,
             awaiting_restart,
             before,
             after,
+            said,
             names: &names,
             renames: &renames,
             tools: &tools,
@@ -329,6 +355,7 @@ struct Save<'a> {
     awaiting_restart: bool,
     before: &'a Rules,
     after: &'a Rules,
+    said: Option<&'a Said>,
     names: &'a BTreeSet<String>,
     renames: &'a Renames,
     tools: &'a BTreeSet<String>,
@@ -572,6 +599,20 @@ impl Save<'_> {
                 _ => return format!("Take '{name}' out of that rule first."),
             };
             if !self.renames.contains(name) {
+                if let Some(said) = self.said {
+                    // Its new name was another bundle's until this save.
+                    if said.contains_key(*name) {
+                        continue;
+                    }
+                    return format!(
+                        "To remove '{name}', first name its tools in that rule in its place ({tools}), or take '{name}' out of the rule."
+                    );
+                }
+                if let Some(twins) = self.renamed_together(name) {
+                    return format!(
+                        "{twins} hold the same tools, so this change does not show which of them took which new name. Rename one of them, let it save, then rename the next."
+                    );
+                }
                 return format!(
                     "To rename '{name}', save its new name before changing its tools. To remove it, first name its tools in that rule in its place ({tools}), or take '{name}' out of the rule."
                 );
@@ -584,6 +625,24 @@ impl Save<'_> {
         "Make changes to these bundles one at a time: undo one, let the other save, then make it again."
             .to_owned()
     }
+
+    /// The bundles that lost their names together with `name` and hold its
+    /// tools, where a new bundle holds them too.
+    fn renamed_together(&self, name: &str) -> Option<String> {
+        let held = |members: &Vec<String>| members.iter().cloned().collect::<BTreeSet<_>>();
+        let tools = held(self.before.bundles.get(name)?);
+        let only_in = |these: &Bundles, those: &Bundles| -> Vec<String> {
+            these
+                .iter()
+                .filter(|(name, members)| !those.contains_key(*name) && held(members) == tools)
+                .map(|(name, _)| format!("'{name}'"))
+                .collect()
+        };
+        let gone = only_in(&self.before.bundles, &self.after.bundles);
+        let new = only_in(&self.after.bundles, &self.before.bundles);
+        (gone.len() > 1 && !new.is_empty()).then(|| gone.join(" and "))
+    }
+
     /// An allow rule already holds a name that is no bundle yet, so it gives
     /// nothing. Written for the bundle as it is now called, it would follow.
     fn waiting_rule(&self, name: &str, installed: impl Fn(&str) -> bool) -> String {
