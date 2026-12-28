@@ -1250,12 +1250,10 @@ impl BrowserTurn {
                 // document but brings no new one for the navigation to
                 // finish on, so the refusal, taken below, ends the wait.
                 let boxes = Arc::clone(&page.boxes);
+                let sites = Arc::clone(&page.sites);
                 let went = tokio::select! {
-                    went = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)) => Some(went),
-                    () = refused_during(&page.sites, call.call) => {
-                        boxes.unless_open(page.release_abandoned_navigation()).await;
-                        None
-                    }
+                    biased;
+                    () = refused_during(&sites, call.call) => None,
                     // The new page stops loading at its box, or the old one
                     // asks whether to be left. The navigation stays
                     // unfinished, for a call after the answer to release.
@@ -1281,11 +1279,27 @@ impl BrowserTurn {
                         receipt.observe(&observation);
                         return Ok(observation);
                     }
+                    // Keep listening for both interruptions during recovery.
+                    // A document asking a question cannot finish loading.
+                    went = async {
+                        let result = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)).await;
+                        if matches!(result, Err(CdpError::Timeout)) {
+                            page.settle().await;
+                            let approved = sites.lock().unwrap_or_else(|e| e.into_inner()).released > released;
+                            if approved && let Some(frame) = &previous_frame
+                                && page.wait_for_approved_document(&frame.loader_id, call.call).await
+                            {
+                                return Ok(());
+                            }
+                        }
+                        result
+                    } => Some(went),
                 };
-                page.sites
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .unfinished_navigation = false;
+                if went.is_none() {
+                    page.release_unfinished_navigation().await;
+                } else {
+                    sites.lock().unwrap_or_else(|e| e.into_inner()).unfinished_navigation = false;
+                }
                 if matches!(went, Some(Ok(()))) {
                     receipt.acknowledged = true;
                     receipt.navigated = Some(true);
@@ -1293,23 +1307,9 @@ impl BrowserTurn {
                         receipt.observe_url(landed, Some(true), &self.page_secrets(page));
                     }
                 }
-                page.settle().await;
-                let approved = {
-                    let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                    !gate.has_refusal(call.call) && gate.released > released
-                };
-                // A navigation held on a person's answer can outlast
-                // Chromium's own deadline. Once approved it goes on, and the
-                // timeout is recovered only when a new document has loaded.
-                let recovered = matches!(went, Some(Err(CdpError::Timeout)))
-                    && approved
-                    && match &previous_frame {
-                        Some(frame) => {
-                            page.wait_for_approved_document(&frame.loader_id, call.call)
-                                .await
-                        }
-                        None => false,
-                    };
+                if !matches!(went, Some(Err(CdpError::Timeout))) {
+                    page.settle().await;
+                }
                 if let Some((stopped, place)) = page
                     .take_refusal(Some(call.call), url_before.as_deref())
                     .await
@@ -1319,7 +1319,7 @@ impl BrowserTurn {
                         .into_error("browser_navigate", place, &self.page_secrets(page))
                         .after_execution());
                 }
-                if !recovered && let Some(went) = went {
+                if let Some(went) = went {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))
                         .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
                 }
@@ -3363,7 +3363,7 @@ impl PageSession {
                 .boxes
                 .unless_open(self.release_abandoned_navigation())
                 .await
-                .is_some()
+                .unwrap_or(false)
         {
             gate().unfinished_navigation = false;
         }
@@ -3379,7 +3379,7 @@ impl PageSession {
     /// the page can see, run in a world of its own that the page's scripts
     /// cannot reach; enabling lifecycle events again has Chromium report the
     /// document's `load` once more.
-    async fn release_abandoned_navigation(&self) {
+    async fn release_abandoned_navigation(&self) -> bool {
         use chromiumoxide::cdp::browser_protocol::page::CreateIsolatedWorldParams;
         use chromiumoxide::cdp::js_protocol::runtime::EvaluateParams;
         let released = async {
@@ -3411,8 +3411,12 @@ impl PageSession {
                 .await
                 .map(drop)
         };
-        if let Err(error) = released.await {
-            debug!(%error, "a refused navigation could not be released");
+        match released.await {
+            Ok(()) => true,
+            Err(error) => {
+                debug!(%error, "a refused navigation could not be released");
+                false
+            }
         }
     }
 
