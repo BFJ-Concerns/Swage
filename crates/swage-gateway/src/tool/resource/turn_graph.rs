@@ -35,7 +35,20 @@ pub(super) const TURN_GRAPH: ResourceRoutes = ResourceRoutes {
         added, each marked `placed_by`, and a proposal carrying one is refused. A \
         plugin named in a proposal must be installed and switched on, which is \
         `plugin_package`'s to do, and a workflow must already be saved in the general scope: \
-        one saved in a topic is not found.",
+        one saved in a topic is not found.\n\n\
+        A person or another agent can change the graph while you are working on it. So the body \
+        of `propose_turn_graph`, and that of `activate_turn_graph_revision`, gives in \
+        `replaces` the number of the revision that was serving when you read the graph: \
+        `active`, from the same `get_turn_graph` reading your change was made from. After a \
+        proposal that failed, that is still the revision which went on serving, not the failed \
+        one. If another revision serves by the time the call arrives, the call is refused as a \
+        conflict, and nothing is recorded, not even a failed revision. Then read the graph \
+        again, and use `diff_turn_graph` from the revision you gave to the one that serves to \
+        see what changed. If your change is still wanted alongside that, make it in the graph \
+        that serves now. Sending your first graph again with the new number would undo the \
+        other change, and so would putting an earlier revision back into service. Where the \
+        two cannot both stand, leave what serves in place, tell the person what changed, and \
+        let them choose.",
     about_other_tools: &[],
     operations: &[
         "get_turn_graph",

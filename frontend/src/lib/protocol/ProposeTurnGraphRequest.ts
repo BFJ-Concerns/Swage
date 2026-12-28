@@ -6,8 +6,10 @@ import type { TurnGraph } from "./TurnGraph";
  */
 export type ProposeTurnGraphRequest = { graph: TurnGraph,
 /**
- * The revision this graph was made from, which was the active one when
- * it was read. The proposal is refused, and nothing recorded, where
- * another revision serves by now.
+ * The number of the revision `graph` was made from: `active`, as the
+ * turn graph gave it when that graph was read. If another revision
+ * serves by the time the proposal arrives, the proposal is refused as a
+ * conflict and nothing is recorded, because accepting it would undo a
+ * change the sender had not seen.
  */
 replaces: number, };

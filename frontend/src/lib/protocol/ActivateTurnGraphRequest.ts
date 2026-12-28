@@ -5,7 +5,10 @@
  */
 export type ActivateTurnGraphRequest = {
 /**
- * The revision that was the active one when this was decided. The
- * request is refused, and nothing changed, where another serves by now.
+ * The number of the revision this takes out of service, not of the one
+ * it puts back: `active`, as the turn graph gave it when it was read to
+ * decide on this. If another revision serves by the time the request
+ * arrives, the request is refused as a conflict and nothing changes,
+ * because accepting it would undo a change the sender had not seen.
  */
 replaces: number, };

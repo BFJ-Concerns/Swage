@@ -48,7 +48,7 @@ pub enum TurnGraphError {
     /// Another revision serves than the one the change was made from.
     /// Nothing was recorded.
     #[error(
-        "Nothing was changed: this was made from revision {replaces} of the turn graph, and revision {serving} serves now. Look at what serves now, then make the change again."
+        "Nothing was recorded or changed: `replaces` gives revision {replaces} of the turn graph, but revision {serving} is the one serving. Read the graph again and see how revision {serving} differs from revision {replaces}. If your change is still wanted, make it from revision {serving}. The same request with only the number corrected would undo whatever changed in between."
     )]
     Moved { replaces: u32, serving: u32 },
     #[error("no turn graph revision {0} is recorded")]

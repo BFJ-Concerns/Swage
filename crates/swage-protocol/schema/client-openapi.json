@@ -66,7 +66,7 @@
         "description": "Make a recorded revision the one that serves.",
         "properties": {
           "replaces": {
-            "description": "The revision that was the active one when this was decided. The\nrequest is refused, and nothing changed, where another serves by now.",
+            "description": "The number of the revision this takes out of service, not of the one\nit puts back: `active`, as the turn graph gave it when it was read to\ndecide on this. If another revision serves by the time the request\narrives, the request is refused as a conflict and nothing changes,\nbecause accepting it would undo a change the sender had not seen.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -9126,7 +9126,7 @@
             "$ref": "#/components/schemas/TurnGraph"
           },
           "replaces": {
-            "description": "The revision this graph was made from, which was the active one when\nit was read. The proposal is refused, and nothing recorded, where\nanother revision serves by now.",
+            "description": "The number of the revision `graph` was made from: `active`, as the\nturn graph gave it when that graph was read. If another revision\nserves by the time the proposal arrives, the proposal is refused as a\nconflict and nothing is recorded, because accepting it would undo a\nchange the sender had not seen.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"

@@ -506,17 +506,22 @@ pub struct TurnGraphResponse {
 #[ts(optional_fields = nullable)]
 pub struct ProposeTurnGraphRequest {
     pub graph: TurnGraph,
-    /// The revision this graph was made from, which was the active one when
-    /// it was read. The proposal is refused, and nothing recorded, where
-    /// another revision serves by now.
+    /// The number of the revision `graph` was made from: `active`, as the
+    /// turn graph gave it when that graph was read. If another revision
+    /// serves by the time the proposal arrives, the proposal is refused as a
+    /// conflict and nothing is recorded, because accepting it would undo a
+    /// change the sender had not seen.
     pub replaces: u32,
 }
 
 /// Make a recorded revision the one that serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct ActivateTurnGraphRequest {
-    /// The revision that was the active one when this was decided. The
-    /// request is refused, and nothing changed, where another serves by now.
+    /// The number of the revision this takes out of service, not of the one
+    /// it puts back: `active`, as the turn graph gave it when it was read to
+    /// decide on this. If another revision serves by the time the request
+    /// arrives, the request is refused as a conflict and nothing changes,
+    /// because accepting it would undo a change the sender had not seen.
     pub replaces: u32,
 }
 
