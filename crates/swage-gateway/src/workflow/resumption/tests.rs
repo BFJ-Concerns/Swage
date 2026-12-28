@@ -361,3 +361,155 @@ async fn startup_recovery_redrives_a_continuation_after_its_worker_turn_was_orph
         "the worker that settled before the death is not marked"
     );
 }
+
+/// Make a read of `run`'s record or of its journal fail for as long as the
+/// run is recorded as running, once.
+async fn unreadable_once_taken_up(storage: &SqliteStorage, run: Uuid, journal: bool) {
+    let (spoil, mend) = if journal {
+        let request = serde_json::json!({});
+        storage
+            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+                run_id: run,
+                seq: 0,
+                kind: "log".into(),
+                args_hash: journal_args_hash(&request),
+                request,
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .expect("journal entry");
+        (
+            "UPDATE workflow_journal SET request_json='{' WHERE run_id=NEW.id",
+            "DELETE FROM workflow_journal WHERE run_id=NEW.id",
+        )
+    } else {
+        (
+            "UPDATE workflow_runs SET args_json='{' WHERE id=NEW.id",
+            "UPDATE workflow_runs SET args_json='null' WHERE id=NEW.id",
+        )
+    };
+    let sql = format!(
+        "CREATE TABLE unreadable (id TEXT);
+         INSERT INTO unreadable VALUES ('{run}');
+         CREATE TRIGGER spoil AFTER UPDATE OF state ON workflow_runs
+         WHEN NEW.state='running' AND NEW.id IN (SELECT id FROM unreadable)
+         BEGIN {spoil}; END;
+         CREATE TRIGGER mend AFTER UPDATE OF state ON workflow_runs
+         WHEN NEW.state='interrupted' AND NEW.id IN (SELECT id FROM unreadable)
+         BEGIN {mend}; DELETE FROM unreadable; END;"
+    );
+    storage
+        .with_conn(move |conn| conn.execute_batch(&sql))
+        .await
+        .expect("make the run unreadable");
+}
+
+async fn interrupted_run(storage: &SqliteStorage, run: NewWorkflowRun) -> Uuid {
+    let run = storage.create_workflow_run(run).await.expect("run");
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .expect("interrupt");
+    run.id
+}
+
+/// A run taken up again whose record or journal cannot be read at that
+/// moment is not left recorded as running with nothing running it: it can
+/// still be stopped, and the next pass runs it, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_cannot_be_read_as_it_is_taken_up_is_taken_up_again() {
+    for journal in [false, true] {
+        for by_hand in [false, true] {
+            for stopped in [false, true] {
+                let case = format!("journal: {journal}, by hand: {by_hand}, stopped: {stopped}");
+                let (state, storage) = workflow_test_state();
+                let topic = storage.general_scope().await.expect("topic");
+                let run = interrupted_run(
+                    &storage,
+                    NewWorkflowRun {
+                        source: Some("return 'finished';".into()),
+                        ..swage_storage::fixtures::new_workflow_run(topic.id)
+                    },
+                )
+                .await;
+                unreadable_once_taken_up(&storage, run, journal).await;
+
+                if by_hand {
+                    resume_run(State(state.clone()), Path(run))
+                        .await
+                        .expect_err("the run could not be read");
+                } else {
+                    assert_eq!(resume_owed_workflow_runs(&state).await, 0, "{case}");
+                }
+                let left = storage.get_workflow_run(run).await.expect(&case).unwrap();
+                assert_eq!(left.state, "interrupted", "{case}");
+
+                if stopped {
+                    crate::workflow::cancellation::cancel_run(
+                        State(state.clone()),
+                        crate::config_change::RouteCaller::default(),
+                        Path(run),
+                    )
+                    .await
+                    .expect("the run can be stopped");
+                }
+                let resumed = resume_owed_workflow_runs(&state).await;
+                assert_eq!(resumed, usize::from(!stopped), "{case}");
+                let expected = if stopped { "cancelled" } else { "completed" };
+                wait_for_run_state(&storage, run, expected).await;
+                assert_eq!(resume_owed_workflow_runs(&state).await, 0, "{case}");
+            }
+        }
+    }
+}
+
+/// A child of a run that can never resume does not go on without it, by the
+/// wake pass or by hand, whichever of the two the pass comes to first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_does_not_go_on_after_a_parent_that_cannot_resume() {
+    for (child_state, by_hand) in [
+        ("interrupted", false),
+        ("interrupted", true),
+        ("parked", false),
+    ] {
+        let (state, storage) = workflow_test_state();
+        let topic = storage.general_scope().await.expect("topic");
+        let parent = interrupted_run(
+            &storage,
+            NewWorkflowRun {
+                source: None,
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+        )
+        .await;
+        let child = interrupted_run(
+            &storage,
+            NewWorkflowRun {
+                parent_run_id: Some(parent),
+                parent_seq: Some(0),
+                source: Some("log('went on'); return null;".into()),
+                ..swage_storage::fixtures::new_workflow_run(topic.id)
+            },
+        )
+        .await;
+        if child_state == "parked" {
+            storage
+                .set_workflow_run_parked(child, chrono::Utc::now() + chrono::Duration::hours(1))
+                .await
+                .expect("park");
+        }
+        if by_hand {
+            let _ = resume_run(State(state.clone()), Path(child)).await;
+        } else {
+            resume_owed_workflow_runs(&state).await;
+        }
+        wait_for_run_state(&storage, child, "cancelled").await;
+        let journal = storage.list_workflow_journal(child).await.expect("journal");
+        assert!(
+            journal.iter().all(|entry| entry.kind != "log"),
+            "{child_state}, by hand: {by_hand}"
+        );
+    }
+}

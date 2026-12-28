@@ -16,7 +16,7 @@ use swage_storage::{NewWorkflowJournalIntent, NewWorkflowRunHold, WorkflowJourna
 use swage_workflow::{
     HeldWorkerOpen, ResolvedWorkerPlacement, WorkflowHostError, journal_args_hash,
 };
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -48,7 +48,7 @@ use super::journal::{
     is_agent_call_admission_refusal, journal_entry_at, record_agent_call_refusal, recorded_call,
     settle_agent_call_refusal,
 };
-use super::parking::RunParking;
+use super::parking::{RunParking, WorkTicket};
 use super::run_event::{
     complete_await_event, complete_event_post, complete_events_delivery, normalise_run_event_kind,
 };
@@ -278,15 +278,15 @@ async fn run_host_commands_inner(
         .filter_map(|entry| entry.completed_order.map(|order| (entry.seq, order)))
         .collect::<Vec<_>>();
     replay_agent_orders.sort_by_key(|(_, order)| *order);
-    let replay_agent_ranks = Arc::new(
-        replay_agent_orders
+    let replay_order = Arc::new(ReplayOrder {
+        ranks: replay_agent_orders
             .into_iter()
             .enumerate()
             .map(|(rank, (sequence, _))| (sequence, rank as u64))
-            .collect::<std::collections::HashMap<_, _>>(),
-    );
-    let replay_release_rank = Arc::new(AtomicU64::new(0));
-    let replay_release_notify = Arc::new(Notify::new());
+            .collect(),
+        next: AtomicU64::new(0),
+        released: Notify::new(),
+    });
     // Timer firing never writes the journal; the race's verdict does —
     // ConfirmTimer completes the entry (timer won), AbandonTimer cancels the
     // armed sleep and leaves it `started` (timer beaten) — so a completed
@@ -1143,9 +1143,7 @@ async fn run_host_commands_inner(
                 let admission_budget = Arc::clone(&budget);
                 let token_budget = Arc::clone(&token_budget);
                 let semaphore = Arc::clone(&semaphore);
-                let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
-                let replay_release_rank = Arc::clone(&replay_release_rank);
-                let replay_release_notify = Arc::clone(&replay_release_notify);
+                let replay_order = Arc::clone(&replay_order);
                 let failed_agent_calls = Arc::clone(&failed_agent_calls);
                 let work = parking.begin_work();
                 let recovered_spend = Arc::clone(&recovered_spend);
@@ -1213,14 +1211,7 @@ async fn run_host_commands_inner(
                                     serde_json::from_value(value).map_err(|error| error.to_string())
                                 })
                                 .map_err(WorkflowHostError::Message);
-                            if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
-                                await_replay_release(
-                                    rank,
-                                    &replay_release_rank,
-                                    &replay_release_notify,
-                                )
-                                .await;
-                            }
+                            replay_order.take_turn(current_seq).await;
                             (Some(journal_entry_id), (result, CallSpend::default()))
                         } else {
                             (
@@ -1427,20 +1418,11 @@ async fn run_host_commands_inner(
 
                 let state = state.clone();
                 let work = parking.begin_work();
-                let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
-                let replay_release_rank = Arc::clone(&replay_release_rank);
-                let replay_release_notify = Arc::clone(&replay_release_notify);
+                let replay_order = Arc::clone(&replay_order);
                 // A slow child must leave the host loop free to serve other commands.
                 host_tasks.spawn(async move {
                     let result = if entry.status == "completed" {
-                        if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
-                            await_replay_release(
-                                rank,
-                                &replay_release_rank,
-                                &replay_release_notify,
-                            )
-                            .await;
-                        }
+                        replay_order.take_turn(current_seq).await;
                         entry
                             .result
                             .ok_or_else(|| "completed workflow entry has no result".to_string())
@@ -1708,14 +1690,23 @@ async fn run_host_commands_inner(
                     .as_ref()
                     .filter(|entry| entry.status == "completed")
                 {
-                    if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
-                        await_replay_release(rank, &replay_release_rank, &replay_release_notify)
-                            .await;
+                    let result = entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed await-event entry has no result".to_string());
+                    if replay_order.try_take_turn(current_seq) {
+                        let _ = reply.send(result);
+                    } else {
+                        let work = parking.begin_work();
+                        host_tasks.spawn(give_back_in_turn(
+                            Arc::clone(&replay_order),
+                            current_seq,
+                            work,
+                            reply,
+                            result,
+                            run_id,
+                        ));
                     }
-                    let _ =
-                        reply.send(entry.result.clone().ok_or_else(|| {
-                            "completed await-event entry has no result".to_string()
-                        }));
                     continue;
                 }
                 if let Some(entry) = existing.as_ref().filter(|entry| entry.status == "failed") {
@@ -1883,16 +1874,23 @@ async fn run_host_commands_inner(
                     .as_ref()
                     .filter(|entry| entry.status == "completed")
                 {
-                    if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
-                        await_replay_release(rank, &replay_release_rank, &replay_release_notify)
-                            .await;
+                    let result = entry
+                        .result
+                        .clone()
+                        .ok_or_else(|| "completed hold entry has no result".to_string());
+                    if replay_order.try_take_turn(current_seq) {
+                        let _ = reply.send(result);
+                    } else {
+                        let work = parking.begin_work();
+                        host_tasks.spawn(give_back_in_turn(
+                            Arc::clone(&replay_order),
+                            current_seq,
+                            work,
+                            reply,
+                            result,
+                            run_id,
+                        ));
                     }
-                    let _ = reply.send(
-                        entry
-                            .result
-                            .clone()
-                            .ok_or_else(|| "completed hold entry has no result".to_string()),
-                    );
                     continue;
                 }
                 if let Some(entry) = existing.as_ref().filter(|entry| entry.status == "failed") {
@@ -2575,9 +2573,7 @@ async fn run_host_commands_inner(
                 let existing = journal_entry_at(&replay, current_seq).cloned();
                 let state = state.clone();
                 let work = parking.begin_work();
-                let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
-                let replay_release_rank = Arc::clone(&replay_release_rank);
-                let replay_release_notify = Arc::clone(&replay_release_notify);
+                let replay_order = Arc::clone(&replay_order);
                 // Spawned like agent calls: a model evaluation must not block
                 // log records and timer arms.
                 host_tasks.spawn(async move {
@@ -2590,14 +2586,7 @@ async fn run_host_commands_inner(
                                 .result
                                 .clone()
                                 .ok_or_else(|| "completed gate entry has no result".to_string());
-                            if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
-                                await_replay_release(
-                                    rank,
-                                    &replay_release_rank,
-                                    &replay_release_notify,
-                                )
-                                .await;
-                            }
+                            replay_order.take_turn(current_seq).await;
                             result
                         }
                         Some(entry) if entry.status == "failed" => Err(entry
@@ -2761,20 +2750,75 @@ async fn run_host_commands_inner(
             }
         }
     }
+    replay_order.end();
     while host_tasks.join_next().await.is_some() {}
 }
 
-async fn await_replay_release(rank: u64, next: &AtomicU64, notify: &Notify) {
-    loop {
-        if next
+/// The order in which a resumed run's finished calls are given back: the one
+/// in which the script first had them.
+struct ReplayOrder {
+    /// Each finished call's place, by its sequence in the journal.
+    ranks: std::collections::HashMap<u64, u64>,
+    next: AtomicU64,
+    released: Notify,
+}
+
+impl ReplayOrder {
+    /// `next` once the script is gone and there is no order left to keep.
+    const OVER: u64 = u64::MAX;
+
+    /// Take the turn of the call at `seq`, if everything that finished before
+    /// it has been given back. A call with no place needs none.
+    fn try_take_turn(&self, seq: u64) -> bool {
+        let Some(&rank) = self.ranks.get(&seq) else {
+            return true;
+        };
+        match self
+            .next
             .compare_exchange(rank, rank + 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
         {
-            notify.notify_waiters();
-            return;
+            Ok(_) => {
+                self.released.notify_waiters();
+                true
+            }
+            Err(next) => next == Self::OVER,
         }
-        notify.notified().await;
     }
+
+    async fn take_turn(&self, seq: u64) {
+        loop {
+            // Made before the check, so a release between the two is heard.
+            let released = self.released.notified();
+            if self.try_take_turn(seq) {
+                return;
+            }
+            released.await;
+        }
+    }
+
+    /// Let every call waiting for its turn go: the script has ended, and what
+    /// they wait for may never be asked for.
+    fn end(&self) {
+        self.next.store(Self::OVER, Ordering::SeqCst);
+        self.released.notify_waiters();
+    }
+}
+
+/// Answer a finished wait once its turn comes. What finished before it may be
+/// asked for by a command still to be read, so this runs beside the command
+/// loop, which goes on reading.
+async fn give_back_in_turn(
+    order: Arc<ReplayOrder>,
+    seq: u64,
+    work: WorkTicket,
+    reply: oneshot::Sender<Result<Value, String>>,
+    result: Result<Value, String>,
+    run_id: Uuid,
+) {
+    order.take_turn(seq).await;
+    let settled = work.settle();
+    let _ = reply.send(result);
+    settled.hand_off(run_id).await;
 }
 
 /// How often a wait that could not park — a hold, an event wait — re-reads

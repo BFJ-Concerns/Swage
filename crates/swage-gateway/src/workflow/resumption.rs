@@ -15,7 +15,7 @@ use super::cancellation::{
 };
 use super::child_run::PARENT_CANCELLATION_SOURCE;
 use super::ending::{account_for_interrupted_run, record_terminal_account};
-use super::engine_supervision::{announce_ending, relaunch_existing_run};
+use super::engine_supervision::{announce_ending, relaunch_existing_run, return_unlaunched_run};
 use super::internal;
 use super::reached_ending::{ReachedEnding, recorded_reached_ending};
 
@@ -98,10 +98,10 @@ pub(super) enum OwedEnding {
 /// that ending, so a replay never reaches another. A run a Stop was accepted
 /// for carries its request already: its ending was not written, a failed
 /// write or a stopping gateway having cut it off. A composed child whose
-/// parent has ended, has a Stop recorded, or has reached an ending not yet
-/// written, is owed a cancellation in its parent's name, so it never wakes
-/// or resumes after its parent has stopped, even where stopping it failed to
-/// write.
+/// parent has ended, has a Stop recorded, has reached an ending not yet
+/// written, or can never resume, is owed a cancellation in its parent's name,
+/// so it never wakes or resumes after its parent has stopped, even where
+/// stopping it failed to write.
 pub(super) async fn owed_ending(
     state: &AppState,
     run: &WorkflowRunRecord,
@@ -129,11 +129,17 @@ pub(super) async fn owed_ending(
     else {
         return Ok(None);
     };
-    let Some(requested_at) = parent_stopped_at(storage, &parent)
+    let requested_at = match parent_stopped_at(storage, &parent)
         .await
         .map_err(internal)?
-    else {
-        return Ok(None);
+    {
+        Some(stopped_at) => stopped_at,
+        None if parent.state == "interrupted" => match resume_source(state, &parent).await {
+            Ok(_) => return Ok(None),
+            Err(ResumeFailure::NotResumable(_)) => chrono::Utc::now(),
+            Err(ResumeFailure::TryAgain(error)) => return Err(error),
+        },
+        None => return Ok(None),
     };
     Ok(Some(OwedEnding::Cancellation(
         WorkflowRunCancellation {
@@ -285,12 +291,16 @@ async fn claim_and_relaunch(
             run.id, run.state
         )));
     }
-    let running = state
-        .storage
-        .get_workflow_run(run.id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::not_found("workflow run", run.id))?;
+    let running = match state.storage.get_workflow_run(run.id).await {
+        Ok(Some(running)) => running,
+        unread => {
+            return_unlaunched_run(&state, run.id).await;
+            return Err(match unread {
+                Err(error) => internal(error),
+                _ => ApiError::not_found("workflow run", run.id),
+            });
+        }
+    };
     relaunch_existing_run(state, running, source, grant).await
 }
 
