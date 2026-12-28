@@ -154,6 +154,8 @@ struct Now {
     setting_up: Option<AbortOnDropHandle<()>>,
     /// The address being opened.
     opening: Option<AbortOnDropHandle<()>>,
+    /// That address, until the page has gone there or has failed to.
+    going_to: Option<Url>,
     typed: Typed,
     /// Where the person was typing, for as long as they do nothing else that
     /// could move the cursor.
@@ -384,6 +386,7 @@ impl PersonPage {
                 closed: Vec::new(),
                 setting_up: None,
                 opening: None,
+                going_to: None,
                 typed,
                 typing_in: None,
                 pressed: None,
@@ -644,6 +647,18 @@ impl PersonPage {
                 Ok(Err(error)) => return Err(not_answering(error)),
             }
         };
+        // Chromium keeps the page it shows for an address that did not open
+        // until the next one arrives, and answers nothing about it meanwhile.
+        // It tells of a failure the person has already put right.
+        let going_to = self.now().going_to.clone();
+        if let Some(url) = going_to
+            && address
+                .as_ref()
+                .is_some_and(|address| address.starts_with(ERROR_PAGE))
+            && self.boxes.now().is_none()
+        {
+            return Ok(self.on_the_way_to(&page, &url));
+        }
         // A message anywhere on the page holds up all of it.
         let (picture, read) = match self.boxes.now() {
             Some(_) => (None, None),
@@ -739,6 +754,28 @@ impl PersonPage {
         };
         view.stamp = stamp(&view);
         Ok(view)
+    }
+
+    /// What there is to see while the page leaves one that did not open for
+    /// `url`.
+    fn on_the_way_to(&self, page: &Page, url: &Url) -> BrowserPageView {
+        let host = url.host_str().unwrap_or("the page");
+        let mut view = BrowserPageView {
+            stamp: String::new(),
+            address: url.to_string(),
+            title: format!("Opening {host}…"),
+            window: page.target_id().as_ref().to_owned(),
+            agent_pictures_withheld: self.session_id.is_some()
+                && self.now().typed.pictures_withheld(),
+            popup: page.target_id() != self.page.target_id(),
+            picture: None,
+            parts: Vec::new(),
+            parts_missing: false,
+            dialog: None,
+            problem: None,
+        };
+        view.stamp = stamp(&view);
+        view
     }
 
     /// A picture of `page`, asked for again where the browser is slow with it
@@ -1564,6 +1601,7 @@ impl PersonPage {
             let mut now = self.now();
             now.problem = None;
             now.opening = None;
+            now.going_to = Some(url.clone());
         }
         self.close_windows().await;
         if let Some(session) = self.session.lock().await.as_ref() {
@@ -1582,10 +1620,19 @@ impl PersonPage {
                     return;
                 };
                 person.gate().unfinished_navigation = false;
-                let Err(CdpError::ChromeMessage(reason)) = went else {
-                    return;
-                };
-                person.now().problem = Some(did_not_open(&url, Some(&reason)));
+                match went {
+                    Ok(_) => {
+                        person.now().going_to = None;
+                        return;
+                    }
+                    Err(CdpError::ChromeMessage(reason)) => {
+                        let mut now = person.now();
+                        now.going_to = None;
+                        now.problem = Some(did_not_open(&url, Some(&reason)));
+                    }
+                    // It may yet arrive.
+                    Err(error) => debug!(%error, "an address is slow to open"),
+                }
                 person.changed.notify_waiters();
             }
             let Ok(mut navigations) = navigations else {
@@ -1593,14 +1640,16 @@ impl PersonPage {
             };
             while let Some(event) = navigations.next().await {
                 let frame = &event.frame;
-                if frame.parent_id.is_none()
-                    && frame.unreachable_url.is_none()
-                    && !frame.url.starts_with(ERROR_PAGE)
-                {
-                    if let Some(person) = owner.upgrade() {
-                        person.now().problem = None;
-                        person.changed.notify_waiters();
-                    }
+                if frame.parent_id.is_some() {
+                    continue;
+                }
+                let Some(person) = owner.upgrade() else {
+                    return;
+                };
+                person.now().going_to = None;
+                if frame.unreachable_url.is_none() && !frame.url.starts_with(ERROR_PAGE) {
+                    person.now().problem = None;
+                    person.changed.notify_waiters();
                     return;
                 }
             }
@@ -1761,6 +1810,7 @@ impl PersonPage {
         {
             let mut now = self.now();
             now.opening = None;
+            now.going_to = None;
             now.setting_up = None;
         }
         self.close_windows().await;

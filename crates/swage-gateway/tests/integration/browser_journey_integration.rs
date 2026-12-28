@@ -6635,6 +6635,62 @@ async fn a_page_is_not_handed_back_from_under_a_window_or_a_message() {
     pages.host.shutdown().await;
 }
 
+/// An address put right is waited for as any other is: nothing goes on saying
+/// that the one before it did not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_put_right_is_not_called_a_failure_while_it_loads() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let answers = Arc::new(tokio::sync::Notify::new());
+    let answering = Arc::clone(&answers);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let slow = format!("http://{}/", listener.local_addr().unwrap());
+    let server = Router::new().route(
+        "/",
+        get(async move || {
+            answering.notified().await;
+            Html("<h1>Here at last</h1>")
+        }),
+    );
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, server).await.unwrap()
+    }));
+
+    let page = pages.open("/boxes").await;
+    // Chromium refuses this port without making a request.
+    let open = |address: &str| json!([{"kind": "open", "address": address}]);
+    act(&pages.router, &page, open("http://127.0.0.1:1/")).await;
+    view_until(&pages.router, &page, |view| {
+        view["problem"].is_string() && view["address"] == "http://127.0.0.1:1/"
+    })
+    .await;
+    act(&pages.router, &page, open(&slow)).await;
+    for _ in 0..4 {
+        let view = http(
+            &pages.router,
+            "GET",
+            &format!("/api/browser-pages/{page}/view"),
+        )
+        .await
+        .1;
+        assert!(view["problem"].is_null(), "{}", view["problem"]);
+        assert_eq!(parts(&view).count(), 0, "{}", view["parts"]);
+        assert!(view["picture"].is_null(), "a picture of the failure");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    answers.notify_one();
+    let opened = view_until(&pages.router, &page, |view| {
+        part(view, "heading", "Here at last").is_some()
+    })
+    .await;
+    assert!(opened["problem"].is_null(), "{}", opened["problem"]);
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn back_from_an_address_that_did_not_open_shows_the_site_again() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
