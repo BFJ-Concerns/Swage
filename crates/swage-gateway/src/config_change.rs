@@ -52,36 +52,43 @@ use crate::state::AppState;
 pub struct ConfigChangeCaller<'a> {
     source: &'a str,
     session_id: Option<Uuid>,
+    /// Where to ask about a change made through an agent's route.
+    pub(crate) agent: Option<&'a AgentCaller>,
 }
 
 impl<'a> ConfigChangeCaller<'a> {
     pub const OPERATOR_HTTP: Self = Self {
         source: "operator_http",
         session_id: None,
+        agent: None,
     };
 
     /// The gateway removing a login kept only until now.
     pub const LOGIN_ENDED: Self = Self {
         source: "login_ended",
         session_id: None,
+        agent: None,
     };
 
     /// The gateway following a provider's model listing.
     pub const MODEL_LISTING: Self = Self {
         source: "model_listing",
         session_id: None,
+        agent: None,
     };
 
     /// Swage putting back what an agent changed and the person did not keep.
     pub const NOT_KEPT: Self = Self {
         source: "not_kept",
         session_id: None,
+        agent: None,
     };
 
     /// The gateway keeping what a check of a model on its provider found.
     pub const MODEL_CHECK: Self = Self {
         source: "model_check",
         session_id: None,
+        agent: None,
     };
 
     /// A person's message making another model the conversation's own,
@@ -89,6 +96,7 @@ impl<'a> ConfigChangeCaller<'a> {
     pub const MODEL_CHOICE: Self = Self {
         source: "model_choice",
         session_id: None,
+        agent: None,
     };
 
     /// Use the dispatched tool's name and the session from its execution context.
@@ -96,6 +104,7 @@ impl<'a> ConfigChangeCaller<'a> {
         Ok(Self {
             source: name,
             session_id: Some(calling_session(name, context)?),
+            agent: None,
         })
     }
 
@@ -132,6 +141,7 @@ impl HeldConfigChangeCaller {
         ConfigChangeCaller {
             source: &self.source,
             session_id: self.session_id,
+            agent: None,
         }
     }
 }
@@ -251,13 +261,19 @@ impl RouteCaller {
     pub const PERSON: Self = Self(None);
 
     /// The attribution a configuration service records the change under.
-    pub fn config_change(&self) -> ConfigChangeCaller<'static> {
+    pub fn config_change(&self) -> ConfigChangeCaller<'_> {
+        let (source, session_id) = self.audit_fields();
+        ConfigChangeCaller {
+            source,
+            session_id,
+            agent: self.agent(),
+        }
+    }
+
+    pub(crate) fn audit_fields(&self) -> (&'static str, Option<Uuid>) {
         match &self.0 {
-            Some(agent) => ConfigChangeCaller {
-                source: agent.tool,
-                session_id: Some(agent.session_id),
-            },
-            None => ConfigChangeCaller::OPERATOR_HTTP,
+            Some(agent) => (agent.tool, Some(agent.session_id)),
+            None => ConfigChangeCaller::OPERATOR_HTTP.audit_fields(),
         }
     }
 

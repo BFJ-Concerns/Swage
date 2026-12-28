@@ -33,7 +33,7 @@ use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin, NewApprovalRe
 use uuid::Uuid;
 
 use super::{turn_question_place, waiting, wording};
-use crate::config_change::{AgentCaller, ConfigChangeCaller, RouteCaller};
+use crate::config_change::{AgentCaller, ConfigChangeCaller};
 use crate::conversation_model::Answering;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -71,8 +71,7 @@ const THE_DEFAULT_MODEL: [&str; 3] = [
 ];
 
 /// The settings the person reaches Swage through, as they stand.
-pub(crate) fn ways_in(state: &AppState) -> Map<String, Value> {
-    let config = state.active_config();
+fn ways_in(config: &swage_config::ResolvedConfig) -> Map<String, Value> {
     let mut ways = Map::new();
     ways.insert("default_model".into(), json!(config.models.default));
     ways.insert(
@@ -119,28 +118,27 @@ fn differing(
     (was, is)
 }
 
-/// Ask the person whether to keep `changed`, which `caller` has just made.
-/// Nothing is asked of a change the person made themselves, nor where
-/// questions are switched off. A change that cannot be asked about is undone,
-/// and the error says so.
-pub(crate) async fn ask(
-    state: &AppState,
-    caller: &RouteCaller,
+/// Keep the writer lock until the question is on record. Release it
+/// before telling linked chats or making another save to undo this one.
+/// Boxed because putting settings back goes through the same save.
+pub(crate) fn ask<'a>(
+    state: &'a AppState,
+    agent: &'a AgentCaller,
     changed: Changed,
-) -> Result<(), GatewayError> {
-    let Some(agent) = caller.agent() else {
-        return Ok(());
-    };
-    let Err(error) = put_question(state, agent, &changed).await else {
-        return Ok(());
-    };
-    let why = match put_back(state, &changed).await {
-        Ok(_) => "so the change was undone".to_owned(),
-        Err(stays) => format!("and the change could not be undone: {stays}"),
-    };
-    Err(GatewayError::RuntimeError(format!(
-        "The person could not be asked whether to keep this ({error}), {why}"
-    )))
+    writer: tokio::sync::OwnedMutexGuard<()>,
+) -> futures::future::BoxFuture<'a, Result<(), GatewayError>> {
+    Box::pin(async move {
+        let Err(error) = put_question(state, agent, &changed, writer).await else {
+            return Ok(());
+        };
+        let why = match put_back(state, &changed).await {
+            Ok(_) => "so the change was undone".to_owned(),
+            Err(stays) => format!("and the change could not be undone: {stays}"),
+        };
+        Err(GatewayError::RuntimeError(format!(
+            "The person could not be asked whether to keep this ({error}), {why}"
+        )))
+    })
 }
 
 /// Ask about `changed`, taking the place of every question still open about
@@ -150,6 +148,7 @@ async fn put_question(
     state: &AppState,
     agent: &AgentCaller,
     changed: &Changed,
+    writer: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), GatewayError> {
     let mut conversation = crate::resumption::conversation_of(state, agent.session_id).await?;
     let mut turn_id = agent.turn_id;
@@ -175,7 +174,8 @@ async fn put_question(
                 continue;
             };
             if changed.is_of_the_same_as(&before_it) {
-                whole = whole.and_then(|whole| whole.since(before_it, &ways_in(state)));
+                whole = whole
+                    .and_then(|whole| whole.since(before_it, &ways_in(&state.active_config())));
                 earlier.push((asked_in, question));
             }
         }
@@ -195,6 +195,7 @@ async fn put_question(
                 else {
                     continue;
                 };
+                drop(writer);
                 close_on_every_view(state, &earlier).await;
                 waiting::put(state, &question).await;
             }
@@ -205,6 +206,7 @@ async fn put_question(
                         .withdraw_session_question(asked_in, id, CHANGED_AGAIN)
                         .await?;
                 }
+                drop(writer);
                 close_on_every_view(state, &earlier).await;
                 // The same model answers as before the agent changed it, and
                 // is chosen as it was, with the effort it had.
@@ -255,17 +257,12 @@ async fn question_about(
     })
 }
 
-/// Ask whether to keep what an agent's change of settings made of the ways
-/// the person reaches Swage, which were `before`.
-pub(crate) async fn ask_after_settings(
-    state: &AppState,
-    caller: &RouteCaller,
-    before: &Map<String, Value>,
-) -> Result<(), GatewayError> {
-    match settings_changed(before, &ways_in(state)) {
-        Some(changed) => ask(state, caller, changed).await,
-        None => Ok(()),
-    }
+/// Compare only the two configurations belonging to this save.
+pub(crate) fn settings_change(
+    before: &swage_config::ResolvedConfig,
+    after: &swage_config::ResolvedConfig,
+) -> Option<Changed> {
+    settings_changed(&ways_in(before), &ways_in(after))
 }
 
 impl Changed {
@@ -491,7 +488,7 @@ async fn put_back(state: &AppState, changed: &Changed) -> Result<Option<Changed>
         Changed::Settings { before, after } => {
             let mut back = Map::new();
             crate::settings::put_settings_back(state, ConfigChangeCaller::NOT_KEPT, || {
-                back = still_there(before, after, &ways_in(state));
+                back = still_there(before, after, &ways_in(&state.active_config()));
                 let mut change = back.clone();
                 if change.get("default_model_automatic") != Some(&json!(true)) {
                     // The person's own choice, which its provider follows.

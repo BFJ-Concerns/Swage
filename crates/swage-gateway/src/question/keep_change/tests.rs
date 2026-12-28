@@ -4,6 +4,7 @@ use swage_storage::SessionStore;
 use swage_storage::model::SessionQuestionDecision;
 
 use super::*;
+use crate::config_change::RouteCaller;
 use crate::error::{Json, Path};
 use crate::question::fixture::{Fixture, started};
 
@@ -486,4 +487,122 @@ async fn the_effort_the_person_chose_goes_back_with_the_model() {
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(effort).unwrap(), high);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_settings_tool_during_a_save_keeps_the_question() {
+    stopped_save(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_provider_tool_during_a_save_keeps_the_question() {
+    stopped_save(true).await;
+}
+
+async fn stopped_save(provider: bool) {
+    use swage_tool::tool::Tool;
+
+    let gateway = started().await;
+    let (writing, resume) = crate::settings::config_write_pause::before_write(
+        gateway.state.config_root.join("config.toml"),
+    );
+    let save = async {
+        if provider {
+            crate::tool::model_provider::ModelProviderTool
+                .execute(
+                    json!({
+                        "action": "update", "provider": "local", "model": "local:second",
+                        "make_default": true
+                    }),
+                    &gateway.context(),
+                )
+                .await
+                .unwrap();
+        } else {
+            change_settings(
+                &gateway,
+                gateway.agent("settings"),
+                json!({"default_model": "local:second", "voice": {"speech_model": "new-voice"}}),
+            )
+            .await;
+        }
+    };
+    tokio::select! {
+        result = writing => result.unwrap(),
+        () = save => panic!("the save should still be writing"),
+    }
+    resume.send(()).unwrap();
+    drop(gateway.state.config_updates.lock().await);
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:second"));
+    let waiting = gateway.waiting().await;
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].timeout_at.is_some());
+    runs_out(&gateway).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:first"));
+    assert_eq!(
+        gateway.state.active_config().runtime.voice.speech_model,
+        None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_changing_the_voice_cannot_undo_the_persons_concurrent_model_choice() {
+    let gateway = started().await;
+    let (writing, resume) = crate::settings::config_write_pause::before_write(
+        gateway.state.config_root.join("config.toml"),
+    );
+    let mut person = Box::pin(change_settings(
+        &gateway,
+        RouteCaller::PERSON,
+        json!({"default_model": "local:third"}),
+    ));
+    tokio::select! {
+        result = writing => result.unwrap(),
+        () = &mut person => panic!("the person's save should still be writing"),
+    }
+    let mut agent = Box::pin(change_settings(
+        &gateway,
+        gateway.agent("settings"),
+        json!({"voice": {"speech_model": "new-voice"}}),
+    ));
+    assert!(futures::poll!(&mut agent).is_pending());
+    resume.send(()).unwrap();
+    tokio::join!(person, agent);
+    assert_eq!(
+        gateway
+            .state
+            .active_config()
+            .runtime
+            .voice
+            .speech_model
+            .as_deref(),
+        Some("new-voice")
+    );
+    runs_out(&gateway).await;
+    assert_eq!(model_of(&gateway).await.as_deref(), Some("local:third"));
+    assert_eq!(
+        gateway.state.active_config().runtime.voice.speech_model,
+        None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_model_choice_still_queued_leaves_the_conversation_alone() {
+    let gateway = started().await;
+    let editing = gateway
+        .state
+        .effort_changes
+        .take_turn(gateway.session_id)
+        .await;
+    let mut choice = Box::pin(choose(
+        &gateway,
+        gateway.agent("conversation"),
+        "local:second",
+    ));
+    assert!(futures::poll!(&mut choice).is_pending());
+    drop(choice);
+    drop(editing);
+    drop(gateway.state.config_updates.lock().await);
+    assert_eq!(chosen_model(&gateway).await, None);
+    assert!(gateway.waiting().await.is_empty());
 }

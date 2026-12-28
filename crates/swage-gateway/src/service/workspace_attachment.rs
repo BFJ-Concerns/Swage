@@ -189,7 +189,7 @@ impl WorkspaceAttachmentService {
             } => *active_session_id,
             WorkspaceAttachmentChange::Edit { .. } => None,
         };
-        let (source, session_id) = self.caller.config_change().audit_fields();
+        let (source, session_id) = self.caller.audit_fields();
         let storage = Arc::clone(&self.storage);
         let grants = self.state.sandbox_grants.clone();
         let state = self.state.clone();

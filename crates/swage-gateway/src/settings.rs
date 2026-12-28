@@ -387,6 +387,40 @@ struct SettingsAudit<'a> {
 }
 
 impl SettingsAudit<'_> {
+    async fn record_changes(
+        &self,
+        state: &AppState,
+        entity: SettingsEntity<'_>,
+    ) -> Result<(), ApiError> {
+        let mut changed = self.record(state, entity).await?;
+        // Moving the default model can also change the provider that lost it.
+        let addressed = match entity {
+            SettingsEntity::Document => None,
+            SettingsEntity::ModelProvider(id) => Some(id),
+        };
+        let providers: std::collections::BTreeSet<_> = [self.before, self.after]
+            .into_iter()
+            .flat_map(|settings| {
+                settings
+                    .providers
+                    .keys()
+                    .chain(settings.models.values().map(|model| &model.provider_id))
+            })
+            .filter(|id| Some(id.as_str()) != addressed)
+            .collect();
+        for id in providers {
+            changed |= self
+                .record(state, SettingsEntity::ModelProvider(id))
+                .await?;
+        }
+        if changed {
+            let _ = state
+                .broadcast
+                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        }
+        Ok(())
+    }
+
     async fn record(&self, state: &AppState, entity: SettingsEntity<'_>) -> Result<bool, ApiError> {
         let default_provider = self
             .after
@@ -2350,13 +2384,17 @@ pub(super) async fn change_catalogue_on_publish(
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
     let credential_caller = crate::config_change::HeldConfigChangeCaller::from(caller);
+    let confirmation = caller.agent.and_then(|agent| {
+        crate::question::keep_change::settings_change(&previous_config, &runtime_config)
+            .map(|change| (agent.clone(), change))
+    });
     use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
     // caller disconnects. Hold the writer lock until publication is settled.
     tokio::spawn(
         async move {
-            let _config_update = config_update;
+            let writer = config_update;
             let state = &state;
             let keys = &keys;
             let entity = entity_id
@@ -2556,34 +2594,12 @@ pub(super) async fn change_catalogue_on_publish(
                 session_id,
                 rotations: &rotations,
             };
-            let mut changed = audit.record(state, entity).await?;
-            // Every other provider the edit changed has its own record too: a
-            // page save can touch any of them, and moving the default model from
-            // one provider to another changes the provider that lost it.
-            let addressed = match entity {
-                SettingsEntity::Document => None,
-                SettingsEntity::ModelProvider(id) => Some(id),
-            };
-            let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
-            .into_iter()
-            .flat_map(|settings| {
-                settings
-                    .providers
-                    .keys()
-                    .chain(settings.models.values().map(|model| &model.provider_id))
-            })
-            .filter(|id| Some(id.as_str()) != addressed)
-            .collect();
-        for id in providers {
-            changed |= audit
-                .record(state, SettingsEntity::ModelProvider(id))
-                .await?;
-        }
-        if changed {
-            let _ = state
-                .broadcast
-                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
-        }
+            let recorded = audit.record_changes(state, entity).await;
+            // Even an audit or cleanup failure leaves the new model or voice live.
+            if let Some((agent, change)) = confirmation {
+                crate::question::keep_change::ask(state, &agent, change, writer).await?;
+            }
+            recorded?;
             cleanup.map_err(|error| ApiError::internal(format!(
                 "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
             )))?;

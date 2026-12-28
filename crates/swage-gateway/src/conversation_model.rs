@@ -9,7 +9,7 @@ use swage_storage::Session;
 use uuid::Uuid;
 
 use crate::{
-    config_change::{ConfigChange, ConfigChangeCaller, config_change_event},
+    config_change::{ConfigChange, ConfigChangeCaller, RouteCaller, config_change_event},
     conversation_effort,
     state::AppState,
     turn,
@@ -59,16 +59,42 @@ pub(crate) async fn select(
     state: &AppState,
     session_id: Uuid,
     model: &str,
-    caller: ConfigChangeCaller<'_>,
+    caller: RouteCaller,
 ) -> Result<(Answering, Answering), GatewayError> {
-    let _settings = state.config_updates.lock().await;
+    let writer = state.config_updates.clone().lock_owned().await;
     let (_, config) = next_admission(state, session_id).await?;
     let key = turn::resolve_requested_turn_model(&config, model)?;
-    let (before, session) = change(state, session_id, &config, caller, |now| {
-        Some(now.choosing(&key, &config))
+    let turn = state.effort_changes.take_turn(session_id).await;
+    // Once the choice may be written, stopping the tool must leave its
+    // question and deadline in place too.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let (before, session) = change(
+            &state,
+            session_id,
+            turn,
+            &config,
+            caller.config_change(),
+            |now| Some(now.choosing(&key, &config)),
+        )
+        .await?;
+        let after = Answering::of(&session, &config);
+        if let Some(agent) = caller.agent()
+            && before.model != after.model
+        {
+            let changed = crate::question::keep_change::Changed::ConversationModel {
+                session_id,
+                before: before.clone(),
+                after: after.clone(),
+            };
+            crate::question::keep_change::ask(&state, agent, changed, writer).await?;
+        }
+        Ok((before, after))
     })
-    .await?;
-    Ok((before, Answering::of(&session, &config)))
+    .await
+    .map_err(|error| {
+        GatewayError::RuntimeError(format!("Choosing the conversation model failed: {error}"))
+    })?
 }
 
 /// Put `before` back where the conversation still has what `after` made of
@@ -89,7 +115,8 @@ pub(crate) async fn put_back(
         turn::resolve_requested_turn_model(&config, &before.model)?
     };
     let mut stood = false;
-    let (_, session) = change(state, session_id, &config, caller, |now| {
+    let turn = state.effort_changes.take_turn(session_id).await;
+    let (_, session) = change(state, session_id, turn, &config, caller, |now| {
         stood = now.model == after.model;
         // The model that answered before had this effort already, whether or
         // not the catalogue says that it takes it.
@@ -169,7 +196,8 @@ pub(crate) async fn make_own(
     if is_own(&session, key) {
         return Ok(session);
     }
-    let (_, session) = change(state, session.id, config, caller, |now| {
+    let turn = state.effort_changes.take_turn(session.id).await;
+    let (_, session) = change(state, session.id, turn, config, caller, |now| {
         Some(now.choosing(key, config))
     })
     .await?;
@@ -196,11 +224,11 @@ fn has_chosen(session: &Session, key: Option<&str>) -> bool {
 async fn change(
     state: &AppState,
     session_id: Uuid,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
     config: &swage_config::ResolvedConfig,
     caller: ConfigChangeCaller<'_>,
     next: impl FnOnce(Answering) -> Option<Answering>,
 ) -> Result<(Answering, Session), GatewayError> {
-    let _turn = state.effort_changes.take_turn(session_id).await;
     let session = state
         .storage
         .get_session(session_id)
@@ -386,7 +414,7 @@ mod tests {
     async fn a_model_is_chosen_by_its_alias_as_by_its_key() {
         let (state, session_id) = offered_two().await;
         for (named, key) in [("best", "careful"), ("quick", "quick")] {
-            let (_, chosen) = select(&state, session_id, named, ConfigChangeCaller::OPERATOR_HTTP)
+            let (_, chosen) = select(&state, session_id, named, RouteCaller::PERSON)
                 .await
                 .unwrap_or_else(|error| panic!("{named}: {error}"));
             assert_eq!(chosen.model, key);
@@ -399,14 +427,9 @@ mod tests {
             );
         }
         assert!(
-            select(
-                &state,
-                session_id,
-                "worst",
-                ConfigChangeCaller::OPERATOR_HTTP
-            )
-            .await
-            .is_err()
+            select(&state, session_id, "worst", RouteCaller::PERSON)
+                .await
+                .is_err()
         );
     }
 
@@ -426,14 +449,9 @@ mod tests {
             .await
             .unwrap();
 
-        select(
-            &state,
-            session_id,
-            "careful",
-            ConfigChangeCaller::OPERATOR_HTTP,
-        )
-        .await
-        .unwrap();
+        select(&state, session_id, "careful", RouteCaller::PERSON)
+            .await
+            .unwrap();
 
         let session = stored(&state, session_id).await;
         assert_eq!(conversation_effort::chosen_effort(&session), None);

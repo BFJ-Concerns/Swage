@@ -22,7 +22,7 @@ use swage_tool::{
     session_policy::CallEffect,
 };
 
-use crate::config_change::{AgentCaller, ConfigChangeCaller};
+use crate::config_change::{AgentCaller, RouteCaller};
 use crate::error::ApiError;
 use crate::settings::{
     ModelCapabilitiesConfig, ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity,
@@ -372,11 +372,10 @@ impl super::Tool for ModelProviderTool {
                         "update names nothing to change".into(),
                     ));
                 }
-                let caller = ConfigChangeCaller::from_tool(NAME, context)?;
-                let ways_in_before = crate::question::keep_change::ways_in(state);
+                let caller = RouteCaller::from(AgentCaller::from_tool(NAME, context)?);
                 let settings = change_settings(
                     state,
-                    caller,
+                    caller.config_change(),
                     SettingsEntity::ModelProvider(&provider),
                     |document| {
                         let endpoint = document.providers.get(&provider).ok_or_else(|| {
@@ -543,13 +542,6 @@ impl super::Tool for ModelProviderTool {
                         ApiError::internal(format!("model '{model}' is missing after its update")),
                     )
                 })?;
-                crate::question::keep_change::ask_after_settings(
-                    state,
-                    &AgentCaller::from_tool(NAME, context)?.into(),
-                    &ways_in_before,
-                )
-                .await
-                .map_err(|error| super::configuration_call_error(NAME, error.into()))?;
                 // This save has just rebuilt the adapter. Report that
                 // generation, even if another request has since changed it.
                 let in_force = InForce::of(&settings, entry, None)
@@ -1597,7 +1589,7 @@ mod tests {
         let model_id = config.models.entries["local:plain"].model_id.clone();
         crate::settings::change_catalogue(
             &state,
-            ConfigChangeCaller::MODEL_LISTING,
+            crate::config_change::ConfigChangeCaller::MODEL_LISTING,
             SettingsEntity::ModelProvider("local"),
             |_, listings| {
                 let listed = swage_config::ListedCapabilities {
@@ -1677,7 +1669,7 @@ mod tests {
             async move {
                 crate::settings::change_catalogue(
                     &state,
-                    ConfigChangeCaller::MODEL_LISTING,
+                    crate::config_change::ConfigChangeCaller::MODEL_LISTING,
                     SettingsEntity::ModelProvider("local"),
                     |_, listings| {
                         listings.follow("local", &provider, [("plain-wire".to_owned(), listed)]);
