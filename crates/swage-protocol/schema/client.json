@@ -4433,7 +4433,7 @@
           "description": "What a sandboxed command reaches on the network."
         },
         "waits_for_yes": {
-          "description": "What waits for the person's yes before an agent has it, each by its\nname, such as `administrator`; `private` is the\nprivate places together. How freely agents run and this list itself\nalways wait, and are not listed.",
+          "description": "What waits for the person's yes before an agent has it, each by its\nname, such as `administrator`; `private` is the\nprivate places together. Where the list applies, changes to the list\nor to how freely agents run also wait without being listed.",
           "items": {
             "type": "string"
           },
@@ -11662,7 +11662,7 @@
               "type": "null"
             }
           ],
-          "description": "Original approval rules, sockets or hosts for lists edited on the page.\nOnly differences from the supplied lists are applied."
+          "description": "Original entries for each list being edited or reset.\nOnly differences from the supplied lists are applied."
         },
         "local_sockets": {
           "items": {
@@ -11709,7 +11709,7 @@
           ]
         },
         "waits_for_yes": {
-          "description": "The whole list, in place of the one stored.",
+          "description": "The edited list. Supply its original entries in list_baseline to keep unrelated changes.",
           "items": {
             "type": "string"
           },

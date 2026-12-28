@@ -271,7 +271,8 @@ async fn a_change_to_the_list_says_what_moves_on_and_off_it() {
     let call = json!({
         "action": "save",
         "scope": "install",
-        "waits_for_yes": ["unconfined", "private", "folder:/srv/accounts"],
+        "list_baseline": {"waits_for_yes": ["administrator", "private"]},
+        "waits_for_yes": ["private", "folder:/srv/accounts"],
     });
     let question = asked(&gateway, limits, ("security_settings", call)).await;
     assert!(

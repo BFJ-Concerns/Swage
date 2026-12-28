@@ -608,8 +608,16 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
     let mut lines = Vec::new();
     for (key, value) in arguments.as_object().into_iter().flatten() {
         match key.as_str() {
-            "scope" | "topic_id" | "action" => {}
-            "waits_for_yes" => lines.extend(list_words(state, topic, value).await),
+            "scope" | "topic_id" | "action" | "list_baseline" => {}
+            "waits_for_yes" => lines.extend(
+                list_words(
+                    state,
+                    topic,
+                    value,
+                    &arguments["list_baseline"]["waits_for_yes"],
+                )
+                .await,
+            ),
             "permission_preset" => {
                 let preset = serde_json::from_value::<PermissionPreset>(value.clone())
                     .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
@@ -653,7 +661,12 @@ fn socket_words(socket: &Value) -> String {
 
 /// What saving `list` for the topic, or for everything, moves on and off the
 /// list of what waits for the person's yes.
-async fn list_words(state: &AppState, topic: Option<Uuid>, list: &Value) -> Vec<String> {
+async fn list_words(
+    state: &AppState,
+    topic: Option<Uuid>,
+    list: &Value,
+    baseline: &Value,
+) -> Vec<String> {
     let scope = topic.map_or(SettingsScope::Install, |topic_id| SettingsScope::Topic {
         topic_id,
     });
@@ -663,7 +676,12 @@ async fn list_words(state: &AppState, topic: Option<Uuid>, list: &Value) -> Vec<
             .map(|settings| settings.effective.waits_for_yes)
             .unwrap_or_default()
     };
-    let before = read(scope).await;
+    // The call edits what the agent read. Do not describe an entry added
+    // since as a removal the person is being asked to approve.
+    let before = match serde_json::from_value::<Vec<WaitsForYes>>(baseline.clone()) {
+        Ok(original) => original,
+        Err(_) => read(scope).await,
+    };
     let after = match serde_json::from_value::<Option<Vec<WaitsForYes>>>(list.clone()) {
         Ok(Some(list)) => list,
         // Cleared, so what is beneath decides.
@@ -677,6 +695,10 @@ async fn list_words(state: &AppState, topic: Option<Uuid>, list: &Value) -> Vec<
             )];
         }
     };
+    list_changes(&before, &after)
+}
+
+fn list_changes(before: &[WaitsForYes], after: &[WaitsForYes]) -> Vec<String> {
     let words = |entry: &WaitsForYes| match entry {
         WaitsForYes::PrivatePlaces => {
             "open private keys, stored logins or Swage’s own data".to_owned()
@@ -689,8 +711,8 @@ async fn list_words(state: &AppState, topic: Option<Uuid>, list: &Value) -> Vec<
             .map(|entry| format!("- {says} before they {}", words(entry)))
             .collect::<Vec<_>>()
     };
-    let mut lines = moved(&before, &after, "agents no longer ask you");
-    lines.extend(moved(&after, &before, "agents ask you"));
+    let mut lines = moved(before, after, "agents no longer ask you");
+    lines.extend(moved(after, before, "agents ask you"));
     if lines.is_empty() {
         lines.push("- what waits for your yes stays as it is".to_owned());
     }

@@ -1533,17 +1533,18 @@ fn security_edits(
         };
     }
     merge!(require_approval, RequireApprovalEntry::tool_name);
+    merge!(waits_for_yes, |entry| entry);
     merge!(local_sockets, String::as_str);
     merge!(egress_hosts, String::as_str);
     merge!(browser_hosts, String::as_str);
     Ok((file, running))
 }
 
-fn edited_list<T: Clone + PartialEq>(
+fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
     original: &[T],
     edited: &[T],
     current: &[T],
-    key: fn(&T) -> &str,
+    key: fn(&T) -> &K,
 ) -> Result<Vec<T>, ApiError> {
     if original == current {
         return Ok(edited.to_vec());
@@ -1875,7 +1876,12 @@ mod tests {
             let padded =
                 json!({"action":"read", "scope":scope, "list_baseline":{}, "egress_hosts":[]});
             assert_eq!(call(padded).await.unwrap().result, before);
-            for field in ["egress_hosts", "local_sockets", "require_approval"] {
+            for field in [
+                "egress_hosts",
+                "local_sockets",
+                "require_approval",
+                "waits_for_yes",
+            ] {
                 for edit in [json!([]), Value::Null] {
                     let mut args = json!({"action":"save", "scope":scope, "sandbox_enabled":false, (field):edit});
                     let error = call(args.clone()).await.unwrap_err().to_string();
@@ -1897,6 +1903,41 @@ mod tests {
         }
         assert!(!root.path().join("config.toml").exists());
         assert!(!root.path().join("general/config.toml").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn editing_what_waits_keeps_sites_another_editor_listed() {
+        use serde_json::json;
+        for scope in ["install", "topic"] {
+            let (state, storage, _root) = fixture().await;
+            let (dispatcher, context) = granted_tool(&state, &storage).await;
+            let call = |args| dispatcher.dispatch(KIND, args, &context, AGENT);
+            let read = json!({"action":"read", "scope":scope});
+            let first = call(read.clone()).await.unwrap().result;
+            let baseline = &first["effective"]["waits_for_yes"];
+            let save = |list| {
+                json!({"action":"save","scope":scope,
+                "list_baseline":{"waits_for_yes":baseline}, "waits_for_yes":list})
+            };
+            let mut current = baseline.clone();
+            current
+                .as_array_mut()
+                .unwrap()
+                .push(json!("site:bank.example"));
+            call(save(current)).await.unwrap();
+            // A second editor clears the entries originally displayed.
+            let saved = call(save(json!([]))).await.unwrap().result;
+            assert_eq!(
+                saved["effective"]["waits_for_yes"],
+                json!(["site:bank.example"])
+            );
+            // An old reset must not erase the other editor's changes either.
+            assert!(call(save(serde_json::Value::Null)).await.is_err());
+            assert_eq!(
+                call(read).await.unwrap().result["overrides"]["waits_for_yes"],
+                json!(["site:bank.example"])
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

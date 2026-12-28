@@ -89,8 +89,8 @@ pub struct EffectiveSecurityChecks {
     pub permission_preset: PermissionPreset,
     /// What waits for the person's yes before an agent has it, each by its
     /// name, such as `administrator`; `private` is the
-    /// private places together. How freely agents run and this list itself
-    /// always wait, and are not listed.
+    /// private places together. Where the list applies, changes to the list
+    /// or to how freely agents run also wait without being listed.
     #[schemars(with = "Vec<String>")]
     #[ts(type = "Array<string>")]
     pub waits_for_yes: Vec<WaitsForYes>,
@@ -184,7 +184,7 @@ pub struct SecuritySettingsResponse {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct SaveSecuritySettingsRequest {
-    /// Original approval rules, sockets or hosts for lists edited on the page.
+    /// Original entries for each list being edited or reset.
     /// Only differences from the supplied lists are applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_baseline: Option<SecurityOverrides>,
@@ -224,7 +224,7 @@ pub struct SaveSecuritySettingsRequest {
     )]
     #[ts(optional = nullable)]
     pub permission_preset: Option<Option<PermissionPreset>>,
-    /// The whole list, in place of the one stored.
+    /// The edited list. Supply its original entries in list_baseline to keep unrelated changes.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -27,8 +27,8 @@ permission_preset: PermissionPreset,
 /**
  * What waits for the person's yes before an agent has it, each by its
  * name, such as `administrator`; `private` is the
- * private places together. How freely agents run and this list itself
- * always wait, and are not listed.
+ * private places together. Where the list applies, changes to the list
+ * or to how freely agents run also wait without being listed.
  */
 waits_for_yes: Array<string>,
 /**
