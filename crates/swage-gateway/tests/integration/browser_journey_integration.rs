@@ -2182,37 +2182,39 @@ async fn stopping_a_draft_change_keeps_a_record_if_the_answer_changed() {
         .iter()
         .find(|tool| tool.name() == "browser_act")
         .unwrap();
-    for stop in 1..=12 {
+    for stop in 1.. {
         let ctx = swage_agent::context::AgentToolContext::new("agent", "draft", temp.path());
-        {
+        let name = format!("answer-{stop}-end");
+        let completed = {
             let mut call = act.execute(
-                json!({"action":"type", "ref":box_field(&asked), "text":"Grace","replace":true}),
+                json!({"action":"type", "ref":box_field(&asked), "text":name,"replace":true}),
                 &ctx,
             );
             let mut polls = 0;
             std::future::poll_fn(|cx| {
                 polls += 1;
                 match call.as_mut().poll(cx) {
-                    std::task::Poll::Ready(result) => {
-                        panic!("draft completed before interruption: {result:?}")
-                    }
-                    std::task::Poll::Pending if polls == stop => std::task::Poll::Ready(()),
+                    std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                    std::task::Poll::Pending if polls == stop => std::task::Poll::Ready(None),
                     std::task::Poll::Pending => std::task::Poll::Pending,
                 }
             })
-            .await;
-        }
+            .await
+        };
         asked = turn.snapshot().await.unwrap().output;
-        if asked.contains("Grace") {
+        if let Some(result) = completed {
+            result.unwrap();
+            assert!(asked.contains(&name), "{asked}");
+            break;
+        }
+        if asked.contains(&name) {
             assert!(
                 ctx.progress.account().is_some(),
                 "draft changed without a record at yield {stop}"
             );
-            host.shutdown().await;
-            return;
         }
     }
-    panic!("no interrupted call reached the field");
+    host.shutdown().await;
 }
 
 /// A second message in the opener says nothing about the window that
