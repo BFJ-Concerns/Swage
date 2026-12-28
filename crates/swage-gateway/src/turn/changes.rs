@@ -17,7 +17,7 @@ use swage_storage::{AuditEvent, AuditEventFilter};
 use uuid::Uuid;
 
 use crate::plugin::provider_wrapper::{
-    REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, bytes_of, call_bytes,
+    REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, ReplyEffect, bytes_of, call_bytes,
 };
 use crate::plugin::slot::InboundRewrite;
 use crate::state::AppState;
@@ -92,14 +92,20 @@ pub(crate) async fn turn_changes(
             REWRITTEN_EVENT => changes.extend(request_change(event, round)),
             // A streamed reply is recorded as it is passed on, piece by
             // piece: its pieces are one change.
-            _ => match replies.iter_mut().find(|reply| reply.is_of(event)) {
-                Some(reply) => reply.add(event),
-                None => {
-                    let arriving = running
-                        && attempt.is_none_or(|attempt| {
-                            attempt.outcome == ProviderAttemptOutcome::Outstanding
-                        });
-                    replies.push(StreamedReply::new(event, changes.len(), arriving));
+            _ => {
+                let reply = match replies.iter_mut().find(|reply| reply.is_of(event)) {
+                    Some(reply) => reply,
+                    None => {
+                        let arriving = running
+                            && attempt.is_none_or(|attempt| {
+                                attempt.outcome == ProviderAttemptOutcome::Outstanding
+                            });
+                        replies.push_mut(StreamedReply::new(event, arriving))
+                    }
+                };
+                reply.add(event);
+                if reply.at.is_none() && !reply.edits.is_empty() {
+                    reply.at = Some(changes.len());
                     changes.push(TurnChange {
                         by: wrapper_maker(event),
                         changed: Part::Reply,
@@ -111,13 +117,15 @@ pub(crate) async fn turn_changes(
                         after: Value::Null,
                     });
                 }
-            },
+            }
         }
     }
     let secrets = state.storage.registered_secret_values().current();
     // From the last, so each place still holds once a later one is taken out.
+    // A wrapper might have held parts before making its first edit.
+    replies.sort_by_key(|reply| reply.at);
     for reply in replies.into_iter().rev() {
-        let at = reply.at;
+        let Some(at) = reply.at else { continue };
         match reply.change(&secrets) {
             Some((before, after)) => {
                 changes[at].before = before;
@@ -260,29 +268,27 @@ struct StreamedReply<'a> {
     wrapper: &'a Value,
     call: &'a Value,
     /// Where its change stands among the turn's.
-    at: usize,
+    at: Option<usize>,
     /// The reply may still be on its way.
     arriving: bool,
-    /// The latest comparison made before the audit trail masked each part.
-    changed: Option<bool>,
-    handed: Vec<u8>,
-    passed: Vec<u8>,
+    /// Parts without a comparison predate the per-part record.
+    compared: bool,
+    held: Vec<&'a Value>,
+    edits: Vec<&'a Value>,
 }
 
 impl<'a> StreamedReply<'a> {
-    fn new(event: &'a AuditEvent, at: usize, arriving: bool) -> Self {
-        let mut reply = Self {
+    fn new(event: &'a AuditEvent, arriving: bool) -> Self {
+        Self {
             plugin: &event.entity_id,
             wrapper: &event.metadata["wrapper"],
             call: &event.metadata["call_id"],
-            at,
+            at: None,
             arriving,
-            changed: None,
-            handed: Vec::new(),
-            passed: Vec::new(),
-        };
-        reply.add(event);
-        reply
+            compared: false,
+            held: Vec::new(),
+            edits: Vec::new(),
+        }
     }
 
     fn is_of(&self, event: &AuditEvent) -> bool {
@@ -291,12 +297,30 @@ impl<'a> StreamedReply<'a> {
             && *self.call == event.metadata["call_id"]
     }
 
-    fn add(&mut self, event: &AuditEvent) {
-        self.changed = event.metadata["reply_changed"].as_bool();
+    fn add(&mut self, event: &'a AuditEvent) {
         for part in event.metadata["parts"].as_array().into_iter().flatten() {
+            match serde_json::from_value(part["effect"].clone()).ok() {
+                Some(ReplyEffect::Held) => self.held.push(part),
+                Some(ReplyEffect::Returned) => self.held.clear(),
+                Some(ReplyEffect::Changed) => {
+                    self.compared = true;
+                    self.edits.append(&mut self.held);
+                    self.edits.push(part);
+                }
+                None => self.edits.push(part),
+            }
+        }
+    }
+
+    /// Only settled edits belong here. A Stop can leave the wrapper holding
+    /// part of a reply even after it has made a genuine change.
+    fn change(self, secrets: &[String]) -> Option<(Value, Value)> {
+        let mut handed = Vec::new();
+        let mut passed = Vec::new();
+        for part in self.edits {
             for (side, bytes) in [
-                (&mut self.handed, &part["handed"]),
-                (&mut self.passed, &part["passed"]),
+                (&mut handed, &part["handed"]),
+                (&mut passed, &part["passed"]),
             ] {
                 if let Some(bytes) = serde_json::from_value(bytes.clone())
                     .ok()
@@ -306,15 +330,7 @@ impl<'a> StreamedReply<'a> {
                 }
             }
         }
-    }
-
-    /// The reply as it was handed over and as it was passed on, or `None`
-    /// where the wrapper passed it on as it came, however it cut the pieces,
-    /// or is so far only holding the rest of it.
-    fn change(self, secrets: &[String]) -> Option<(Value, Value)> {
-        if self.changed == Some(false)
-            || (self.changed.is_none() && self.arriving && self.handed.starts_with(&self.passed))
-        {
+        if !self.compared && self.arriving && handed.starts_with(&passed) {
             return None;
         }
         // Each piece was masked on its own; a secret the pieces split is
@@ -326,9 +342,9 @@ impl<'a> StreamedReply<'a> {
             }
             CallBytes::Base64(encoded) => encoded,
         };
-        let before = shown(&self.handed);
-        let after = shown(&self.passed);
-        (self.changed == Some(true) || before != after).then(|| (json!(before), json!(after)))
+        let before = shown(&handed);
+        let after = shown(&passed);
+        (self.compared || before != after).then(|| (json!(before), json!(after)))
     }
 }
 

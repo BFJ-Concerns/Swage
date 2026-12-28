@@ -794,7 +794,7 @@ impl CallWrapper for InstallCallWrapper {
                     entered: Arc::clone(&entered),
                     open: true,
                     rewrites: Vec::new(),
-                    comparison: ReplyComparison::default(),
+                    held: BytesMut::new(),
                 });
             }
             let decision = wrapper
@@ -1207,42 +1207,18 @@ struct PluginReplyReader {
     open: bool,
     /// The parts this wrapper has rewritten and not yet recorded.
     rewrites: Vec<RewrittenPart>,
-    comparison: ReplyComparison,
+    /// Unmatched input since the last confirmed change, before masking.
+    held: BytesMut,
 }
 
-/// Compare the two streams before masking, across any differences in
-/// chunking. Keep only the unmatched tail until the first differing byte.
-/// After that, no later part can make the streams equal again.
-#[derive(Default)]
-struct ReplyComparison {
-    handed: BytesMut,
-    passed: BytesMut,
-    different: bool,
-}
-
-impl ReplyComparison {
-    fn observe(&mut self, handed: &[u8], passed: &[u8]) {
-        if self.different || (self.handed.is_empty() && self.passed.is_empty() && handed == passed)
-        {
-            return;
-        }
-        self.handed.extend_from_slice(handed);
-        self.passed.extend_from_slice(passed);
-        let common = self.handed.len().min(self.passed.len());
-        if self.handed[..common] != self.passed[..common] {
-            self.different = true;
-            self.handed = BytesMut::new();
-            self.passed = BytesMut::new();
-        } else {
-            self.handed.advance(common);
-            self.passed.advance(common);
-        }
-    }
-
-    /// A missing tail is a deletion only once the wrapper accepts the end.
-    fn changed(&self, ended: bool) -> bool {
-        self.different || !self.passed.is_empty() || (ended && !self.handed.is_empty())
-    }
+/// How this part settles the bytes held since the last edit. Comparing
+/// before masking distinguishes two secrets even when both look alike.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReplyEffect {
+    Held,
+    Returned,
+    Changed,
 }
 
 /// One part of a reply a wrapper rewrote, or moved past another.
@@ -1250,6 +1226,7 @@ struct RewrittenPart {
     kind: ReplyPartKind,
     handed: Option<Bytes>,
     passed: Bytes,
+    effect: ReplyEffect,
 }
 
 /// Why a reader gave no bytes for a part: the reason the call is stopped
@@ -1297,50 +1274,17 @@ impl PluginReplyReader {
                 Some(host),
             )
             .await;
-        match decision {
-            Ok(ReplyDecision::Continue) => {
-                let passed = handed.unwrap_or_default();
-                let held = !self.comparison.handed.is_empty();
-                self.comparison.observe(&passed, &passed);
-                // A part moved ahead of held bytes, or the wrapper ended
-                // without releasing them. Ordinary passes need no write.
-                if held && self.comparison.changed(kind == ReplyPartKind::End) {
-                    self.rewrites.push(RewrittenPart {
-                        kind,
-                        handed: (kind == ReplyPartKind::Body).then(|| passed.clone()),
-                        passed: passed.clone(),
-                    });
-                }
-                Ok(passed)
-            }
-            Ok(ReplyDecision::Rewrite { bytes }) => match bytes_of(&bytes) {
-                Some(passed) => {
-                    self.comparison
-                        .observe(handed.as_deref().unwrap_or_default(), &passed);
-                    self.rewrites.push(RewrittenPart {
-                        kind,
-                        handed,
-                        passed: passed.clone(),
-                    });
-                    Ok(passed)
-                }
-                None => {
-                    // The handler had its terminal part; it is owed no other.
-                    if kind == ReplyPartKind::End {
-                        self.open = false;
-                    }
-                    Err(failed(answered(
-                        &self.wrapper,
-                        "a reply that is not valid base64",
-                    )))
-                }
-            },
+        let passed = match decision {
+            Ok(ReplyDecision::Continue) => handed.clone().unwrap_or_default(),
+            Ok(ReplyDecision::Rewrite { bytes }) => bytes_of(&bytes).ok_or_else(|| {
+                failed(answered(&self.wrapper, "a reply that is not valid base64"))
+            })?,
             Ok(ReplyDecision::Veto { reason }) => {
                 self.open = kind != ReplyPartKind::End;
-                Err(ReadFailure {
+                return Err(ReadFailure {
                     chosen: true,
                     ..failed(reason)
-                })
+                });
             }
             Err(error) => {
                 // A handler that failed ended its program, and with it all
@@ -1349,13 +1293,42 @@ impl PluginReplyReader {
                     matches!(error, PluginError::UnreadableResult(_)) && kind != ReplyPartKind::End;
                 let (reason, termination) =
                     handler_failed(record, &self.wrapper, "read the reply", error);
-                Err(ReadFailure {
+                return Err(ReadFailure {
                     reason,
                     termination: termination.map(Box::new),
                     chosen: false,
-                })
+                });
             }
+        };
+        let input = handed.as_deref().unwrap_or_default();
+        if self.held.is_empty() && input == passed {
+            return Ok(passed);
         }
+
+        // A pass can move bytes ahead of a held tail. A matching release
+        // settles the hold without an edit. A mismatch settles just this
+        // group, so a later hold can still be interrupted by Stop.
+        self.held.extend_from_slice(input);
+        let effect = if self.held == passed {
+            self.held.clear();
+            ReplyEffect::Returned
+        } else if kind != ReplyPartKind::End && self.held.starts_with(&passed) {
+            self.held.advance(passed.len());
+            if input == passed {
+                return Ok(passed);
+            }
+            ReplyEffect::Held
+        } else {
+            self.held = BytesMut::new();
+            ReplyEffect::Changed
+        };
+        self.rewrites.push(RewrittenPart {
+            kind,
+            handed,
+            passed: passed.clone(),
+            effect,
+        });
+        Ok(passed)
     }
 
     /// The record of the parts rewritten since the last one, if any were.
@@ -1367,7 +1340,6 @@ impl PluginReplyReader {
             .of(&self.wrapper.placed)
             .reply_rewritten(std::mem::take(&mut self.rewrites), &record.secret_values());
         event.metadata["location"] = json!(self.wrapper.function);
-        event.metadata["reply_changed"] = json!(self.comparison.changed(!self.open));
         Some(event)
     }
 }
@@ -2006,7 +1978,7 @@ impl WrappedCall<'_> {
             .zip(passed)
             .map(|(part, passed)| {
                 let mut recorded =
-                    json!({ "part": part.kind.name(), "passed": call_bytes(&passed) });
+                    json!({ "part": part.kind.name(), "passed": call_bytes(&passed), "effect": part.effect });
                 if part.handed.is_some()
                     && let Some(handed) = handed.next()
                 {

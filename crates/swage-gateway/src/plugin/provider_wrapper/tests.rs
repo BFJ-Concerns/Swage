@@ -3806,47 +3806,62 @@ async fn an_answer_whose_read_is_not_recorded_reaches_no_wrapper() {
     assert!(error.to_string().contains("handed"), "{error}");
 }
 
-/// Read a reply through a placed wrapper. Leaving the body open lets the
-/// caller stop as soon as it has received the first bytes.
+/// Feed each part only after reading the previous answer so the transport
+/// cannot combine the two. Stop leaves the last part without an end.
 async fn wrapped_reply_changes(
     decision: &str,
+    outer: Option<&str>,
+    parts: &[&'static str],
     stop: bool,
 ) -> (
     String,
     Vec<swage_protocol::client::context::TurnChange>,
     usize,
 ) {
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    let receive = Arc::new(Mutex::new(Some(receive)));
     let app = Router::new().route(
         "/",
-        post(move || async move {
-            let body = futures::stream::once(async move {
-                Ok::<_, std::io::Error>(if stop { "first tail" } else { "first-secret" })
-            });
-            axum::body::Body::from_stream(
-                body.chain(futures::stream::pending().take(usize::from(stop))),
-            )
+        post(move || {
+            let receive = receive.lock().unwrap().take().unwrap();
+            async move {
+                axum::body::Body::from_stream(futures::stream::unfold(
+                    receive,
+                    |mut receive| async move {
+                        receive
+                            .recv()
+                            .await
+                            .map(|part| (Ok::<_, std::io::Error>(part), receive))
+                    },
+                ))
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let script = format!(
-        r#"swage.provide.providerWrapper("attested", {{
+    let script = |name: &str, decision: &str| {
+        format!(
+            r#"swage.provide.providerWrapper("{name}", {{
         request() {{ return {{ action: "continue" }}; }},
         reply({{ part }}) {{
             {decision}
             return {{ action: "continue" }};
         }}
     }});"#
-    );
-    let (state, storage) = gateway(
-        &url,
-        &[(ATTESTED.0, &script)],
-        vec![placed("attested-calls", "attested", 1)],
-    )
-    .await;
+        )
+    };
+    let inner = script("attested", decision);
+    let outer = outer.map(|decision| script("sealed", decision));
+    let mut packages = vec![(ATTESTED.0, inner.as_str())];
+    let mut placement = vec![placed("attested-calls", "attested", 1)];
+    if let Some(outer) = &outer {
+        packages.push((SEALED.0, outer.as_str()));
+        placement.insert(0, placed("sealed-calls", "sealed", 1));
+    }
+    let (state, storage) = gateway(&url, &packages, placement).await;
     swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
-        .replace(vec!["first-secret".into(), "other-secret".into()]);
+        .replace(vec!["first-secret".into(), "second-secret".into()]);
     let topic = storage.general_scope().await.unwrap();
     let session = storage.create_session(new_session(topic.id)).await.unwrap();
     let turn_id = Uuid::new_v4();
@@ -3857,6 +3872,7 @@ async fn wrapped_reply_changes(
                 turn_id: Some(turn_id),
             },
             async {
+                send.send(parts[0]).unwrap();
                 let mut response = swage_provider::call_wrapper::send(
                     swage_protocol::plugin::provider_call::ProviderCallPurpose::Round,
                     state.provider_call_wrapper().as_ref(),
@@ -3866,17 +3882,29 @@ async fn wrapped_reply_changes(
                 )
                 .await
                 .unwrap();
-                if stop {
+                let mut reply = Vec::new();
+                for next in parts[1..]
+                    .iter()
+                    .copied()
+                    .map(Some)
+                    .chain(stop.then_some(None))
+                {
                     let bytes =
                         tokio::time::timeout(std::time::Duration::from_secs(5), response.chunk())
                             .await
                             .unwrap()
                             .unwrap()
                             .unwrap();
-                    String::from_utf8(bytes.to_vec()).unwrap()
-                } else {
-                    response.text().await.unwrap()
+                    reply.extend_from_slice(&bytes);
+                    if let Some(next) = next {
+                        send.send(next).unwrap();
+                    }
                 }
+                if !stop {
+                    drop(send);
+                    reply.extend_from_slice(&response.bytes().await.unwrap());
+                }
+                String::from_utf8(reply).unwrap()
             },
         )
         .await;
@@ -3895,6 +3923,8 @@ async fn wrapped_reply_changes(
 async fn a_reply_stopped_while_a_wrapper_holds_its_tail_has_no_deletion() {
     let (reply, changes, _) = wrapped_reply_changes(
         r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"first"}};"#,
+        None,
+        &["first tail"],
         true,
     )
     .await;
@@ -3905,11 +3935,13 @@ async fn a_reply_stopped_while_a_wrapper_holds_its_tail_has_no_deletion() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_with_a_secret_replaced_shows_a_change_without_either_value() {
     let (reply, changes, _) = wrapped_reply_changes(
-        r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"other-secret"}};"#,
+        r#"if (part.kind === "body") return {action:"rewrite", bytes:{text:"second-secret"}};"#,
+        None,
+        &["first-secret"],
         false,
     )
     .await;
-    assert_eq!(reply, "other-secret");
+    assert_eq!(reply, "second-secret");
     assert_eq!(changes.len(), 1);
     let marker = swage_core::secret_masking::REDACTED_SECRET;
     assert_eq!(changes[0].before, marker);
@@ -3920,6 +3952,8 @@ async fn a_reply_with_a_secret_replaced_shows_a_change_without_either_value() {
 async fn a_reply_with_an_added_prefix_records_only_the_prefix() {
     let (reply, changes, writes) = wrapped_reply_changes(
         r#"if (part.kind === "head") return {action:"rewrite", bytes:{text:"added "}};"#,
+        None,
+        &["first-secret"],
         false,
     )
     .await;
@@ -3935,7 +3969,8 @@ async fn a_reply_held_until_the_end_only_changes_if_the_tail_is_lost() {
             r#"if (part.kind === "body") return {{action:"rewrite", bytes:{{text:"first"}}}};
                if (part.kind === "end" && {release}) return {{action:"rewrite", bytes:{{text:"-secret"}}}};"#
         );
-        let (reply, changes, _) = wrapped_reply_changes(&decision, false).await;
+        let (reply, changes, _) =
+            wrapped_reply_changes(&decision, None, &["first-secret"], false).await;
         if release {
             assert_eq!(reply, "first-secret");
             assert!(changes.is_empty(), "{changes:?}");
@@ -3943,5 +3978,68 @@ async fn a_reply_held_until_the_end_only_changes_if_the_tail_is_lost() {
             assert_eq!(reply, "first");
             assert_eq!(changes.len(), 1);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_an_edit_leaves_out_only_the_held_tail() {
+    let decision = r#"
+        if (part.kind === "body") return {action:"rewrite", bytes:{text:
+            part.bytes.text === "hello" ? "HELLO" : "first"}};
+    "#;
+    for stop in [true, false] {
+        let (reply, changes, _) =
+            wrapped_reply_changes(decision, None, &["hello", "first tail"], stop).await;
+        assert_eq!(reply, "HELLOfirst");
+        assert_eq!(changes.len(), 1);
+        if stop {
+            assert_eq!(changes[0].before, "hello");
+            assert_eq!(changes[0].after, "HELLO");
+        } else {
+            assert!(changes[0].before.as_str().unwrap().ends_with(" tail"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicitly_passing_on_parts_after_an_insertion_records_only_the_insertion() {
+    let (reply, changes, writes) = wrapped_reply_changes(
+        r#"if (part.kind === "head") return {action:"rewrite", bytes:{text:"added "}};
+           if (part.kind === "body") return {action:"rewrite", bytes:part.bytes};
+           return {action:"rewrite", bytes:{text:""}};"#,
+        None,
+        &["hello", "world"],
+        false,
+    )
+    .await;
+    assert_eq!(reply, "added helloworld");
+    assert_eq!(writes, 1);
+    assert_eq!(changes[0].before, "");
+    assert_eq!(changes[0].after, "added ");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrappers_are_listed_at_their_first_edit_even_after_buffering() {
+    let inner = r#"
+        if (part.kind === "body") {
+            const text = part.bytes.text;
+            return {action:"rewrite", bytes:{text:
+                text === "hello tail" ? "hello" :
+                text === "release" ? " tailrelease" :
+                text === "world" ? "WORLD" : text}};
+        }
+    "#;
+    let outer = r#"
+        if (part.kind === "body" && part.bytes.text === "hello")
+            return {action:"rewrite", bytes:{text:"HELLO"}};
+    "#;
+    for parts in [&["hello", "world"][..], &["hello tail", "release", "world"]] {
+        let (reply, changes, _) = wrapped_reply_changes(inner, Some(outer), parts, false).await;
+        assert!(reply.starts_with("HELLO") && reply.ends_with("WORLD"));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].before, "hello");
+        assert_eq!(changes[0].after, "HELLO");
+        assert_eq!(changes[1].before, "world");
+        assert_eq!(changes[1].after, "WORLD");
     }
 }
