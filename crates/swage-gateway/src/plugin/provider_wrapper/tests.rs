@@ -4043,3 +4043,94 @@ async fn wrappers_are_listed_at_their_first_edit_even_after_buffering() {
         assert_eq!(changes[1].after, "WORLD");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_mid_line_keeps_the_completed_edit_only() {
+    let decision = r#"
+        if (part.kind === "body") return {action:"rewrite", bytes:{text:"HELLO\n"}};
+    "#;
+    for stop in [true, false] {
+        let (reply, changes, _) =
+            wrapped_reply_changes(decision, None, &["hello\npartial"], stop).await;
+        assert_eq!(reply, "HELLO\n");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].before,
+            if stop { "hello\n" } else { "hello\npartial" }
+        );
+        assert_eq!(changes[0].after, "HELLO\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_a_reply_boundary_forward_does_not_claim_an_edit() {
+    let inner = r#"
+        if (part.kind === "body") {
+            const text = part.bytes.text;
+            return {action:"rewrite", bytes:{text:
+                text === "hello" ? "hello " :
+                text === " world" ? "world" : text.toUpperCase()}};
+        }
+    "#;
+    let (reply, changes, _) = wrapped_reply_changes(inner, None, &["hello", " world"], false).await;
+    assert_eq!(reply, "hello world");
+    assert!(changes.is_empty(), "{changes:?}");
+    let outer = r#"
+        if (part.kind === "body" && part.bytes.text === "hello ")
+            return {action:"rewrite", bytes:{text:"HELLO "}};
+    "#;
+    let (reply, changes, _) =
+        wrapped_reply_changes(inner, Some(outer), &["hello", " world", "again"], false).await;
+    assert_eq!(reply, "HELLO worldAGAIN");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].before, "hello ");
+    assert_eq!(changes[1].before, "again");
+    assert_eq!(changes[1].after, "AGAIN");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shortened_edit_does_not_make_every_later_pass_a_rewrite() {
+    let decision = r#"
+        if (part.kind === "body" && part.bytes.text === "hello tail")
+            return {action:"rewrite", bytes:{text:"HELLO"}};
+        if (part.kind === "body" && part.bytes.text === "again")
+            return {action:"rewrite", bytes:part.bytes};
+    "#;
+    let (reply, changes, writes) =
+        wrapped_reply_changes(decision, None, &["hello tail", "world", "again"], false).await;
+    assert_eq!(reply, "HELLOworldagain");
+    assert_eq!(
+        writes, 2,
+        "the edit and the end confirming the missing tail"
+    );
+    assert_eq!(changes[0].before, "hello tail");
+    assert_eq!(changes[0].after, "HELLO");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_insertion_does_not_consume_the_next_parts_held_tail() {
+    let decision = r#"
+        if (part.kind === "body") return {action:"rewrite", bytes:{text:
+            part.bytes.text === "hello" ? "hello added" : "next"}};
+    "#;
+    let (reply, changes, _) =
+        wrapped_reply_changes(decision, None, &["hello", "next tail"], true).await;
+    assert_eq!(reply, "hello addednext");
+    assert_eq!(changes[0].before, "");
+    assert_eq!(changes[0].after, " added");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forward_boundary_can_cross_an_encoded_part_and_reverse_direction() {
+    let decision = r#"
+        if (part.kind === "body") {
+            if (part.bytes.text === "a") return {action:"rewrite", bytes:{base64:"YWJj"}};
+            if (part.bytes.text === "bcde") return {action:"rewrite", bytes:{text:"d"}};
+            return {action:"rewrite", bytes:{text:"ef"}};
+        }
+    "#;
+    let (reply, changes, _) =
+        wrapped_reply_changes(decision, None, &["a", "bcde", "f"], false).await;
+    assert_eq!(reply, "abcdef");
+    assert!(changes.is_empty(), "{changes:?}");
+}

@@ -794,7 +794,7 @@ impl CallWrapper for InstallCallWrapper {
                     entered: Arc::clone(&entered),
                     open: true,
                     rewrites: Vec::new(),
-                    held: BytesMut::new(),
+                    comparison: ReplyComparison::default(),
                 });
             }
             let decision = wrapper
@@ -1207,26 +1207,101 @@ struct PluginReplyReader {
     open: bool,
     /// The parts this wrapper has rewritten and not yet recorded.
     rewrites: Vec<RewrittenPart>,
-    /// Unmatched input since the last confirmed change, before masking.
-    held: BytesMut,
+    comparison: ReplyComparison,
 }
 
-/// How this part settles the bytes held since the last edit. Comparing
-/// before masking distinguishes two secrets even when both look alike.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReplyEffect {
-    Held,
-    Returned,
-    Changed,
+/// The transport chooses the boundaries. Either side of the comparison
+/// can be ahead of the other, including after a genuine edit.
+#[derive(Default)]
+struct ReplyComparison {
+    input: BytesMut,
+    output: BytesMut,
+    /// A discrepancy in this group is already recorded. Passing later
+    /// parts through need not record the same offset over and over.
+    edited: bool,
 }
 
-/// One part of a reply a wrapper rewrote, or moved past another.
+/// The audit keeps the transport part itself. The comparison beside it
+/// can include bytes from an earlier part or leave a tail for a later one.
 struct RewrittenPart {
     kind: ReplyPartKind,
     handed: Option<Bytes>,
     passed: Bytes,
-    effect: ReplyEffect,
+    edit: Option<(Bytes, Bytes)>,
+    replaces_ahead: bool,
+}
+
+impl ReplyComparison {
+    fn observe(
+        &mut self,
+        kind: ReplyPartKind,
+        handed: Option<Bytes>,
+        passed: &Bytes,
+    ) -> Option<RewrittenPart> {
+        let input = handed.as_deref().unwrap_or_default();
+        let unchanged = input == passed;
+        if unchanged && self.edited && kind != ReplyPartKind::End {
+            return None;
+        }
+
+        // Only input that agrees with the bytes already sent can account
+        // for them. Otherwise the earlier insertion stands on its own.
+        let overlap = input.len().min(self.output.len());
+        if input[..overlap] != self.output[..overlap] {
+            self.output.clear();
+        }
+        if unchanged && self.input.is_empty() {
+            if !self.output.is_empty() && !input.is_empty() {
+                self.output.extend_from_slice(input);
+                if self.output.starts_with(input) {
+                    self.output.advance(input.len());
+                } else {
+                    self.output.clear();
+                }
+            }
+            return None;
+        }
+
+        let replaces_ahead = !self.output.is_empty();
+        self.input.extend_from_slice(input);
+        self.output.extend_from_slice(passed);
+        let paired = self.input.len().min(self.output.len());
+        let edit = if self.input[..paired] == self.output[..paired] {
+            self.input.advance(paired);
+            self.output.advance(paired);
+            if unchanged && kind != ReplyPartKind::End {
+                return None;
+            }
+            if !self.output.is_empty() {
+                // Already sent, but later input may account for these bytes.
+                Some((Bytes::new(), Bytes::copy_from_slice(&self.output)))
+            } else if kind == ReplyPartKind::End && !self.input.is_empty() {
+                Some((self.input.split().freeze(), Bytes::new()))
+            } else {
+                None
+            }
+        } else {
+            // Compare only as far as the wrapper has answered. Even a
+            // changed part may end with input the wrapper is still holding.
+            let answered = if kind == ReplyPartKind::End {
+                self.input.len()
+            } else {
+                paired
+            };
+            Some((
+                self.input.split_to(answered).freeze(),
+                self.output.split().freeze(),
+            ))
+        };
+        self.edited = !self.input.is_empty() && edit.is_some();
+        Some(RewrittenPart {
+            kind,
+            handed,
+            passed: passed.clone(),
+            edit,
+            replaces_ahead,
+        })
+    }
 }
 
 /// Why a reader gave no bytes for a part: the reason the call is stopped
@@ -1300,34 +1375,9 @@ impl PluginReplyReader {
                 });
             }
         };
-        let input = handed.as_deref().unwrap_or_default();
-        if self.held.is_empty() && input == passed {
-            return Ok(passed);
+        if let Some(part) = self.comparison.observe(kind, handed, &passed) {
+            self.rewrites.push(part);
         }
-
-        // A pass can move bytes ahead of a held tail. A matching release
-        // settles the hold without an edit. A mismatch settles just this
-        // group, so a later hold can still be interrupted by Stop.
-        self.held.extend_from_slice(input);
-        let effect = if self.held == passed {
-            self.held.clear();
-            ReplyEffect::Returned
-        } else if kind != ReplyPartKind::End && self.held.starts_with(&passed) {
-            self.held.advance(passed.len());
-            if input == passed {
-                return Ok(passed);
-            }
-            ReplyEffect::Held
-        } else {
-            self.held = BytesMut::new();
-            ReplyEffect::Changed
-        };
-        self.rewrites.push(RewrittenPart {
-            kind,
-            handed,
-            passed: passed.clone(),
-            effect,
-        });
         Ok(passed)
     }
 
@@ -1960,29 +2010,28 @@ impl WrappedCall<'_> {
         parts: Vec<RewrittenPart>,
         secret_values: &[String],
     ) -> NewAuditEvent {
-        let handed: Vec<Bytes> = parts
-            .iter()
-            .filter_map(|part| part.handed.clone())
-            .collect();
-        let passed: Vec<Bytes> = parts.iter().map(|part| part.passed.clone()).collect();
-        let redact = |parts: Vec<Bytes>| {
-            parts
-                .iter()
-                .map(|part| mask_reply_part(part, secret_values))
-                .collect::<Vec<_>>()
-        };
-        let mut handed = redact(handed).into_iter();
-        let passed = redact(passed);
+        let masked = |bytes: &Bytes| call_bytes(&mask_reply_part(bytes, secret_values));
         let parts: Vec<_> = parts
             .iter()
-            .zip(passed)
-            .map(|(part, passed)| {
-                let mut recorded =
-                    json!({ "part": part.kind.name(), "passed": call_bytes(&passed), "effect": part.effect });
-                if part.handed.is_some()
-                    && let Some(handed) = handed.next()
-                {
-                    recorded["handed"] = json!(call_bytes(&handed));
+            .map(|part| {
+                let mut recorded = json!({
+                    "part": part.kind.name(),
+                    "passed": masked(&part.passed),
+                    "changed": part.edit.is_some(),
+                });
+                if let Some(handed) = &part.handed {
+                    recorded["handed"] = json!(masked(handed));
+                }
+                if part.replaces_ahead {
+                    recorded["replaces_ahead"] = json!(true);
+                }
+                if let Some((before, after)) = &part.edit {
+                    if part.handed.as_deref().unwrap_or_default() != before {
+                        recorded["before"] = json!(masked(before));
+                    }
+                    if after != &part.passed {
+                        recorded["after"] = json!(masked(after));
+                    }
                 }
                 recorded
             })

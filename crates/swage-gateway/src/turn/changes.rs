@@ -17,7 +17,7 @@ use swage_storage::{AuditEvent, AuditEventFilter};
 use uuid::Uuid;
 
 use crate::plugin::provider_wrapper::{
-    REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, ReplyEffect, bytes_of, call_bytes,
+    REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, bytes_of, call_bytes,
 };
 use crate::plugin::slot::InboundRewrite;
 use crate::state::AppState;
@@ -74,9 +74,28 @@ pub(crate) async fn turn_changes(
         .map(|attempt| (attempt.id.as_str(), attempt))
         .collect();
 
-    let mut changes = Vec::new();
+    // A wrapper may send bytes before the matching input arrives. Settle
+    // each stream before giving it a place among the other changes.
     let mut replies: Vec<StreamedReply> = Vec::new();
-    for event in &events {
+    for (index, event) in events.iter().enumerate() {
+        if event.event_kind == REPLY_REWRITTEN_EVENT {
+            let reply = match replies.iter_mut().find(|reply| reply.is_of(event)) {
+                Some(reply) => reply,
+                None => replies.push_mut(StreamedReply::new(event)),
+            };
+            reply.add(index, event);
+        }
+    }
+    let mut replies: HashMap<_, _> = replies
+        .into_iter()
+        .filter_map(|reply| {
+            let (first, _) = *reply.edits.first()?;
+            Some((first, reply))
+        })
+        .collect();
+    let secrets = state.storage.registered_secret_values().current();
+    let mut changes = Vec::new();
+    for (index, event) in events.iter().enumerate() {
         let attempt = event.metadata["attempt_id"]
             .as_str()
             .and_then(|id| attempts.get(id));
@@ -90,22 +109,15 @@ pub(crate) async fn turn_changes(
                 changes.extend(hook_change(event, "tool_call", Part::ToolCall));
             }
             REWRITTEN_EVENT => changes.extend(request_change(event, round)),
-            // A streamed reply is recorded as it is passed on, piece by
-            // piece: its pieces are one change.
             _ => {
-                let reply = match replies.iter_mut().find(|reply| reply.is_of(event)) {
-                    Some(reply) => reply,
-                    None => {
-                        let arriving = running
-                            && attempt.is_none_or(|attempt| {
-                                attempt.outcome == ProviderAttemptOutcome::Outstanding
-                            });
-                        replies.push_mut(StreamedReply::new(event, arriving))
-                    }
+                let Some(reply) = replies.remove(&index) else {
+                    continue;
                 };
-                reply.add(event);
-                if reply.at.is_none() && !reply.edits.is_empty() {
-                    reply.at = Some(changes.len());
+                let arriving = running
+                    && attempt.is_none_or(|attempt| {
+                        attempt.outcome == ProviderAttemptOutcome::Outstanding
+                    });
+                if let Some((before, after)) = reply.change(&secrets, arriving) {
                     changes.push(TurnChange {
                         by: wrapper_maker(event),
                         changed: Part::Reply,
@@ -113,26 +125,10 @@ pub(crate) async fn turn_changes(
                         round,
                         call_id: None,
                         tool: None,
-                        before: Value::Null,
-                        after: Value::Null,
+                        before,
+                        after,
                     });
                 }
-            }
-        }
-    }
-    let secrets = state.storage.registered_secret_values().current();
-    // From the last, so each place still holds once a later one is taken out.
-    // A wrapper might have held parts before making its first edit.
-    replies.sort_by_key(|reply| reply.at);
-    for reply in replies.into_iter().rev() {
-        let Some(at) = reply.at else { continue };
-        match reply.change(&secrets) {
-            Some((before, after)) => {
-                changes[at].before = before;
-                changes[at].after = after;
-            }
-            None => {
-                changes.remove(at);
             }
         }
     }
@@ -267,26 +263,16 @@ struct StreamedReply<'a> {
     plugin: &'a str,
     wrapper: &'a Value,
     call: &'a Value,
-    /// Where its change stands among the turn's.
-    at: Option<usize>,
-    /// The reply may still be on its way.
-    arriving: bool,
-    /// Parts without a comparison predate the per-part record.
-    compared: bool,
-    held: Vec<&'a Value>,
-    edits: Vec<&'a Value>,
+    /// An edit and the event where it first appears.
+    edits: Vec<(usize, &'a Value)>,
 }
 
 impl<'a> StreamedReply<'a> {
-    fn new(event: &'a AuditEvent, arriving: bool) -> Self {
+    fn new(event: &'a AuditEvent) -> Self {
         Self {
             plugin: &event.entity_id,
             wrapper: &event.metadata["wrapper"],
             call: &event.metadata["call_id"],
-            at: None,
-            arriving,
-            compared: false,
-            held: Vec::new(),
             edits: Vec::new(),
         }
     }
@@ -297,30 +283,27 @@ impl<'a> StreamedReply<'a> {
             && *self.call == event.metadata["call_id"]
     }
 
-    fn add(&mut self, event: &'a AuditEvent) {
+    fn add(&mut self, index: usize, event: &'a AuditEvent) {
         for part in event.metadata["parts"].as_array().into_iter().flatten() {
-            match serde_json::from_value(part["effect"].clone()).ok() {
-                Some(ReplyEffect::Held) => self.held.push(part),
-                Some(ReplyEffect::Returned) => self.held.clear(),
-                Some(ReplyEffect::Changed) => {
-                    self.compared = true;
-                    self.edits.append(&mut self.held);
-                    self.edits.push(part);
-                }
-                None => self.edits.push(part),
+            if part["replaces_ahead"] == true {
+                self.edits.pop();
+            }
+            // Records without a comparison are compared after joining.
+            if part["changed"] != false {
+                self.edits.push((index, part));
             }
         }
     }
 
-    /// Only settled edits belong here. A Stop can leave the wrapper holding
-    /// part of a reply even after it has made a genuine change.
-    fn change(self, secrets: &[String]) -> Option<(Value, Value)> {
+    fn change(self, secrets: &[String], arriving: bool) -> Option<(Value, Value)> {
         let mut handed = Vec::new();
         let mut passed = Vec::new();
-        for part in self.edits {
+        let mut compared = false;
+        for (_, part) in self.edits {
+            compared |= part["changed"] == true;
             for (side, bytes) in [
-                (&mut handed, &part["handed"]),
-                (&mut passed, &part["passed"]),
+                (&mut handed, part.get("before").unwrap_or(&part["handed"])),
+                (&mut passed, part.get("after").unwrap_or(&part["passed"])),
             ] {
                 if let Some(bytes) = serde_json::from_value(bytes.clone())
                     .ok()
@@ -330,7 +313,7 @@ impl<'a> StreamedReply<'a> {
                 }
             }
         }
-        if !self.compared && self.arriving && handed.starts_with(&passed) {
+        if !compared && arriving && handed.starts_with(&passed) {
             return None;
         }
         // Each piece was masked on its own; a secret the pieces split is
@@ -344,7 +327,7 @@ impl<'a> StreamedReply<'a> {
         };
         let before = shown(&handed);
         let after = shown(&passed);
-        (self.compared || before != after).then(|| (json!(before), json!(after)))
+        (compared || before != after).then(|| (json!(before), json!(after)))
     }
 }
 
