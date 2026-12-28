@@ -863,3 +863,217 @@ async fn discarding_a_model_override_masks_a_secret_that_rotated_to_its_value() 
         .expect("discard was recorded");
     assert!(!discarded.metadata.to_string().contains(material));
 }
+
+/// One request to the plugin routes, answered with its status and body.
+async fn plugins_http(
+    state: &AppState,
+    method: &str,
+    suffix: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
+    use tower::ServiceExt;
+    let response = crate::server::build_router(state.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/api/{suffix}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_named_to_be_stored_as_sent_is_stored_though_it_equals_the_reading() {
+    use axum::http::StatusCode;
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        swage_config::ResolvedConfig::default(),
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    let notes = "plugins/reply-notes/settings/notes";
+    let reading = plugins_http(state, "GET", notes, Value::Null).await.1;
+    assert_eq!(reading["values"]["destination"], "reply-notes.md");
+    let save = |destination: &str| {
+        json!({
+            "revision": reading["revision"], "baseline": reading,
+            "values": { "destination": destination },
+        })
+    };
+
+    // A save whose answer its caller never got, so the caller still holds
+    // its first reading when it puts the value back.
+    let (status, _) = plugins_http(state, "PUT", notes, save("withdrawn.md")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut back = save("reply-notes.md");
+    back["store_as_sent"] = json!(["destination"]);
+    let (status, stored) = plugins_http(state, "PUT", notes, back).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["values"]["destination"], "reply-notes.md");
+    assert_eq!(
+        plugins_http(state, "GET", notes, Value::Null).await.1,
+        stored
+    );
+
+    // A caller that sends back a field as it read it, and does not name
+    // it, leaves what another editor has since stored there.
+    let (status, _) = plugins_http(state, "PUT", notes, save("theirs.md")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, stored) = plugins_http(state, "PUT", notes, save("reply-notes.md")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["values"]["destination"], "theirs.md");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_names_each_value_a_save_fixed_in_place_though_it_did_not_change() {
+    use axum::http::StatusCode;
+    let mut config = swage_config::ResolvedConfig::default();
+    config.providers.default = "local".into();
+    config
+        .providers
+        .entries
+        .insert("local".into(), Default::default());
+    config.models.default = "base".into();
+    config.models.entries.insert(
+        "base".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "base-upstream".into(),
+            ..Default::default()
+        },
+    );
+    let fixture = super::tests::fixture_with(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    let source = state.config_root.join("editor-source");
+    std::fs::create_dir(&source).unwrap();
+    let manifest = r#"
+        name = "editor"
+        version = "1"
+        description = "Editing preferences."
+        script = "plugin.js"
+        [[provides.settings_sections]]
+        name = "layout"
+        label = "Layout"
+        varies_by = "model"
+        [provides.settings_sections.fields.note]
+        label = "Margin note"
+        default = ""
+    "#;
+    std::fs::write(source.join("plugin.toml"), manifest).unwrap();
+    std::fs::write(source.join("plugin.js"), "").unwrap();
+    state.plugins.install(&source, &[], None).await.unwrap();
+
+    // The section and one model's override are both saved before the
+    // plugin's next version declares a field neither has a value for.
+    let shared = "plugins/editor/settings/layout";
+    let for_model = "plugins/editor/settings/layout?key=base";
+    for (path, note) in [(shared, "shared"), (for_model, "for the model")] {
+        let (status, _) = plugins_http(
+            state,
+            "PUT",
+            path,
+            json!({ "revision": 1, "values": { "note": note } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let upgraded = format!(
+        "{manifest}
+        [provides.settings_sections.fields.width]
+        label = \"Line width\"
+        default = 80
+    "
+    );
+    std::fs::write(source.join("plugin.toml"), upgraded).unwrap();
+    state.plugins.install(&source, &[], None).await.unwrap();
+
+    // Each is saved again as it reads, with no field edited.
+    for path in [shared, for_model] {
+        let reading = plugins_http(state, "GET", path, Value::Null).await.1;
+        assert_eq!(reading["values"]["width"], 80);
+        let (status, saved) = plugins_http(
+            state,
+            "PUT",
+            path,
+            json!({ "revision": 2, "baseline": reading, "values": {} }),
+        )
+        .await;
+        assert_eq!((status, &saved), (StatusCode::OK, &reading));
+    }
+
+    let (status, history) = plugins_http(state, "GET", "operator/history", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let saves: Vec<&Value> = history["configuration_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|change| change["new_state"]["revision"] == 2)
+        .collect();
+    assert_eq!(saves.len(), 2);
+    // What the record says became of one field in one of those saves.
+    let said_of = |save: &Value, field: &str| -> Vec<Value> {
+        save["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|change| {
+                change["path"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|segment| segment == field)
+            })
+            .cloned()
+            .collect()
+    };
+    let mut followed = Vec::new();
+    for save in &saves {
+        assert_eq!(
+            save["prior_state"]["fields"]["width"]["value"],
+            save["new_state"]["fields"]["width"]["value"]
+        );
+        let width = said_of(save, "width");
+        assert_eq!(
+            width.len(),
+            1,
+            "the record names the field the save fixed: {save}"
+        );
+        assert_ne!(width[0]["prior"], width[0]["new"]);
+        assert!(width[0]["prior"].is_string() && width[0]["new"].is_string());
+        followed.push(width[0]["prior"].clone());
+        // The field saved before the upgrade was held already.
+        assert_eq!(said_of(save, "note"), Vec::<Value>::new());
+    }
+    // The section followed the plugin's default; the model's override
+    // followed the section's.
+    assert_ne!(followed[0], followed[1]);
+
+    // An agent reading the audit trail finds the field named in words.
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let recorded: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_kind == "configuration_change"
+                && event.metadata["new_state"]["revision"] == 2
+        })
+        .collect();
+    assert_eq!(recorded.len(), 2);
+    for event in recorded {
+        assert!(event.summary.contains("Line width"), "{}", event.summary);
+        assert!(!event.summary.contains("Margin note"), "{}", event.summary);
+    }
+}

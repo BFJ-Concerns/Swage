@@ -102,6 +102,9 @@ impl super::Tool for PluginSettingsTool {
                         revision,
                         values,
                         baseline,
+                        // A call here is always answered, and a failed one
+                        // tells the agent to read again before it retries.
+                        store_as_sent: Vec::new(),
                     },
                     caller,
                 )

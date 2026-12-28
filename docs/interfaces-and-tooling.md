@@ -4897,9 +4897,12 @@ in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
 values and whether it overrides the default. **Save override** saves
 that model's whole section as its override. **Use default**, shown
-where the model has an override, clears it. If a refresh brings in a change
-hidden by your draft, Swage keeps the override and your draft. Choose
-**Discard edits and reload** to see the saved values before trying again.
+where the model has an override, clears it. If a refresh or a save's answer
+brings in a change hidden by your draft, Swage keeps the override and your
+draft. Choose **Discard edits and reload** to see the saved values before
+trying again. A save that gets no answer may or may not have been stored.
+What it carried stays on screen and goes again with your next save, so a
+field you put back afterwards is stored as you left it.
 Changing **Showing** to another topic keeps your unfinished plugin settings.
 A model switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is
@@ -4921,6 +4924,11 @@ keep their latest values. Without a baseline a values object replaces the
 section and must include every declared field. With a catalogue key, send
 `"values": null` and the original baseline to clear an override.
 
+`PUT` also takes `store_as_sent`, a list of fields in `values` to store even
+where the value equals the baseline's. Use it when the reading may be out of
+date for a field you set, as it is after a save of yours that got no answer.
+Settings names each field it sends at the value it first read there.
+
 A different plugin revision, an override removed since the baseline or a
 reset of values changed since that reading causes a conflict (HTTP 409).
 Read again and reapply the changes you still want. An invalid target or
@@ -4933,9 +4941,12 @@ plugin upgrade, even when the displayed values stay the same. An identical
 repeat adds no entry. The entity ID is `{name}/{section}` for the default and
 `{name}/{section}/{dimension}/{key}` for an override. The audit event holds
 the plugin revision, the labels and values before and after, and their
-sources. A later plugin revision keeps saved field values that match its
-declaration. A field with no compatible override takes a compatible saved
-default or the manifest default.
+sources. Its `value_is` says of each field whether it followed a default
+or was fixed in place by a save. A save that fixes an inherited value
+therefore lists the field among its changes though the value is the same,
+and the event's summary names it. A later plugin revision keeps saved
+field values that match its declaration. A field with no compatible
+override takes a compatible saved default or the manifest default.
 
 Isolate handlers get the resolved scalar values in
 `context.settings[section][field]`. For a turn, the model is the catalogue

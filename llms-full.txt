@@ -7317,7 +7317,7 @@ turn fails, and its failure names the lost position record.
 | Route | Body | Errors |
 |---|---|---|
 | `GET /api/plugins/{name}/settings/{section}` | Optional `?key=<catalogue-key>` → `PluginSettingsSectionValues` (`revision`, `values`, `overridden` for a key) | 404 unknown plugin, 422 unknown section or invalid target |
-| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, `values`, optional `baseline`) → `PluginSettingsSectionValues` | 409 stale plugin revision, removed override or stale reset, 422 invalid target or values, or a value holding a registered secret (`GET` too) |
+| `PUT /api/plugins/{name}/settings/{section}` | Same query. `SavePluginSettingsSection` (`revision`, `values`, optional `baseline` and `store_as_sent`) → `PluginSettingsSectionValues` | 409 stale plugin revision, removed override or stale reset, 422 invalid target or values, or a value holding a registered secret (`GET` too) |
 | `GET /api/conversations/{id}/reply-controls` | → `ReplyControlOffers`: `controls`, each `function`, `binding`, `control` | 404 conversation |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{control_id}` | `InvokeOfferedReplyControlRequest` (`binding`, optional `text`); `control_id` is the URL-encoded `function` → `ReplyControlOutcome` | As below; 409 stale `binding` |
 | `POST /api/conversations/{id}/messages/{message_id}/reply-controls/{plugin}/{control}` | `InvokeReplyControlRequest` (`revision`, `text`) → `ReplyControlOutcome` (`message`, `started_reply`: `branch`, `turn_id`) | 404 conversation, message or plugin; 422 refused (not an assistant reply, text sent to a control without `text_label`, not enabled, shared through `variant_of`, or the conversation's own model unavailable to a handler that needs it); 409 revision no longer serving; 500 `runtime_error` if the handler failed, was interrupted, or finished and the fresh reply it requested was refused |
@@ -7341,6 +7341,12 @@ and optional key as the read. Copy the whole read result into `baseline`
 - To edit, send only changed fields in `values`. Omitted fields and those
   equal to the baseline keep their latest values. Without `baseline`, an
   object replaces the section and must contain every declared field.
+- An HTTP `PUT` can name fields of `values` in `store_as_sent`. Each is
+  stored even where it equals the baseline. The Settings form names each
+  field it sends at the value it first read there, because a save of its
+  own that got no answer, or another editor, may have changed the field
+  since that reading (`stores/plugin-settings-edit.ts`).
+  The tool takes no such argument.
 - To clear a model override (**Use default**), send `values: null` with the
   original baseline. Keep that reading with the draft across
   refreshes so a reset cannot discard an edit the person never saw.
@@ -7370,6 +7376,9 @@ SQLite keys settings by plugin, section, dimension and catalogue key. Saving
 an object pins the complete resulting section, including fields inherited
 after a plugin upgrade. A change to what is stored commits together with its
 `configuration_change` event, even if the effective values stay the same.
+The event's states say of each field whether it followed a default or was
+fixed in place by a save (`value_is`), so a field the save fixed is among
+the event's `changes` and named in its summary though its value is the same.
 An identical repeat writes neither. The tool records the change against the
 calling session. The audit entity is `plugin_settings`
 `{name}/{section}` for defaults or `{name}/{section}/{dimension}/{key}` for an
