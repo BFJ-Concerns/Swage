@@ -140,20 +140,27 @@ describe("Channels settings", () => {
     const requests = mockLists(undefined, undefined, status);
     openChannels();
     await vi.waitFor(() => expect(document.body).toHaveTextContent("Token refused"));
-    const command = document.querySelector("code");
+    const expectLinkCommand = () => {
+      const command = document.querySelector('[aria-label="Unredeemed link codes"] code');
+      expect(command).toBeVisible();
+      expect(command?.textContent).toBe(`/link ${code}`);
+    };
+    expectLinkCommand();
     Object.assign(status, { status: "polling", problem: null });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(document.body).toHaveTextContent("polling");
     expect(document.body).not.toHaveTextContent("Token refused");
+    expectLinkCommand();
     requests.mockRejectedValueOnce(new Error("offline"));
     await vi.advanceTimersByTimeAsync(5_000);
     expect(document.body).toHaveTextContent("Could not check the connection");
     expect(document.body).not.toHaveTextContent("polling");
+    expectLinkCommand();
     Object.assign(status, { status: "degraded", problem: "Contact lost" });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(document.body).toHaveTextContent("Contact lost");
     expect(document.body).not.toHaveTextContent("polling");
-    expect(document.querySelector("code")).toBe(command);
+    expectLinkCommand();
   });
 
   it("re-reads after reopening and removes a previously displayed code on refresh", async () => {
