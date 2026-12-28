@@ -144,6 +144,34 @@ describe("PluginsPanel", () => {
     expect(document.body.textContent).not.toContain("This topic: plugin writer");
   });
 
+  it("keeps installation edits through a topic switch and a failed topic read", async () => {
+    const topic = writable("garden");
+    const showing = fromStore(topic);
+    const notes = plugin("notes", { provides: { tools: [], settings_sections: [{
+      name: "notes", label: "Notes", fields: { file: { label: "File", default: "notes.md" } },
+    }] } });
+    const next = Promise.withResolvers<Response>();
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ plugins: [notes] }))
+      .mockResolvedValueOnce(jsonResponse({ revision: 1, values: { file: "notes.md" } }))
+      .mockReturnValueOnce(next.promise)
+      .mockRejectedValueOnce(new Error("Could not load this topic"));
+    component = mount(PluginsPanel, { target: document.body, props: { get topicId() { return showing.current; } } });
+    const file = () => document.querySelector<HTMLInputElement>('form[aria-label="Notes"] input');
+    await vi.waitFor(() => expect(file()?.value).toBe("notes.md"));
+    file()!.value = "still typing.md";
+    file()!.dispatchEvent(new Event("input", { bubbles: true }));
+    topic.set("orchard");
+    await tick();
+    expect(file()?.value).toBe("still typing.md");
+    next.resolve(jsonResponse({ plugins: [{ ...notes, enabled_topics: ["orchard"] }] }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("enabled by this topic"));
+    expect(file()?.value).toBe("still typing.md");
+    topic.set("forest");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not load this topic"));
+    expect(file()?.value).toBe("still typing.md");
+  });
+
   it("lets the person retry a failed preview without choosing the directory again", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [] }));
     vi.mocked(client.previewPluginControls).mockRejectedValueOnce(new Error("Missing plugin.toml"));
