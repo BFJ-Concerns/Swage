@@ -541,12 +541,16 @@ fn require_placement_write_access(
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()
         .and_then(|gateway| gateway.folders.read_only_placement.as_ref())
-        .map(|placement| {
-            placement
-                .canonicalize()
-                .unwrap_or_else(|_| placement.clone())
+        .and_then(|placement| {
+            if path.starts_with(placement) {
+                Some(placement.clone())
+            } else {
+                placement
+                    .canonicalize()
+                    .ok()
+                    .filter(|root| path.starts_with(root))
+            }
         })
-        .filter(|placement| path.starts_with(placement))
     else {
         return Ok(());
     };
@@ -713,8 +717,10 @@ async fn native_file_write_access(
                     || path.starts_with(Path::new(&access.attachment.path))
             })
         {
-            // This path belongs to the paired machine. Only its receiver
-            // can resolve it; traversing the host filesystem is unrelated.
+            // A worktree can be outside every attachment. Its placement
+            // still limits writes, even though only the paired machine
+            // can resolve the requested path.
+            require_placement_write_access(ctx, &attachments, &path, tool_name)?;
             continue;
         }
         let path = resolve_existing_prefix(&path, requested).map_err(|message| {

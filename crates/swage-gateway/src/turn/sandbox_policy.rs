@@ -113,14 +113,12 @@ impl PolicySource {
             attachments.unwrap_or_default(),
             self.active_workspace_attachment_id,
         );
-        let placement_stands = self.placement_stands().await;
-        apply_worker_placement_permission(
-            &mut policy,
-            &self.agent_config,
-            self.session_metadata.as_ref(),
-        );
-        if !placement_stands {
-            policy.active_workspace = None;
+        if super::worker_placement_metadata_present(self.session_metadata.as_ref()) {
+            apply_worker_placement_permission(
+                &mut policy,
+                &self.agent_config,
+                self.placement_access().await,
+            );
         }
         // The attachments were looked at as they were read; a placed worker's
         // directory is the one its session recorded.
@@ -143,32 +141,46 @@ impl PolicySource {
         policy
     }
 
-    /// Whether a placed worker still has the directory it was placed in, as
-    /// a file tool asks at each of its calls. True of a turn that was not
-    /// placed, and during provisioning before a child can run tools.
-    async fn placement_stands(&self) -> bool {
+    /// A worktree can be outside the folder that authorised it. Its path
+    /// alone cannot tell whether the source still allows writes.
+    async fn placement_access(&self) -> Option<swage_protocol::client::question::LocationAccess> {
+        use swage_protocol::client::question::LocationAccess;
+        let access = |write| {
+            if write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            }
+        };
         let Some(session_id) = self
             .session_id
             .or_else(|| self.delegated_session.get().copied())
-            .filter(|_| super::worker_placement_metadata_present(self.session_metadata.as_ref()))
         else {
-            return true;
+            // Provisioning only. bind_placement checks the child session
+            // before the worker can make its first call.
+            let write = self
+                .session_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            return Some(access(write));
         };
         let session = match self.state.storage.get_session(session_id).await {
             Ok(Some(session)) => session,
-            Ok(None) => return false,
+            Ok(None) => return None,
             Err(error) => {
                 tracing::warn!(%session_id, %error, "cannot read the session a worker's placement is recorded in");
-                return false;
+                return None;
             }
         };
         match super::reauthorise_session_worker_placement(&self.state, &session).await {
-            Ok(placement) => {
-                placement.is_some_and(|place| place.path == self.agent_config.working_directory)
-            }
+            Ok(placement) => placement
+                .filter(|place| place.path == self.agent_config.working_directory)
+                .map(|place| access(place.can_write)),
             Err(error) => {
                 tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
-                false
+                None
             }
         }
     }

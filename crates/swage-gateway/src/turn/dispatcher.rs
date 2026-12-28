@@ -6,9 +6,8 @@ use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
     AgentConfig, AppState, Arc, GatewayExecutionStrategy, LeakDetector, Mutex, Path, PathBuf,
     RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool, ToolDispatcher,
-    TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
-    build_gateway_advertisement_filter, build_permission_config, mpsc,
-    worker_placement_metadata_present,
+    TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid, build_gateway_advertisement_filter,
+    build_permission_config, mpsc, worker_placement_metadata_present,
 };
 use swage_provider::attribution::CompletionAttribution;
 
@@ -1335,24 +1334,18 @@ pub(super) fn grant_remembered_locations(
 pub(crate) fn apply_worker_placement_permission(
     policy: &mut TrustedWorkspacePolicy,
     agent_config: &AgentConfig,
-    session_metadata: Option<&serde_json::Value>,
+    access: Option<LocationAccess>,
 ) {
-    if !worker_placement_metadata_present(session_metadata) {
-        return;
-    }
-    let can_write = session_metadata
-        .and_then(|metadata| metadata.get(WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     let place = sandbox_path(&agent_config.working_directory);
     // Asked again here, as a folder can be made read-only while the worker's
     // turn runs.
-    let can_write = can_write && policy.nearest_attachment_allows_write(&place) != Some(false);
+    let can_write = access == Some(LocationAccess::Write)
+        && policy.nearest_attachment_allows_write(&place) != Some(false);
     policy.attachments.extend(policy.active_workspace.take());
     policy
         .attachments
         .retain(|attached| attached.path != place && attached.path.starts_with(&place));
-    policy.active_workspace = Some(TrustedWorkspacePath {
+    policy.active_workspace = access.map(|_| TrustedWorkspacePath {
         path: agent_config.working_directory.clone(),
         is_trusted: true,
         can_read: true,

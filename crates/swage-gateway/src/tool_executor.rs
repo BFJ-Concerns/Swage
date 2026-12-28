@@ -835,6 +835,23 @@ impl GatewayExecutionStrategy {
                 }
                 .before_execution());
             }
+            // The device cannot mount a worker's folder read-only for a
+            // command. Native file calls can be checked individually above.
+            if gateway_ctx.folders.read_only_placement.is_some()
+                && self
+                    .call_policy
+                    .is_some_and(|policy| policy.session.requests_sandbox())
+                && tool.effect(&resolved_params) == swage_tool::session_policy::CallEffect::Run
+            {
+                return Err(ToolError::ExecutionFailed {
+                    name: tool_name.to_string(),
+                    message: format!(
+                        "This worker may only read {}. The paired machine cannot enforce that for commands, so nothing was run.",
+                        ctx.working_directory().display()
+                    ),
+                }
+                .before_execution());
+            }
             ctx.mark_execution_started();
             // Gateway runtime storage is not a path on the paired machine.
             let mut device_ctx = serialise_tool_context(ctx);
