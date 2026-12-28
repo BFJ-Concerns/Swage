@@ -24,11 +24,16 @@ pub(crate) const STAY: &str = "Stay";
 pub(crate) const MAIN_PAGE: &str = "This snapshot shows the main page. ";
 
 pub(crate) const WINDOW_CLOSED: &str = "The separate window where you answered the message \
-     box has closed. That alone does not tell you what the website did with your answer.";
+     box has closed.";
+
+pub(crate) const WHEN_CLOSED: &str =
+    "That alone does not tell you what the website did with your answer.";
 
 pub(crate) const WINDOW_STILL_OPEN: &str = "The separate window where you answered the message \
-     box is still open, but you cannot see inside it. The window being open does not tell \
-     you what the website did with your answer.";
+     box is still open, but you cannot see inside it.";
+
+pub(crate) const WHEN_OPEN: &str =
+    "The window being open does not tell you what the website did with your answer.";
 
 /// Follow with the reason the site was refused or could not be identified.
 pub(crate) const CANNOT_ANSWER: &str = "You cannot answer this message box. It still blocks the page. Use `browser_hand_over` \

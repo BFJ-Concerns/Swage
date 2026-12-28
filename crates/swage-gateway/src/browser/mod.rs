@@ -2041,14 +2041,30 @@ impl BrowserTurn {
         navigation.observe_commits();
         navigation.receipt.answered_window_open =
             answering.and_then(|open| boxes.window_still_open(open));
-        let (mut observation, mut audit) = observed?;
-        if let Some(still_open) = navigation.receipt.answered_window_open {
-            audit.answered_window_open = Some(still_open);
-            let notice = if still_open {
-                message_box_definition::WINDOW_STILL_OPEN
-            } else {
-                message_box_definition::WINDOW_CLOSED
+        let window = navigation.receipt.answered_window_open.map(|still_open| {
+            use message_box_definition::{
+                WHEN_CLOSED, WHEN_OPEN, WINDOW_CLOSED, WINDOW_STILL_OPEN,
             };
+            if still_open {
+                (WINDOW_STILL_OPEN, WHEN_OPEN)
+            } else {
+                (WINDOW_CLOSED, WHEN_CLOSED)
+            }
+        });
+        let (mut observation, mut audit) = observed.map_err(|mut error| {
+            if answering.is_none() {
+                return error;
+            }
+            // Leave room for the recovery route and the masked refusal.
+            if let Some((state, _)) = window
+                && let Some(message) = browser_error_message(&mut error)
+            {
+                *message = short_detail(&format!("{state} {message}"));
+            }
+            error.after_execution()
+        })?;
+        audit.answered_window_open = navigation.receipt.answered_window_open;
+        if let Some((state, caveat)) = window {
             let prefix = if observation.message_box.is_none() {
                 message_box_definition::MAIN_PAGE
             } else {
@@ -2056,7 +2072,7 @@ impl BrowserTurn {
             };
             observation
                 .output
-                .insert_str(0, &format!("{prefix}{notice}\n\n"));
+                .insert_str(0, &format!("{prefix}{state} {caveat}\n\n"));
         }
         audit.navigated = navigation.receipt.navigated.unwrap_or(false);
         Ok((observation, audit))
@@ -2743,21 +2759,25 @@ fn mask_ref(entry: &mut RefEntry, secrets: &[String]) {
 }
 
 fn mask_browser_error(mut error: ToolError, secrets: &[String]) -> ToolError {
-    let mut inner = &mut error;
+    if let Some(message) = browser_error_message(&mut error) {
+        mask_record_text(message, secrets);
+    }
+    error
+}
+
+fn browser_error_message(mut inner: &mut ToolError) -> Option<&mut String> {
     loop {
         match inner {
             ToolError::ExecutionFailed { message, .. }
             | ToolError::InvalidParameters { message, .. } => {
-                mask_record_text(message, secrets);
-                break;
+                return Some(message);
             }
             ToolError::BeforeExecution { source }
             | ToolError::AfterExecution { source }
             | ToolError::ExecutionUncertain { source } => inner = source,
-            _ => break,
+            _ => return None,
         }
     }
-    error
 }
 
 /// Whether a DOM snapshot shows a secret or leaves part of a page unread

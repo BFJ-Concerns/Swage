@@ -385,6 +385,19 @@ impl CrossSiteFixture {
                     <button onclick="open('http://localhost:{port}/ask-first?again', '_blank', 'width=400,height=300')">Again</button>
                     <script>onmessage = () => alert('Second question')</script>"#))
             }))
+            .route("/asks-privately", get(move || async move {
+                Html(format!(r#"<button onclick="open('/ask-first?close', '_blank', 'width=400,height=300')">Close</button>
+                    <button onclick="open('/ask-first', '_blank', 'width=400,height=300')">Stay</button>
+                    <iframe></iframe><script>
+                    frames[0].location = location.search
+                        ? 'http://localhost:{port}/private-question'
+                        : 'data:text/html,%3Cscript%3Eonmessage=()=>prompt("Private question")%3C/script%3E';
+                    onmessage = () => frames[0].postMessage('ask', '*');
+                    </script>"#))
+            }))
+            .route("/private-question", get(|| async {
+                Html(r#"<script>onmessage = () => prompt("Private question")</script>"#)
+            }))
             .route("/ask-first", get(|| async {
                 Html(r#"<script>setTimeout(() => {
                     alert('First question');
@@ -1863,6 +1876,68 @@ async fn a_window_is_named_and_checked_again_when_answered() {
     host.shutdown().await;
 }
 
+async fn first_question(turn: &BrowserTurn, page: &str, button: &str) -> String {
+    let mut first = click_on(turn, page, button).await;
+    for _ in 0..20 {
+        if first.contains("First question") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        first = turn
+            .snapshot()
+            .await
+            .expect("read the first question")
+            .output;
+    }
+    assert!(first.contains("First question"), "{first}");
+    extract_ref_for_name(&first, "OK").expect("first answer")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_window_is_reported_when_the_next_box_is_private() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    for path in ["/asks-privately", "/asks-privately?known"] {
+        let mut results = Vec::new();
+        for button in ["Close", "Stay"] {
+            let temp = TempDir::new().unwrap();
+            let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+            config.allow_hosts.push("localhost".into());
+            let host = FixtureBrowser::new(config);
+            let mut settings = host.settings.clone();
+            settings.allow_hosts.pop();
+            let session = format!("{path}-{button}");
+            let turn = host.turn(&session);
+            let page = turn
+                .navigate(&fixture.url(path))
+                .await
+                .unwrap_or_else(|e| panic!("{session}: {e}"));
+            let ok = first_question(&turn, &page.output, button).await;
+            let restricted = BrowserTurn::new(host.host.clone(), session.clone(), &settings);
+            let (asker, _) = answer_sites(Err("refused here".into()));
+            let _hold = host.hold_sites(&session, asker, true, unrestricted());
+            let error = soon("answering the first question", restricted.click(&ok))
+                .await
+                .expect_err("private next question")
+                .to_string();
+            assert!(error.contains("browser_hand_over"), "{error}");
+            assert!(!error.contains("Private question"), "{error}");
+            if path.contains('?') {
+                assert!(error.contains("refused here"), "{error}");
+            }
+            results.push(error);
+            host.shutdown().await;
+        }
+        assert_ne!(
+            results[0], results[1],
+            "the answer must distinguish a closed window from an open one"
+        );
+    }
+}
+
 /// A second message in the opener says nothing about the window that
 /// asked the first. Its answer still belongs to that window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1883,16 +1958,7 @@ async fn answering_a_window_keeps_its_outcome_alongside_the_next_question() {
     ] {
         let turn = host.turn(button);
         let page = turn.navigate(&fixture.url("/asks-again")).await.unwrap();
-        let mut first = click_on(&turn, &page.output, button).await;
-        for _ in 0..20 {
-            if first.contains("First question") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            first = turn.snapshot().await.unwrap().output;
-        }
-        assert!(first.contains("First question"), "{first}");
-        let ok = extract_ref_for_name(&first, "OK").unwrap();
+        let ok = first_question(&turn, &page.output, button).await;
         let (second, audit) = soon("answering the window", turn.click(&ok)).await.unwrap();
         assert!(
             second.output.contains("Second question"),
