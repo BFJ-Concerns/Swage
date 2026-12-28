@@ -111,18 +111,19 @@ pub(crate) async fn put_on_the_list(
         }
     }
     // A yes for one time, given while nothing waited on it, is no remembered
-    // answer and waits on its question for the work to take it up.
-    let mut unused = Vec::new();
-    for question in (state.storage.unused_answers().await).map_err(unread)? {
+    // answer. It waits on its question for the work to take it up, which may
+    // have it by now and give it back.
+    let mut single = Vec::new();
+    for question in (state.storage.answers_not_ended().await).map_err(unread)? {
         if (question.allows().iter())
             .any(|allowed| listed.iter().any(|thing| opens(allowed, thing)))
             && is_asked_within(state, question.session_id, scope).await
         {
-            unused.push(question.id);
+            single.push(question.id);
         }
     }
-    if !unused.is_empty() {
-        (state.storage.end_unused_answers(unused).await).map_err(unread)?;
+    if !single.is_empty() {
+        (state.storage.end_answers(single).await).map_err(unread)?;
     }
     // A site can be open by a page the person handed back, with no answer
     // kept about it.

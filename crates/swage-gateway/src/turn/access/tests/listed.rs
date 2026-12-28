@@ -295,8 +295,8 @@ async fn listing_a_thing_ends_the_yes_no_work_has_taken_up() {
 
     save(&turn.state, json!({ "require_approval": ["mail"] })).await;
 
-    let unused = storage.unused_answers().await.unwrap();
-    let left: Vec<_> = unused.iter().map(|question| question.id).collect();
+    let standing = storage.answers_not_ended().await.unwrap();
+    let left: Vec<_> = standing.iter().map(|question| question.id).collect();
     assert_eq!(left, [other]);
     turn.end().await;
 }
