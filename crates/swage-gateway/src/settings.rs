@@ -4902,6 +4902,54 @@ model_id = "two"
         }
     }
 
+    /// Each scope checks a diagnosis model against its own rows, so choosing
+    /// one can stop a scope that ran before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_diagnosis_model_a_scope_switched_off_is_refused() {
+        for (field, pending) in [
+            ("diagnosis_reader_model", false),
+            ("diagnosis_synthesis_model", false),
+            ("diagnosis_reader_model", true),
+        ] {
+            let home = SwageHomeGuard::new();
+            let state = state_from_file(&home, CATALOGUE);
+            let path = global_config_path(home.path());
+            if pending {
+                let waiting =
+                    "\n[models.entries.extra]\nprovider_id = 'local'\nmodel_id = 'three'\n";
+                std::fs::write(&path, format!("{CATALOGUE}{waiting}")).unwrap();
+            }
+            let held = std::fs::read_to_string(&path).unwrap();
+            for file in [
+                "topics/orchard/config.toml",
+                "general/agents/scribe/config.toml",
+            ] {
+                let file = home.path().join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &file,
+                    "[models.entries.second]\nprovider_id = 'local'\nmodel_id = 'two'\noffered = false\n",
+                )
+                .unwrap();
+                let mut request = saved_document(&load_settings(&state).await.unwrap());
+                let mut context = state.active_config().runtime.context;
+                match field {
+                    "diagnosis_reader_model" => &mut context.diagnosis_reader_model,
+                    _ => &mut context.diagnosis_synthesis_model,
+                }
+                .replace("second".into());
+                request.runtime.context = Some(context);
+                let error = save_settings(&state, request).await.unwrap_err();
+                assert!(
+                    error.message().contains(&file.display().to_string()),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), held);
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_settles_an_automatic_default_when_the_running_choice_is_absent() {
         let home = SwageHomeGuard::new();
