@@ -623,6 +623,7 @@ pub(crate) async fn voice_key_unchanged(
 /// revoked or rotated since it began from its next model call on, not until
 /// it ends. Without such a change it is the provider it was given.
 pub(crate) struct KeyFollowingProvider {
+    provider_id: Option<String>,
     model_id: String,
     inner: Arc<FollowedProvider>,
 }
@@ -692,10 +693,12 @@ impl KeyFollowingProvider {
     pub(crate) fn new(
         state: &AppState,
         resolved_at: u64,
+        provider_id: Option<&str>,
         provider: Arc<dyn LlmProvider>,
         resolve: ResolveProvider,
     ) -> Self {
         Self {
+            provider_id: provider_id.map(str::to_owned),
             model_id: provider.model_id().to_owned(),
             inner: Arc::new(FollowedProvider {
                 current: std::sync::RwLock::new((resolved_at, provider)),
@@ -709,6 +712,10 @@ impl KeyFollowingProvider {
 
 #[async_trait::async_trait]
 impl LlmProvider for KeyFollowingProvider {
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.provider_id.as_deref()
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -1759,6 +1766,7 @@ mod tests {
         let turn = KeyFollowingProvider::new(
             &state,
             resolved_at,
+            None,
             Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
                 "built with the old key",
                 "m0",

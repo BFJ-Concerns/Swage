@@ -2271,10 +2271,7 @@ async fn coordinate_turn(
         &config,
     )?;
     let model_name = config.default_model_id().to_string();
-    let failure_wording = projection::TurnFailureWording::new(
-        &model_name,
-        crate::startup::selected_provider_route(&config).as_deref(),
-    );
+    let failure_wording = projection::TurnFailureWording::for_config(&config);
     let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
         state,
         &active_graph,

@@ -1946,13 +1946,17 @@ pub(crate) async fn selected_model_provider(
     }
     let resolved_at = state.provider_key_changes();
     let provider = selected_model_provider_now(state, config).await;
-    let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
+    let (state_for_resolve, captured) = (state.clone(), Arc::new(config.clone()));
     Arc::new(crate::provider_keys::KeyFollowingProvider::new(
         state,
         resolved_at,
+        config
+            .models
+            .default_model()
+            .map(|model| model.provider_id.as_str()),
         provider,
         Arc::new(move || {
-            let (state, config) = (state_for_resolve.clone(), Arc::clone(&config));
+            let (state, config) = (state_for_resolve.clone(), Arc::clone(&captured));
             Box::pin(async move { selected_model_provider_now(&state, &config).await })
         }),
     ))
@@ -2317,22 +2321,6 @@ fn same_connection(
             ..endpoint.clone()
         };
     resolved(a) == resolved(b)
-}
-
-/// Names the configured provider and endpoint serving the selected model,
-/// for error copy the user reads when that provider fails.
-pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> Option<String> {
-    let model = config.models.entries.get(&config.models.default)?;
-    let provider = config.providers.entries.get(&model.provider_id)?;
-    if provider.protocol.runs_installed_program() {
-        return None;
-    }
-    let address = provider.request_base_url();
-    Some(format!(
-        "provider '{}' at {}",
-        model.provider_id,
-        swage_provider::call_wrapper::mask_address_credentials(address, address)
-    ))
 }
 
 /// Create the LLM provider from resolved configuration before installed

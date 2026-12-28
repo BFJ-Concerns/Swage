@@ -336,7 +336,7 @@ pub(crate) async fn record_failed_state(
     record_failure(state, session_id, turn_id, reason, None).await
 }
 
-async fn record_failure(
+pub(super) async fn record_failure(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
@@ -548,11 +548,8 @@ pub(super) async fn end_on_preparation_failure(
     );
     let (code, message) = match &provider_failure {
         Some(failure) => {
-            let wording = super::TurnFailureWording::new(
-                config.default_model_id(),
-                crate::startup::selected_provider_route(config).as_deref(),
-            );
-            ("agent_error", wording.error(failure.cause.clone(), true))
+            let wording = super::TurnFailureWording::for_config(config);
+            ("agent_error", wording.provider_error(failure))
         }
         None => ("required_step_failed", error.to_string()),
     };

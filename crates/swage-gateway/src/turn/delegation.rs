@@ -249,6 +249,12 @@ pub(crate) fn delegated_context_assembler(
 
 #[async_trait::async_trait]
 impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
+    fn failure_explanation(&self) -> Option<Arc<dyn swage_agent::FailureExplanation>> {
+        Some(Arc::new(super::TurnFailureWording::for_config(
+            &self.config,
+        )))
+    }
+
     async fn assemble(
         &self,
         session: &swage_storage::Session,
@@ -1124,6 +1130,14 @@ async fn announce_delegated_outcome(
             }
             ServerEvent::Cancelled { turn_id }
         }
+        TurnState::Failed if turn.provider_failure.is_some() => ServerEvent::TurnFailed {
+            turn_id,
+            code: "agent_error".into(),
+            message: turn
+                .failure_message
+                .unwrap_or_else(|| turn.state.to_string()),
+            provider_failure: turn.provider_failure,
+        },
         TurnState::Failed | TurnState::Refused | TurnState::Interrupted => ServerEvent::Error {
             code: match turn.state {
                 TurnState::Refused => "provider_refused",

@@ -446,6 +446,98 @@ impl LlmProvider for InspectorProtocolProvider {
     }
 }
 
+#[tokio::test]
+async fn reopened_key_failure_keeps_the_rewritten_request_even_after_an_ending_retry() {
+    use std::sync::atomic::Ordering;
+
+    for retry_ending in [false, true] {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let store: Arc<dyn swage_storage::Storage> = storage.clone();
+        let refused = ProviderError::Auth {
+            provider: "west".into(),
+        };
+        let cause = refused.to_string();
+        let stream = MultiRoundMockProvider::new(vec![vec![
+            StreamChunk::ProviderRequestSent {
+                request: serde_json::json!({"body": {"model": "sent-model"}}),
+                destination: None,
+            },
+            StreamChunk::ProviderFailure(refused),
+        ]]);
+        let recording = crate::completion_record::RecordingProvider::new(
+            Arc::new(stream),
+            Arc::clone(&store),
+            crate::secret::SecretManager::new(store),
+        )
+        .with_provider_id("west");
+        let provider = swage_provider::retry::RetryProvider::new(recording, Default::default());
+        let (state, session_id) = crate::test_support::make_state_with_provider_and_root(
+            Arc::new(provider),
+            storage.clone(),
+            None,
+        )
+        .await;
+        let mut config = state.active_config();
+        config.set_default_model_id("selected-model".into());
+        config.providers.entries.insert(
+            "west".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::OpenAi,
+                base_url: Some("https://west.invalid/v1".into()),
+                ..Default::default()
+            },
+        );
+        state.replace_runtime(
+            crate::test_support::with_mock_provider_entries(config),
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+        storage
+            .fail_next_ending
+            .store(retry_ending, Ordering::SeqCst);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session_id,
+            None,
+            TurnInput::from("Hello"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!storage.fail_next_ending.load(Ordering::SeqCst));
+        let (message, live) = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                ServerEvent::TurnFailed {
+                    message,
+                    provider_failure: Some(failure),
+                    ..
+                } => Some((message, failure)),
+                _ => None,
+            })
+            .expect("the live failure names the rejected request");
+        assert_eq!(live.provider_id.as_deref(), Some("west"));
+        assert_eq!(live.model, "sent-model");
+        assert_eq!(live.cause, cause);
+        assert!(
+            message.contains("sent-model")
+                && message.contains("https://west.invalid/v1")
+                && !message.contains("selected-model")
+                && message.contains(&cause),
+            "{message}"
+        );
+        let reopened = crate::service::ConversationService::new(storage.clone(), storage)
+            .get_conversation(session_id)
+            .await
+            .unwrap();
+        let last = reopened.messages.last().unwrap();
+        assert_eq!(last.provider_failure.as_ref(), Some(&live));
+        assert_eq!(last.failure_message.as_deref(), Some(message.as_str()));
+    }
+}
+
 async fn inspector_cross_protocol_failover_turn() -> (AppState, Uuid, Uuid, serde_json::Value) {
     let primary = InspectorProtocolProvider {
         adapter: Box::new(swage_provider::openai::OpenAiProvider::from_config(
