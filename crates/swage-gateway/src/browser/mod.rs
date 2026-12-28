@@ -1105,12 +1105,10 @@ impl BrowserTurn {
                     let url = current_url(&page.page).await?;
                     if let Some(stopped) = self.site_hop(page).decide(&url).await {
                         page.refs.clear();
-                        let error =
-                            stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page));
-                        let error = if page.boxes.now().is_some() {
-                            cannot_answer(error)
+                        let error = if let Some(open) = page.boxes.now() {
+                            self.refuse_box(page, &open, tool, stopped)
                         } else {
-                            error
+                            stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page))
                         };
                         return Err(error.before_execution());
                     }
@@ -1126,7 +1124,7 @@ impl BrowserTurn {
                                             page.page.execute(GetFrameTreeParams::default()),
                                         )
                                         .await
-                                        .ok_or_else(|| answer_first(tool, &page.boxes))?
+                                        .ok_or_else(|| self.answer_first(tool, page))?
                                         .map_err(browser_error(
                                             tool,
                                             "failed to read the page's frames",
@@ -1201,7 +1199,7 @@ impl BrowserTurn {
                     ),
                 };
                 if page.boxes.now().is_some() {
-                    return Err(answer_first("browser_navigate", &page.boxes));
+                    return Err(self.answer_first("browser_navigate", page));
                 }
                 page.release_unfinished_navigation().await;
                 self.refresh_site_settings(page);
@@ -1215,7 +1213,7 @@ impl BrowserTurn {
                     .boxes
                     .unless_open(page.page.execute(GetFrameTreeParams::default()))
                     .await
-                    .ok_or_else(|| answer_first("browser_navigate", &page.boxes))?
+                    .ok_or_else(|| self.answer_first("browser_navigate", page))?
                     .ok()
                     .map(|tree| tree.result.frame_tree.frame);
                 let is_fragment_move = parsed.fragment().is_some()
@@ -1767,12 +1765,12 @@ impl BrowserTurn {
                         .and_then(|told| told.part(reference))
                         .filter(|(part, _)| *part == BoxPart::Reply)
                         .map(|_| open.document_url.clone())
-                        .ok_or_else(|| answer_first(tool_name, &page.boxes))?,
+                        .ok_or_else(|| self.answer_first(tool_name, page))?,
                     None => page
                         .boxes
                         .unless_open(field_address(page, tool_name, reference))
                         .await
-                        .ok_or_else(|| answer_first(tool_name, &page.boxes))??,
+                        .ok_or_else(|| self.answer_first(tool_name, page))??,
                 };
                 let mut destination = destination_of(&url).ok_or_else(|| {
                     refused("a secret is entered only in a document that has a web address")
@@ -1850,7 +1848,7 @@ impl BrowserTurn {
                 tool_name,
             ))
             .await
-            .ok_or_else(|| answer_first(tool_name, &page.boxes))??;
+            .ok_or_else(|| self.answer_first(tool_name, page))??;
         self.dispatch_action(page, Some(target), receipt, mask_target_after_action, None, async |page| {
             let called = page
                 .execute(build_call(object_id))
@@ -1915,7 +1913,7 @@ impl BrowserTurn {
             .filter(|told| told.number == open.number)
             .zip(reference)
             .and_then(|(told, reference)| told.part(reference))
-            .ok_or_else(|| answer_first(tool_name, &page.boxes))?;
+            .ok_or_else(|| self.answer_first(tool_name, page))?;
         self.check_box_site(page, open, tool_name)
             .await
             .map_err(ToolError::before_execution)?;
@@ -1945,7 +1943,7 @@ impl BrowserTurn {
                 }
                 submit.then_some(true)
             }
-            _ => return Err(answer_first(tool_name, &page.boxes)),
+            _ => return Err(self.answer_first(tool_name, page)),
         };
         let Some(accept) = accept else {
             // The text stands in the box until a button is clicked.
@@ -2154,6 +2152,45 @@ impl BrowserTurn {
         Ok((observation, actual_url))
     }
 
+    // A blocked call needs no new site approval. Explain the last refusal
+    // for this particular box, even if the agent never saw its refs.
+    fn answer_first(&self, tool: &str, page: &PageSession) -> ToolError {
+        if let Some(open) = page.boxes.now() {
+            let refusal = open
+                .refusal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(stopped) = refusal {
+                return cannot_answer(stopped.into_error(
+                    tool,
+                    PagePlace::Stayed,
+                    &self.page_secrets(page),
+                ))
+                .before_execution();
+            }
+            if open.url.is_none() {
+                return unknown_box_site(tool).before_execution();
+            }
+        }
+        ToolError::ExecutionFailed {
+            name: tool.to_owned(),
+            message: message_box_definition::ANSWER_FIRST.to_owned(),
+        }
+        .before_execution()
+    }
+
+    fn refuse_box(
+        &self,
+        page: &PageSession,
+        open: &MessageBox,
+        tool: &str,
+        stopped: StoppedNavigation,
+    ) -> ToolError {
+        *open.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(stopped.clone());
+        cannot_answer(stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page)))
+    }
+
     // A box may have opened between calls, in a frame, or while the
     // person had the page. Decide its own address at the point of use.
     async fn check_box_site<'a>(
@@ -2166,12 +2203,9 @@ impl BrowserTurn {
         // Chromium could not identify must never pass unchecked.
         let url = open.url.as_deref().ok_or_else(|| unknown_box_site(tool))?;
         if let Some(stopped) = self.site_hop(page).decide(url).await {
-            return Err(cannot_answer(stopped.into_error(
-                tool,
-                PagePlace::Stayed,
-                &self.page_secrets(page),
-            )));
+            return Err(self.refuse_box(page, open, tool, stopped));
         }
+        *open.refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(url)
     }
 
@@ -2923,18 +2957,6 @@ fn short_detail(message: &str) -> String {
         line.push('…');
     }
     line
-}
-
-/// The error of a call the page cannot take while it shows a message box.
-fn answer_first(tool_name: &str, boxes: &MessageBoxes) -> ToolError {
-    if boxes.now().is_some_and(|open| open.url.is_none()) {
-        return unknown_box_site(tool_name).before_execution();
-    }
-    ToolError::ExecutionFailed {
-        name: tool_name.to_owned(),
-        message: message_box_definition::ANSWER_FIRST.to_owned(),
-    }
-    .before_execution()
 }
 
 /// Resolves once a request `call` started has been refused. A refusal that

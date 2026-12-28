@@ -1863,6 +1863,27 @@ async fn a_window_is_named_and_checked_again_when_answered() {
         assert!(error.to_string().contains("refused here"), "{error}");
         assert_eq!(asked.lock().unwrap().len(), 2);
         assert!(error.to_string().contains("browser_hand_over"), "{error}");
+        for error in [
+            restricted
+                .navigate(&page.url)
+                .await
+                .expect_err("the question blocks leaving"),
+            restricted.click("e1").await.expect_err("unrelated action"),
+            restricted
+                .scroll(Some("down"), None)
+                .await
+                .expect_err("the question blocks scrolling"),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("browser_hand_over"), "{message}");
+            assert!(message.contains("refused here"), "{message}");
+            assert!(!message.contains("We use cookies."), "{message}");
+        }
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            2,
+            "blocked calls need no further permission"
+        );
         let (back, audit) = turn.click(&ok).await.expect("still there to answer");
         assert_eq!(back.url, page.url);
         assert_eq!(

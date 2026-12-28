@@ -39,6 +39,9 @@ pub(super) struct MessageBox {
     /// one.
     pub(super) number: u32,
     pub(super) shown: BrowserPageDialog,
+    /// Only for explaining blocked calls. Reading or answering always
+    /// checks the site again, and a later box has its own decision.
+    pub(super) refusal: Mutex<Option<super::StoppedNavigation>>,
     /// Its own address, or the site it inherits for an inline document.
     pub(super) url: Option<String>,
     /// Only an actual web address is a destination for a stored login.
@@ -251,6 +254,7 @@ impl MessageBoxes {
         };
         let opened = Arc::new(MessageBox {
             number,
+            refusal: Mutex::default(),
             shown: shown(number, event, url.as_deref()),
             url,
             document_url: event.url.clone(),
@@ -647,6 +651,7 @@ mod tests {
     fn open(kind: BrowserPageDialogKind, message: &str) -> MessageBox {
         MessageBox {
             number: 3,
+            refusal: Mutex::default(),
             shown: BrowserPageDialog {
                 id: 3,
                 site: Some("https://example.test".into()),
