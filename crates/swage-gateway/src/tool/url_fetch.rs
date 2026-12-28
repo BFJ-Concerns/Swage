@@ -177,35 +177,45 @@ enum Destination {
 }
 
 impl UrlFetchTool {
-    /// Whether `url` may be fetched. A public address is open to every run. A
-    /// site on this machine or a private network is one the run has, takes or
-    /// asks for, as the browser's is, and the gateway's own is nobody's.
+    /// Public sites are open unless the person listed one to wait for a yes.
+    /// A private destination always needs the run's access, and the gateway's
+    /// own address is nobody's. Each redirect is a fresh decision.
     async fn allow(
         &self,
         url: &reqwest::Url,
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Destination, ToolError> {
-        let Some(blocked) = private_destination(url, self.name()).await? else {
-            return Ok(Destination::Public);
-        };
-        let access = ctx
+        let blocked = private_destination(url, self.name()).await?;
+        let gateway = ctx
             .as_any()
-            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
-            .and_then(|gateway| Some((gateway.access.clone()?, gateway.app_state()?.gateway_port)));
-        let (Some((access, own_port)), Some(host)) = (access, url.host_str()) else {
-            return Err(self.fetch_error(blocked));
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>();
+        let (Some(access), Some(host)) = (gateway.and_then(|g| g.access()), url.host_str()) else {
+            return match blocked {
+                Some(reason) => Err(self.fetch_error(reason)),
+                None => Ok(Destination::Public),
+            };
         };
-        if let Some(port) = own_port {
-            let own = crate::browser::OwnPort::default();
-            own.serve(port);
-            if let Some(refusal) = own.refusal(url).await {
-                return Err(self.fetch_error(refusal));
-            }
-        }
         let site = Resource::here(ResourceItem::Site {
             host: host.to_ascii_lowercase(),
         });
+        let destination = match blocked {
+            None if !access.now().await.waits_for_a_yes(&site) => return Ok(Destination::Public),
+            None => Destination::Public,
+            Some(reason) => {
+                let Some(state) = gateway.and_then(|g| g.app_state()) else {
+                    return Err(self.fetch_error(reason));
+                };
+                if let Some(port) = state.gateway_port {
+                    let own = crate::browser::OwnPort::default();
+                    own.serve(port);
+                    if let Some(refusal) = own.refusal(url).await {
+                        return Err(self.fetch_error(refusal));
+                    }
+                }
+                Destination::Private
+            }
+        };
         let call = crate::turn::NamingCall {
             tool: self,
             arguments: params,
@@ -213,7 +223,7 @@ impl UrlFetchTool {
             here: true,
         };
         access.obtain(&[site], call).await?;
-        Ok(Destination::Private)
+        Ok(destination)
     }
 
     async fn fetch_response(
@@ -805,6 +815,111 @@ mod tests {
 
     fn ctx() -> MockToolContext {
         MockToolContext::new("agent-test", "sess-test")
+    }
+
+    async fn turn_with_listed_site() -> crate::tool_executor::GatewayToolContext {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let mut config = swage_config::ResolvedConfig::default();
+        config
+            .waits_for_yes
+            .0
+            .push("site:93.184.216.34".parse().unwrap());
+        let (state, session) =
+            crate::test_support::make_state_with_config(Vec::new(), config).await;
+        let access =
+            crate::turn::TurnAccess::for_tests(&state, session, PermissionPreset::Workspace);
+        let mut gateway = crate::tool_executor::GatewayToolContext::new(
+            &MockToolContext::new("agent", session.to_string()),
+            tokio::sync::mpsc::unbounded_channel().0,
+            state.storage.clone(),
+        )
+        .with_app_state(Some(state));
+        gateway.access = Some(std::sync::Arc::new(access));
+        gateway
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listed_public_site_needs_one_yes_to_fetch_in_the_turn() {
+        use std::sync::{Arc, Mutex};
+        use swage_protocol::client::question::{AnswerScope, QuestionSubject};
+        use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+
+        #[derive(Default)]
+        struct Person(Mutex<Vec<QuestionSubject>>);
+
+        #[async_trait]
+        impl AskQuestion for Person {
+            async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+                self.0.lock().unwrap().push(question.subject);
+                Ok(AnswerScope::Once)
+            }
+        }
+
+        let person = Arc::new(Person::default());
+        let gateway = turn_with_listed_site()
+            .await
+            .with_questions(Some(person.clone()));
+        for url in [
+            "http://93.184.216.35/",
+            "http://93.184.216.34/",
+            "https://93.184.216.34/page",
+        ] {
+            let target = url.parse().unwrap();
+            let params = json!({ "url": url });
+            assert_eq!(
+                tool().allow(&target, &params, &gateway).await.unwrap(),
+                Destination::Public
+            );
+        }
+        assert_eq!(
+            *person.0.lock().unwrap(),
+            [QuestionSubject::Site {
+                host: "93.184.216.34".into()
+            }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_to_a_listed_public_site_stops_without_a_yes() {
+        // Keep even an unexpected second request on the local test server.
+        let endpoint = axum::Router::new()
+            .route(
+                "/start",
+                axum::routing::get(|| async {
+                    axum::response::Redirect::temporary("http://93.184.216.34/next")
+                }),
+            )
+            .route("/next", axum::routing::get(|| async { "next" }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy).unwrap())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let gateway = turn_with_listed_site().await;
+        let start = format!("{proxy}/start");
+        let result = tool()
+            .fetch_response(
+                &client,
+                (start.parse().unwrap(), Destination::Private),
+                &json!({"url": start}),
+                &gateway,
+            )
+            .await;
+        server.abort();
+        let Err(ToolError::ResourceRefused { refusal, .. }) = result else {
+            panic!("expected the redirect to wait for the person, got {result:?}");
+        };
+        assert_eq!(refusal.lacks[0].name, "site:93.184.216.34");
+        assert_eq!(
+            refusal.lacks[0].because,
+            Some(swage_protocol::client::resource::RefusedBecause::NobodyToAsk)
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub(crate) async fn in_words(
     let who = agent_name(state, agent_id, session_id).await;
     let act = match subject {
         QuestionSubject::Location { path, access } => folder_words(path, *access),
-        QuestionSubject::Site { host } => format!("use {host} in the browser"),
+        QuestionSubject::Site { host } => format!("contact {host}"),
         QuestionSubject::Secret { name, site, .. } => {
             format!("enter the secret {} on {site}", quoted(name))
         }
@@ -263,7 +263,7 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
         ResourceItem::Tool { name } => format!("use {}", spaced(name)),
         ResourceItem::Login { name, .. } => format!("use the login {}", quoted(name)),
         ResourceItem::Setting { name } => format!("change {}", spaced(name)),
-        ResourceItem::Site { host } => format!("use {host} in the browser"),
+        ResourceItem::Site { host } => format!("contact {host}"),
         ResourceItem::LocalService { path } => {
             format!(
                 "use the service at {} on this computer",
