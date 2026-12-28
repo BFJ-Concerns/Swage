@@ -2249,7 +2249,14 @@ went on from your answer stops too. A workflow you left running when you
 stopped the reply that started it still gets the logins it asks for. **Don't
 store it** tells the agent no. **Later** puts the box away with what you have
 typed in it, and the request waits under Settings → Logins too. What you typed
-is there when you open the box again, until you reload the page.
+is there when you open the box again, and after you have looked at another
+conversation or at Settings, until you reload the page.
+
+A login you store in some other way answers the request too, where it has the
+name and kind the agent asked for and can be used where the agent needs it. One
+kept for another website doesn't. If the agent puts its request right, with
+another website, kind or user name, the box changes to match and keeps the
+password you typed. It tells you, so that you can check before you store it.
 
 Asking takes the `login` tool. An agent you allow only some tools has it where
 its list holds that name or the `logins` bundle.
@@ -2257,7 +2264,9 @@ its list holds that name or the `logins` bundle.
 You may already have a login of the name the agent asked for that it may not
 use. The box then shows you that login. **Let … use it** opens it to the agent
 that asked. **Enter a different login** stores another under a name of its
-own.
+own. A login of that name for another website, or of another kind, isn't what
+the agent asked for. The box then says so, and the one you enter needs a name
+of its own.
 
 If you talk to the agent by voice or from a linked chat app such as Telegram,
 open Swage to enter the login. A password you say or send as a message reaches
@@ -2339,6 +2348,9 @@ logins by the id, pass it `"$SWAGE_LOGIN_ID"` in each command.
 Commands that file a login under its name cannot replace one, since the new
 login would be written over the one in use. Swage goes on reading and removing
 it. Change it in your password manager itself, and Swage reads the new value.
+If you rename such a login in Swage, its entry keeps the name it was saved
+under, and Swage goes on finding it there. Give it a new value then, and the
+value is saved under the new name and the old entry is removed.
 Swage keeps the read command each login was saved with, so if you have the
 commands go by `SWAGE_LOGIN_ID` later, those you have already stored stay
 readable.

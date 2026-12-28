@@ -2128,16 +2128,23 @@ agent to `agents` where that is a list.
 `POST /api/login-requests/{id}/decline` declines. None of these is offered to an
 agent (`THE_PERSONS_ALONE`).
 
-A request is met by a usable login of its name, at the `global` or `site`
-scope, that the asking agent may use. `request::settle_met` settles every
+A request is met by a usable login of its name and `material_kind` that the
+asking agent may use, at the `global` scope or at the `site` scope for the
+request's own `site` (`LoginRequest::is_served_by`). `request::settle_met` settles every
 request so met whenever a login is created, generated, changed or restored,
 unless a separate addition was requested. A login that leaves the agent out meets
-nothing: the list gives it to the person as `already_stored`,
-`POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
-`ask` does not mention it. The same agent asking again in the same conversation
+nothing: the list gives it to the person as `already_stored`, with
+`already_stored_fits` true, `POST /api/login-requests/{id}/allow` adds the agent
+to it, and the answer to `ask` does not mention it. A login of the name that is of
+another kind or for another website is `already_stored` with
+`already_stored_fits` false: `allow` refuses it, and the person's own entry needs
+another name. The same agent asking again in the same conversation
 makes the same request, which is from then on the later turn's: a Stop of that
 turn ends it, and the answer goes to its chat and schedules. Where the original
-work was stopped, the new request replaces the old one under a fresh id.
+work was stopped, or the agent asks with another `site`, `kind` or `username`,
+the new request replaces the old one under a fresh id. The web UI takes what was
+typed for the old one over to it (`login-drafts.svelte.ts`). Any change to a
+stored secret is announced as `logins_changed`.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
@@ -2198,10 +2205,15 @@ something: the store files entries by name, and the save would write over the
 one in use. Where it fails, the place may be empty or the store locked, so the
 save is refused unless all three commands contain `SWAGE_LOGIN_ID`.
 `metadata.kept_with.entry_name` keeps the name an entry was saved under, which
-every later command for it is given, so a renamed login is still found. After a
-replacement the old entry is removed only where the store is known to keep the
-two apart: all three commands contain `SWAGE_LOGIN_ID`, or a read under an id
-nobody has succeeds and prints nothing.
+every later command for it is given, so a renamed login is still found. A login
+registered with a command of the person's own keeps the same in
+`metadata.registered_as`, set again when it is given another
+`external_reference`. A `value` sent with a login read from elsewhere is
+refused. After a replacement the old entry is removed only where the store is
+known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or
+the old entry could be read before the save, which goes only into an empty
+place. It is left, with its notice, where another login was saved under the
+same name.
 
 ### Codex auth store registration
 
@@ -4142,7 +4154,7 @@ call and is `tools.shell_timeout_secs` in Settings → Tools and
 turn's own that the command writes to and of logins that wait for a yes
 ([what a run may use](agents-and-permissions.md#what-a-run-may-use)). A
 command stopped at such a folder it did not name carries `refused` in its
-result. Python exposes `swage.shell(command, timeout_secs=None)`.
+result. Python exposes `swage.shell(command, timeout_secs=None, *, needs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
