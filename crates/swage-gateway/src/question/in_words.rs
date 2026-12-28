@@ -218,6 +218,14 @@ pub(crate) fn read(message: &str) -> Option<Said> {
 }
 
 impl Said {
+    /// Naming a question in a linked chat addresses the answer to Swage.
+    pub(super) fn addressed(self) -> Self {
+        Self {
+            bare: false,
+            ..self
+        }
+    }
+
     /// The answer this gives `question`, or `None` where it cannot be about
     /// that question. One said for more than the question offers is given for
     /// the one time, which is never more than was said, and where the question
@@ -351,7 +359,9 @@ pub(crate) async fn answer(
         return Ok(None);
     };
     let open = open_in(state, session_id).await?;
-    let Some(answer) = answer_to(state, said, session_id, thread_id, open).await? else {
+    // The page puts one question in front of the person at a time.
+    let choices = answers_to(state, said, session_id, thread_id, open).await?;
+    let Some(answer) = choices.into_iter().next() else {
         return Ok(None);
     };
     answer
@@ -363,10 +373,7 @@ pub(crate) async fn answer(
 
 /// The questions the person can have before them in `session_id`, the first
 /// asked first.
-pub(crate) async fn open_in(
-    state: &AppState,
-    session_id: Uuid,
-) -> Result<Vec<ApprovalRequest>, GatewayError> {
+async fn open_in(state: &AppState, session_id: Uuid) -> Result<Vec<ApprovalRequest>, GatewayError> {
     let asked = state.storage.list_session_approvals(session_id).await?;
     before_the_person(state, asked).await
 }
@@ -403,40 +410,44 @@ pub(super) async fn before_the_person(
     Ok(before_them)
 }
 
-fn ran_out_just_now(question: &ApprovalRequest) -> bool {
+pub(super) fn ran_out_just_now(question: &ApprovalRequest) -> bool {
     let now = Utc::now();
     question
         .timeout_at
         .is_some_and(|at| at <= now && at > now - JUST_NOW)
 }
 
-/// What was `said` in `thread_id` of `session_id`, or in its main thread, as
-/// the answer to the first of `open` it can be about. That is the one the
-/// person is shown, so an answer it does not take goes to none behind it.
-pub(crate) async fn answer_to(
+/// All the questions these words can be about, including one that cannot
+/// take the scope requested. In a chat the person sees them all at once.
+pub(super) async fn answers_to(
     state: &AppState,
     said: Said,
     session_id: Uuid,
     thread_id: Option<Uuid>,
     open: Vec<ApprovalRequest>,
-) -> Result<Option<Answer>, GatewayError> {
-    let to_the_agent = if said.bare && !open.is_empty() {
-        waiting_agent(state, session_id, thread_id).await?
-    } else {
-        None
-    };
-    for question in open {
-        // A turn that waits here has gone on since anything its agent said.
-        if let Some(thread_id) = to_the_agent
-            && !waits_in(state, &question, thread_id).await?
-        {
-            continue;
+) -> Result<Vec<Answer>, GatewayError> {
+    let mut choices: Vec<_> = open
+        .into_iter()
+        .filter_map(|question| {
+            let decision = said.to(&question)?;
+            Some(Answer { question, decision })
+        })
+        .collect();
+    if said.bare
+        && !choices.is_empty()
+        && let Some(thread) = waiting_agent(state, session_id, thread_id).await?
+    {
+        // A turn waiting here has gone on since its agent spoke. Its
+        // question is the one on the page. In chat, others still count.
+        for (index, choice) in choices.iter().enumerate() {
+            if waits_in(state, &choice.question, thread).await? {
+                choices.swap(0, index);
+                return Ok(choices);
+            }
         }
-        if let Some(decision) = said.to(&question) {
-            return Ok(Some(Answer { question, decision }));
-        }
+        return Ok(Vec::new());
     }
-    Ok(None)
+    Ok(choices)
 }
 
 /// Whether the turn that waits on `question` is one of `thread_id`.

@@ -125,18 +125,25 @@ pub(crate) async fn say(state: &AppState, session_id: Uuid, content: &str) {
     }
 }
 
+/// The short answers, with a code when the person needs to choose.
+fn replies(question: &ApprovalRequest, suffix: &str) -> String {
+    if !question.subject.allowed_by_word() {
+        format!("Answer this one in Swage, or reply “not now{suffix}”.")
+    } else if matches!(question.subject, QuestionSubject::KeepChange { .. }) {
+        format!("Reply “keep it{suffix}” or “put it back{suffix}”.")
+    } else {
+        format!("Reply “allow{suffix}” or “don’t allow{suffix}”.")
+    }
+}
+
 /// The question as a chat shows it, with the words that answer it.
 fn as_text(question: &ApprovalRequest) -> String {
-    if !question.subject.allowed_by_word() {
-        return format!(
-            "{}\n\nAnswer this one in Swage, or reply “not now”.",
-            question.prompt
-        );
-    }
-    if matches!(question.subject, QuestionSubject::KeepChange { .. }) {
-        return format!("{}\n\nReply “keep it” or “put it back”.", question.prompt);
-    }
-    let mut text = format!("{}\n\nReply “allow” or “don’t allow”.", question.prompt);
+    let mut text = format!(
+        "#{} {}\n\n{}",
+        code(question),
+        question.prompt,
+        replies(question, "")
+    );
     if question.offered.len() > 1 {
         text.push_str(&format!(" {}", ways_to_allow(question)));
         if let Some(more) = allowed_for_longer(&question.subject) {
@@ -230,41 +237,110 @@ pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
     }
 }
 
-/// Read a chat's message, which would go to `session_id`, as the answer to a
-/// question put in that chat. The conversation's own questions come before
-/// those of work that is nobody's conversation, and a bare "yes" answers none
-/// of either while the conversation's agent waits for one itself.
+/// A reply is consumed from the inbox before any decision is made, including
+/// when all we do is ask which question the person meant.
+pub(crate) enum Reply {
+    Answer(Box<Answer>),
+    Notice(String),
+}
+
+impl Reply {
+    pub(crate) async fn give(self, state: &AppState) -> Result<String, GatewayError> {
+        match self {
+            Self::Notice(text) => Ok(text),
+            Self::Answer(answer) => match answer.give(state).await? {
+                Ok(answered) => Ok(taken(&answered)),
+                Err(told) => Ok(told),
+            },
+        }
+    }
+}
+
+/// Use part of the stored id so codes survive restarts and changes to the
+/// list. Where two share a code, show their whole ids instead.
+fn code(question: &ApprovalRequest) -> String {
+    format!("{:08x}", question.id.as_fields().0)
+}
+
+fn which(choices: &[Answer], full: bool) -> Reply {
+    let mut text = String::from(
+        "Which question do you mean? Nothing has changed. Put the code after your answer.",
+    );
+    for choice in choices {
+        let question = &choice.question;
+        let reference = if full {
+            question.id.simple().to_string()
+        } else {
+            code(question)
+        };
+        let how = if question.state == ApprovalState::Expired {
+            "This question has just closed.".to_owned()
+        } else {
+            replies(question, &format!(" #{reference}"))
+        };
+        text.push_str(&format!("\n\n#{reference} {}\n{how}", question.prompt));
+    }
+    Reply::Notice(text)
+}
+
+/// Only a code at the end of an otherwise complete answer names a question.
+/// A code that has gone away never becomes an answer to the one left.
 pub(crate) async fn answer(
     state: &AppState,
     chat: &ChannelOrigin,
     session_id: Uuid,
     message: &str,
-) -> Result<Option<Answer>, GatewayError> {
-    let Some(said) = in_words::read(message) else {
+) -> Result<Option<Reply>, GatewayError> {
+    let message = message.trim();
+    let (words, reference) = message
+        .rsplit_once(char::is_whitespace)
+        .and_then(|(words, last)| Some((words, last.strip_prefix('#')?)))
+        .filter(|(_, code)| {
+            matches!(code.len(), 8 | 32) && code.bytes().all(|c| c.is_ascii_hexdigit())
+        })
+        .map_or((message, None), |(words, code)| (words, Some(code)));
+    let Some(said) = in_words::read(words) else {
         return Ok(None);
     };
-    let open = in_words::open_in(state, session_id).await?;
-    if let Some(answer) = in_words::answer_to(state, said, session_id, None, open).await? {
-        return Ok(Some(answer));
-    }
-    let mut elsewhere = Vec::new();
+
+    // Use the same destinations as tell, from one view of both the
+    // conversation's own questions and any others sent to this chat.
+    let mut asked = Vec::new();
+    let mut matches = 0;
     for question in state.storage.list_approvals().await? {
-        if matches!(
-            question.state,
-            ApprovalState::Pending | ApprovalState::Expired
-        ) && question.session_id != Some(session_id)
-            && matches!(question.owner, QuestionOwner::Session(_))
+        if let Some(reference) = reference {
+            let id = question.id.simple().to_string();
+            if !id[..reference.len()].eq_ignore_ascii_case(reference) {
+                continue;
+            }
+            // Count even a closed question with the same short code. A
+            // late answer for it must never settle the one still waiting.
+            matches += 1;
+        }
+        if (question.state == ApprovalState::Pending
+            || (question.state == ApprovalState::Expired && in_words::ran_out_just_now(&question)))
             && chats_for(state, &question).await?.contains(chat)
         {
-            elsewhere.push(question);
+            asked.push(question);
         }
     }
-    let elsewhere = in_words::before_the_person(state, elsewhere).await?;
-    in_words::answer_to(state, said, session_id, None, elsewhere).await
+    let open = in_words::before_the_person(state, asked).await?;
+    let said = if reference.is_some() {
+        said.addressed()
+    } else {
+        said
+    };
+    let mut choices = in_words::answers_to(state, said, session_id, None, open).await?;
+    Ok(match choices.len() {
+        0 if reference.is_some() => Some(Reply::Notice(in_words::TOO_LATE.into())),
+        0 => None,
+        1 if matches <= 1 => choices.pop().map(|answer| Reply::Answer(Box::new(answer))),
+        _ => Some(which(&choices, matches > 1)),
+    })
 }
 
 /// Say in the chat how its answer was taken.
-pub(crate) fn taken(answered: &Answered) -> String {
+fn taken(answered: &Answered) -> String {
     if matches!(
         answered.question.subject,
         QuestionSubject::KeepChange { .. }
