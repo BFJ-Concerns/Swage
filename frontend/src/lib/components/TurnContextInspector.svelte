@@ -251,8 +251,10 @@
 
   // A hook variants can stand at is named by that location, as its changes
   // are, whichever plugin the record names.
-  function hookLabel(hook: HookAttachment): string {
-    return hook.function ? `the plugin serving hooks.${hook.point}.${hook.function}` : hook.plugin;
+  function hookLabel(hook: HookAttachment, attached: boolean): string {
+    const maker = hook.function ? `the plugin serving hooks.${hook.point}.${hook.function}` : hook.plugin;
+    const placement = hook.placed_by ? `, placed by plugin ${hook.placed_by.plugin}` : "";
+    return `${maker} at ${hook.point}${attached ? ` (${hook.mode})` : ""}${placement}`;
   }
 
   // The plugin that composed the context, where the assembly did not.
@@ -557,14 +559,14 @@
           {#if turnGraph.hooks.attached.length > 0}
             <li>
               hooks: {turnGraph.hooks.attached
-                .map((hook) => `${hookLabel(hook)} at ${hook.point} (${hook.mode})`)
+                .map((hook) => hookLabel(hook, true))
                 .join(", ")}
             </li>
           {/if}
           {#if turnGraph.hooks.skipped.length > 0}
             <li>
               hooks skipped (plugin not serving): {turnGraph.hooks.skipped
-                .map((hook) => `${hookLabel(hook)} at ${hook.point}`)
+                .map((hook) => hookLabel(hook, false))
                 .join(", ")}
             </li>
           {/if}

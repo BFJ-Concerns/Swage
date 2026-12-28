@@ -620,7 +620,7 @@ it("names the plugin behind the context, each added step and each change, with t
         hooks: {
           attached: [
             { point: "tool_call", plugin: "guard", mode: "veto" },
-            { point: "message_inbound", plugin: "tidier", mode: "rewrite", function: "tidy" },
+            { point: "message_inbound", plugin: "tidier", mode: "rewrite", function: "tidy", placed_by: {plugin: "arranger", revision: 3} },
           ],
           skipped: [],
         },
@@ -649,7 +649,7 @@ it("names the plugin behind the context, each added step and each change, with t
     /step guard_calls, before tool_dispatch: plugin guard, placed by plugin guard/);
   // Another plugin may stand where the tidier is attached, so neither is named.
   expect(document.querySelector(".turn-graph")?.textContent).toContain(
-    "hooks: guard at tool_call (veto), the plugin serving hooks.message_inbound.tidy at message_inbound (rewrite)");
+    "hooks: guard at tool_call (veto), the plugin serving hooks.message_inbound.tidy at message_inbound (rewrite), placed by plugin arranger");
   const [message, call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
   expect(message.textContent).toContain("Plugin tidier changed an incoming message");
   expect([...message.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual([" hello ", "hello"]);
