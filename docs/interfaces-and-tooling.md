@@ -406,7 +406,9 @@ context** are the record's other views.
 those of the agents it delegated to, the workflow runs it started and the
 memory passes that read it. **Model calls** in a session's actions menu opens
 the list for that session. Where the session had a schedule made, the calls
-its runs caused are listed too. Each call shows whose work it was, what it was
+its runs caused are listed too. Each call shows whose work it was, a
+workflow's worker by the name its workflow gave the work and the run it is
+part of with what that run was given, what it was
 for (an agent's turn, a summary of earlier conversation, the judge answering
 for a request, a schedule's or a workflow run's check, and so on), its model,
 its tokens, what the provider's prompt cache served and wrote, its cost and
@@ -612,7 +614,9 @@ session is named by the first message a person sent in it. Automated sessions
 are grouped by their source conversation, schedule or workflow run, and show
 their latest message. A workflow's worker is shown by the name its workflow
 gave the work, where it gave one, and says which run it is part of and what
-that run was given.
+that run was given. A run that no conversation started heads a group of its
+own, with what it was given beneath its name. A topic's own list of sessions,
+on its settings page, names a worker and its run in the same way.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
 stays beside the open session. Narrow it to one topic with the **All topics**

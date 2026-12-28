@@ -1480,7 +1480,7 @@ topic or everywhere.
 The question shows the arguments of the call you are deciding about. Where the
 call would type a stored secret, it also names the secret and the address of
 the page it would go into. **Waiting on you** in **Activity** offers the same
-answers as the conversation. While a question waits you can still send
+answers as the conversation, with a link to the conversation that asked. While a question waits you can still send
 messages, which queue for the next turn, and **Stop** the turn. Messages
 still queued when you press **Stop** stay held, and your next message sends
 them with it.
