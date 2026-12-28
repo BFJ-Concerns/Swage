@@ -809,6 +809,20 @@ pub fn validate_resolved_catalog_references(
         let protocol = provider.map(crate::ProviderEndpointConfig::protocol_by_hand);
         let protocol = protocol.as_ref();
         if let Some(protocol) = protocol
+            && !model.capabilities.instruction_layout.is_auto()
+            && !protocol.uses_chat_completions()
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.instruction_layout")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "Only Chat Completions supports an instruction layout. Set the layout for '{model_id}' to automatic or remove the setting."
+                    ),
+                },
+            ));
+        }
+        if let Some(protocol) = protocol
             && model.capabilities.reasoning_replay.is_some()
             && !protocol.supports_reasoning_replay()
         {
@@ -3068,6 +3082,7 @@ offered = false
                 provider_id: "p".into(),
                 model_id: "m".into(),
                 capabilities: crate::ModelCapabilitiesConfig {
+                    instruction_layout: Default::default(),
                     reasoning_replay: None,
                     effort: Some(swage_protocol::client::settings::EffortCapability::Budget {
                         min_tokens: 100,
@@ -3129,6 +3144,24 @@ offered = false
             .into_iter()
             .filter_map(|problem| problem.field_path)
             .collect()
+    }
+
+    #[test]
+    fn instruction_layout_is_available_only_for_chat_completions() {
+        use crate::Protocol;
+        let layout = || crate::ModelCapabilitiesConfig {
+            instruction_layout: crate::InstructionLayout::InUserMessage,
+            ..Default::default()
+        };
+        for protocol in [Protocol::OpenAi, Protocol::OpenRouter] {
+            assert!(problems_for_model_on(protocol, layout()).is_empty());
+        }
+        for protocol in [Protocol::OpenAiResponses, Protocol::Anthropic] {
+            assert_eq!(
+                problems_for_model_on(protocol, layout()),
+                ["models.entries.m.capabilities.instruction_layout"]
+            );
+        }
     }
 
     #[test]

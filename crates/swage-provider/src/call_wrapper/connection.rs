@@ -318,14 +318,15 @@ impl HeldConnection {
         }
     }
 
-    /// Send `request` on this connection, calling `handed` as the
-    /// connection is handed it: before then nothing of it has left, and
-    /// from then some of it may have. The connection carries nothing after
+    /// Send `request` on this connection, asking `handed` as the
+    /// connection is to be handed it: before then nothing of it has left,
+    /// and from then some of it may have. It is not sent where the answer
+    /// is that it was given up. The connection carries nothing after
     /// it, and closes once the reply has been read or dropped.
     pub(super) async fn send(
         &self,
         request: reqwest::Request,
-        handed: impl FnOnce(),
+        handed: impl FnOnce() -> bool,
     ) -> Result<reqwest::Response, ConnectionError> {
         let failed =
             |stage, what: &dyn fmt::Display| ConnectionError::at(stage, &self.authority, what);
@@ -343,7 +344,9 @@ impl HeldConnection {
                 "closed before the request could be sent on it: {error}"
             ))
         })?;
-        handed();
+        if !handed() {
+            return Err(unsent(&"was given up before the request was sent on it"));
+        }
         let reply = tokio::time::timeout_at(bounds.next_read(), sender.send_request(request))
             .await
             .map_err(|_| {

@@ -974,10 +974,18 @@ impl ScheduleTool {
                     })
             })
             .transpose()?;
-        let run =
-            crate::schedule::send_run_again(state, schedule_id, run_id, destination, caller.into())
-                .await
-                .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        let run = crate::schedule::send_run_again(
+            state,
+            schedule_id,
+            run_id,
+            wire::SendRunAgainRequest {
+                destination,
+                ..Default::default()
+            },
+            caller.into(),
+        )
+        .await
+        .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "status": "sent", "schedule_id": schedule_id, "run": run }))
     }
 

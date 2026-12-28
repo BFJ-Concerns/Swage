@@ -54,8 +54,9 @@ fn why_and_where(reason: ToolWithoutEffectReason) -> String {
             .to_owned(),
         ToolWithoutEffectReason::InstallationBundle => format!(
             "the name of one of the installation's {}, under {TOOL_SETTINGS}. An agent \
-             definition reads only the bundles it defines itself, so the definition, under \
-             {AGENT_SETTINGS}, has to name the tools it wants from that bundle one by one.",
+             definition's allow list reads only the bundles the definition sets out itself, so \
+             the definition, under {AGENT_SETTINGS}, has to name the tools it wants from that \
+             bundle one by one.",
             setting("bundles")
         ),
     }

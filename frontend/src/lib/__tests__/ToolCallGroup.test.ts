@@ -47,6 +47,17 @@ afterEach(async () => {
 });
 
 describe("ToolCallGroup", () => {
+  it("says what a running call has done so far, folded and open", () => {
+    const header = renderGroup([
+      makeCall({ status: null, result: null, duration_ms: null, progress: "Read 20 of 40 pages" }),
+    ], { live: true });
+    expect(header).toHaveTextContent("Read 20 of 40 pages");
+
+    header.click();
+    flushSync();
+    expect(controlledPanel(header)).toHaveTextContent("Read 20 of 40 pages");
+  });
+
   it("starts folded with one named summary of the tools and their total time", () => {
     const header = renderGroup([
       makeCall(),

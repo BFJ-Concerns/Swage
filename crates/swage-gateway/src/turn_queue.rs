@@ -457,9 +457,9 @@ async fn drain_claimed(
     // Held until the chats behind the messages have been told how it went.
     let _sending = state.sends.token();
     // Read while the conversation and its chats' links are sure to be here:
-    // one deleted under the turn takes both with it, and these are then who
-    // is told so.
-    let destinations = reply_destinations(state, session_id, &drained).await;
+    // one deleted under the turn takes both with it. A fault is raised only
+    // once the turn, which has taken its messages, has run and been settled.
+    let destinations = reply_destinations(state, session_id, &drained.inputs).await;
     let batch = Box::new(drained);
     let turn = batch.turn.clone();
     let attended = batch.attended;
@@ -476,9 +476,6 @@ async fn drain_claimed(
     let resume_from = turn_options
         .as_ref()
         .and_then(|options| options.resume_turns.first().copied());
-    let continues = turn_options
-        .clone()
-        .filter(swage_storage::QueuedTurnOptions::continues_work);
     let (output_schema, compaction_focus, retry_of) = match turn_options {
         Some(options) => (
             options.output_schema,
@@ -502,7 +499,6 @@ async fn drain_claimed(
         instructions: None,
         text: turn.user_input.clone().unwrap_or_default(),
         resume_from,
-        delivery_targets: Vec::new(),
         attachments: Vec::new(),
         origin: request_origin,
         reply_request: None,
@@ -551,35 +547,60 @@ async fn drain_claimed(
             )));
         }
     };
+    let mut delivery_error = None;
+    let mut destinations = destinations.unwrap_or_else(|error| {
+        delivery_error = Some(error);
+        Vec::new()
+    });
     let Some(settled) = settled else {
         if state.storage.get_session(session_id).await?.is_some() {
             // An independent request stopped during admission keeps its ID in
             // the queue. Its provisional turn has no deliveries to settle.
             return Ok(None);
         }
+        let mut targets = Vec::new();
+        for (_, of_input) in destinations {
+            for target in of_input.replied {
+                crate::channel_gateway::push_unique_target(&mut targets, target);
+            }
+        }
         crate::channel_gateway::deliver_to_targets(
             state,
             None,
             // The turn went with its conversation, so no record can name it.
             crate::channel_gateway::DeliveryAttribution::default(),
-            &destinations?,
+            &targets,
             &crate::channel_gateway::reply::Reply::conversation_deleted().text,
         )
         .await?;
         return Ok(None);
     };
-    let mut delivery_error = None;
     // Each input is settled against the turn admission recorded for it: one
     // refused took a failed turn of its own — or, the last of a batch none of
     // which passed, the batch's — while the rest ran as this one. Its
     // schedule run ends on that turn, its inbox rows are attributed to it,
-    // and its destinations, as they stand now, are sent what came of that turn.
-    let mut to_tell: Vec<(Turn, Vec<crate::channel_gateway::DeliveryTarget>)> = Vec::new();
+    // and its destinations are sent what came of that turn.
+    let mut to_tell: Vec<(Turn, crate::channel_gateway::ReplyTargets)> = Vec::new();
     for account in state.storage.turn_input_accounts(turn.id).await? {
         let input = account.source;
         if account.outcome == swage_storage::turn_input_account::InputOutcome::Requeued {
             continue;
         }
+        // Asked again before the input's chats are attributed elsewhere.
+        let targets = if crate::channel_gateway::goes_on(&input) {
+            crate::channel_gateway::reply_targets(state, session_id, input.clone())
+                .await
+                .unwrap_or_else(|error| {
+                    delivery_error.get_or_insert(error);
+                    Default::default()
+                })
+        } else {
+            destinations
+                .iter_mut()
+                .find(|(queued_id, _)| *queued_id == input.queued_id)
+                .map(|(_, targets)| std::mem::take(targets))
+                .unwrap_or_default()
+        };
         if account.turn_id != settled.id
             && !input.channel_message_ids.is_empty()
             && let Err(error) = state
@@ -597,23 +618,15 @@ async fn drain_claimed(
                 None => settled.clone(),
             }
         };
-        let targets = crate::channel_gateway::reply_targets(
-            state,
-            session_id,
-            account.turn_id,
-            input.clone(),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            delivery_error.get_or_insert(error);
-            Vec::new()
-        });
         let told = match to_tell.iter().position(|(turn, _)| turn.id == ended_on.id) {
             Some(index) => &mut to_tell[index].1,
-            None => &mut to_tell.push_mut((ended_on.clone(), Vec::new())).1,
+            None => &mut to_tell.push_mut((ended_on.clone(), Default::default())).1,
         };
-        for target in targets {
-            crate::channel_gateway::push_unique_target(told, target);
+        for target in targets.replied {
+            crate::channel_gateway::push_unique_target(&mut told.replied, target);
+        }
+        for target in targets.output {
+            crate::channel_gateway::push_unique_target(&mut told.output, target);
         }
         let Some(run_id) = input.schedule_run_id else {
             continue;
@@ -637,12 +650,18 @@ async fn drain_claimed(
         }
     }
     for (turn, targets) in to_tell {
-        if targets.is_empty() {
+        if targets.replied.is_empty() && targets.output.is_empty() {
             continue;
         }
         let Some(reply) = crate::channel_gateway::reply::Reply::of(state, &turn).await else {
             continue;
         };
+        let mut sent_to = targets.replied;
+        if reply.answered {
+            for target in targets.output {
+                crate::channel_gateway::push_unique_target(&mut sent_to, target);
+            }
+        }
         if let Err(error) = crate::channel_gateway::deliver_to_targets(
             state,
             session_id,
@@ -650,7 +669,7 @@ async fn drain_claimed(
                 schedule_run: None,
                 turn_id: Some(turn.id),
             },
-            &targets,
+            &sent_to,
             &reply.text,
         )
         .await
@@ -661,8 +680,7 @@ async fn drain_claimed(
     // A Stop of the conversation leaves its queue standing. This turn ended
     // with work stopped elsewhere, so what waits behind it goes on.
     if settled.state == TurnState::Cancelled
-        && let Some(options) = &continues
-        && state.storage.work_stopped(options).await?
+        && crate::resumption::stopped_with_its_work(state, settled.id).await?
     {
         spawn_drain(state.clone(), session_id);
     }
@@ -673,22 +691,20 @@ async fn drain_claimed(
     Ok(Some(turn.id))
 }
 
-/// Where the replies to a batch's inputs go, as the turn begins.
+/// Where each queued input's reply goes, as it stands before its turn runs.
 async fn reply_destinations(
     state: &AppState,
     session_id: Uuid,
-    batch: &swage_storage::DrainedTurnQueue,
-) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
-    let mut targets = Vec::new();
-    for input in &batch.inputs {
-        for target in
-            crate::channel_gateway::reply_targets(state, session_id, batch.turn.id, input.into())
-                .await?
-        {
-            crate::channel_gateway::push_unique_target(&mut targets, target);
-        }
+    inputs: &[QueuedTurnInput],
+) -> Result<Vec<(Uuid, crate::channel_gateway::ReplyTargets)>, GatewayError> {
+    let mut destinations = Vec::new();
+    for input in inputs {
+        destinations.push((
+            input.id,
+            crate::channel_gateway::reply_targets(state, session_id, input.into()).await?,
+        ));
     }
-    Ok(targets)
+    Ok(destinations)
 }
 
 /// Take out of the queues what would go on with work the person has stopped,

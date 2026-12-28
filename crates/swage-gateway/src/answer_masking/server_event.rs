@@ -46,6 +46,11 @@ async fn mask_event_references(
             parent_call_id,
             ..
         }
+        | ServerEvent::ToolProgress {
+            call_id,
+            parent_call_id,
+            ..
+        }
         | ServerEvent::ToolEnd {
             call_id,
             parent_call_id,
@@ -82,7 +87,10 @@ async fn mask_event_references(
 fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
     match event {
         ServerEvent::ToolPreparing { tool: content, .. }
-        | ServerEvent::ToolArguments { content, .. } => {
+        | ServerEvent::ToolArguments { content, .. }
+        | ServerEvent::ToolProgress {
+            message: content, ..
+        } => {
             mask_record_text(content, secrets);
         }
         ServerEvent::ToolStart {
@@ -291,6 +299,8 @@ mod tests {
             code: "agent_error".into(),
             message: "Cannot use private-value".into(),
             provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
+                key_failure: true,
+                stopped_by_plugin: false,
                 provider_id: Some("provider-private-value".into()),
                 model: "model-private-value".into(),
                 cause: "Failed private-value".into(),

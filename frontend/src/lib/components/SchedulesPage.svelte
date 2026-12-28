@@ -30,7 +30,7 @@
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
   import { allowedWords } from "../question-words";
-  import { originLabel } from "../session-origin-label";
+  import { originLabel, workedRun } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
@@ -234,10 +234,14 @@
   }
 
   /** To the run's outstanding destinations, or to `only` one of them. */
-  function sendAgain(schedule: Schedule, runId: string, only?: RunDelivery): Promise<void> {
+  function sendAgain(schedule: Schedule, run: ScheduleRun, only?: RunDelivery): Promise<void> {
     return act(schedule, async () => {
       try {
-        await sendScheduleRunAgain(schedule.id, runId, only?.position);
+        const chosen = only ? [only] : (run.deliveries ?? []).filter((one) => one.next_to_send);
+        await sendScheduleRunAgain(schedule.id, run.id, {
+          destination: only?.position,
+          expected: chosen.map(({ position, at }) => ({ position, at })),
+        });
       } catch (err) {
         // A failed retry may still have reached some destinations.
         await loadSchedules();
@@ -268,7 +272,7 @@
     openRunsId = schedule.id;
     await readRuns(schedule.id);
     await tick();
-    document.getElementById(`schedule-run-${runId}`)?.scrollIntoView({ block: "nearest" });
+    document.getElementById(`schedule-run-${runId}`)?.scrollIntoView({ block: "start" });
   }
 
   async function toggleRuns(schedule: Schedule): Promise<void> {
@@ -439,9 +443,10 @@
 
   function sessionName(session: RecentSession): string {
     const direct = session.origin.kind === "direct";
-    const words = session.opening_message ?? session.message_preview;
+    const worker = session.workflow_worker;
+    const words = worker?.label ?? session.opening_message ?? session.message_preview;
     const said = words ? messagePreview(words) : direct ? "New session" : null;
-    return [direct ? null : originLabel(session), said, session.topic_name, direct ? null : momentWords(session.created_at)].filter(Boolean).join(" · ");
+    return [direct ? null : originLabel(session), said, worker ? workedRun(worker) : null, session.topic_name, direct ? null : momentWords(session.created_at)].filter(Boolean).join(" · ");
   }
 
   const sessionChoices = $derived.by(() => {
@@ -702,18 +707,18 @@
   }
 </script>
 
-{#snippet sendAgainControl(schedule: Schedule, runId: string)}
-  <button type="button" class="btn small" onclick={() => sendAgain(schedule, runId)} disabled={busyId === schedule.id}>
+{#snippet sendAgainControl(schedule: Schedule, run: ScheduleRun)}
+  <button type="button" class="btn small" onclick={() => sendAgain(schedule, run)} disabled={busyId === schedule.id}>
     <Icon name="retry" /><span>Send again</span>
   </button>
 {/snippet}
 
-{#snippet sendHereControl(schedule: Schedule, runId: string, delivery: RunDelivery, to: string)}
+{#snippet sendHereControl(schedule: Schedule, run: ScheduleRun, delivery: RunDelivery, to: string)}
   <button
     type="button"
     class="btn small"
     aria-label={`Send again to ${to} only`}
-    onclick={() => sendAgain(schedule, runId, delivery)}
+    onclick={() => sendAgain(schedule, run, delivery)}
     disabled={busyId === schedule.id}
   >
     <Icon name="retry" /><span>Send here only</span>
@@ -1173,11 +1178,6 @@
                   {#if outcome}
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
-                  {#if reply && run.script?.script.then === "deliver_output"}
-                    <p class="run-outcome">{reply}</p>
-                  {:else if reply}
-                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
-                  {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {@const target = delivery.target}
                     <p class="run-check" class:failed={canSendAgain(delivery)}>
@@ -1190,12 +1190,17 @@
                       {/if}
                     </p>
                     {#if choice && canSendAgain(delivery)}
-                      <div>{@render sendHereControl(schedule, run.id, delivery, destinationWords(target, runAddresses))}</div>
+                      <div>{@render sendHereControl(schedule, run, delivery, destinationWords(target, runAddresses))}</div>
                     {/if}
                   {/each}
                   {#if run.deliveries?.some(({ next_to_send }) => next_to_send)}
                     {#if choice}<p class="run-check">{choice}</p>{/if}
-                    <div>{@render sendAgainControl(schedule, run.id)}</div>
+                    <div>{@render sendAgainControl(schedule, run)}</div>
+                  {/if}
+                  {#if reply && run.script?.script.then === "deliver_output"}
+                    <p class="run-outcome">{reply}</p>
+                  {:else if reply}
+                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
                   {/if}
                   {#if run.script?.result === "wake_agent" && run.session_id}
                     <p class="run-check">{SCRIPT_WOKE_AGENT}</p>

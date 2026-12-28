@@ -3,9 +3,15 @@
 //! for. What a run is told decides what its workers do next, so an agent
 //! answering one stands in for the person ([`crate::stand_in`]).
 
+use serde_json::Value;
 use swage_tool::configuration;
+use uuid::Uuid;
 
 use super::ResourceRoutes;
+use crate::{
+    state::AppState,
+    workflow::{RunName, question_line},
+};
 
 pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
     resource: configuration::WORKFLOW_QUESTION,
@@ -46,6 +52,36 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
     admits: &["answer_workflow_run_hold", "post_workflow_run_event"],
     limits: |_, _| false,
 };
+
+/// What a person asked to allow an answer is told: which run it goes to, and
+/// what that run asks. The call itself names both only by their ids.
+pub(super) async fn what_is_answered(state: &AppState, params: &Value) -> Option<String> {
+    let id = |value: &Value| value.as_str().and_then(|id| Uuid::parse_str(id).ok());
+    let run = state
+        .storage
+        .get_workflow_run(id(&params["path"]["id"])?)
+        .await
+        .ok()??;
+    let name = RunName::of(state, &run);
+    let body = &params["body"];
+    let hold = id(&body["hold_id"]);
+    let nonce = body["payload"]["nonce"].as_str();
+    let asked = state
+        .storage
+        .open_workflow_questions(run.id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|question| {
+            question.hold_id.is_some() && question.hold_id == hold
+                || question.nonce.is_some() && question.nonce.as_deref() == nonce
+        })
+        .and_then(|question| question_line(state, &question));
+    Some(match asked {
+        Some(asked) => format!("This answers the workflow run “{name}”, which asks: {asked}"),
+        None => format!("This goes to the workflow run “{name}”."),
+    })
+}
 
 #[cfg(test)]
 mod tests;

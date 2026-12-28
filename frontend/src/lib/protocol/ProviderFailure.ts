@@ -4,4 +4,12 @@
  * The cause to show in the conversation and the route to open in
  * Settings. The full diagnostic remains in the failure message.
  */
-export type ProviderFailure = { provider_id?: string | null, model: string, cause: string, };
+export type ProviderFailure = {
+/**
+ * True only when the key was unavailable or the provider refused it.
+ */
+key_failure?: boolean,
+/**
+ * A plugin stopped the request or its reply.
+ */
+stopped_by_plugin?: boolean, provider_id?: string | null, model: string, cause: string, };

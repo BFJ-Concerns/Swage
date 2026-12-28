@@ -30,7 +30,7 @@ mod other_store;
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use swage_core::secret_masking::{
-    RegisteredSecretValues, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
+    RegisteredSecretValues, RenewingSecretFile, SHORTEST_MASKED_SECRET, is_long_enough_to_mask,
 };
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
@@ -147,6 +147,9 @@ pub struct SecretManager {
     /// then given with nobody else taking it between, though the person's
     /// password store may be a minute saving the login.
     names: Arc<OneAtATime<String>>,
+    /// A Codex finishing a turn can renew tokens in its original folder
+    /// after a different one has been chosen.
+    codex_auth_stores: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
@@ -309,6 +312,7 @@ impl SecretManager {
             stopping: CancellationToken::new(),
             retention: Arc::default(),
             names: Arc::default(),
+            codex_auth_stores: Arc::default(),
         }
     }
 
@@ -317,6 +321,7 @@ impl SecretManager {
         Self {
             storage: Arc::clone(&self.storage),
             caller: caller.into(),
+            codex_auth_stores: Arc::clone(&self.codex_auth_stores),
             store: self.store.clone(),
             stopping: self.stopping.clone(),
             retention: Arc::clone(&self.retention),
@@ -815,10 +820,6 @@ impl SecretManager {
         record: &SecretRecord,
         why: &str,
     ) -> Result<Option<String>, GatewayError> {
-        self.storage
-            .remove_secret(record.id, self.caller.caller().secret_change_maker())
-            .await
-            .map_err(GatewayError::Storage)?;
         let mut event = self.management_event(
             SecretAuditSubject::from(record),
             "removed",
@@ -827,7 +828,7 @@ impl SecretManager {
         event.metadata["name"] = json!(record.name);
         event.metadata["why"] = json!(why);
         self.storage
-            .create_audit_event(event)
+            .remove_secret(record.id, self.caller.caller().secret_change_maker(), event)
             .await
             .map_err(GatewayError::Storage)?;
         if other_store::keeps(&self.store, record) && self.discard_removed(record).await {
@@ -1313,14 +1314,16 @@ impl SecretManager {
     /// Read an active secret's value, with no record that anything was given
     /// it.
     async fn value_of(&self, record: SecretRecord) -> Result<ResolvedSecret, GatewayError> {
+        let reading = self
+            .storage
+            .registered_secret_values()
+            .begin_read_of(record.id);
         let BackendValue { value, observed_at } = self.read_backend_value(&record).await?;
         validate_resolved_material(&record.material_kind, &value)?;
         // It is masked before anything is given it. What the last reading of
         // every value found can be out of date: a file may have been
         // rewritten since.
-        self.storage
-            .registered_secret_values()
-            .keep_read(record.id, &value);
+        reading.found(&value);
         Ok(ResolvedSecret {
             record,
             value,
@@ -1412,11 +1415,13 @@ impl SecretManager {
     /// Read `record` from the person's password store to have it masked, and
     /// say whether it could be.
     async fn read_from_its_store(&self, record: &SecretRecord) -> bool {
+        let reading = self
+            .storage
+            .registered_secret_values()
+            .begin_read_of(record.id);
         match self.read_backend_value(record).await {
             Ok(read) => {
-                self.storage
-                    .registered_secret_values()
-                    .keep_read(record.id, &read.value);
+                reading.found(&read.value);
                 true
             }
             Err(error) => {
@@ -1445,6 +1450,7 @@ impl SecretManager {
     /// contributes nothing. The values read become the set the store masks
     /// out of every record it writes.
     pub async fn known_values(&self) -> Result<Vec<String>, GatewayError> {
+        self.hold_codex_tokens().await;
         let reading = self.storage.registered_secret_values().begin_read();
         let records = self
             .storage
@@ -1475,6 +1481,31 @@ impl SecretManager {
         Ok(reading.finish(values).as_ref().clone())
     }
 
+    fn codex_auth_stores(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
+        self.codex_auth_stores
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Follow the folders known when the check starts. A running server
+    /// can finish a renewal in its original folder after a settings change.
+    pub(crate) fn renewing_codex_tokens(&self) -> Vec<RenewingSecretFile> {
+        let secrets = self.storage.registered_secret_values();
+        self.codex_auth_stores()
+            .iter()
+            .map(|path| secrets.renewing_json_fields(path.clone(), swage_codex::auth::TOKEN_FIELDS))
+            .collect()
+    }
+
+    /// Mask the tokens Codex keeps now in each folder it has been given.
+    pub(crate) async fn hold_codex_tokens(&self) {
+        let auth_stores = self.codex_auth_stores().clone();
+        let secrets = self.storage.registered_secret_values();
+        for auth_store in auth_stores {
+            swage_codex::auth::conceal_tokens(&auth_store, &secrets).await;
+        }
+    }
+
     /// Bring a harness-owned credential store under governance: the Codex
     /// CLI keeps its ChatGPT OAuth tokens in `auth.json` under its own
     /// state directory and refreshes them itself. Two `file` records — the
@@ -1482,12 +1513,19 @@ impl SecretManager {
     /// resolution, audit, and redaction all see the tokens the harness is
     /// currently using. Idempotent: an existing active record for either
     /// token is re-pointed at the current path rather than duplicated.
-    /// Registration precedes sign-in, so the file need not exist yet.
+    /// Registration precedes sign-in, so the file need not exist yet. The
+    /// tokens of the paths before it stay masked ([`Self::hold_codex_tokens`]).
     pub async fn register_codex_auth_store(
         &self,
         state_dir: &Path,
     ) -> Result<Vec<SecretResponse>, GatewayError> {
         let auth_store = state_dir.join("auth.json");
+        {
+            let mut stores = self.codex_auth_stores();
+            if !stores.contains(&auth_store) {
+                stores.push(auth_store.clone());
+            }
+        }
         let mut registered = Vec::with_capacity(CODEX_AUTH_TOKENS.len());
         for (name, material_kind, pointer) in CODEX_AUTH_TOKENS {
             registered.push(
@@ -1610,6 +1648,10 @@ impl SecretManager {
             }
             FILE_BACKEND => read_file_backend(record).await,
             COMMAND_BACKEND => {
+                let reading = self
+                    .storage
+                    .registered_secret_values()
+                    .begin_read_of(record.id);
                 let read = tokio::select! {
                     biased;
                     () = self.stopping.cancelled() => {
@@ -1618,9 +1660,7 @@ impl SecretManager {
                     read = other_store::read(record) => read,
                 };
                 if read.is_err() {
-                    self.storage
-                        .registered_secret_values()
-                        .note_unread(record.id);
+                    reading.failed();
                 }
                 Ok(BackendValue {
                     value: read?,
@@ -1749,8 +1789,6 @@ fn one_time_codes(setup: &str) -> Result<OneTimeCodes, GatewayError> {
     })
 }
 
-/// Whether two names are one login's: a name is compared without regard to
-/// case, as a person says it.
 /// What the store would not do in the words it gives for it, and any other
 /// failure of the store as one.
 fn refused_or_failed(error: StorageError) -> GatewayError {
@@ -1760,6 +1798,8 @@ fn refused_or_failed(error: StorageError) -> GatewayError {
     }
 }
 
+/// Whether two names are one login's: a name is compared without regard to
+/// case, as a person says it.
 pub(crate) fn same_login_name(one: &str, other: &str) -> bool {
     name_as_compared(one) == name_as_compared(other)
 }
@@ -1809,12 +1849,12 @@ const CODEX_AUTH_TOKENS: [(&str, &str, &str); 2] = [
     (
         "codex.access_token",
         "oauth_access_token",
-        "/tokens/access_token",
+        swage_codex::auth::ACCESS_TOKEN,
     ),
     (
         "codex.refresh_token",
         "oauth_refresh_token",
-        "/tokens/refresh_token",
+        swage_codex::auth::REFRESH_TOKEN,
     ),
 ];
 
@@ -2445,6 +2485,47 @@ pub(crate) mod tests {
         let values = manager.known_values().await.unwrap();
         assert!(values.contains(&"live-access".to_string()));
         assert!(values.contains(&"live-refresh".to_string()));
+    }
+
+    /// Codex goes on with a turn under the folder it was started with once
+    /// another is named, and renews its tokens there, so they stay hidden.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tokens_of_a_folder_codex_was_moved_from_stay_masked() {
+        let _guard = with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let signs_in = |folder: &tempfile::TempDir, token: &str| {
+            std::fs::write(
+                folder.path().join("auth.json"),
+                json!({"tokens":{"access_token":token,"refresh_token":format!("{token}-again")}})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        let shown = |token: &str| {
+            let mut text = format!("refused {token}");
+            storage.registered_secret_values().mask(&mut text);
+            text.contains(token)
+        };
+        signs_in(&before, "the-former-token");
+        signs_in(&after, "the-later-token");
+        manager
+            .register_codex_auth_store(before.path())
+            .await
+            .unwrap();
+        manager
+            .register_codex_auth_store(after.path())
+            .await
+            .unwrap();
+        assert!(!shown("the-former-token"));
+        assert!(!shown("the-later-token"));
+
+        signs_in(&before, "the-renewed-token");
+        manager.refresh_registered_values().await;
+        for token in ["the-renewed-token", "the-former-token", "the-later-token"] {
+            assert!(!shown(token), "{token}");
+        }
     }
 
     /// The store masks a value from the moment it is registered, and stops
@@ -3288,7 +3369,7 @@ pub(crate) mod tests {
         let commands = LoginsConfig {
             save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
             read_command: format!("echo read >> '{at}/reads'; cat '{at}/'$SWAGE_LOGIN_ID"),
-            remove_command: "true".into(),
+            remove_command: format!("rm '{at}/'$SWAGE_LOGIN_ID"),
         };
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let before = SecretManager::new(storage.clone()).storing_in(&commands);
@@ -3587,12 +3668,12 @@ pub(crate) mod tests {
     }
 
     /// Commands that go by the login's name have one place for a login and
-    /// its replacement.
+    /// its replacement. Reading a place with nothing in it prints nothing.
     fn named_store(root: &std::path::Path) -> LoginsConfig {
         let file = format!("'{}/'\"$SWAGE_LOGIN_NAME\"", root.display());
         LoginsConfig {
             save_command: format!("cat > {file}"),
-            read_command: format!("cat {file}"),
+            read_command: format!("[ ! -e {file} ] || cat {file}"),
             remove_command: format!("rm {file}"),
         }
     }
@@ -3650,6 +3731,89 @@ pub(crate) mod tests {
         assert!(!root.path().join("mail").exists());
     }
 
+    /// GnuPG saves without its key and reads only with it, so an entry of the
+    /// person's own can be written over while it cannot be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_saved_where_the_persons_store_cannot_say_what_it_has() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let named = named_store(root.path());
+        let locked = LoginsConfig {
+            read_command: format!("[ ! -e '{at}/locked' ] || exit 2; {}", named.read_command),
+            ..named
+        };
+        std::fs::write(root.path().join("bank"), "the-persons-own").unwrap();
+        std::fs::write(root.path().join("locked"), "").unwrap();
+        let manager = SecretManager::new(storage.clone()).storing_in(&locked);
+        let refused = manager.create_secret(login("bank")).await.unwrap_err();
+        for words in ["could not", "SWAGE_LOGIN_ID"] {
+            assert!(refused.to_string().contains(words), "{refused}");
+        }
+        let bank = std::fs::read_to_string(root.path().join("bank")).unwrap();
+        assert_eq!(bank, "the-persons-own");
+        let listed = manager.list_secrets().await.unwrap();
+        assert!(listed.secrets.is_empty() && listed.problems.is_empty());
+
+        // Where every save has a place of its own, there is nothing to lose.
+        let file = format!("'{at}/'$SWAGE_LOGIN_ID");
+        let by_the_id = SecretManager::new(storage).storing_in(&LoginsConfig {
+            save_command: format!("cat > {file}"),
+            read_command: format!("[ ! -e '{at}/locked' ] || exit 2; cat {file}"),
+            remove_command: format!("rm {file}"),
+        });
+        by_the_id.create_secret(login("bank")).await.unwrap();
+    }
+
+    /// The store can ask to be unlocked for the old entry while the login is
+    /// replaced from elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_failure_to_read_an_old_entry_says_nothing_of_the_one_in_its_place() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage).storing_in(&LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+            read_command: format!(
+                "if [ -e '{at}/slow' ]; then rm '{at}/slow'; touch '{at}/reading'; \
+                 until [ -e '{at}/go' ]; do sleep 0.01; done; fi; cat '{at}/'$SWAGE_LOGIN_ID"
+            ),
+            remove_command: format!("rm '{at}/'$SWAGE_LOGIN_ID"),
+        });
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        std::fs::write(root.path().join("slow"), "").unwrap();
+        let reading = {
+            let (manager, reference) = (manager.clone(), mail.reference.clone());
+            tokio::spawn(async move { manager.resolve(&reference).await })
+        };
+        crate::test_support::observe_until(async || {
+            root.path().join("reading").exists().then_some(())
+        })
+        .await
+        .expect("the old entry is being read");
+        manager
+            .rotate_secret(
+                mail.id,
+                RotateSecretRequest {
+                    value: Some("another-value".into()),
+                    external_reference: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        std::fs::write(root.path().join("go"), "").unwrap();
+        assert!(reading.await.unwrap().is_err());
+        let problems = manager.list_secrets().await.unwrap().problems;
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            manager.resolve(&mail.reference).await.unwrap().value,
+            "another-value"
+        );
+    }
+
     /// A person's own script may go by the id with nothing in the settings to
     /// say so, or may go by the name. Neither has the login in use removed.
     #[tokio::test(flavor = "multi_thread")]
@@ -3663,7 +3827,7 @@ pub(crate) mod tests {
             &script,
             format!(
                 "#!/bin/sh\nfile='{}/'$SWAGE_LOGIN_ID\ncase $1 in\n\
-                 save) cat > \"$file\";;\nread) cat \"$file\";;\nremove) rm \"$file\";;\nesac\n",
+                 save) cat > \"$file\";;\nread) [ ! -e \"$file\" ] || cat \"$file\";;\nremove) rm \"$file\";;\nesac\n",
                 root.path().display()
             ),
         )

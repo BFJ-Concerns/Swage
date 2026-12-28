@@ -17,6 +17,10 @@
   import type { RequireApprovalEntry } from "../protocol/RequireApprovalEntry";
   import type { OpeningAccount } from "../protocol/OpeningAccount";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
+  import type { HookAttachment } from "../protocol/HookAttachment";
+  import type { TurnChange } from "../protocol/TurnChange";
+  import type { TurnChangeMaker } from "../protocol/TurnChangeMaker";
+  import type { TurnChangePart } from "../protocol/TurnChangePart";
   import type { TurnIsolationView } from "../protocol/TurnIsolationView";
   import {
     fetchTurnContext,
@@ -56,6 +60,7 @@
   let running = $state(false);
   let isolation = $state<TurnIsolationView | null>(null);
   let cost = $state<TurnCostFigures>({});
+  let changes = $state<TurnChange[]>([]);
   let loadState = $state<"loading" | "loaded" | "absent" | "error">("loading");
   let errorMessage = $state("");
 
@@ -82,6 +87,7 @@
           running = loaded?.running ?? false;
           isolation = loaded?.isolation ?? null;
           cost = loaded ?? {};
+          changes = loaded?.changes ?? [];
           loadState = loaded === null ? "absent" : "loaded";
           if (running || sawRunning || cost.costPending) refresh = setTimeout(load, RUNNING_REFRESH_MS);
           sawRunning = running;
@@ -242,6 +248,56 @@
         return `workflow ${filler.name}`;
     }
   }
+
+  // A hook variants can stand at is named by that location, as its changes
+  // are, whichever plugin the record names.
+  function hookLabel(hook: HookAttachment, attached: boolean): string {
+    const maker = hook.function ? `the plugin serving hooks.${hook.point}.${hook.function}` : hook.plugin;
+    const placement = hook.placed_by ? `, placed by plugin ${hook.placed_by.plugin}` : "";
+    return `${maker} at ${hook.point}${attached ? ` (${hook.mode})` : ""}${placement}`;
+  }
+
+  // The plugin that composed the context, where the assembly did not.
+  const composer = $derived.by(() => {
+    const served = turnGraph?.context_program.served;
+    return served && served !== "builtin" ? served : null;
+  });
+
+  const changedParts: Record<TurnChangePart, string> = {
+    message: "an incoming message",
+    context: "the context",
+    summary_request: "what the summary was written from",
+    summary: "the summary",
+    request: "the request to the model",
+    reply: "the model’s reply",
+    tool_call: "a tool call",
+    tool_refusal: "a tool call",
+    tool_result: "a tool’s result",
+  };
+
+  function makerLabel(by: TurnChangeMaker): string {
+    switch (by.kind) {
+      case "plugin":
+        return `Plugin ${by.name}`;
+      case "workflow":
+        return `Workflow ${by.name}`;
+      case "location":
+        return `The plugin serving ${by.location}`;
+    }
+  }
+
+  function changeLabel(change: TurnChange): string {
+    const refused = change.changed === "tool_refusal";
+    const part = change.tool && (change.changed === "tool_call" || refused) ? `the call to ${change.tool}`
+      : change.tool && change.changed === "tool_result" ? `the result of ${change.tool}`
+      : changedParts[change.changed];
+    return `${refused ? "refused" : "changed"} ${part}${change.round != null ? ` in round ${change.round}` : ""}${change.step ? ` · step ${change.step}` : ""}`;
+  }
+
+  function changedText(value: unknown): string {
+    return typeof value === "string" ? value : JSON.stringify(blind(value), null, 2);
+  }
+
   const durationMs = $derived(
     report
       ? Math.round(
@@ -270,7 +326,7 @@
     <p class="status error">{errorMessage}</p>
   {:else if report}
     <p class="summary">
-      Assembled by <strong>{report.assembly_name}</strong> — request total:
+      {#if composer}Composed by <strong>{composer}</strong>{:else}Assembled by <strong>{report.assembly_name}</strong>{/if} — request total:
       {totalTokens} tokens in {durationMs}&nbsp;ms{toolDefinitions.length > 0
         ? `, and about ${toolTokens} more for the definitions of ${toolDefinitions.length} ${toolDefinitions.length === 1 ? "tool" : "tools"}`
         : ""}. The
@@ -334,6 +390,26 @@
         {/if}
       </tbody>
     </table>
+
+    {#if changes.length > 0}
+      <section class="changes" aria-label="Changed by plugins">
+        <h3>Changed by plugins</h3>
+        <ol>
+          {#each changes as change, index (index)}
+            <li>
+              <strong>{makerLabel(change.by)}</strong> {changeLabel(change)}
+              <details>
+                <summary>Before and after</summary>
+                <h4>Before</h4>
+                <pre>{changedText(change.before)}</pre>
+                <h4>After</h4>
+                <pre>{changedText(change.after)}</pre>
+              </details>
+            </li>
+          {/each}
+        </ol>
+      </section>
+    {/if}
 
     {#if opening}
       <section aria-label="Opening">
@@ -445,6 +521,9 @@
         {/if}
         <p>Allowed at the start: {names(toolPermissions.allow)}</p>
         <p>Denied: {names(toolPermissions.deny)}</p>
+        {#if toolPermissions.unmatched_denials?.length}
+          <p class="notice warning">{toolPermissions.unmatched_denials.join(", ")} — these deny rules withheld no tools on this turn. Check the tool and bundle names.</p>
+        {/if}
         <p>May require approval: {names(toolPermissions.require_approval)}</p>
       {/if}
       {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
@@ -472,17 +551,24 @@
                 : ""}
             {/if}
           </li>
+          {#each turnGraph.steps ?? [] as step (step.id)}
+            <li>
+              step {step.id}, {step.position} {step.slot}: {fillerLabel(step.filler)}{step.placed_by
+                ? `, placed by plugin ${step.placed_by.plugin}`
+                : ""}
+            </li>
+          {/each}
           {#if turnGraph.hooks.attached.length > 0}
             <li>
               hooks: {turnGraph.hooks.attached
-                .map((hook) => `${hook.plugin} at ${hook.point} (${hook.mode})`)
+                .map((hook) => hookLabel(hook, true))
                 .join(", ")}
             </li>
           {/if}
           {#if turnGraph.hooks.skipped.length > 0}
             <li>
               hooks skipped (plugin not serving): {turnGraph.hooks.skipped
-                .map((hook) => `${hook.plugin} at ${hook.point}`)
+                .map((hook) => hookLabel(hook, false))
                 .join(", ")}
             </li>
           {/if}

@@ -203,16 +203,15 @@ async fn provider_error_marks_turn_failed() {
     .expect("error is surfaced via event, not Err return");
 
     let events: Vec<ServerEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-    // Agent delegates error categorisation — provider errors surface as agent_error.
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ServerEvent::Error { code, .. } if code == "agent_error"
-    )));
-
     let threads = state.storage.list_by_session(session_id).await.unwrap();
     let thread_id = threads[0].id;
     let turns = state.storage.list_turns_by_thread(thread_id).await.unwrap();
     assert_eq!(turns[0].state, TurnState::Failed);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ServerEvent::TurnFailed { turn_id, code, provider_failure: Some(failure), .. }
+            if *turn_id == turns[0].id && code == "agent_error" && failure.cause == "provider overloaded"
+    )));
 }
 
 #[tokio::test]
@@ -337,7 +336,10 @@ async fn read_failed_reply(
     while let Ok(event) = rx.try_recv() {
         match event {
             ServerEvent::Token { content } => live_reply.push_str(&content),
-            ServerEvent::Error { code, message } if code == "agent_error" => {
+            ServerEvent::Error { code, message }
+            | ServerEvent::TurnFailed { code, message, .. }
+                if code == "agent_error" =>
+            {
                 assert!(
                     live_failure.replace(message).is_none(),
                     "one terminal error"

@@ -37,10 +37,19 @@ pub(super) fn refusals(
 }
 
 // Changing a default, rebinding a row or removing a preset can strand a
-// scope even if no model key disappeared. A provider's display name, for
-// example, has no bearing on which rows its protocol can serve.
+// scope even if no model key disappeared, and so can a diagnosis model,
+// which every scope checks against its own rows. A provider's display name,
+// for example, has no bearing on which rows its protocol can serve.
 fn same_catalogue(a: &ResolvedConfig, b: &ResolvedConfig) -> bool {
+    let diagnosis = |config: &ResolvedConfig| {
+        let context = &config.runtime.context;
+        (
+            context.diagnosis_reader_model.clone(),
+            context.diagnosis_synthesis_model.clone(),
+        )
+    };
     a.models == b.models
+        && diagnosis(a) == diagnosis(b)
         && a.generation == b.generation
         && a.providers.entries.len() == b.providers.entries.len()
         && a.providers.entries.iter().all(|(id, before)| {

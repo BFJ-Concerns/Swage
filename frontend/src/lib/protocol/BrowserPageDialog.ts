@@ -9,7 +9,12 @@ export type BrowserPageDialog = {
  * Tells this message from any other of the page's, for the answer to
  * name it by.
  */
-id: number, kind: BrowserPageDialogKind, message: string,
+id: number,
+/**
+ * The origin that is asking, such as `https://example.org`: that of the
+ * page, or of a frame in it. Absent where it could not be told.
+ */
+site?: string | null, kind: BrowserPageDialogKind, message: string,
 /**
  * What the page suggests as the answer, for a `prompt`.
  */

@@ -747,6 +747,13 @@
           "message": {
             "type": "string"
           },
+          "site": {
+            "description": "The origin that is asking, such as `https://example.org`: that of the\npage, or of a frame in it. Absent where it could not be told.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "suggestion": {
             "description": "What the page suggests as the answer, for a `prompt`.",
             "type": [
@@ -850,7 +857,7 @@
             "type": "object"
           },
           {
-            "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.",
+            "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.\nAfter a `text` or a `fill` it is for the field that was typed in, and\nis not pressed where the page has moved the cursor out of that.",
             "properties": {
               "alt": {
                 "default": false,
@@ -883,7 +890,7 @@
             "type": "object"
           },
           {
-            "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it.",
+            "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it. Typing stops where the\npage moves the cursor to anything but the next box of a code. So does\none `text` that follows another where the page moved it in between.",
             "properties": {
               "into": {
                 "type": [
@@ -1091,6 +1098,13 @@
               "$ref": "#/components/schemas/BrowserPageInput"
             },
             "type": "array"
+          },
+          "window": {
+            "description": "The `window` of the view these were done on. They reach that one alone:\nwhere it has closed, nothing that was meant for it is done to what is\nbeneath. Without it they are for whatever is on top as they arrive.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1107,6 +1121,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "resume": {
+            "description": "The field the rest of that text goes in, where it was named. A code in\nseveral boxes goes on in the one it had reached.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "stopped": {
             "description": "Why the rest were not carried out, in words for the person. Absent\nwhere all of them were.",
             "type": [
@@ -1115,7 +1136,7 @@
             ]
           },
           "typed": {
-            "description": "Where the one after those is a `text`, how many of its characters the\npage took, counted as Unicode code points.",
+            "description": "Where the one after those is a `text`, how many of its characters the\npage has confirmed, counted as Unicode code points. A page that was slow\nto answer may have taken more.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -1480,8 +1501,13 @@
         "description": "What a page shows.",
         "properties": {
           "address": {
-            "description": "The address of the page shown.",
+            "description": "The address of the page shown, or the one that was asked for where that\ndid not open. Empty where it is not known.",
             "type": "string"
+          },
+          "agent_pictures_withheld": {
+            "default": false,
+            "description": "Private input has ruled out pictures for the agent until this page closes.",
+            "type": "boolean"
           },
           "dialog": {
             "anyOf": [
@@ -1521,7 +1547,7 @@
             "type": "boolean"
           },
           "problem": {
-            "description": "Why the last address asked for did not open.",
+            "description": "Why the address asked for did not open.",
             "type": [
               "string",
               "null"
@@ -1533,12 +1559,17 @@
           },
           "title": {
             "type": "string"
+          },
+          "window": {
+            "description": "Names the page or the window shown, for the inputs done on it.",
+            "type": "string"
           }
         },
         "required": [
           "stamp",
           "address",
           "title",
+          "window",
           "popup",
           "parts",
           "parts_missing"
@@ -1834,6 +1865,16 @@
           "status": {
             "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
             "type": "string"
+          },
+          "uncertain_replies": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UncertainReplies"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2188,6 +2229,19 @@
         },
         "required": [
           "finished"
+        ],
+        "type": "object"
+      },
+      "CloseBrowserPageResponse": {
+        "description": "What the agent can see once the person has finished with the page.",
+        "properties": {
+          "agent_pictures_withheld": {
+            "description": "The page was handed back with pictures withheld until it closes.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_pictures_withheld"
         ],
         "type": "object"
       },
@@ -2871,6 +2925,81 @@
         ],
         "type": "object"
       },
+      "ConversationMatch": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excerpt": {
+            "type": "string"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "message_preview": {
+            "description": "The session list's alternative label when there are no typed opening words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "opening_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "speaker": {
+            "$ref": "#/components/schemas/MessageOrigin"
+          },
+          "thread_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session_id",
+          "archived",
+          "thread_id",
+          "message_id",
+          "timestamp",
+          "speaker",
+          "agent_id",
+          "excerpt"
+        ],
+        "type": "object"
+      },
       "ConversationModelCatalogue": {
         "description": "The model choices and default available to a conversation in this scope.",
         "properties": {
@@ -2992,6 +3121,43 @@
         ],
         "type": "object"
       },
+      "ConversationSearchQuery": {
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "ConversationSearchResponse": {
+        "properties": {
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/ConversationMatch"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "matches"
+        ],
+        "type": "object"
+      },
       "ConversationSocketQuery": {
         "description": "The query a view's socket address carries, beside whatever admits the\nsocket: `…/ws?channels=tools,retry`.",
         "properties": {
@@ -3015,6 +3181,10 @@
       },
       "ConversationSummary": {
         "properties": {
+          "agent_display_name": {
+            "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+            "type": "string"
+          },
           "agent_id": {
             "description": "The agent definition the session runs under.",
             "type": "string"
@@ -3074,6 +3244,7 @@
         "required": [
           "id",
           "agent_id",
+          "agent_display_name",
           "created_at",
           "last_activity",
           "has_interrupted_turn"
@@ -4336,6 +4507,13 @@
               "$ref": "#/components/schemas/ToolWithoutEffect"
             },
             "type": "array"
+          },
+          "unmatched_denials": {
+            "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -4500,6 +4678,13 @@
               "array",
               "null"
             ]
+          },
+          "unmatched_denials": {
+            "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "without_effect": {
             "description": "Names in the agent's definition that give it no tools at the start\nof the turn, each with why.",
@@ -4907,6 +5092,11 @@
             "type": "string"
           },
           {
+            "const": "provider_unreachable",
+            "description": "No connection to the upstream model provider's server could be made.",
+            "type": "string"
+          },
+          {
             "const": "provider_refused_key",
             "description": "An upstream model provider refused the key it was sent, or asked for\none where none was sent: a new key is what mends it.",
             "type": "string"
@@ -4947,6 +5137,25 @@
             "type": "string"
           }
         ]
+      },
+      "ExpectedDelivery": {
+        "description": "The destination and latest attempt shown before sending again.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "position": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "position",
+          "at"
+        ],
+        "type": "object"
       },
       "ExternalChannelIntegration": {
         "description": "An external channel integration that can receive delivered output.",
@@ -5534,6 +5743,26 @@
           "source_path"
         ],
         "type": "object"
+      },
+      "InstructionLayout": {
+        "description": "How Chat Completions carries the instructions for a model on this provider.",
+        "oneOf": [
+          {
+            "const": "auto",
+            "description": "Send separate system messages unless the server refuses them.",
+            "type": "string"
+          },
+          {
+            "const": "single_system",
+            "description": "Combine the instructions in one system message.",
+            "type": "string"
+          },
+          {
+            "const": "in_user_message",
+            "description": "Put the instructions before the conversation in a user message.",
+            "type": "string"
+          }
+        ]
       },
       "InvokeOfferedReplyControlRequest": {
         "additionalProperties": false,
@@ -6219,7 +6448,7 @@
         "properties": {
           "read_command": {
             "default": "",
-            "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. It must fail or print nothing where there is no such entry.",
+            "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. Where there is no such entry it must succeed and print nothing, unless all three commands use SWAGE_LOGIN_ID, when it may fail as well: a locked store fails too, and Swage cannot tell the two apart.",
             "title": "Command that reads a login",
             "type": "string",
             "x-input-label": "Read a login with",
@@ -6241,7 +6470,7 @@
           },
           "save_command": {
             "default": "",
-            "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+            "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there, and saves a new one only where it can tell that nothing would be written over. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
             "title": "Command that saves a login",
             "type": "string",
             "x-input-label": "Save a login with",
@@ -7078,6 +7307,10 @@
             ],
             "description": "Where a request puts the model's effort level and its on/off\nswitch; absent, what the provider's model listing declares applies,\nelse the adapter's own field. Only Chat Completions adapters (the\n`openai` and `openrouter` protocols) carry these."
           },
+          "instruction_layout": {
+            "$ref": "#/components/schemas/InstructionLayout",
+            "description": "The layout chosen for Chat Completions. Omitted for automatic handling."
+          },
           "output_limit": {
             "description": "The most output tokens one response may carry, when the catalogue\ndeclares it; absent, the provider adapter's account for the models it\nserves applies, and a model neither declares takes the adapter's\nfloor. A caller's own `max_tokens` is sent as it is either way.",
             "format": "uint32",
@@ -7278,6 +7511,13 @@
               "string",
               "null"
             ]
+          },
+          "failures": {
+            "description": "Why each request that failed did, in the order they were sent. A\nrefusal can itself be an answer, as from an\nendpoint whose model takes no tools.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "requests": {
             "description": "How many requests were sent. Each is among the recorded model calls\nwith its cost.",
@@ -9342,6 +9582,11 @@
           "cause": {
             "type": "string"
           },
+          "key_failure": {
+            "default": false,
+            "description": "True only when the key was unavailable or the provider refused it.",
+            "type": "boolean"
+          },
           "model": {
             "type": "string"
           },
@@ -9350,6 +9595,11 @@
               "string",
               "null"
             ]
+          },
+          "stopped_by_plugin": {
+            "default": false,
+            "description": "A plugin stopped the request or its reply.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -9357,6 +9607,26 @@
           "cause"
         ],
         "type": "object"
+      },
+      "ProviderProblem": {
+        "description": "Why a provider could not be used.",
+        "oneOf": [
+          {
+            "const": "key_refused",
+            "description": "It refused the key it was sent, or wants one and was sent none.",
+            "type": "string"
+          },
+          {
+            "const": "key_unavailable",
+            "description": "Its configured key could not be read on the gateway's machine.",
+            "type": "string"
+          },
+          {
+            "const": "not_reached",
+            "description": "No connection to its server could be made, or the gateway may not or\ncannot send it a request as it is set up.",
+            "type": "string"
+          }
+        ]
       },
       "ProviderProtocol": {
         "oneOf": [
@@ -9783,6 +10053,13 @@
               "$ref": "#/components/schemas/PlacedProviderWrapper"
             },
             "type": "array"
+          },
+          "unreadable_revision": {
+            "description": "Opaque identifier for the bytes of a file that could be read but could not be\ninterpreted as a wrapper list. Without it an unreadable file cannot be replaced.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10219,6 +10496,10 @@
       "RecentSession": {
         "description": "One session as the recent-sessions list shows it.",
         "properties": {
+          "agent_display_name": {
+            "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+            "type": "string"
+          },
           "agent_id": {
             "type": "string"
           },
@@ -10291,12 +10572,24 @@
           "topic_name": {
             "description": "The topic's display name, including the current name of the default topic.",
             "type": "string"
+          },
+          "workflow_worker": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionWorkflowWorker"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The workflow run this session is a worker of, when it is one."
           }
         },
         "required": [
           "id",
           "topic_name",
           "agent_id",
+          "agent_display_name",
           "origin",
           "created_at",
           "last_activity",
@@ -11149,7 +11442,7 @@
       "RotateSecretRequest": {
         "properties": {
           "external_reference": {
-            "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it.",
+            "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it, and it is refused for a login that was saved in\nthe person's own password store, which stays there.",
             "type": [
               "string",
               "null"
@@ -11159,7 +11452,7 @@
             "description": "Replaces the notes kept with the secret; left out, they stay."
           },
           "value": {
-            "description": "The new value, for a `managed` secret.",
+            "description": "The new value, for a `managed` secret and for a login that was saved in\nthe person's own password store. That login's value is saved there\nagain, in an entry of its own, and the secret is read from it.",
             "type": [
               "string",
               "null"
@@ -11176,7 +11469,7 @@
             "type": "string"
           },
           "next_to_send": {
-            "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+            "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
             "type": "boolean"
           },
           "partly_received": {
@@ -11604,6 +11897,13 @@
         "additionalProperties": false,
         "description": "Replaces the list of wrappers around the install's provider calls.",
         "properties": {
+          "replace_unreadable": {
+            "description": "Only when the person chooses to overwrite the unreadable file, copy\nunreadable_revision from that reading and send replaces: [] alongside the\ncomplete wrappers list. A changed or repaired file invalidates the request.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "replaces": {
             "description": "The saved list this one was made from, as it was read. Given, the\nsave is refused where another list has been saved since.",
             "items": {
@@ -11905,6 +12205,16 @@
               "$ref": "#/components/schemas/SaveProviderSettings"
             },
             "type": "object"
+          },
+          "renamed_bundles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The tool bundles this save gives a new name, each old name with the\nnew one, so that the rules naming them follow; empty where it renames\nnone. Absent, a bundle that is gone and a new one with exactly its\ntools are taken for one bundle renamed.",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "runtime_baseline": {
             "anyOf": [
@@ -12666,7 +12976,7 @@
             "$ref": "#/components/schemas/ManagedSecretEncryptionDiagnostics"
           },
           "problems": {
-            "description": "The active secrets among them that need the person's attention.",
+            "description": "The active secrets among them that need the person's attention, and what\nmay be left in the person's own password store.",
             "items": {
               "$ref": "#/components/schemas/SecretProblem"
             },
@@ -12726,7 +13036,7 @@
           },
           {
             "const": "left_in_own_store",
-            "description": "It was kept only until a time that has come, and nothing can use it,\nbut its value is still in the person's own password store: the\ncommands that work the store have changed since it was saved there.",
+            "description": "A value is left in the person's own password store, or may be. Either a\nlogin's time has come and the commands that work the store have changed\nsince it was saved, so it was not removed. Or the login was removed,\nreplaced or not saved to the end, and its entry could not be seen to\ngo; `secret_id` is then the notice's own, and removing that clears the\nnotice.",
             "type": "string"
           }
         ]
@@ -13019,6 +13329,17 @@
       "SecuritySettingsResponse": {
         "description": "A scope's security settings as the settings surface reads them.",
         "properties": {
+          "after_restart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EffectiveSecurityChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The install's checks as its configuration file has them, where a\nhand edit left it otherwise than `effective`. They take effect when\nthe gateway next starts."
+          },
           "available_tools": {
             "description": "Tools currently registered with the gateway, available to the approval picker.",
             "items": {
@@ -13118,6 +13439,17 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "expected": {
+            "default": null,
+            "description": "The deliveries the person saw selected, in run order. Where given,\nsend nothing if the selection or any of those attempts has changed.",
+            "items": {
+              "$ref": "#/components/schemas/ExpectedDelivery"
+            },
+            "type": [
+              "array",
               "null"
             ]
           }
@@ -13440,6 +13772,34 @@
               "call_id",
               "tool",
               "arguments"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "What a running call says it has done so far, in words for the person,\nin place of what it said before. A call that says nothing has none.",
+            "properties": {
+              "call_id": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "parent_call_id": {
+                "description": "call_id of the enclosing tool if this is a sub-tool invocation.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "tool_progress",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "call_id",
+              "message"
             ],
             "type": "object"
           },
@@ -14888,6 +15248,37 @@
         ],
         "type": "object"
       },
+      "SessionWorkflowWorker": {
+        "description": "The workflow run a session works for, and what the run has it do.",
+        "properties": {
+          "label": {
+            "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_given": {
+            "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "run_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "run_name"
+        ],
+        "type": "object"
+      },
       "SessionsConfig": {
         "additionalProperties": false,
         "description": "Session list housekeeping and delegation bounds.",
@@ -15078,7 +15469,7 @@
       },
       "SettingsChangeRequest": {
         "additionalProperties": false,
-        "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `revision`, `listed_model_counts`,\n`model_effort_choices`, `agent_set_addresses`, `restart_required`,\n`can_restart`, a provider's `has_credential`, a model's `listed`,\n`missing_from_listing` and `from_listing`, and `sandbox` and the security\nchecks, which are changed through their own routes. Naming one to set it,\nor a name that is no setting, is refused. A field given a value takes it;\nan object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. Where a setting is one of several choices, naming\nanother choice replaces the first: `{\"context\": {\"compaction_threshold\":\n{\"tokens\": 90000}}}` leaves nothing of a threshold in messages. A list is\nreplaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
+        "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `revision`, `listed_model_counts`,\n`model_effort_choices`, `agent_set_addresses`, `provider_problems`,\n`restart_required`, `can_restart`, a provider's `has_credential`, a model's `listed`,\n`missing_from_listing` and `from_listing`, and `sandbox` and the security\nchecks, which are changed through their own routes. Naming one to set it,\nor a name that is no setting, is refused. A field given a value takes it;\nan object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. Where a setting is one of several choices, naming\nanother choice replaces the first: `{\"context\": {\"compaction_threshold\":\n{\"tokens\": 90000}}}` leaves nothing of a threshold in messages. A list is\nreplaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
         "properties": {
           "change": {
             "additionalProperties": true,
@@ -15249,6 +15640,14 @@
           "pricing": {
             "$ref": "#/components/schemas/PricingConfig"
           },
+          "provider_problems": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderProblem"
+            },
+            "default": {},
+            "description": "What stopped the gateway using a provider when it last tried, by\nprovider. One it has not tried since it started, or whose last try\nmet none of these, has none.",
+            "type": "object"
+          },
           "providers": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ProviderSettings"
@@ -15260,6 +15659,20 @@
           },
           "revision": {
             "$ref": "#/components/schemas/SettingsRevision"
+          },
+          "rules_renamed": {
+            "description": "In the answer to a save that renamed a tool bundle: the topics' and\nagents' files, and the definitions, whose tool rules were changed to\nthe new name, each named for the person. The installation's own rules\nare in this document and are not listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules_taking_hold": {
+            "description": "In the answer to a save: where a deny rule already held the name a\ntool bundle now has, and so withholds its tools from here on, each\nplace named for the person.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "sandbox": {
             "$ref": "#/components/schemas/SandboxConfig"
@@ -16392,6 +16805,30 @@
         ],
         "type": "string"
       },
+      "ThreadQuery": {
+        "properties": {
+          "around_call_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "around_message_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "TokenCount": {
         "description": "An independently reported token count within one provider call.",
         "enum": [
@@ -16888,7 +17325,7 @@
           },
           {
             "const": "installation_bundle",
-            "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+            "description": "The name is a tool bundle of the installation's. An allow list\nreads only the bundles its own definition sets out.",
             "type": "string"
           }
         ]
@@ -17166,8 +17603,161 @@
         ],
         "type": "object"
       },
+      "TurnChange": {
+        "description": "One change made to what a turn sent, received or ran.",
+        "properties": {
+          "after": true,
+          "before": {
+            "description": "The parts that differ, as they were and as they were made, with\nregistered secret values masked."
+          },
+          "by": {
+            "$ref": "#/components/schemas/TurnChangeMaker"
+          },
+          "call_id": {
+            "description": "The identifier of the affected tool call.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed": {
+            "$ref": "#/components/schemas/TurnChangePart"
+          },
+          "round": {
+            "description": "The round in which the change was made, where recorded.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The turn graph step that made the change, where a step did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool": {
+            "description": "The tool the hook or step received, or the tool that produced the result.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by",
+          "changed",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "TurnChangeMaker": {
+        "description": "What made a change.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "plugin",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A saved workflow.",
+            "properties": {
+              "kind": {
+                "const": "workflow",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Whatever serves a location where variants can stand in for one\nanother. The audit trail says which did.",
+            "properties": {
+              "kind": {
+                "const": "location",
+                "type": "string"
+              },
+              "location": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "location"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TurnChangePart": {
+        "description": "The part of a turn a change was made to.",
+        "oneOf": [
+          {
+            "enum": [
+              "summary",
+              "tool_call",
+              "tool_refusal",
+              "tool_result"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "message",
+            "description": "A message the turn was started with.",
+            "type": "string"
+          },
+          {
+            "const": "context",
+            "description": "The context the turn was assembled from.",
+            "type": "string"
+          },
+          {
+            "const": "summary_request",
+            "description": "What was asked of the model summarising earlier messages.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "What was sent to the model.",
+            "type": "string"
+          },
+          {
+            "const": "reply",
+            "description": "What the model answered.",
+            "type": "string"
+          }
+        ]
+      },
       "TurnContextResponse": {
         "properties": {
+          "changes": {
+            "description": "What plugins and saved workflows changed in the turn, in the order\nthey changed it.",
+            "items": {
+              "$ref": "#/components/schemas/TurnChange"
+            },
+            "type": "array"
+          },
           "cost_microcents": {
             "description": "What the turn cost in microcents, its hooks included; absent until\nthat has settled, and where any call of it has no known price.",
             "format": "int64",
@@ -17506,6 +18096,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "steps": {
+            "description": "The steps added before and after the kernel's own, each naming the\nplugin that placed it where one did.",
+            "items": {
+              "$ref": "#/components/schemas/TurnStep"
+            },
+            "type": "array"
           },
           "succession": {
             "$ref": "#/components/schemas/SuccessionAccount"
@@ -18057,6 +18654,29 @@
         ],
         "type": "object"
       },
+      "UncertainReplies": {
+        "description": "Chat replies that went out without confirmation, with the latest\ndestination so the operator can check there before sending again.",
+        "properties": {
+          "conversation": {
+            "type": "string"
+          },
+          "count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latest_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "count",
+          "latest_at",
+          "conversation"
+        ],
+        "type": "object"
+      },
       "UndeliveredRun": {
         "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive or may not have.",
         "properties": {
@@ -18081,6 +18701,16 @@
       "UpdateLibraryEntryRequest": {
         "description": "Change a library entry's name, description or tags. A field left out\nstays as it is, and so do the modules the entry saved and every surface\nalready started from it.",
         "properties": {
+          "add_tags": {
+            "description": "Add these tags to the current list, keeping concurrent additions.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "description": {
             "description": "The entry's new description, which cannot be blank. An agent later\nchooses the entry by it: say what the surface does and when to use\nit.",
             "type": [
@@ -18095,8 +18725,18 @@
               "null"
             ]
           },
+          "remove_tags": {
+            "description": "Remove these tags from the current list. Additions take precedence.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "tags": {
-            "description": "The entry's whole list of tags, replacing the one it has: to add a\ntag, send those to keep along with it. Absent leaves the tags as they\nare; an empty list clears them. Each is trimmed and lower-cased, and\na repeated one is kept once. Agents in a topic with one of these tags\nare shown the entry ahead of those that carry none of the topic's.",
+            "description": "Replace all tags, clearing them with an empty list. Omit this when\nediting individual tags. Tags are trimmed, lower-cased and deduplicated.\nAgents in a topic with one of these tags are shown the entry ahead\nof those that carry none of the topic's.",
             "items": {
               "type": "string"
             },
@@ -21940,7 +22580,7 @@
   },
   "info": {
     "title": "Swage client surface",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -22180,8 +22820,15 @@
           "required": true
         },
         "responses": {
-          "204": {
-            "description": "Success, no body."
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloseBrowserPageResponse"
+                }
+              }
+            },
+            "description": "Success."
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -22366,6 +23013,45 @@
           }
         },
         "summary": "Create a conversation without a topic: a general assistant in the general scope."
+      }
+    },
+    "/api/conversations/search": {
+      "get": {
+        "operationId": "search_conversations",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "text",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationSearchResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Excludes copies inherited by branches and results of earlier conversation searches. Each match shows a masked excerpt, time and speaker. Identify the conversation by its opening words in `opening_message` when available. Open a match with `get_thread`. For the next page, repeat the search with `next_cursor` unchanged as `query.cursor`."
       }
     },
     "/api/conversations/{id}": {
@@ -23980,7 +24666,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host."
+        "summary": "Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused."
       }
     },
     "/api/secrets/generate": {
@@ -24116,7 +24802,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these."
+        "summary": "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused."
       }
     },
     "/api/secrets/{id}/restore": {
@@ -24222,7 +24908,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on."
+        "summary": "Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there."
       }
     },
     "/api/secrets/{id}/validate": {
@@ -25441,6 +26127,47 @@
         "summary": "Resolve a note while keeping it in the record."
       }
     },
+    "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore": {
+      "post": {
+        "operationId": "restore_surface_annotation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "surface_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "annotation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceAnnotationView"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put a removed note back on its module as it was. Refused where the module is no longer on the surface."
+      }
+    },
     "/api/surfaces/{surface_id}/modules": {
       "post": {
         "operationId": "write_surface_module",
@@ -25575,6 +26302,47 @@
         "summary": "Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order."
       }
     },
+    "/api/surfaces/{surface_id}/modules/{module_id}/restore": {
+      "post": {
+        "operationId": "restore_surface_module",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "surface_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "module_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SurfaceResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands."
+      }
+    },
     "/api/surfaces/{surface_id}/save": {
       "post": {
         "operationId": "save_surface_to_library",
@@ -25629,6 +26397,31 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "around_message_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "around_call_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "text",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -25646,7 +26439,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read one thread with its messages and, for a branch, its lineage."
+        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. Add `message_id` as `query.around_message_id` to read just that message and its neighbours. For a match in a tool result, also pass the match's `call_id` as `query.around_call_id` and the original search text as `query.text` to open the matching passage."
       }
     },
     "/api/threads/{id}/abandon": {

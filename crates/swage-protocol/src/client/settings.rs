@@ -869,6 +869,25 @@ pub struct ProviderSettings {
     pub plaintext_credentials: Option<PlaintextCredentialPolicy>,
 }
 
+/// How Chat Completions carries the instructions for a model on this provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InstructionLayout {
+    /// Send separate system messages unless the server refuses them.
+    #[default]
+    Auto,
+    /// Combine the instructions in one system message.
+    SingleSystem,
+    /// Put the instructions before the conversation in a user message.
+    InUserMessage,
+}
+
+impl InstructionLayout {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct SaveProviderSettings {
@@ -918,6 +937,10 @@ pub struct SaveProviderSettings {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCapabilitiesConfig {
+    /// The layout chosen for Chat Completions. Omitted for automatic handling.
+    #[serde(default, skip_serializing_if = "InstructionLayout::is_auto")]
+    #[ts(optional, as = "Option<_>")]
+    pub instruction_layout: InstructionLayout,
     /// Whether the model's earlier reasoning is sent back to it, and how far;
     /// absent, the provider's default applies (see [`ReasoningReplay`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1364,6 +1387,38 @@ pub struct SettingsResponse {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub agent_set_addresses: Vec<String>,
+    /// In the answer to a save that renamed a tool bundle: the topics' and
+    /// agents' files, and the definitions, whose tool rules were changed to
+    /// the new name, each named for the person. The installation's own rules
+    /// are in this document and are not listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub rules_renamed: Vec<String>,
+    /// In the answer to a save: where a deny rule already held the name a
+    /// tool bundle now has, and so withholds its tools from here on, each
+    /// place named for the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub rules_taking_hold: Vec<String>,
+    /// What stopped the gateway using a provider when it last tried, by
+    /// provider. One it has not tried since it started, or whose last try
+    /// met none of these, has none.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub provider_problems: BTreeMap<String, ProviderProblem>,
+}
+
+/// Why a provider could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProblem {
+    /// It refused the key it was sent, or wants one and was sent none.
+    KeyRefused,
+    /// Its configured key could not be read on the gateway's machine.
+    KeyUnavailable,
+    /// No connection to its server could be made, or the gateway may not or
+    /// cannot send it a request as it is set up.
+    NotReached,
 }
 
 /// Providers, models, generation presets and defaults the Settings page
@@ -1431,6 +1486,13 @@ pub struct SaveSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub runtime_baseline: Option<RuntimeSettingsUpdate>,
+    /// The tool bundles this save gives a new name, each old name with the
+    /// new one, so that the rules naming them follow; empty where it renames
+    /// none. Absent, a bundle that is gone and a new one with exactly its
+    /// tools are taken for one bundle renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub renamed_bundles: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
 }
@@ -1440,8 +1502,8 @@ pub struct SaveSettingsRequest {
 /// `change` is a JSON merge patch (RFC 7396) over the document as a save
 /// takes it. That reads as `get_settings` answers, but for what the reading
 /// reports and a save cannot set: `revision`, `listed_model_counts`,
-/// `model_effort_choices`, `agent_set_addresses`, `restart_required`,
-/// `can_restart`, a provider's `has_credential`, a model's `listed`,
+/// `model_effort_choices`, `agent_set_addresses`, `provider_problems`,
+/// `restart_required`, `can_restart`, a provider's `has_credential`, a model's `listed`,
 /// `missing_from_listing` and `from_listing`, and `sandbox` and the security
 /// checks, which are changed through their own routes. Naming one to set it,
 /// or a name that is no setting, is refused. A field given a value takes it;
@@ -1531,6 +1593,12 @@ pub struct ModelCheckResponse {
     /// How many requests were sent. Each is among the recorded model calls
     /// with its cost.
     pub requests: u32,
+    /// Why each request that failed did, in the order they were sent. A
+    /// refusal can itself be an answer, as from an
+    /// endpoint whose model takes no tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub failures: Vec<String>,
 }
 
 /// A provider's protocol and model rows as the Settings page holds them,

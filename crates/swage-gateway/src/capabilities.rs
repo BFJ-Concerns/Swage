@@ -30,6 +30,9 @@ pub struct WorkflowCapabilities {
     pub images: Option<ImageReferences>,
     pub embeddings: bool,
     pub image_generation: bool,
+    /// The model, by its catalogue name, whose images are refused because a
+    /// check of Swage's own found that it reads none.
+    pub found_to_read_no_images: Option<String>,
 }
 
 impl Default for WorkflowCapabilities {
@@ -39,6 +42,7 @@ impl Default for WorkflowCapabilities {
             images: None,
             embeddings: false,
             image_generation: false,
+            found_to_read_no_images: None,
         }
     }
 }
@@ -74,13 +78,33 @@ impl WorkflowCapabilities {
     /// provider's protocol.
     pub fn for_config(config: &swage_config::ResolvedConfig) -> Self {
         let mut capabilities = Self::for_protocol(config.default_provider_protocol());
-        if config
+        if let Some(model) = config
             .session_model()
-            .is_some_and(|model| !model.reads_images.answer)
+            .filter(|model| !model.reads_images.answer)
         {
             capabilities.images = None;
+            if model.reads_images.source == swage_config::CapabilitySource::Check {
+                capabilities.found_to_read_no_images = Some(model.model);
+            }
         }
         capabilities
+    }
+
+    /// Why an image is refused where the model reads none, or `None` where
+    /// it reads them. What Swage found for itself can be wrong, so the
+    /// person is told whose finding it is and where to overrule it.
+    pub fn images_refused(&self) -> Option<String> {
+        if self.vision() {
+            return None;
+        }
+        Some(match &self.found_to_read_no_images {
+            Some(model) => format!(
+                "the selected model does not read images: Swage found this by checking {model}. \
+                 If it is wrong, open the model's row in Settings → Providers and set Reads \
+                 images yourself, or press Check again"
+            ),
+            None => "the selected model does not read images".to_owned(),
+        })
     }
 
     /// Whether the adapter maps image parts at all.

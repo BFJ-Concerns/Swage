@@ -11,7 +11,7 @@ use super::{
     configuration_hierarchy, is_default_context_assembly,
 };
 
-use crate::plugin::slot::{PluginSlot, slot_for_plugin, slot_variant};
+use crate::plugin::slot::{PluginSlot, slot_for_draw, slot_variant};
 use crate::turn_graph::ActiveGraph;
 use crate::turn_graph::execution::StepInvocation;
 use crate::turn_graph::steps::{StepRunner, StepTurn};
@@ -95,7 +95,7 @@ impl<'a> ContextProgram<'a> {
                     Some(topic_id),
                 )
                 .await;
-                match slot_for_plugin(state, &draw.name, context, Some(topic_id)) {
+                match slot_for_draw(state, &draw, context, Some(topic_id)) {
                     Ok(slot) => (Some(slot), draw.refusal),
                     Err(reason) => (None, Some(super::after_reason(draw.refusal, reason))),
                 }
@@ -178,7 +178,7 @@ impl ContextProgram<'_> {
             };
             let edited = after
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let composed: swage_protocol::plugin::ContextProgramOutput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     let messages = composed
@@ -298,7 +298,7 @@ impl ContextProgram<'_> {
             };
             let returned = steps
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let returned: ContextProgramInput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     accept_input(held, &given, returned, settings.tokeniser, &step.id)
@@ -349,7 +349,7 @@ impl ContextProgram<'_> {
             .await
         {
             Ok(output) => {
-                self.account.served = format!("plugin {}", slot.plugin);
+                self.account.served = slot.served_as();
                 output
             }
             Err(error) => {

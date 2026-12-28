@@ -73,7 +73,7 @@ parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}
 }
 # Stand-ins for the programs that keep a conversation themselves. Each answers
 # in the conversation it is told to go on with or in one it begins, and notes
-# which beside itself.
+# which beside itself, with the instructions and the prompt it was handed.
 PROGRAMS = {
     "claude": ("claude-subscription", """#!/usr/bin/env python3
 import json, sys, uuid
@@ -87,8 +87,9 @@ if args[-1] == "status":
 asked = sys.stdin.read()
 began = "--resume" not in args
 conversation = str(uuid.uuid4()) if began else args[args.index("--resume") + 1]
+instructions = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
 with Path(__file__).with_suffix(".ran").open("a") as ran:
-    print(json.dumps([conversation, asked]), file=ran)
+    print(json.dumps([conversation, instructions, asked]), file=ran)
 for said in (
     {"type": "system", "subtype": "init", "session_id": conversation,
      "mcp_servers": [{"name": "session", "status": "connected"}]},
@@ -120,12 +121,14 @@ for line in sys.stdin:
         result = {"protocolVersion": 1}
     elif asked["method"] in ("session/new", "session/resume"):
         conversation = asked["params"].get("sessionId") or str(uuid.uuid4())
+        instructions = json.dumps(asked["params"]["_meta"])
         result = {"sessionId": conversation}
     elif asked["method"] == "session/set_config_option":
         result = {"configOptions": [{"id": "model", "currentValue": "stand-in"}]}
     elif asked["method"] == "session/prompt":
         with Path(__file__).with_suffix(".ran").open("a") as ran:
-            print(json.dumps([conversation, json.dumps(asked["params"])]), file=ran)
+            print(json.dumps([conversation, instructions, json.dumps(asked["params"])]),
+                  file=ran)
         say({"method": "session/update", "params": {"update": {
             "sessionUpdate": "agent_message_chunk", "messageId": "m1",
             "content": {"type": "text", "text": "@ANSWER@"}}}})
@@ -794,9 +797,11 @@ def install_programs(work):
 
 
 def upgrade_programs(work, old, new):
-    """Whether each program that keeps a conversation itself goes on in it,
-    and is told of a change made as Swage was upgraded to what it was told of
-    before. Nothing can bring a conversation back that was begun again."""
+    """Whether each program that keeps a conversation itself goes on in it and is
+    told of a change to its instructions made as Swage was upgraded. A release
+    that handed a program its instructions again, and no note of what changed
+    in them, kept no record of what it had been told. After one the program may
+    begin another conversation, handed what was said."""
     install_programs(work)
     guidance = work / "root" / "AGENTS.md"
     guidance.write_text("Release on Mondays.\n")
@@ -817,13 +822,18 @@ def upgrade_programs(work, old, new):
     lost = []
     for name in PROGRAMS:
         ran = (work / f"{name}.ran").read_text().splitlines()
-        (first, _), (second, told), (after, told_after) = map(json.loads, ran)
-        if first != second or "Tuesdays" not in told:
-            raise Failed(f"the earlier release did not go on in {name}'s conversation, "
-                         "telling it of a change")
-        kept = after == first and "Wednesdays" in told_after
-        print(f"  {'found' if kept else 'LOST '}  the conversation {name} keeps, "
-              "told of the latest change")
+        (first, *_), (second, instructions, prompt), after = map(json.loads, ran)
+        noted = "Tuesdays" in prompt
+        if first != second or not (noted or "Tuesdays" in instructions):
+            raise Failed(f"the earlier release did not go on in {name}'s conversation "
+                         "with the instructions as they stood")
+        conversation, instructions, prompt = after
+        goes_on = conversation == first
+        handed_on = not noted and ANSWER in instructions
+        told = "Wednesdays" in instructions + prompt
+        kept = told and (goes_on or handed_on)
+        print(f"  {'found' if kept else 'LOST '}  the conversation {name} keeps"
+              f"{', begun again with what was said in it' if kept and not goes_on else ''}")
         if not kept:
             lost.append(name)
     if lost:

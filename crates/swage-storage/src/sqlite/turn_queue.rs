@@ -286,7 +286,7 @@ fn enqueue_inputs(
 }
 
 /// The record of a Stop accepted for a turn, whatever ending its row takes.
-pub(super) const TURN_STOP_REQUESTED: &str = "stop_requested";
+pub const TURN_STOP_REQUESTED: &str = "stop_requested";
 
 /// Recheck the recorded chain in the transaction that takes the next step.
 /// A Stop is effective as soon as it is accepted, before the work has ended.
@@ -295,10 +295,13 @@ pub(super) fn resumption_stopped(
     options: &crate::model::QueuedTurnOptions,
 ) -> rusqlite::Result<bool> {
     for turn in &options.resume_turns {
+        // A message put back by a Stop runs again under the same id, and that
+        // Stop, from before the turn there is now, is not one of it.
         let stopped: bool = conn.query_row(
             "SELECT NOT EXISTS (SELECT 1 FROM turns WHERE id = ?1 AND state <> 'cancelled')
-                 OR EXISTS (SELECT 1 FROM audit_events WHERE entity_kind = 'turn'
-                            AND entity_id = ?1 AND event_kind = ?2)",
+                 OR EXISTS (SELECT 1 FROM audit_events e JOIN turns t ON t.id = ?1
+                            WHERE e.entity_kind = 'turn' AND e.entity_id = ?1
+                            AND e.event_kind = ?2 AND e.created_at >= t.created_at)",
             params![turn.to_string(), TURN_STOP_REQUESTED],
             |row| row.get(0),
         )?;

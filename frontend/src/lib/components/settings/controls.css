@@ -245,6 +245,11 @@
   color: var(--success);
 }
 
+:where(.settings-pane) .credential-status.problem {
+  border-color: color-mix(in srgb, var(--error) 50%, transparent);
+  color: var(--error);
+}
+
 :where(.settings-pane) .model-row {
   display: grid;
   grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr);

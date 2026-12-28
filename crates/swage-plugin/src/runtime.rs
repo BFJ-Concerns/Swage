@@ -120,6 +120,18 @@ pub trait PluginHost: Send + Sync {
         })
     }
 
+    /// Say what the tool call being served has done so far, for the person
+    /// watching it: each message takes the place of the last. A host that
+    /// serves no tool call refuses by name.
+    fn progress(&self, _message: &str) -> Result<(), HostCallFailure> {
+        Err(HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message:
+                "only a tool's handler can report progress: this invocation serves no tool call"
+                    .into(),
+        })
+    }
+
     /// A line the plugin wants in the host's log.
     fn log(&self, message: &str);
     /// The stop of the invocation this host serves, where it has one. When
@@ -771,7 +783,7 @@ async fn invoke(
 
 /// The host shim: evaluated after the cage and before the script. It takes
 /// the door the cage left, deletes it, and exposes `swage` — `provide` to
-/// register handlers, `log`, and one host function per grant the manifest
+/// register handlers, `log`, `progress`, and one host function per grant the manifest
 /// holds (`callTool`, `complete`, `context`, `runTurn`) — plus the kernel's
 /// own `__swagePlugin` entry points. A host function the manifest does not
 /// grant is absent, not stubbed.
@@ -829,6 +841,9 @@ fn host_shim(manifest: &PluginManifest) -> String {
         }),
         log(message) {
             unwrap(door.callSync("log", JSON.stringify(String(message))));
+        },
+        progress(message) {
+            unwrap(door.callSync("progress", JSON.stringify(String(message))));
         },
         async model() {
             return unwrap(await door.call("model", "null"));
@@ -1143,7 +1158,8 @@ fn ungranted(name: &str) -> String {
 /// Answer one host call for a plugin under `grants`: `callTool` runs
 /// `host.call_tool` under the `tools` grant. `complete`, `context` and
 /// `runTurn` reach the host under their grants, `model` reads the session's
-/// model, and `log` writes to the host's log. Other names are refused.
+/// model, `progress` says how far a tool call has got, and `log` writes to
+/// the host's log. Other names are refused.
 /// The reply is the envelope
 /// every door speaks — `{"ok": true, "value"}` or
 /// `{"ok": false, "error": {"name", "message"}}` — shared by the isolate's
@@ -1204,6 +1220,14 @@ pub(crate) async fn answer_host_call(
                 serde_json::from_str(payload).unwrap_or_else(|_| payload.to_owned());
             host.log(&message);
             ok(Value::Null)
+        }
+        "progress" => {
+            let message: String =
+                serde_json::from_str(payload).unwrap_or_else(|_| payload.to_owned());
+            match host.progress(&message) {
+                Ok(()) => ok(Value::Null),
+                Err(refusal) => failure(&refusal.name, refusal.message),
+            }
         }
         other => ungranted(other),
     }
@@ -1274,6 +1298,14 @@ impl HostCalls for PluginHostCalls {
                 mask_record_text(&mut message, &self.delivered());
                 serving.host.log(&message);
                 ok(Value::Null)
+            }
+            "progress" => {
+                let mut message: String = serde_json::from_str(&payload).unwrap_or(payload);
+                mask_record_text(&mut message, &self.delivered());
+                match serving.host.progress(&message) {
+                    Ok(()) => ok(Value::Null),
+                    Err(refusal) => failure(&refusal.name, refusal.message),
+                }
             }
             other => ungranted(other),
         }
@@ -2060,6 +2092,44 @@ mod tests {
             result,
             "undefined,undefined,undefined,undefined,undefined,undefined,undefined"
         );
+    }
+
+    #[tokio::test]
+    async fn a_script_says_how_far_its_call_has_got_only_where_a_call_is_served() {
+        #[derive(Default)]
+        struct ServingHost(Mutex<Vec<String>>);
+
+        #[async_trait]
+        impl PluginHost for ServingHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                unreachable!("the script calls no tool")
+            }
+            fn progress(&self, message: &str) -> Result<(), HostCallFailure> {
+                self.0.lock().unwrap().push(message.to_owned());
+                Ok(())
+            }
+            fn log(&self, _: &str) {}
+        }
+
+        let (runtime, elsewhere) = probe(
+            "",
+            r#"swage.provide.tool("probe", () => {
+                try { swage.progress("20 of 40"); return "told"; } catch (error) { return error.name; }
+            });"#,
+        )
+        .await;
+        let serving = Arc::new(ServingHost::default());
+        let told = runtime
+            .invoke_tool("probe", &json!({}), &context(), serving.clone())
+            .await
+            .expect("serves");
+        assert_eq!(told, "told");
+        assert_eq!(*serving.0.lock().unwrap(), ["20 of 40"]);
+        let refused = runtime
+            .invoke_tool("probe", &json!({}), &context(), elsewhere)
+            .await
+            .expect("serves");
+        assert_eq!(refused, "HostCapabilityError");
     }
 
     #[tokio::test]

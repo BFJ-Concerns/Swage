@@ -127,7 +127,8 @@ pub(crate) async fn save_under_lock(
         .check_saved_approvals(state, &before, recorded.as_ref(), &partial, &running)
         .await?;
     let prior = resolved.prior_reading(state, &before, recorded).await?;
-    if stored != overrides_from_partial(&partial) {
+    let written = overrides_from_partial(&partial);
+    if stored != written {
         write_partial(&file.path, &file.level, &partial).await?;
     }
 
@@ -136,12 +137,16 @@ pub(crate) async fn save_under_lock(
     }
 
     let current = resolved.reading(state).await?;
-    if recorded_settings(&prior)? == recorded_settings(&current)?
-        && serde_json::to_value(&prior.response.overrides).map_err(snapshot_error)?
-            == serde_json::to_value(&current.response.overrides).map_err(snapshot_error)?
-    {
+    let as_recorded = recorded_settings(&prior)? == recorded_settings(&current)?
+        && prior.response.overrides == current.response.overrides;
+    let (prior, change) = if !as_recorded {
+        (&prior, describe_change(&prior, &current))
+    } else if stored != written {
+        // The save took back a hand edit nothing had recorded yet.
+        (&before, describe_file_change(&stored, &written)?)
+    } else {
         return Ok((current.response, None));
-    }
+    };
     let _ = state
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
@@ -157,9 +162,8 @@ pub(crate) async fn save_under_lock(
             source,
             session_id,
             summary: &format!(
-                "security settings saved for {}: {}",
-                resolved.describe(),
-                describe_change(&prior, &current)
+                "security settings saved for {}: {change}",
+                resolved.describe()
             ),
             prior_state: Some(prior.record()?),
             new_state: Some(current.record()?),
@@ -741,20 +745,18 @@ impl ResolvedScope {
     async fn reading(&self, state: &AppState) -> Result<Reading, ApiError> {
         let (config, layers, mut bundles, inherited, local_grants) =
             self.configuration(state).await?;
-        let effective = EffectiveSecurityChecks {
-            sandbox_enabled: config.sandbox.enabled,
-            sandbox_network: config.sandbox.network,
-            require_approval: config.runtime.tools.permissions.require_approval.clone(),
-            access_gate: config.server.access,
-            permission_preset: config.permission_preset,
-            waits_for_yes: config.waits_for_yes.to_vec(),
-            ask_before_changes: config.ask_before_changes,
-            questions_skipped: config.dangerously_skip_permissions
-                || state.config.dangerously_skip_permissions,
-            local_sockets: config.sandbox.local_sockets.clone(),
-            egress_hosts: config.sandbox.egress_hosts.clone(),
-            browser_hosts: config.runtime.tools.browser.allow_hosts.clone(),
-            environment_passthrough: config.sandbox.environment_passthrough.clone(),
+        let mut effective = checks_of(&config);
+        // A bypass the gateway started with holds until it stops, whatever
+        // the file says since.
+        effective.questions_skipped |= state.config.dangerously_skip_permissions;
+        // A topic's or an agent's file is in force as it stands.
+        let file = self.file();
+        let after_restart = if file.scope == SettingsScope::Install {
+            let written = read_partial(&file.path, &file.level).await?;
+            let checks = checks_of(&swage_config::merge::resolve(written));
+            (checks != effective).then_some(checks)
+        } else {
+            None
         };
         let gated_tools = gated_tools(
             state,
@@ -790,6 +792,7 @@ impl ResolvedScope {
                 effective,
                 overrides,
                 relaxed,
+                after_restart,
             },
             gated_tools,
             local_grants,
@@ -913,6 +916,7 @@ impl ResolvedScope {
                 effective: shipped_defaults(),
                 overrides: SecurityOverrides::default(),
                 relaxed: Vec::new(),
+                after_restart: None,
             },
             approval_bundles: if install {
                 swage_config::ToolPermissionConfig::default().bundles
@@ -1047,6 +1051,7 @@ impl ResolvedScope {
                 effective,
                 overrides,
                 relaxed,
+                after_restart: None,
             },
             gated_tools,
             local_grants,
@@ -1062,6 +1067,24 @@ fn available_tools(state: &AppState, config: &swage_config::ResolvedConfig) -> V
     let mut names = state.tool_names();
     names.extend(config.runtime.tools.permissions.bundles.keys().cloned());
     names.into_iter().collect()
+}
+
+/// The security checks as `config` sets them.
+fn checks_of(config: &swage_config::ResolvedConfig) -> EffectiveSecurityChecks {
+    EffectiveSecurityChecks {
+        sandbox_enabled: config.sandbox.enabled,
+        sandbox_network: config.sandbox.network,
+        require_approval: config.runtime.tools.permissions.require_approval.clone(),
+        access_gate: config.server.access,
+        permission_preset: config.permission_preset,
+        waits_for_yes: config.waits_for_yes.to_vec(),
+        ask_before_changes: config.ask_before_changes,
+        questions_skipped: config.dangerously_skip_permissions,
+        local_sockets: config.sandbox.local_sockets.clone(),
+        egress_hosts: config.sandbox.egress_hosts.clone(),
+        browser_hosts: config.runtime.tools.browser.allow_hosts.clone(),
+        environment_passthrough: config.sandbox.environment_passthrough.clone(),
+    }
 }
 
 /// The shipped defaults every relaxation is measured against.
@@ -1407,6 +1430,34 @@ fn describe_change(prior: &Reading, current: &Reading) -> String {
     changes.join(", ")
 }
 
+/// How the overrides a scope's file holds went from `before` to `after`,
+/// each setting by the name it has there.
+fn describe_file_change(
+    before: &SecurityOverrides,
+    after: &SecurityOverrides,
+) -> Result<String, ApiError> {
+    let value = |held| serde_json::to_value(held).map_err(snapshot_error);
+    let (before, after) = (value(before)?, value(after)?);
+    let names: std::collections::BTreeSet<_> = [&before, &after]
+        .into_iter()
+        .filter_map(|held| held.as_object())
+        .flat_map(|held| held.keys())
+        .collect();
+    let told = |held: &serde_json::Value| match held {
+        serde_json::Value::Null => "nothing".to_owned(),
+        held => held.to_string(),
+    };
+    let changes: Vec<_> = names
+        .into_iter()
+        .map(|name| (name, &before[name.as_str()], &after[name.as_str()]))
+        .filter(|(_, before, after)| before != after)
+        .map(|(name, before, after)| {
+            format!("{name} changed from {} to {}", told(before), told(after))
+        })
+        .collect();
+    Ok(format!("in its configuration file, {}", changes.join(", ")))
+}
+
 /// What joined and left the list called `name`, or nothing where it holds
 /// the same entries.
 fn describe_list_change(name: &str, before: &[String], after: &[String]) -> Option<String> {
@@ -1537,6 +1588,12 @@ fn security_edits(
             }
             if let (Some(original), Some(edit)) = (read.$field, &mut file.$field) {
                 let current = stored.$field.as_ref().unwrap_or(&inherited.$field);
+                // Where the file holds no list, a reading gives the one that
+                // runs. A hand edit can leave that apart from the default the
+                // file now stands for, and the edit is still of what was read.
+                let read_as_running = install
+                    && stored.$field.is_none()
+                    && original == before.effective.$field;
                 if let Some(entries) = edit {
                     if install {
                         running.$field = Some(Some(edited_list(
@@ -1544,10 +1601,11 @@ fn security_edits(
                             entries,
                             &before.effective.$field,
                             $key,
+                            false,
                         )?));
                     }
-                    *entries = edited_list(&original, entries, current, $key)?;
-                } else if current != &original {
+                    *entries = edited_list(&original, entries, current, $key, read_as_running)?;
+                } else if current != &original && !read_as_running {
                     // A reset removes the override the person saw. The
                     // running list can legitimately differ from that one.
                     return Err(ApiError::conflict(
@@ -1565,11 +1623,15 @@ fn security_edits(
     Ok((file, running))
 }
 
+/// The changes from `original` to `edited`, made to `current`. An entry that
+/// `current` holds otherwise than `original` was changed by someone else and
+/// refuses the edit, unless `settles` says the edit is to decide it.
 fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
     original: &[T],
     edited: &[T],
     current: &[T],
     key: fn(&T) -> &K,
+    settles: bool,
 ) -> Result<Vec<T>, ApiError> {
     if original == current {
         return Ok(edited.to_vec());
@@ -1582,12 +1644,15 @@ fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
         }
         let present = result.iter().position(|entry| key(entry) == key(old));
         match (present, next) {
-            (Some(index), Some(entry)) if &result[index] == old || &result[index] == entry => {
+            (Some(index), Some(entry))
+                if settles || &result[index] == old || &result[index] == entry =>
+            {
                 result[index] = entry.clone();
             }
-            (Some(index), None) if &result[index] == old => {
+            (Some(index), None) if settles || &result[index] == old => {
                 result.remove(index);
             }
+            (None, Some(entry)) if settles => result.push(entry.clone()),
             (None, None) => {}
             _ => {
                 return Err(ApiError::conflict(format!(
@@ -1599,7 +1664,11 @@ fn edited_list<T: Clone + PartialEq, K: PartialEq + std::fmt::Display + ?Sized>(
     }
     for added in edited {
         if !original.iter().any(|entry| key(entry) == key(added)) && !result.contains(added) {
-            if result.iter().any(|entry| key(entry) == key(added)) {
+            if let Some(held) = result.iter_mut().find(|entry| key(entry) == key(added)) {
+                if settles {
+                    *held = added.clone();
+                    continue;
+                }
                 return Err(ApiError::conflict(format!(
                     "A different rule for '{}' was added elsewhere.",
                     key(added)
@@ -2192,6 +2261,135 @@ mod tests {
         assert!(reset.effective.require_approval.is_empty());
     }
 
+    /// The file holds no list, so a reading gives the one that still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_removed_by_hand_can_be_edited_and_reset_from_a_fresh_reading() {
+        use serde_json::json;
+        for reset in [true, false] {
+            let (state, storage, root) = fixture().await;
+            let (dispatcher, context) = granted_tool(&state, &storage).await;
+            let call = |args| dispatcher.dispatch(KIND, args, &context, AGENT);
+            let install = |body| {
+                let request = serde_json::from_value(body).unwrap();
+                save_security_settings(&state, SettingsScope::Install, request)
+            };
+            install(json!({
+                "local_sockets":["/live"], "egress_hosts":["live.test"],
+                "require_approval":[{"tool":"shell","timeout":12}, "file_write"]
+            }))
+            .await
+            .unwrap();
+            let path = root.path().join("config.toml");
+            std::fs::write(&path, "").unwrap();
+            let read = call(json!({"action":"read","scope":"install"}))
+                .await
+                .unwrap()
+                .result;
+            assert_eq!(read["overrides"], json!({}));
+            let lists = |of: &serde_json::Value| {
+                json!({
+                    "local_sockets": of["local_sockets"], "egress_hosts": of["egress_hosts"],
+                    "require_approval": of["require_approval"]
+                })
+            };
+            let baseline = lists(&read["effective"]);
+            let mut save = json!({"action":"save","scope":"install","list_baseline":baseline});
+            let edit = if reset {
+                json!({"local_sockets":null,"egress_hosts":null,"require_approval":null})
+            } else {
+                json!({"local_sockets":[],"egress_hosts":["live.test","new.test"],
+                    "require_approval":[{"tool":"shell","timeout":24}]})
+            };
+            save.as_object_mut()
+                .unwrap()
+                .extend(edit.as_object().unwrap().clone());
+            let saved = call(save).await.unwrap().result;
+            let loaded = swage_config::load_running_config_from(root.path()).unwrap();
+            if reset {
+                assert_eq!(
+                    lists(&saved["effective"]),
+                    lists(&json!(shipped_defaults()))
+                );
+                assert_eq!(saved["overrides"], json!({}));
+                assert_eq!(saved.get("after_restart"), None);
+                continue;
+            }
+            assert_eq!(
+                lists(&saved["effective"]),
+                json!({"local_sockets":[],"egress_hosts":["live.test","new.test"],
+                    "require_approval":[{"tool":"shell","timeout":24,"timeout_policy":null}]})
+            );
+            assert!(loaded.sandbox.local_sockets.is_empty());
+            assert_eq!(loaded.sandbox.egress_hosts, ["new.test"]);
+            let approvals = json!(loaded.runtime.tools.permissions.require_approval);
+            let written = approvals.as_array().unwrap();
+            assert!(
+                written.contains(&json!({"tool":"shell","timeout":24,"timeout_policy":null})),
+                "{approvals}"
+            );
+            assert!(!written.contains(&json!("file_write")), "{approvals}");
+            // The person's hand edit since this reading stands.
+            std::fs::write(&path, "[sandbox]\negress_hosts=['theirs.test']\n").unwrap();
+            let stale = json!({"action":"save","scope":"install",
+                "list_baseline":{"egress_hosts":["live.test","new.test"]},"egress_hosts":null});
+            let error = call(stale).await.unwrap_err().to_string();
+            assert!(error.contains("changed elsewhere"), "{error}");
+        }
+    }
+
+    /// A save that takes a hand edit back changes what a restart loads,
+    /// though what runs and what was last recorded stay as they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_over_an_unrecorded_hand_edit_is_recorded_and_announced() {
+        use serde_json::json;
+        let (state, storage, root) = fixture().await;
+        let install = |body| {
+            let request = serde_json::from_value(body).unwrap();
+            save_security_settings(&state, SettingsScope::Install, request)
+        };
+        install(json!({"egress_hosts":["mine.test"]}))
+            .await
+            .unwrap();
+        let path = root.path().join("config.toml");
+        std::fs::write(&path, "[sandbox]\negress_hosts=['theirs.test']\n").unwrap();
+        let waiting = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        assert_eq!(waiting.effective.egress_hosts, ["mine.test"]);
+        assert_eq!(waiting.after_restart.unwrap().egress_hosts, ["theirs.test"]);
+        let mut signals = state.broadcast.subscribe();
+        let saved = install(json!({"egress_hosts":["mine.test"]}))
+            .await
+            .unwrap();
+        assert!(saved.after_restart.is_none());
+        assert!(matches!(
+            signals.try_recv(),
+            Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+        ));
+        let changes = storage
+            .list_audit_events_filtered(swage_storage::AuditEventFilter {
+                entity_kind: Some(KIND.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        let change = changes
+            .iter()
+            .find(|change| change.summary.contains("theirs.test"))
+            .expect("the save over the hand edit is on record");
+        assert!(change.summary.contains("mine.test"), "{}", change.summary);
+        assert_eq!(
+            change.metadata["prior_state"]["overrides"]["egress_hosts"],
+            json!(["theirs.test"])
+        );
+        // Saving the same again changes nothing and says nothing.
+        install(json!({"egress_hosts":["mine.test"]}))
+            .await
+            .unwrap();
+        assert!(signals.try_recv().is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn editing_a_timeout_cannot_undo_another_edit_to_the_rule() {
         use serde_json::json;
@@ -2462,6 +2660,7 @@ mod tests {
             "restart_required",
             "can_restart",
             "agent_set_addresses",
+            "provider_problems",
             "revision",
         ] {
             fields.remove(field);
@@ -3412,6 +3611,30 @@ mod tests {
                  approval prompts relaxed"
             )
         );
+    }
+
+    /// The gateway keeps the bypass it started with until it stops, and the
+    /// file decides what the next start does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_bypass_taken_out_of_the_file_ends_at_the_restart() {
+        let (mut state, _storage, root) = fixture().await;
+        let mut started = state.active_config();
+        started.dangerously_skip_permissions = true;
+        *state.runtime_config.write().unwrap() = started.clone();
+        state.config = started;
+        let path = root.path().join("config.toml");
+        std::fs::write(&path, "dangerously_skip_permissions = true").unwrap();
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        assert!(reading.effective.questions_skipped);
+        assert_eq!(reading.after_restart, None);
+        std::fs::write(&path, "").unwrap();
+        let reading = read_security_settings(&state, SettingsScope::Install)
+            .await
+            .unwrap();
+        assert!(reading.effective.questions_skipped);
+        assert!(!reading.after_restart.unwrap().questions_skipped);
     }
 
     #[tokio::test(flavor = "multi_thread")]

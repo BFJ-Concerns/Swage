@@ -290,11 +290,12 @@ pub(crate) async fn refresh_every_listing(
         .map(|(id, _)| id)
         .collect();
     provider_ids.sort();
+    let work = swage_provider::live_work::LiveWork::current().unwrap_or_default();
     for provider_id in provider_ids {
         keys.forget_changed().await;
         let read = tokio::select! {
             () = shutdown.cancelled() => return,
-            read = fetch_listing(state, keys, provider_id) => read,
+            read = work.clone().within(fetch_listing(state, keys, provider_id)) => read,
         };
         if let Err(error) = match read {
             Ok((read, provider, listing)) => {
@@ -330,7 +331,9 @@ async fn fetch_listing(
     let provider =
         provider_for_discovery(&state.config_root, &config.providers, provider_id).await?;
     let read = state.listing_reads.begin();
-    let listing = super::list_models(state, keys, provider_id, &provider, None).await?;
+    let standing = state.provider_standings.of(provider_id, &provider);
+    let listing = super::list_models(state, keys, provider_id, &provider, None).await;
+    let listing = super::note_listing(state, &standing, provider_id, &provider, listing)?;
     Ok((read, provider, listing))
 }
 

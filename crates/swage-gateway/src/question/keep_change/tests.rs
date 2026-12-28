@@ -503,9 +503,8 @@ async fn stopped_save(provider: bool) {
     use swage_tool::tool::Tool;
 
     let gateway = started().await;
-    let (writing, resume) = crate::settings::config_write_pause::before_write(
-        gateway.state.config_root.join("config.toml"),
-    );
+    let path = gateway.state.config_root.join("config.toml");
+    let (checking, checked) = crate::settings::config_write_pause::before_write(path.clone());
     let save = async {
         if provider {
             crate::tool::model_provider::ModelProviderTool
@@ -527,10 +526,21 @@ async fn stopped_save(provider: bool) {
             .await;
         }
     };
-    tokio::select! {
-        result = writing => result.unwrap(),
-        () = save => panic!("the save should still be writing"),
-    }
+    // A save is its caller's until its checks are done, and goes on by itself
+    // from its first write.
+    let resume = {
+        let reached_write = async {
+            checking.await.unwrap();
+            let (writing, resume) = crate::settings::config_write_pause::before_write(path);
+            checked.send(()).unwrap();
+            writing.await.unwrap();
+            resume
+        };
+        tokio::select! {
+            resume = reached_write => resume,
+            () = save => panic!("the save should still be writing"),
+        }
+    };
     resume.send(()).unwrap();
     drop(gateway.state.config_updates.lock().await);
     assert_eq!(model_of(&gateway).await.as_deref(), Some("local:second"));

@@ -121,6 +121,9 @@ pub enum AgentEvent {
         display_summary: Option<String>,
     },
 
+    /// A running tool call said what it has done so far.
+    ToolProgress { call_id: String, message: String },
+
     /// A tool call has finished.
     ToolEnd {
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,

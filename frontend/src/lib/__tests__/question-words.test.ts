@@ -31,6 +31,15 @@ describe("the words for a question about a tool call", () => {
     };
     expect(allowedWords(subject)).toBe("Enter the secret Library card on https://example.org");
   });
+
+  it("says what may be done with a folder, and names a login and another machine", () => {
+    const words = (item: object, machine?: string) =>
+      allowedWords({ kind: "resource", resource: { item, machine } } as never);
+    expect(words({ kind: "folder", path: "/srv/notes", access: "read" })).toBe("Read /srv/notes");
+    expect(words({ kind: "folder", path: "/srv/notes", access: "write" })).toBe("Read and write /srv/notes");
+    expect(words({ kind: "login", name: "mail" })).toContain("mail");
+    expect(words({ kind: "login", name: "mail" }, "laptop")).toContain("laptop");
+  });
 });
 
 describe("the words for an answer", () => {

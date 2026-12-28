@@ -192,7 +192,7 @@ impl UrlFetchTool {
             .downcast_ref::<crate::tool_executor::GatewayToolContext>();
         let (Some(access), Some(host)) = (gateway.and_then(|g| g.access()), url.host_str()) else {
             return match blocked {
-                Some(reason) => Err(self.fetch_error(reason)),
+                Some(private) => Err(self.fetch_error(private.words)),
                 None => Ok(Destination::Public),
             };
         };
@@ -202,9 +202,9 @@ impl UrlFetchTool {
         let destination = match blocked {
             None if !access.now().await.waits_for_a_yes(&site) => return Ok(Destination::Public),
             None => Destination::Public,
-            Some(reason) => {
+            Some(private) => {
                 let Some(state) = gateway.and_then(|g| g.app_state()) else {
-                    return Err(self.fetch_error(reason));
+                    return Err(self.fetch_error(private.words));
                 };
                 if let Some(port) = state.gateway_port {
                     let own = crate::browser::OwnPort::default();
@@ -675,21 +675,42 @@ pub(crate) async fn ensure_url_target_is_safe(
     parsed_url: &reqwest::Url,
     tool_name: &str,
 ) -> Result<(), ToolError> {
+    check_url_target(parsed_url, tool_name, std::convert::identity).await
+}
+
+/// Let a caller explain how to allow a local destination. A failed lookup
+/// or an unreadable interface list does not establish that it is local.
+pub(crate) async fn check_url_target(
+    parsed_url: &reqwest::Url,
+    tool_name: &str,
+    local: impl Fn(String) -> String,
+) -> Result<(), ToolError> {
     match private_destination(parsed_url, tool_name).await? {
         None => Ok(()),
-        Some(message) => Err(ToolError::ExecutionFailed {
+        Some(private) => Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
-            message,
+            message: if private.established {
+                local(private.words)
+            } else {
+                private.words
+            },
         }),
     }
 }
 
-/// How `parsed_url` leads to this machine or a private network, in words;
-/// `None` for a public address.
+/// How an address leads to this machine or a private network.
+struct PrivateDestination {
+    words: String,
+    /// Whether it is known to, and not only taken to where Swage cannot tell.
+    established: bool,
+}
+
+/// How `parsed_url` leads to this machine or a private network; `None` for a
+/// public address.
 async fn private_destination(
     parsed_url: &reqwest::Url,
     tool_name: &str,
-) -> Result<Option<String>, ToolError> {
+) -> Result<Option<PrivateDestination>, ToolError> {
     let host = parsed_url
         .host()
         .ok_or_else(|| ToolError::InvalidParameters {
@@ -712,9 +733,10 @@ async fn private_destination(
     };
 
     if is_blocked_hostname(host) {
-        return Ok(Some(format!(
-            "Blocked private or metadata destination: {host}"
-        )));
+        return Ok(Some(PrivateDestination {
+            words: format!("Blocked private or metadata destination: {host}"),
+            established: true,
+        }));
     }
 
     let resolved = tokio::net::lookup_host((host, port))
@@ -727,8 +749,8 @@ async fn private_destination(
     let mut saw_address = false;
     for addr in resolved {
         saw_address = true;
-        if let Some(message) = private_address(addr.ip()) {
-            return Ok(Some(message));
+        if let Some(private) = private_address(addr.ip()) {
+            return Ok(Some(private));
         }
     }
 
@@ -748,25 +770,34 @@ fn is_blocked_hostname(host: &str) -> bool {
         .any(|blocked| host.eq_ignore_ascii_case(blocked))
 }
 
-fn private_address(ip: IpAddr) -> Option<String> {
+fn private_address(ip: IpAddr) -> Option<PrivateDestination> {
     if swage_provider::endpoint_reach::is_private_or_metadata_address(ip) {
-        return Some(format!("Blocked private or metadata destination: {ip}"));
+        return Some(PrivateDestination {
+            words: format!("Blocked private or metadata destination: {ip}"),
+            established: true,
+        });
     }
     match swage_provider::own_addresses::leads_here(ip) {
         Ok(false) => None,
-        Ok(true) => Some(format!("Blocked destination on this machine: {ip}")),
-        Err(error) => Some(format!(
-            "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
-        )),
+        Ok(true) => Some(PrivateDestination {
+            words: format!("Blocked destination on this machine: {ip}"),
+            established: true,
+        }),
+        Err(error) => Some(PrivateDestination {
+            words: format!(
+                "Blocked destination {ip}: Swage could not read the network addresses of the machine it runs on, so it cannot tell whether this is one of them: {error}"
+            ),
+            established: false,
+        }),
     }
 }
 
 fn ensure_public_ip(ip: IpAddr, tool_name: &str) -> Result<(), ToolError> {
     match private_address(ip) {
         None => Ok(()),
-        Some(message) => Err(ToolError::ExecutionFailed {
+        Some(private) => Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
-            message,
+            message: private.words,
         }),
     }
 }

@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 pub(crate) use page::{ClosedPage, Ending, PersonPage};
 pub(super) use page::{HiddenOnDocument, keep_fields_drawn_again};
-use page::{Leaving, web_address};
+use page::{Leaving, Still, web_address};
 
 use super::session_pages::PageUse;
 use super::{
@@ -198,6 +198,17 @@ impl BrowserHost {
         pages
     }
 
+    /// Reserve the underlying page before the close can release its slot.
+    pub(crate) async fn settling_page(
+        &self,
+        id: Uuid,
+        runtime: &super::lifecycle::BrowserRuntime,
+    ) -> Result<Arc<Uuid>, PersonPageError> {
+        let pages = self.with_person.lock().await;
+        let page = pages.get(&id).ok_or(PersonPageError::Closed)?;
+        Ok(runtime.settling_page(page.page_id))
+    }
+
     /// The person is done with a page. `finished` hands a conversation's page
     /// back to its agent, which may then read the site it is on: they gave it
     /// that page. One that cannot be handed back as it stands stays theirs.
@@ -206,22 +217,22 @@ impl BrowserHost {
         id: Uuid,
         finished: bool,
     ) -> Result<ClosedPage, PersonPageError> {
-        let leaving = if finished {
-            let page = self.person_page(id).await?;
-            if page.session_id.is_some() {
-                page.may_be_handed_back().await?;
-            }
-            Leaving::Finished
-        } else {
-            Leaving::NotFinished
+        if !finished {
+            return self.end_person_page(id, Leaving::NotFinished, None).await;
+        }
+        let page = self.person_page(id).await?;
+        let still = match page.session_id {
+            Some(_) => Some(page.may_be_handed_back().await?),
+            None => None,
         };
-        self.end_person_page(id, leaving).await
+        self.end_person_page(id, Leaving::Finished, still).await
     }
 
     async fn end_person_page(
         &self,
         id: Uuid,
         leaving: Leaving,
+        still: Option<Still>,
     ) -> Result<ClosedPage, PersonPageError> {
         let page = self
             .with_person
@@ -230,7 +241,22 @@ impl BrowserHost {
             .remove(&id)
             .ok_or(PersonPageError::Closed)?;
         let given = |session_id: Uuid, host| self.give_site(&session_id.to_string(), host);
-        Ok(page.close(leaving, KEPT_FOR_AGENT, given).await)
+        Ok(page.close(leaving, still, KEPT_FOR_AGENT, given).await)
+    }
+
+    /// A pending sign-in keeps its page reserved, even before the person
+    /// opens it. The slot goes away with that browser.
+    pub(crate) async fn has_sign_in_page(&self, session: Uuid, id: Uuid) -> bool {
+        let slot = self
+            .lifecycle
+            .lock()
+            .await
+            .sessions
+            .running(&session.to_string());
+        match slot {
+            Some(slot) => slot.holds(id).await,
+            None => false,
+        }
     }
 
     /// Close the pages the person left open and has not looked at for
@@ -247,7 +273,7 @@ impl BrowserHost {
         };
         let mut closed = Vec::new();
         for id in left {
-            match self.end_person_page(id, Leaving::Unused).await {
+            match self.end_person_page(id, Leaving::Unused, None).await {
                 Ok(page) => closed.push(page),
                 Err(error) => debug!(%error, "a page left open had closed already"),
             }
@@ -266,6 +292,7 @@ pub(crate) enum Taken {
 /// The page a call has asked the person to use, kept open while they are
 /// asked.
 pub(crate) struct AskedPage {
+    pub(crate) id: Uuid,
     /// The origin of the page.
     pub(crate) site: String,
     /// The site above is the page's alone when the message has none.
@@ -290,7 +317,7 @@ impl BrowserTurn {
             .sessions
             .existing(&self.session_id)?
             .ok_or_else(|| refused(hand_over_definition::NO_PAGE).before_execution())?;
-        let (site, unknown_message_site) = page
+        let (id, site, unknown_message_site) = page
             .clone()
             .run(self.page_idle, async |slot| {
                 let page = slot
@@ -307,11 +334,12 @@ impl BrowserTurn {
                 if mask_record_text(&mut site, &self.page_secrets(page)) {
                     return Err(refused(hand_over_definition::SECRET_ADDRESS));
                 }
-                Ok((site, unknown))
+                Ok((page.id, site, unknown))
             })
             .await
             .map_err(ToolError::before_execution)?;
         Ok(AskedPage {
+            id,
             site,
             unknown_message_site,
             with_person: page.with_person(),
@@ -386,6 +414,7 @@ pub(crate) async fn record_closed(storage: &dyn Storage, page: &ClosedPage) {
                 Ending::HandedBack | Ending::Finished | Ending::NotReturned
             ),
             "handed_back": page.ending == Ending::HandedBack,
+            "agent_pictures_withheld": page.agent_pictures_withheld,
             "left_unused": page.ending == Ending::LeftUnused,
             "open_seconds": page.open_for.as_secs(),
         }),

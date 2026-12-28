@@ -21,6 +21,7 @@
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
+  import type { ProviderProblem } from "../../protocol/ProviderProblem";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import type { SecretResponse } from "../../protocol/SecretResponse";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
@@ -47,8 +48,8 @@
     listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
     startsOpen?: boolean;
-    /** Whether the provider's endpoint refused the key the provider uses now. */
-    keyRefused?: boolean;
+    /** What stops the provider being used, as last found. */
+    problem?: ProviderProblem;
     keyUnavailable?: string;
     /** The other providers, by name, that use the saved key this one uses. */
     savedKeySharedWith?: readonly string[];
@@ -67,7 +68,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: (id: string) => void; onend: (id: string) => void;
   }
 
-  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, signInAttempt, signInError, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, signInAttempt, signInError, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, problem, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -93,11 +94,15 @@
   // The gateway answers what a turn does with this provider's rows as the
   // page holds them, so a row just added or a protocol just changed shows
   // its own effort levels and earlier-reasoning control before any save.
+  function modelApi(model: ModelSettings): OpenAiApi | null {
+    if (provider.protocol !== "openai") return null;
+    return provider.api ?? (checkEndpoint ? model.answers?.api?.answer : null) ?? null;
+  }
   const capabilityRequest = $derived(JSON.stringify({
     protocol: provider.protocol,
     models: Object.fromEntries(models.map(([key, model]) => [key, {
       model_id: model.model_id,
-      api: provider.protocol === "openai" ? provider.api ?? model.answers?.api?.answer ?? null : null,
+      api: modelApi(model),
       effort: model.capabilities?.effort ?? null,
       effort_parameters: model.capabilities?.effort_parameters ?? null,
       listed_effort: model.listed?.effort ?? null,
@@ -189,9 +194,11 @@
   // The key the provider uses now, in a word or two for its heading and
   // beside its field.
   const removed = $derived(!saved && (draftHeld || !!reviewKey));
-  const keyProblem = $derived(keyRefused || !!keyUnavailable);
+  const hasKeyChoice = $derived(Boolean(provider.api_key_secret_ref || provider.api_key_env));
+  const keyRefused = $derived(problem === "key_refused" && (hasKeyChoice || !!savedProvider?.has_credential));
+  const keyProblem = $derived(keyRefused || problem === "key_unavailable");
   const credentialSource = $derived(removed ? "Provider removed"
-    : keyUnavailable ? "Key unavailable" : keyRefused ? "Key refused"
+    : problem === "key_unavailable" ? "Key unavailable" : keyRefused ? "Key refused" : problem === "key_refused" ? "Key needed"
     : savedProvider?.api_key_secret_ref
       ? currentSecret?.backend_kind === "managed" ? "Key stored"
         : currentSecret?.backend_kind === "env" ? "Key from the environment"
@@ -202,6 +209,9 @@
     if (!pendingKey && !reviewKey) return credentialSource;
     return isPersisting && baseUrlDraft === undefined && !reviewKey && !draftHeld ? "Saving the key…" : "Key not saved yet";
   });
+  // The heading is all a closed section shows, so what stops the provider
+  // being used stands there in place of where its key comes from.
+  const headingStatus = $derived(problem === "not_reached" && !removed ? "Cannot connect" : credentialSource);
   // The same, in a sentence: which key it is and where it is kept.
   const credentialInUse = $derived.by(() => {
     if (removed) return "This provider was removed and uses no key.";
@@ -234,7 +244,6 @@
         : selectedSecret || provider.api_key_env
           ? "Paste a key to store one for this provider in its place; the key in use now stays where it is kept."
           : "Paste a key to store one for this provider.");
-  const hasKeyChoice = $derived(Boolean(provider.api_key_secret_ref || provider.api_key_env));
   // The other keys Swage holds that this provider could use in place of its own.
   const otherSecrets = $derived(secrets.filter((secret) => secret.reference !== provider.api_key_secret_ref
     && (secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id))));
@@ -246,6 +255,13 @@
   function setApi(value: OpenAiApi | ""): void {
     provider.protocol = "openai";
     provider.api = value || undefined;
+    // An explicit switch changes every row. Discovery alone leaves the
+    // preference intact in case the model later uses Chat Completions.
+    if (value === "responses") {
+      for (const [, model] of models) {
+        if (model.capabilities?.instruction_layout) model.capabilities.instruction_layout = undefined;
+      }
+    }
   }
   const advancedSet = $derived((speaksOpenAi && apiByHand !== "") || (provider.plaintext_credentials ?? "warn") !== "warn");
   /** Take what is typed in the key's field as the provider's new key. */
@@ -351,7 +367,7 @@
         <h2>{displayName}</h2>
         <span class="provider-meta-line"><span class="meta-protocol">{kindLabel}</span>{#if provider.base_url}<span class="meta-endpoint">{provider.base_url}</span>{/if}<span>{offeredModels} {offeredModels === 1 ? "model" : "models"} offered</span></span>
       </span>
-      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !keyProblem}>{program ? signInWords : credentialSource}</span>
+      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !problem} class:problem={!program && !!problem && !removed}>{program ? signInWords : headingStatus}</span>
     </button>
   </div>
   {#if !collapsed}
@@ -412,10 +428,10 @@
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>{saved ? "Keep current key" : "Leave provider removed"}</button>
               </div>
             {/if}
-            {#if keyUnavailable}
-              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{keyUnavailable}</p>
+            {#if problem === "key_unavailable"}
+              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{keyUnavailable ?? "This key could not be read on the machine Swage runs on."}</p>
             {:else if keyRefused}
-              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
+              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
             {/if}
             {#if otherSecrets.length > 0 || hasKeyChoice}
               <div class="key-choices">
@@ -437,7 +453,11 @@
             <div class="setting">
               <div class="setting-text">
                 <label for={`provider-${id}-api`}>{settingsLabels["providers.*.api"]}</label>
-                <small id={`provider-${id}-api-help`}>Swage asks each model which of OpenAI's two APIs it answers before it is first used. Choose one here to use it for every model on this provider without asking.</small>
+                <small id={`provider-${id}-api-help`}>Swage asks each model which of OpenAI's two APIs it answers before it is first used. Choose one here to use it for every model on this provider without asking.
+                  {#if models.some(([, model]) => model.capabilities?.instruction_layout)}
+                    Choosing Responses clears the Chat Completions instruction layouts on this provider.
+                  {/if}
+                </small>
               </div>
               <div class="setting-control">
                 <select
@@ -481,7 +501,7 @@
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
-      <ProviderModelManagement protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId={() => edits.manualModels[id] ?? "", value => edits.manualModels[id] = value} {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement {modelApi} protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId={() => edits.manualModels[id] ?? "", value => edits.manualModels[id] = value} {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}

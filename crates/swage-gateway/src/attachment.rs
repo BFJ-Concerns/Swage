@@ -255,10 +255,10 @@ fn classify_attachment_kind(
             Ok(AttachmentKind::Document)
         }
         mime_type if is_image_mime_type(mime_type) => {
-            if !capabilities.vision() {
-                return Err(GatewayError::ValidationError(
-                    "vision ingestion is unavailable: the model this attachment would be given to reads no images".into(),
-                ));
+            if let Some(reason) = capabilities.images_refused() {
+                return Err(GatewayError::ValidationError(format!(
+                    "vision ingestion is unavailable: {reason}"
+                )));
             }
             Ok(AttachmentKind::Image)
         }

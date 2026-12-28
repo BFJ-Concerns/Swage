@@ -50,7 +50,7 @@ describe("ActivityRecord", () => {
   it("opens the model calls of the session its address asks for without reading audit history", async () => {
     vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
     vi.mocked(fetchModelCalls).mockResolvedValue({
-      calls: [], sessions: [{ id: "session-1", agent_id: "assistant", origin: { kind: "direct" } }],
+      calls: [], sessions: [{ id: "session-1", agent_id: "assistant", agent_display_name: "Assistant", origin: { kind: "direct" } }],
       totals: { calls: 0, input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null },
       program_turns: [],
       next_cursor: null,

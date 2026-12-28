@@ -73,6 +73,11 @@ pub struct TurnGraphAccount {
     pub context_program: ContextProgramAccount,
     pub succession: SuccessionAccount,
     pub hooks: TurnHookAccount,
+    /// The steps added before and after the kernel's own, each naming the
+    /// plugin that placed it where one did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub steps: Vec<TurnStep>,
     pub branches: Vec<String>,
 }
 
@@ -375,6 +380,15 @@ impl TurnGraph {
         self.steps
             .iter()
             .filter(move |step| step.slot == slot && step.position == position)
+    }
+
+    /// The steps standing before or after a slot's own, in the graph's order.
+    pub fn added_steps(&self) -> Vec<TurnStep> {
+        self.steps
+            .iter()
+            .filter(|step| step.position != StepPosition::Body)
+            .cloned()
+            .collect()
     }
 
     /// The live step carrying `slot`, when the graph has one.

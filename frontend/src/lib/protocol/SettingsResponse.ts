@@ -13,6 +13,7 @@ import type { MemoryConfig } from "./MemoryConfig";
 import type { ModelSettings } from "./ModelSettings";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { PricingConfig } from "./PricingConfig";
+import type { ProviderProblem } from "./ProviderProblem";
 import type { ProviderSettings } from "./ProviderSettings";
 import type { SandboxConfig } from "./SandboxConfig";
 import type { SessionsConfig } from "./SessionsConfig";
@@ -53,4 +54,23 @@ light_model?: string, generation_presets: { [key in string]: GenerationPresetCon
  * address; a change from the person that names the address makes it
  * theirs, called wherever it leads.
  */
-agent_set_addresses?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, logins: LoginsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+agent_set_addresses?: Array<string>,
+/**
+ * In the answer to a save that renamed a tool bundle: the topics' and
+ * agents' files, and the definitions, whose tool rules were changed to
+ * the new name, each named for the person. The installation's own rules
+ * are in this document and are not listed.
+ */
+rules_renamed?: Array<string>,
+/**
+ * In the answer to a save: where a deny rule already held the name a
+ * tool bundle now has, and so withholds its tools from here on, each
+ * place named for the person.
+ */
+rules_taking_hold?: Array<string>,
+/**
+ * What stopped the gateway using a provider when it last tried, by
+ * provider. One it has not tried since it started, or whose last try
+ * met none of these, has none.
+ */
+provider_problems?: { [key in string]: ProviderProblem }, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, logins: LoginsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };

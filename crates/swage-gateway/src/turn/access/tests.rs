@@ -117,13 +117,32 @@ async fn turn(
     turn_with(choice, answer, None, |_| {}).await
 }
 
-/// As [`turn`]. A turn delegated to a helper is built before it is told which
-/// conversation it is in, which its first call says.
+/// Whose turn it is.
+#[derive(Clone, Copy, PartialEq)]
+enum Whose {
+    TheConversations,
+    /// One delegated to a helper, built before it is told which conversation
+    /// it is in, which its first call says.
+    AHelpers,
+    /// One of a worker placed in a directory of its own, which has none of
+    /// the conversation's folders.
+    APlacedWorkers,
+}
+
+/// As [`turn`], of a helper.
 async fn delegated_turn(
     choice: impl Into<PermissionChoice>,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
 ) -> Option<Turn> {
-    Box::pin(turn_built(Limits::NONE, true, choice, answer, None, |_| {})).await
+    Box::pin(turn_built(
+        Limits::NONE,
+        Whose::AHelpers,
+        choice,
+        answer,
+        None,
+        |_| {},
+    ))
+    .await
 }
 
 /// As [`turn`], of a gateway serving `port`, with the configuration `adjust`
@@ -145,12 +164,20 @@ async fn turn_under(
     port: Option<u16>,
     adjust: impl FnOnce(&mut swage_config::ResolvedConfig),
 ) -> Option<Turn> {
-    Box::pin(turn_built(limits, false, choice, answer, port, adjust)).await
+    Box::pin(turn_built(
+        limits,
+        Whose::TheConversations,
+        choice,
+        answer,
+        port,
+        adjust,
+    ))
+    .await
 }
 
 async fn turn_built(
     limits: Limits,
-    delegated: bool,
+    whose: Whose,
     choice: impl Into<PermissionChoice>,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
     port: Option<u16>,
@@ -217,7 +244,7 @@ async fn turn_built(
             session_id: session.id,
         })
     });
-    let of = (session.id, delegated, handed_on);
+    let of = (session.id, whose, handed_on);
     Some(started(state, config, of, own, notes, person, directories).await)
 }
 
@@ -226,7 +253,7 @@ async fn turn_built(
 async fn started(
     state: AppState,
     config: swage_config::ResolvedConfig,
-    (session_id, delegated, handed_on): (Uuid, bool, Option<HandedOn>),
+    (session_id, whose, handed_on): (Uuid, Whose, Option<HandedOn>),
     own: PathBuf,
     notes: PathBuf,
     person: Option<Arc<Person>>,
@@ -247,6 +274,8 @@ async fn started(
     );
     agent_config.approval_prompts_enabled = person.is_some();
     let turn_id = Uuid::new_v4();
+    let placement = (whose == Whose::APlacedWorkers)
+        .then(|| json!({ "worker_placement_cwd": own, "worker_placement_can_write": true }));
     let build = build_gateway_dispatcher(
         &state,
         GatewayDispatcherRequest {
@@ -256,11 +285,11 @@ async fn started(
             browser: None,
             config: &config,
             agent_config: &agent_config,
-            session_metadata: None,
+            session_metadata: placement.as_ref(),
             topic_id: Some(topic.id),
             active_workspace_attachment_id: None,
             ws_tx: tokio::sync::mpsc::unbounded_channel().0,
-            session_id: (!delegated).then_some(session_id),
+            session_id: (whose != Whose::AHelpers).then_some(session_id),
             turn_id: Some(turn_id),
             call_hook: None,
             conversation_position: None,
@@ -378,7 +407,7 @@ impl Turn {
         Box::pin(started(
             self.state,
             self.config,
-            (session_id, false, self.handed_on),
+            (session_id, Whose::TheConversations, self.handed_on),
             self.own,
             self.notes,
             self.ctx.person,
@@ -557,7 +586,12 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
         .unwrap();
     assert_eq!(result["success"], true, "{result}");
     let person = allowed.ctx.person.clone().unwrap();
-    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    let asked = person.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("until the agent finishes this turn"),
+        "{asked:?}"
+    );
     let decided = allowed.decided().await;
     assert_eq!(decided.len(), 2, "{decided:?}");
     assert_eq!(decided[0]["decision"], "asked");
@@ -720,6 +754,7 @@ async fn a_folder_the_handing_run_lacked_is_not_open_for_writing() {
         config.permission_preset = PermissionPreset::Unrestricted;
         let access = TurnAccess {
             place: None,
+            delegated_session: Default::default(),
             state: turn.state.clone(),
             config,
             agent_config: AgentConfig::new("gateway")
@@ -762,6 +797,7 @@ async fn a_yes_given_after_work_was_handed_on_reaches_it() {
             access: RunAccess::default().hand_on(),
             own_preset: PermissionPreset::Workspace,
         }),
+        delegated_session: Default::default(),
         taken: Default::default(),
         logins: Default::default(),
     };
@@ -864,6 +900,7 @@ async fn a_yes_for_a_schedule_reaches_its_runs_and_no_other_work_beside_them() {
             active_workspace_attachment_id: None,
             session_id: Some(session_id),
             handed_on,
+            delegated_session: Default::default(),
             taken: Default::default(),
             logins: Default::default(),
         };
@@ -906,6 +943,7 @@ async fn a_worktree_is_the_workers_own_as_far_as_the_folder_it_is_of_is_open() {
                 access: RunAccess::default(),
                 own_preset: PermissionPreset::Workspace,
             }),
+            delegated_session: Default::default(),
             taken: Default::default(),
             logins: Default::default(),
         };
@@ -2114,7 +2152,9 @@ async fn a_marked_login_waits_for_a_yes_given_to_the_call_that_runs_the_program(
     assert!(person.asked.lock().unwrap().is_empty());
     let given = attended.shell(&fetch, &["login:bank"]).await.unwrap();
     assert_eq!(given["success"], true, "{given}");
-    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    let asked = person.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("this command only"), "{asked:?}");
     // The yes was for that command.
     let refused = attended.shell(&printed, &[]).await.unwrap();
     assert_eq!(
@@ -2354,6 +2394,7 @@ async fn a_list_of_logins_that_cannot_be_read_gives_none() {
         let bank = turn.login(bank).await;
         let access = TurnAccess {
             place: None,
+            delegated_session: Default::default(),
             state: turn.state.clone(),
             config: {
                 let mut config = sandboxed_turn_config();
@@ -2530,4 +2571,62 @@ async fn a_fetch_that_still_waits_does_not_keep_the_turns_logins_open() {
     }
     drop((dispatcher, reach));
     assert!(!socket.exists(), "nothing is given once the run has ended");
+}
+
+/// A folder the person opens to a worker with a directory of its own is open
+/// to the command that asked, for however long they said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_allowed_to_a_placed_worker_is_open_to_its_command() {
+    let answers: [fn() -> Result<AnswerScope, QuestionError>; 2] =
+        [|| Ok(AnswerScope::Once), || Ok(AnswerScope::Session)];
+    for answer in answers {
+        let Some(turn) = Box::pin(turn_built(
+            Limits::NONE,
+            Whose::APlacedWorkers,
+            PermissionPreset::Workspace,
+            Some(answer),
+            None,
+            |_| {},
+        ))
+        .await
+        else {
+            return;
+        };
+        let name = turn.notes_name();
+        let result = turn
+            .write("a", Some(std::slice::from_ref(&name)))
+            .await
+            .unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert!(turn.notes.join("a").exists());
+        turn.end().await;
+    }
+}
+
+/// Each command hears of the logins it was refused and of no other's,
+/// whatever its output holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_is_told_to_the_command_that_asked_for_it() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    turn.store_login("mail", "a-stored-password", Some(&["accounts"]), false)
+        .await;
+    let quiet = turn
+        .shell(
+            &format!("{ASK_FOR_LOGIN} mail value > /dev/null 2>&1; true"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lacks(&quiet),
+        json!([{ "name": "login:mail", "standing": "cannot_have" }])
+    );
+    for mentioned in ["login:mail2", "login:mail"] {
+        let other = turn.shell(&format!("echo {mentioned}"), &[]).await.unwrap();
+        assert!(other.get(REFUSED).is_none(), "{other}");
+    }
+    turn.end().await;
 }

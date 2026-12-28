@@ -275,6 +275,20 @@ pub trait SessionStore: Send + Sync {
     /// it, whether or not it is archived.
     async fn get_session_activity(&self, id: Uuid)
     -> Result<Option<SessionActivity>, StorageError>;
+    /// The opening words shown in the session list, without needing its activity.
+    async fn session_opening(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get_session_activity(id)
+            .await?
+            .and_then(|activity| activity.opening_message))
+    }
+    /// The latest visible message used as a session list preview.
+    async fn session_preview(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get_session_activity(id)
+            .await?
+            .and_then(|activity| activity.latest_message))
+    }
     /// Archive every live session whose latest user-or-assistant message (or
     /// creation, when it has none) is older than `inactive_before`, except
     /// the ids in `exempt` — the sessions with work executing right now.
@@ -407,6 +421,15 @@ pub trait ChannelLinkStore: Send + Sync {
 /// Explain what remains unsent, or return None if everything arrived.
 pub type DeliveryProblem = fn(&[ScheduleDelivery]) -> Option<String>;
 
+/// One integration's deliveries with the same outcome, without their contents.
+pub struct ChannelDeliverySummary {
+    pub integration: String,
+    pub status: String,
+    pub count: usize,
+    pub latest: chrono::DateTime<chrono::Utc>,
+    pub conversation: String,
+}
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
     async fn create_delivery_record(
@@ -439,6 +462,8 @@ pub trait DeliveryStore: Send + Sync {
         delivery: &ScheduleDelivery,
         problem: Option<DeliveryProblem>,
     ) -> Result<(), StorageError>;
+    async fn channel_delivery_summaries(&self)
+    -> Result<Vec<ChannelDeliverySummary>, StorageError>;
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError>;
     async fn list_delivery_records_by_session(
         &self,
@@ -483,17 +508,18 @@ pub trait AuditStore: Send + Sync {
     ) -> Result<Vec<AuditEvent>, StorageError>;
     /// Record a model call the gateway made: its `completion` event,
     /// `call` beside it for the lists that show the call without what it
-    /// was sent and returned, and the events of the same account in
-    /// `beside`. Every one of them is kept, or none is.
+    /// was sent and returned, its use of its prompt cache, and the events of
+    /// the same account in `beside`. Every one of them is kept, or none is.
     async fn record_model_call(
         &self,
         completion: NewAuditEvent,
         call: NewModelCall,
+        prompt_cache: Option<PromptCacheObservation>,
         beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError>;
     /// The recorded calls of each turn that has ended without its cost
-    /// settling, as one the gateway stopped under has. None of a turn with
-    /// no call on record.
+    /// settling, as one the gateway stopped under has, those an installed
+    /// program told of among them. None of a turn with no call on record.
     async fn list_calls_of_unsettled_turns(&self) -> Result<Vec<NewModelCall>, StorageError>;
     /// One page of the model calls the record holds under a filter, newest
     /// first, with the totals of every call the filter covers. It reads
@@ -511,7 +537,9 @@ pub trait AuditStore: Send + Sync {
         &self,
         sessions: Vec<Uuid>,
     ) -> Result<Vec<ProgramTurnCalls>, StorageError>;
-    /// Keep a provider call's use of its prompt cache.
+    /// Keep the use of its prompt cache of a call the gateway did not make
+    /// itself. One it made has it kept with the call
+    /// ([`Self::record_model_call`]).
     async fn record_prompt_cache_observation(
         &self,
         observation: PromptCacheObservation,
@@ -917,11 +945,13 @@ pub trait SecretStore: AuditStore + Send + Sync {
         version: Option<DateTime<Utc>>,
     ) -> Result<SecretRecord, StorageError>;
     /// Delete a secret and its value, taking back every grant of it to a
-    /// plugin, forgetting every remembered yes to it, and recording each.
+    /// plugin, forgetting every remembered yes to it, and recording each. The
+    /// removal is recorded with `event`, and does not happen without it.
     async fn remove_secret(
         &self,
         id: Uuid,
         maker: SecretChangeMaker<'_>,
+        event: NewAuditEvent,
     ) -> Result<(), StorageError>;
     /// The secrets that have reached their end: a date at or before `now`, a
     /// conversation that is archived or gone, or a schedule that has made its
@@ -934,7 +964,8 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
     /// Record that an agent asks for a login, in place of the request
     /// `replaces`. An agent that already waits for one of that name in the
-    /// same conversation has that request back, with `false`.
+    /// same conversation has that request back, with `false`, and it is then
+    /// the later turn's, whose Stop ends it and whose schedules hear of it.
     async fn create_login_request(
         &self,
         request: NewLoginRequest,
@@ -1247,6 +1278,15 @@ pub trait TurnStore: Send + Sync {
 /// Messages belong to threads and may optionally reference the turn that
 /// produced them. `position` is monotonically increasing within a thread and
 /// is used to reconstruct conversation order.
+/// Text that opening a thread shows, as the store recorded it.
+#[derive(Debug, Clone, Copy)]
+pub enum RecordedText<'a> {
+    /// A message, or a person's own words where a hook rewrote them.
+    Message(&'a str),
+    /// What a tool call returned: a JSON document, or plain text.
+    ToolResult(&'a str),
+}
+
 #[async_trait]
 pub trait MessageStore: Send + Sync {
     /// Persist a new message. Returns the stored record with its assigned id.
@@ -1312,6 +1352,19 @@ pub trait MessageStore: Send + Sync {
         session_id: Uuid,
         thread_id: Uuid,
     ) -> Result<crate::model::ThreadSnapshot, StorageError>;
+
+    /// The threads, in no particular order, holding text that `wanted`
+    /// accepts. It reads the whole record of what was said and returned, and
+    /// lets waiting writes through as it goes. The text is as recorded, so a
+    /// secret registered since can stand in it.
+    async fn threads_holding(
+        &self,
+        _wanted: &(dyn for<'a> Fn(RecordedText<'a>) -> bool + Send + Sync),
+    ) -> Result<Vec<Uuid>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "searching recorded text is unsupported".into(),
+        ))
+    }
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -2428,6 +2481,11 @@ pub trait ChannelQueueStore: Send + Sync {
         &self,
         turn_id: Uuid,
     ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
+    /// The inbox rows with these ids, in the order they arrived.
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<ChannelInboundMessage>, StorageError>;
     /// Attribute presented inbox rows to `turn_id`: the failed turn a
     /// queued channel message refused at admission took, which presented
     /// it in place of the turn that drained it. Rows not presented are left
@@ -2534,6 +2592,16 @@ pub trait WorkflowStore: Send + Sync {
     async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
+    /// The questions `workflow_run_standing` counts, its decisions before
+    /// what it asked by event and each in the order asked.
+    async fn open_workflow_questions(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<crate::model::OpenWorkflowQuestion>, StorageError>;
+    /// What the run calls each piece of its workers' work that it named, by
+    /// the turn that did it.
+    async fn workflow_call_labels(&self, run_id: Uuid)
+    -> Result<Vec<(Uuid, String)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
 
     /// The child run a parent's journalled `workflow()` call already started,
@@ -2852,6 +2920,10 @@ pub trait ProviderRoundStore: Send + Sync {
     ) -> Result<Vec<ProviderRoundText>, StorageError>;
 }
 
+/// Builds the event of a module's removal from what was removed.
+pub type SurfaceModuleRemovalRecord =
+    Box<dyn FnOnce(&RemovedSurfaceModule) -> NewAuditEvent + Send>;
+
 #[async_trait]
 pub trait SurfaceStore: Send + Sync {
     /// Rename and audit one surface atomically, returning the displaced title.
@@ -2903,11 +2975,24 @@ pub trait SurfaceStore: Send + Sync {
         delivery: Option<ModuleDelivery>,
     ) -> Result<Option<ModuleSourceReplacement>, StorageError>;
     /// Remove a module instance and the notes hung on it, closing the gap in
-    /// the surface's positions. `None` when there is no such module.
+    /// the surface's positions, and write `record`'s event of it in the same
+    /// transaction. `None` when there is no such module.
     async fn remove_surface_module(
         &self,
         id: Uuid,
+        record: SurfaceModuleRemovalRecord,
     ) -> Result<Option<RemovedSurfaceModule>, StorageError>;
+    /// Put a removed module back on its surface as it was, notes and all,
+    /// from the last `surface_module_deleted` event of it, and write `audit`
+    /// in the same transaction. A module that is on the surface is returned
+    /// as it stands, with nothing written. `None` when no record holds it
+    /// whole.
+    async fn restore_surface_module(
+        &self,
+        surface_id: Uuid,
+        module_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceModule>, StorageError>;
     /// Place a module instance at `position` among its surface's modules —
     /// 0 first, anything past the end last — renumbering the rest
     /// contiguously. Returns the surface's modules in their new order;
@@ -3021,14 +3106,25 @@ pub trait SurfaceAnnotationStore: Send + Sync {
         tags: &[String],
         edited_by: &str,
     ) -> Result<(), StorageError>;
-    /// Delete an annotation, advance its surface timestamp, and append its
-    /// provenance event in one transaction. `false` means another writer
-    /// removed the annotation first, so no audit event was written.
+    /// Delete an annotation, advance its surface timestamp and record the
+    /// removed note in the audit event, all in one transaction. `false`
+    /// means another writer removed it first, so no event was written.
     async fn delete_surface_annotation_with_audit(
         &self,
-        annotation: SurfaceAnnotation,
+        id: Uuid,
         audit_event: NewAuditEvent,
     ) -> Result<bool, StorageError>;
+    /// Put a removed note back on its module as it was, from the last
+    /// `surface_annotation_deleted` event of it, and write `audit` in the
+    /// same transaction. A note that is there is returned as it stands, with
+    /// nothing written. `None` when no record holds it whole, or its module
+    /// is no longer on the surface.
+    async fn restore_surface_annotation(
+        &self,
+        surface_id: Uuid,
+        annotation_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceAnnotation>, StorageError>;
 }
 
 pub trait Storage:
@@ -3397,6 +3493,11 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
+        async fn channel_delivery_summaries(
+            &self,
+        ) -> Result<Vec<crate::store::ChannelDeliverySummary>, StorageError> {
+            unimplemented!()
+        }
         async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError> {
             unimplemented!()
         }
@@ -3479,6 +3580,12 @@ mod tests {
         ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
             unimplemented!()
         }
+        async fn channel_messages(
+            &self,
+            _: &[Uuid],
+        ) -> Result<Vec<ChannelInboundMessage>, StorageError> {
+            unimplemented!()
+        }
         async fn present_channel_messages_on(
             &self,
             _: Uuid,
@@ -3522,6 +3629,7 @@ mod tests {
             &self,
             _: NewAuditEvent,
             _: NewModelCall,
+            _: Option<PromptCacheObservation>,
             _: Vec<NewAuditEvent>,
         ) -> Result<(), StorageError> {
             unimplemented!()
@@ -3893,6 +4001,7 @@ mod tests {
             &self,
             _: Uuid,
             _: SecretChangeMaker<'_>,
+            _: NewAuditEvent,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -4210,7 +4319,16 @@ mod tests {
         async fn remove_surface_module(
             &self,
             _: Uuid,
+            _: SurfaceModuleRemovalRecord,
         ) -> Result<Option<RemovedSurfaceModule>, StorageError> {
+            unimplemented!()
+        }
+        async fn restore_surface_module(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<Option<SurfaceModule>, StorageError> {
             unimplemented!()
         }
         async fn move_surface_module(
@@ -4311,9 +4429,17 @@ mod tests {
         }
         async fn delete_surface_annotation_with_audit(
             &self,
-            _: SurfaceAnnotation,
+            _: Uuid,
             _: NewAuditEvent,
         ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn restore_surface_annotation(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: NewAuditEvent,
+        ) -> Result<Option<SurfaceAnnotation>, StorageError> {
             unimplemented!()
         }
     }
@@ -5160,6 +5286,15 @@ mod tests {
             _: Uuid,
         ) -> Result<Option<(String, u32)>, StorageError> {
             Ok(None)
+        }
+        async fn open_workflow_questions(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<crate::model::OpenWorkflowQuestion>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn workflow_call_labels(&self, _: Uuid) -> Result<Vec<(Uuid, String)>, StorageError> {
+            Ok(Vec::new())
         }
         async fn get_workflow_run(
             &self,

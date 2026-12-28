@@ -51,4 +51,11 @@ model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in s
  * stays as the gateway holds it. A section the save names and this
  * does not is taken whole.
  */
-runtime_baseline?: RuntimeSettingsUpdate | null, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, logins?: LoginsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };
+runtime_baseline?: RuntimeSettingsUpdate | null,
+/**
+ * The tool bundles this save gives a new name, each old name with the
+ * new one, so that the rules naming them follow; empty where it renames
+ * none. Absent, a bundle that is gone and a new one with exactly its
+ * tools are taken for one bundle renamed.
+ */
+renamed_bundles?: { [key in string]: string } | null, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, logins?: LoginsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };

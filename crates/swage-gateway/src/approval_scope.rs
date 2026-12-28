@@ -164,18 +164,22 @@ pub(crate) async fn end_sign_in(
     settle(state, question, decision).await
 }
 
-/// End a question that a turn is waiting on as one nobody answered.
-async fn leave_unanswered(
+/// End a sign-in question without attributing an answer to the person.
+pub(crate) async fn leave_unanswered(
     state: &AppState,
     question: &ApprovalRequest,
     reason: &str,
 ) -> Result<(), ApiError> {
-    let QuestionOwner::Turn(turn) = question.owner else {
-        return Err(ApiError::conflict(
-            "no turn is waiting on this question".into(),
-        ));
+    let waiting_turn = match question.owner {
+        QuestionOwner::Turn(turn) => Some(turn),
+        QuestionOwner::ReplyAction(_) => None,
+        QuestionOwner::Session(_) => {
+            return Err(ApiError::conflict(
+                "no call is waiting for this page".into(),
+            ));
+        }
     };
-    let waiter = claim_approval_waiter(state, question, Some(turn)).await?;
+    let waiter = claim_approval_waiter(state, question, waiting_turn).await?;
     let expired = state
         .storage
         .update_approval_state(
@@ -188,7 +192,7 @@ async fn leave_unanswered(
         restore_approval_waiter(state, question, waiter);
         return Err(ApiError::internal(error.to_string()));
     }
-    // The turn takes a waiter dropped unanswered for one whose time ran out.
+    // The caller takes a waiter dropped unanswered for one whose time ran out.
     drop(waiter);
     Ok(())
 }

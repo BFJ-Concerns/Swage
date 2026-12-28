@@ -8,8 +8,8 @@ use swage_storage::{
 use uuid::Uuid;
 
 use super::super::tests::{
-    CALLING_TURN, context, persons_conversation, resource_tool, sqlite_state_with_session,
-    started_conversation,
+    CALLING_TURN, context, persons_conversation, put_to_the_person, resource_tool,
+    sqlite_state_with_session, started_conversation,
 };
 use crate::state::AppState;
 
@@ -28,6 +28,7 @@ async fn run_elsewhere(state: &AppState, session: Option<Uuid>) -> WorkflowRunRe
         .storage
         .create_workflow_run(NewWorkflowRun {
             dispatching_session_id: session,
+            args: json!({"question": "Which birds sing at night?"}),
             ..swage_storage::fixtures::new_workflow_run(topic.id)
         })
         .await
@@ -289,4 +290,37 @@ async fn a_decision_is_not_answered_through_another_run() {
     assert!(error.to_string().contains("not found"), "{error}");
     let held = state.storage.get_workflow_run_hold(hold).await.unwrap();
     assert_eq!(held.expect("the hold").state, "open");
+}
+
+/// The person's yes to such a call would count for nothing, so they are
+/// never asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_asked_to_allow_an_answer_to_the_agents_own_run() {
+    let (state, session_id) = sqlite_state_with_session().await;
+    let own = run_elsewhere(&state, Some(session_id)).await;
+    let own_hold = open_hold(&state, &own).await;
+    for call in [event(&own), answer(&own, own_hold, "ship")] {
+        let refused = put_to_the_person(&state, session_id, "workflow_question", call)
+            .await
+            .expect_err("the run is its own work's");
+        assert!(refused.contains("belongs to your own work"), "{refused}");
+    }
+
+    let other = persons_conversation(&state).await;
+    let run = run_elsewhere(&state, Some(other)).await;
+    let hold = open_hold(&state, &run).await;
+    put_to_the_person(&state, session_id, "workflow_question", event(&run))
+        .await
+        .expect("the person is asked about another's run");
+    let told = put_to_the_person(
+        &state,
+        session_id,
+        "workflow_question",
+        answer(&run, hold, "ship"),
+    )
+    .await
+    .expect("the person is asked about another's run")
+    .expect("and told what it answers");
+    assert!(told.contains("Ship it?"), "{told}");
+    assert!(told.contains("Which birds sing at night?"), "{told}");
 }

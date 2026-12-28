@@ -420,18 +420,19 @@ impl HostedTurn {
 
     /// Settle what the program began itself and never said the end of, for a
     /// turn about to complete: it is stopped with the turn. An error says
-    /// the record lacks it.
+    /// that the record lacks at least one of them, and the rest are settled.
     pub async fn settle_own_calls(&self) -> Result<(), StorageError> {
         let left: Vec<_> = self.own_calls().drain().map(|(_, begun)| begun).collect();
+        let mut settled = Ok(());
         for begun in left {
             let end = OwnCallEnd {
                 result: Value::String(STOPPED_WITH_ITS_TURN.to_owned()),
                 execution: ToolExecution::cancelled(true),
                 duration_ms: None,
             };
-            self.settle_own(begun, end).await?;
+            settled = settled.and(self.settle_own(begun, end).await);
         }
-        Ok(())
+        settled
     }
 
     /// Record and show how `call`, which the program made itself, ended.
@@ -1308,6 +1309,46 @@ mod tests {
         assert!(std::iter::from_fn(|| hosted.events.try_recv().ok()).any(
             |event| matches!(event, AgentEvent::ToolEnd { call_id, .. } if call_id == "server")
         ));
+    }
+
+    /// A call whose end cannot be written holds up the end of no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_cannot_be_settled_leaves_none_of_the_others_open() {
+        let mut hosted = hosted(false, ApprovalDecisionValue::Approved).await;
+        let ids = ["1", "2", "refused", "3", "4", "5"];
+        for id in ids {
+            let command = OwnCall {
+                id: id.into(),
+                tool: "shell".into(),
+                arguments: json!({"command": "make serve"}),
+                summary: None,
+            };
+            hosted.turn.began_itself(&command, 1).await.unwrap();
+        }
+        hosted
+            .storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuses BEFORE UPDATE ON tool_calls
+                     WHEN OLD.call_id = 'refused'
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(hosted.turn.settle_own_calls().await.is_err());
+        let calls = hosted
+            .storage
+            .list_tool_calls_by_turn(hosted.turn.execution().turn_id)
+            .await
+            .unwrap();
+        for call in calls.iter().filter(|call| call.call_id != "refused") {
+            assert_eq!(call.status.as_deref(), Some(CANCELLED_TOOL_STATUS));
+        }
+        let ended = std::iter::from_fn(|| hosted.events.try_recv().ok())
+            .filter(|event| matches!(event, AgentEvent::ToolEnd { .. }))
+            .count();
+        assert_eq!(ended, ids.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

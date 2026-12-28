@@ -19,7 +19,7 @@ const field = (over: Partial<Extract<BrowserPagePart, { kind: "field" }>>): Brow
   disabled: false, invalid: false, focused: false, ...over,
 });
 const showing = (over: Partial<BrowserPageView>): BrowserPageView => ({
-  stamp: "s1", address: "https://example.org/sign-in", title: "Sign in", popup: false,
+  stamp: "s1", address: "https://example.org/sign-in", title: "Sign in", window: "w1", popup: false,
   picture: { jpeg_base64: "AAAA", width: 800, height: 600 }, parts: [], parts_missing: false,
   dialog: null, problem: null, ...over,
 });
@@ -47,7 +47,7 @@ beforeEach(() => {
     return view;
   });
   vi.mocked(generated.useBrowserPage).mockImplementation(async (_id, body) => ({ done: body.inputs.length, typed: 0 }));
-  vi.mocked(generated.closeBrowserPage).mockResolvedValue(undefined as never);
+  vi.mocked(generated.closeBrowserPage).mockResolvedValue({ agent_pictures_withheld: false });
 });
 afterEach(() => {
   if (component) unmount(component);
@@ -70,7 +70,7 @@ const button = (label: string) => Array.from(document.querySelectorAll("button")
 const labelled = (label: string) => Array.from(document.querySelectorAll("label"))
   .find((entry) => entry.textContent!.trim() === label)!;
 const sent = () => vi.mocked(generated.useBrowserPage).mock.calls.flatMap(([, body]) => body.inputs);
-function type(input: HTMLInputElement, value: string): void {
+function type(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   flushSync(() => {
     input.value = value;
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -87,6 +87,15 @@ const settle = async () => { await new Promise((resolve) => setTimeout(resolve, 
 const ENTER = { kind: "key", key: "Enter", shift: false, control: false, alt: false, meta: false };
 
 describe("a page as controls", () => {
+  it("tells the person when the agent can no longer get pictures, while keeping their own picture", async () => {
+    await open(showing({}));
+    expect(document.body.textContent).not.toContain("no pictures");
+    give(showing({ stamp: "s2", agent_pictures_withheld: true }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("no pictures until this page closes"));
+    expect(document.querySelector("img")).not.toBeNull();
+    expect(button("Hand back to agent").disabled).toBe(false);
+  });
+
   it("keeps the keyboard's place when the page moves on", async () => {
     await open(showing({ parts: [field({})] }));
     (document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement).focus();
@@ -102,7 +111,7 @@ describe("a page as controls", () => {
     expect(document.activeElement).toBe(code);
 
     // A message takes it, and gives it back.
-    give(showing({ stamp: "s4", dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    give(showing({ stamp: "s4", dialog: { id: 1, site: "https://example.org", kind: "alert", message: "Hello", suggestion: null } }));
     await vi.waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("alertdialog"));
     give(showing({ stamp: "s5", parts: [field({})] }));
     await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("Page controls"));
@@ -160,6 +169,20 @@ describe("a page as controls", () => {
     expect(input.value).toBe("4938");
   });
 
+  it("hides what is typed in a field of several lines that the page hides", async () => {
+    const notes = { label: "Recovery words", reference: "f3", multiline: true, input_type: "text" };
+    await open(showing({ parts: [field(notes)] }));
+    const input = document.getElementById(labelled("Recovery words").getAttribute("for")!) as HTMLTextAreaElement;
+    expect(input.classList).toContain("secret");
+    expect(input.getAttribute("spellcheck")).toBe("false");
+    // The page shows it for a while, and what is being typed stays hidden.
+    type(input, "correct horse");
+    give(showing({ stamp: "s2", title: "Shown", parts: [field({ ...notes, secret: false, value: "" })] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Shown"));
+    expect(input.value).toBe("correct horse");
+    expect(input.classList).toContain("secret");
+  });
+
   it("uses links, buttons, checkboxes and lists where they stand", async () => {
     await open(showing({ parts: [
       { kind: "link", reference: "l", text: "Forgotten it?" },
@@ -185,7 +208,7 @@ describe("a page as controls", () => {
   });
 
   it("puts the page's own question to the person and holds the rest back", async () => {
-    await open(showing({ picture: null, dialog: { id: 4, kind: "confirm", message: "Share your name?", suggestion: null } }));
+    await open(showing({ picture: null, dialog: { id: 4, site: "https://example.org", kind: "confirm", message: "Share your name?", suggestion: null } }));
     const asked = document.querySelector<HTMLElement>("[role=alertdialog]")!;
     expect(asked.textContent).toContain("https://example.org says");
     expect(asked.textContent).toContain("Share your name?");
@@ -196,16 +219,40 @@ describe("a page as controls", () => {
   });
 
   it("warns when the site asking the question is unknown", async () => {
-    await open(showing({ address: "", picture: null, dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    await open(showing({ picture: null, dialog: { id: 1, site: null, kind: "alert", message: "Hello", suggestion: null } }));
     const asked = document.querySelector<HTMLElement>("[role=alertdialog]")!;
     expect(asked.textContent).toContain("Message from an unknown site");
     expect(asked.textContent).not.toContain("example.org");
   });
 
+  it("says which website asks, and leaves the page's own address alone", async () => {
+    await open(showing({ picture: null, dialog: { id: 1, site: "https://embedded.test", kind: "alert", message: "Hello", suggestion: null } }));
+    expect(document.querySelector("[role=alertdialog]")!.textContent).toContain("https://embedded.test says");
+    expect(document.querySelector<HTMLInputElement>("[aria-label=Address]")!.value).toBe("https://example.org/sign-in");
+  });
+
+  it.each(["Grace", ""])("keeps an interrupted answer of %j with its own question", async (draft) => {
+    const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
+    const prompt = (id: number, suggestion: string) => showing({
+      stamp: String(id), picture: null,
+      dialog: { id, site: "https://example.org", kind: "prompt", message: "Name?", suggestion },
+    });
+    await open(prompt(1, "Ada"));
+    type(answer(), draft);
+    give(prompt(2, "Lin"));
+    await vi.waitFor(() => expect(answer().value).toBe("Lin"));
+    button("OK").click();
+    await vi.waitFor(() => expect(sent().at(-1)).toEqual({ kind: "answer_dialog", id: 2, accept: true, text: "Lin" }));
+    give(prompt(1, "Ada"));
+    await vi.waitFor(() => expect(answer().value).toBe(draft));
+    button("OK").click();
+    await vi.waitFor(() => expect(sent().at(-1)).toEqual({ kind: "answer_dialog", id: 1, accept: true, text: draft }));
+  });
+
   it("asks a second question afresh, and keeps an answer that did not arrive", async () => {
     const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
     const asks = (id: number, message: string, suggestion: string | null) =>
-      showing({ stamp: `s${id}`, picture: null, dialog: { id, kind: "prompt", message, suggestion } });
+      showing({ stamp: `s${id}`, picture: null, dialog: { id, site: "https://example.org", kind: "prompt", message, suggestion } });
     await open(asks(1, "Your name?", null));
     vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
     type(answer(), "Ada");
@@ -251,6 +298,58 @@ describe("a page as a picture", () => {
     ]));
   });
 
+  it("gives the keyboard back when the page did not take what was typed", async () => {
+    await open(showing({}));
+    picture().focus();
+    press(picture(), "Enter");
+    vi.mocked(generated.useBrowserPage).mockReturnValueOnce(refuse("Typing stopped because the field lost the cursor.", 1));
+    for (const key of ["h", "u", "n"]) press(picture(), key);
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("lost the cursor"));
+    await settle();
+    // The fingers go on, and nothing of it reaches the page.
+    for (const key of ["t", "e", "r"]) press(picture(), key);
+    await settle();
+    expect(sent()).toEqual([{ kind: "text", text: "hun" }]);
+    press(picture(), "Enter");
+    press(picture(), "2");
+    await vi.waitFor(() => expect(sent()).toEqual([{ kind: "text", text: "hun" }, { kind: "text", text: "2" }]));
+  });
+
+  it("gives the keyboard back when the page did not take a key after typing", async () => {
+    await open(showing({}));
+    picture().focus();
+    press(picture(), "Enter");
+    vi.mocked(generated.useBrowserPage).mockResolvedValueOnce({ done: 1, typed: 0, stopped: "The key was not pressed." });
+    press(picture(), "7");
+    press(picture(), "Enter");
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("not pressed"));
+    await settle();
+    expect(sent()).toEqual([{ kind: "text", text: "7" }, ENTER]);
+    press(picture(), "8");
+    await settle();
+    expect(sent()).toHaveLength(2);
+  });
+
+  it("sends each thing to the window it was done on", async () => {
+    await open(showing({ parts: [{ kind: "button", reference: "b", text: "Finish", disabled: false }], window: "w2", popup: true }));
+    let finished = () => {};
+    vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((resolve) => { finished = () => resolve({ done: 1, typed: 0 }); }));
+    button("Finish").click();
+    await settle();
+    const enter = () => Array.from(document.querySelectorAll("button")).find((one) => one.textContent === "Enter")!;
+    enter().click();
+    give(showing({ stamp: "s2", title: "Beneath" }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Beneath"));
+    enter().click();
+    finished();
+    await vi.waitFor(() => expect(generated.useBrowserPage).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(generated.useBrowserPage).mock.calls.map(([, body]) => body)).toEqual([
+      { window: "w2", inputs: [{ kind: "press", reference: "b" }] },
+      { window: "w2", inputs: [ENTER] },
+      { window: "w1", inputs: [ENTER] },
+    ]);
+  });
+
   it("gives a phone's keyboard a field of its own", async () => {
     await open(showing({ parts: [field({ focused: true })] }));
     const input = document.querySelector<HTMLInputElement>("#browser-page-typing")!;
@@ -293,6 +392,41 @@ describe("a page as a picture", () => {
     expect(typingField().type).toBe("text");
   });
 
+  it("keeps a draft hidden once the page has hidden its field, though only for a while", async () => {
+    const name = field({ label: "Answer", secret: false, input_type: "text", value: "", focused: true });
+    await open(showing({ parts: [name] }));
+    type(typingField(), "maiden name");
+    expect(typingField().type).toBe("text");
+    give(showing({ stamp: "s2", title: "Hidden", parts: [{ ...name, secret: true, value: null } as BrowserPagePart] }));
+    await vi.waitFor(() => expect(typingField().type).toBe("password"));
+    give(showing({ stamp: "s3", title: "Shown", parts: [name] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Shown"));
+    expect(typingField().type).toBe("password");
+    give(showing({ stamp: "s4", title: "Gone", parts: [] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Gone"));
+    expect(typingField().value).toBe("maiden name");
+    expect(typingField().type).toBe("password");
+    // The next thing typed is hidden only if its own field is.
+    button("Clear").click();
+    flushSync();
+    type(typingField(), "x");
+    expect(typingField().type).toBe("text");
+  });
+
+  it("goes on with a code in the box it had reached", async () => {
+    const boxes = [1, 2, 3, 4].map((at) => field({ reference: `f${at}`, label: `Digit ${at}`, secret: false, input_type: "text", focused: at === 1 }));
+    await open(showing({ parts: boxes }));
+    vi.mocked(generated.useBrowserPage).mockResolvedValueOnce({ done: 0, typed: 2, resume: "f3", stopped: "The page showed a message." });
+    type(typingField(), "4938");
+    button("Send").click();
+    await vi.waitFor(() => expect(typingField().value).toBe("38"));
+    expect(labelled("Type in “Digit 3” on the page")).toBeDefined();
+    button("Send").click();
+    await vi.waitFor(() => expect(sent()).toEqual([
+      { kind: "text", text: "4938", into: "f1" }, { kind: "text", text: "38", into: "f3" },
+    ]));
+  });
+
   it("types what was meant for a field nowhere else once the field is gone", async () => {
     await open(showing({ parts: [field({ focused: true })] }));
     type(typingField(), "correct-horse");
@@ -325,7 +459,7 @@ describe("a page as a picture", () => {
   it("keeps a draft while the page shows a message", async () => {
     await open(showing({ parts: [field({ focused: true })] }));
     type(typingField(), "correct-horse");
-    give(showing({ stamp: "s2", dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    give(showing({ stamp: "s2", dialog: { id: 1, site: "https://example.org", kind: "alert", message: "Hello", suggestion: null } }));
     await vi.waitFor(() => expect(document.body.textContent).toContain("Hello"));
     expect(typingField().closest("[hidden]")).not.toBeNull();
     give(showing({ stamp: "s3", parts: [field({ focused: true })] }));
@@ -337,29 +471,29 @@ describe("a page as a picture", () => {
 describe("the page's address", () => {
   const address = () => document.querySelector<HTMLInputElement>("[aria-label=Address]")!;
 
+  const problem = "There is no website at exmaple.org. Check the address.";
+
   it("is there to put right when it did not open", async () => {
     await open(showing({}));
     type(address(), "exmaple.org");
     button("Go").click();
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "open", address: "exmaple.org" }]));
-    give(showing({ stamp: "s2", address: "chrome-error://chromewebdata/" }));
-    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem: "There is no website at exmaple.org. Check the address." }));
-    await vi.waitFor(() => expect(document.body.textContent).toContain("There is no website at exmaple.org"));
+    give(showing({ stamp: "s2", address: "https://exmaple.org/", problem }));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
     expect(address().value).toBe("exmaple.org");
 
     document.querySelector<HTMLButtonElement>("[aria-label=Back]")!.click();
-    give(showing({ stamp: "s4", problem: "There is no website at exmaple.org. Check the address." }));
+    give(showing({ stamp: "s3" }));
     await vi.waitFor(() => expect(address().value).toBe("https://example.org/sign-in"));
   });
 
-  it("keeps the failed address when the notice arrives before the error page", async () => {
+  it("keeps the failed address when the notice arrives before the error page, until it opens", async () => {
     await open(showing({}));
     type(address(), "exmaple.org");
     button("Go").click();
-    const problem = "There is no website at exmaple.org. Check the address.";
     give(showing({ stamp: "s2", problem }));
     await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
-    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem }));
+    give(showing({ stamp: "s3", address: "https://exmaple.org/", problem }));
     await settle();
     expect(address().value).toBe("exmaple.org");
 
@@ -373,11 +507,10 @@ describe("the page's address", () => {
     await open(showing({}));
     type(address(), "exmaple.org");
     button("Go").click();
-    const problem = "The site did not open.";
     give(showing({ stamp: "s2", problem }));
     await vi.waitFor(() => expect(document.body.textContent).toContain(problem));
     type(address(), "example.org");
-    give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem }));
+    give(showing({ stamp: "s3", address: "https://exmaple.org/", problem }));
     await settle();
     expect(address().value).toBe("example.org");
   });

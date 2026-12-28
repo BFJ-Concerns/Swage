@@ -12,7 +12,11 @@ export type EffectiveAgentDefinitionResponse = { id: string, display_name: strin
  * The tools `tool_permissions` names that the agent is not given in
  * this scope, each with why.
  */
-tools_without_effect?: Array<ToolWithoutEffect>, skills: Array<string>, output_schema?: unknown, output_max_retries?: number | null,
+tools_without_effect?: Array<ToolWithoutEffect>,
+/**
+ * Deny entries that match no tool here, even through a bundle or pattern.
+ */
+unmatched_denials?: Array<string>, skills: Array<string>, output_schema?: unknown, output_max_retries?: number | null,
 /**
  * Whether the agent's work is light: a session another agent
  * delegates to it runs on the Light work model where one is chosen

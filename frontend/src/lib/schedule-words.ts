@@ -126,7 +126,7 @@ export function sendAgainWords(deliveries: RunDelivery[], addresses: string[] = 
 }
 
 /** What a schedule last sent that did not arrive or may not have, and why; null when all of it did. */
-export function undeliveredWords(schedule: Schedule): string | null {
+export function undeliveredWords(schedule: Schedule, subject = "it"): string | null {
   const missed = schedule.undelivered?.deliveries ?? [];
   if (missed.length === 0) return null;
   const addresses = webAddresses(scheduleDestinations(schedule));
@@ -135,11 +135,14 @@ export function undeliveredWords(schedule: Schedule): string | null {
       const to = destinationWords(delivery.target, addresses);
       if (delivery.status === "waiting") {
         return delivery.partly_received
-          ? `Only the first part of what it last had to send has reached ${to}.`
-          : `What it last had to send has not been sent to ${to} yet.`;
+          ? `Only the first part of what ${subject} last had to send has reached ${to}.`
+          : `What ${subject} last had to send has not been sent to ${to} yet.`;
       }
       const reached = delivery.status === "uncertain" ? "may not have reached" : "did not reach";
-      return `What it last sent ${reached} ${to}${problemWords(delivery)}`;
+      if (delivery.partly_received) {
+        return `The first part of what ${subject} last sent reached ${to}. The rest ${reached} it${problemWords(delivery)}`;
+      }
+      return `What ${subject} last sent ${reached} ${to}${problemWords(delivery)}`;
     })
     .join(" ");
 }

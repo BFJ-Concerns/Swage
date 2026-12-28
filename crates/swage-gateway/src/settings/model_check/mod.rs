@@ -5,7 +5,7 @@
 //! it found is kept with the saved listings beside the configuration
 //! ([`swage_config::model_listing`]), and [`keep_check_findings`] is the
 //! one writer of it: the findings are written through
-//! [`super::change_catalogue`], so the file, the running configuration, the
+//! [`super::change_catalogue_locked`], so the file, the running configuration, the
 //! providers built from it and the audit trail change together, and the
 //! next reader of the answer ([`swage_config::ModelEndpointConfig`]'s
 //! accessors, which weigh a finding against a person's own answer and the
@@ -16,18 +16,21 @@
 //! ([`swage_protocol::client::settings::Checked`]). A check that could not
 //! tell writes that, and never the answer it would have guessed.
 //!
-//! [`asking`] sends a check's requests and reads the replies. [`when`]
+//! [`asking`] sends a check's requests and reads the replies, and
+//! [`image_refusal`] a refusal of the one that shows a picture. [`when`]
 //! decides that a model is to be asked, and what.
 
 mod asking;
+mod image_refusal;
 mod when;
 
-use swage_config::CheckedCapabilities;
+use crate::provider_keys::ProviderKeys;
+use swage_config::{CheckedCapabilities, ModelConnection};
 
 pub use when::{ModelChecks, check_model};
 pub(crate) use when::{PendingChecks, before_use, queue_newly_chosen};
 
-use super::{SettingsEdit, SettingsEntity, change_catalogue};
+use super::{SettingsEdit, SettingsEntity, change_catalogue_locked};
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -49,13 +52,8 @@ pub(crate) async fn prepare_selected_model(
 /// What one check found of one model.
 pub struct CheckFindings<'a> {
     pub provider_id: &'a str,
-    /// The provider entry the check's requests were sent to. Findings are
-    /// kept for its endpoint: where the saved provider reaches another by
-    /// the time they are written, they describe a model served elsewhere
-    /// and are dropped.
-    pub checked_on: &'a swage_config::ProviderEndpointConfig,
-    /// The provider's own id for the model.
-    pub model_id: &'a str,
+    /// Where the requests went, named from the key they carried.
+    pub connection: &'a ModelConnection,
     /// The upstream provider the endpoint named as serving the requests,
     /// where it relays the model and named one.
     pub upstream: Option<&'a str>,
@@ -94,69 +92,60 @@ pub async fn keep_check_findings(
 async fn store_findings(state: &AppState, findings: CheckFindings<'_>) -> Result<Kept, ApiError> {
     let CheckFindings {
         provider_id,
-        checked_on,
-        model_id,
+        connection,
         upstream,
         found,
     } = findings;
-    {
-        // Judged under the configuration lock, against the findings as
-        // saved, so that a check that found nothing new costs no save.
-        let _config_update = state.config_updates.lock().await;
-        let active = state.active_config();
-        if !active
-            .providers
-            .entries
-            .get(provider_id)
-            .is_some_and(|saved| same_target(saved, checked_on))
-        {
-            return Ok(Kept::Superseded);
-        }
-        let mut unchanged = active.models.listings;
-        if found.is_empty()
-            || !unchanged.record_check(provider_id, checked_on, model_id, upstream, found.clone())
-        {
-            return Ok(Kept::Unchanged);
-        }
+    let model_id = &connection.model;
+    let guard = std::sync::Arc::clone(&state.config_updates)
+        .lock_owned()
+        .await;
+    let active = state.active_config();
+    let keys = ProviderKeys::new(&state.secret_manager);
+    let Ok(Some(now)) = when::Target::saved(&active, provider_id, model_id, keys.clone()).await
+    else {
+        return Ok(Kept::Superseded);
+    };
+    if !now.connection.is_described_by(connection) {
+        return Ok(Kept::Superseded);
     }
-    let mut superseded = false;
-    let mut changed = false;
-    let kept = change_catalogue(
+    let endpoint = &active.providers.entries[provider_id];
+    let mut listings = active.models.listings;
+    if found.is_empty()
+        || !listings.record_check(
+            provider_id,
+            endpoint,
+            model_id,
+            upstream,
+            found.clone(),
+            connection.account.key.clone(),
+        )
+    {
+        return Ok(Kept::Unchanged);
+    }
+    let summary = format!(
+        "A check of model {model_id} on provider {provider_id}{} found: {}",
+        upstream.map_or_else(String::new, |upstream| format!(" through {upstream}")),
+        describe(&found)
+    );
+    Box::pin(change_catalogue_locked(
+        guard,
         state,
+        &keys,
         ConfigChangeCaller::MODEL_CHECK,
         SettingsEntity::ModelProvider(provider_id),
-        |document, listings| {
-            let saved = document
-                .providers
-                .get(provider_id)
-                .cloned()
-                .map(super::save_provider_into_endpoint_config)
-                .transpose()?;
-            if !saved.is_some_and(|saved| same_target(&saved, checked_on)) {
-                superseded = true;
-                return Err(ApiError::conflict(format!(
-                    "provider {provider_id} changed while its model {model_id} was checked"
-                )));
-            }
-            let summary = format!(
-                "A check of model {model_id} on provider {provider_id}{} found: {}",
-                upstream.map_or_else(String::new, |upstream| format!(" through {upstream}")),
-                describe(&found)
-            );
-            changed = listings.record_check(provider_id, checked_on, model_id, upstream, found);
+        &[],
+        |_, saved, _| {
+            *saved = listings;
             Ok(SettingsEdit {
                 action: "keep_model_check",
                 summary,
             })
         },
-    )
-    .await;
-    match kept {
-        Ok(_) if changed => Ok(Kept::Changed),
-        Ok(_) => Ok(Kept::Unchanged),
-        Err(_) if superseded => Ok(Kept::Superseded),
-        Err(error) => Err(error),
-    }
+        || {},
+    ))
+    .await?;
+    Ok(Kept::Changed)
 }
 
 /// Each answer the check asked for, as the audit trail names it: the
@@ -243,8 +232,12 @@ mod tests {
             state,
             CheckFindings {
                 provider_id: "local",
-                checked_on: &checked_on,
-                model_id: "chat",
+                connection: &ModelConnection::of(
+                    &checked_on,
+                    &state.active_config().models.entries["local:chat"],
+                    None,
+                )
+                .over(swage_config::CheckApi::ChatCompletions),
                 upstream: None,
                 found,
             },
@@ -340,8 +333,12 @@ mod tests {
             &state,
             CheckFindings {
                 provider_id: "local",
-                checked_on: &elsewhere,
-                model_id: "chat",
+                connection: &ModelConnection::of(
+                    &elsewhere,
+                    &state.active_config().models.entries["local:chat"],
+                    None,
+                )
+                .over(swage_config::CheckApi::ChatCompletions),
                 upstream: None,
                 found: drops_earlier_reasoning(Some(false)),
             },

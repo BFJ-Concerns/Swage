@@ -87,12 +87,17 @@ impl AgentError {
         let Self::ProviderFailed(error) = self else {
             return None;
         };
-        let provider_id = match error {
-            ProviderError::Auth { provider } => Some(provider.clone()),
-            ProviderError::KeyUnavailable { .. } => provider_id.map(str::to_owned),
+        let (provider_id, model) = match error {
+            ProviderError::Auth {
+                provider,
+                model: sent,
+            } => (Some(provider.clone()), sent.as_deref().unwrap_or(model)),
+            ProviderError::KeyUnavailable { .. } => (provider_id.map(str::to_owned), model),
             _ => return None,
         };
         Some(swage_protocol::client::conversation::ProviderFailure {
+            key_failure: true,
+            stopped_by_plugin: false,
             provider_id,
             model: model.to_owned(),
             cause: error.to_string(),
@@ -153,6 +158,7 @@ mod tests {
     fn provider_failed_delegates_non_retriable() {
         // Auth failure is permanent in ProviderError
         let err = AgentError::ProviderFailed(ProviderError::Auth {
+            model: None,
             provider: "openai".into(),
         });
         assert!(!err.is_retriable());
@@ -261,6 +267,7 @@ mod tests {
     #[test]
     fn display_provider_failed() {
         let err = AgentError::ProviderFailed(ProviderError::Auth {
+            model: None,
             provider: "anthropic".into(),
         });
         assert_eq!(

@@ -25,7 +25,7 @@ pub fn withdrawn_with<R>(token: &CancellationToken, make: impl FnOnce() -> R) ->
 
 /// A token for a call started here: cancelled with the one it was started
 /// under, where there is one.
-pub(crate) fn child_of_current() -> CancellationToken {
+pub fn child_of_current() -> CancellationToken {
     WITHDRAWN
         .try_with(CancellationToken::child_token)
         .unwrap_or_default()

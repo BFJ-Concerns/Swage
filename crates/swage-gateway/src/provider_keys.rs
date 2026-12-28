@@ -19,7 +19,7 @@
 //! its old value.
 //!
 //! What each running provider was built with is recorded with the gateway
-//! ([`KeysBuilt`]): a fingerprint of the key it was given, or that its key
+//! ([`KeysBuilt`]): the mark of the key it was given, or that its key
 //! could not be read. A governed secret rotated, revoked or restored through
 //! its own routes reaches the running providers through
 //! [`rebuild_for_secret`], which finishes however its request ends. Each
@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::{Stream, StreamExt};
-use sha2::{Digest, Sha384};
+use swage_config::{KeyMark, ModelConnection};
 use swage_core::{
     CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
     ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
@@ -45,6 +45,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::model_connection::key_mark;
 use crate::secret::SecretManager;
 use crate::state::AppState;
 
@@ -75,24 +76,19 @@ impl KeySource {
 /// What reading a source gave: its key, none, or why it could not be read.
 type KeyRead = Result<Option<String>, ProviderError>;
 
-/// What a provider was built with for its key: a SHA-384 fingerprint of the
-/// key it sends (`None` for an endpoint configured with no key), or that its
-/// key could not be read, so it sends nothing. The fingerprint decides
-/// whether a provider's key has changed and so is SHA-384; the key itself is
-/// never kept.
+/// What a provider was built with for its key: the mark of the key it sends
+/// (`None` for an endpoint configured with no key), or that its key could not
+/// be read, so it sends nothing. The key itself is never kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BuiltKey {
-    Sent(Option<[u8; 48]>),
+    Sent(Option<KeyMark>),
     Unread,
 }
 
 impl BuiltKey {
     fn of(read: &KeyRead) -> Self {
         match read {
-            Ok(key) => Self::Sent(
-                key.as_deref()
-                    .map(|key| Sha384::digest(key.as_bytes()).into()),
-            ),
+            Ok(key) => Self::Sent(key.as_deref().map(key_mark)),
             Err(_) => Self::Unread,
         }
     }
@@ -210,6 +206,115 @@ impl ProviderKeys {
         self.read_locked(&mut read, source, provider).await
     }
 
+    /// Loading the catalogue can compare addresses and key references only.
+    /// Once keys are available, keep answers only for the accounts that will
+    /// send requests. Refresh the served rows too, including API discovery.
+    ///
+    /// A key that cannot be read says nothing of whose it is. Its answers
+    /// stay until it reads again, since nothing is sent without it and a
+    /// save meanwhile would lose them.
+    pub(crate) async fn retain_current_findings(
+        &self,
+        config: &mut swage_config::ResolvedConfig,
+    ) -> bool {
+        let mut elsewhere = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
+        for (id, saved) in &config.models.listings.checks {
+            let Some(provider) =
+                config.providers.entries.get(id).filter(|provider| {
+                    saved.endpoint == swage_config::ListingEndpoint::of(provider)
+                })
+            else {
+                elsewhere.insert(id.clone());
+                continue;
+            };
+            if let Ok(key) = self.key(provider).await
+                && key.as_deref().map(key_mark) != saved.key
+            {
+                replaced.insert(id.clone());
+            }
+        }
+        if elsewhere.is_empty() && replaced.is_empty() {
+            return false;
+        }
+        // Answers from another address or key reference never reached the
+        // rows. What a row holds was found on the connection it names.
+        config
+            .models
+            .listings
+            .checks
+            .retain(|id, _| !elsewhere.contains(id));
+        Self::forget_findings(config, &replaced);
+        true
+    }
+
+    /// A turn checks just the selected account. Reading every other
+    /// provider's key would audit a secret access for each at every turn.
+    pub(crate) async fn without_stale_findings(
+        &self,
+        config: &swage_config::ResolvedConfig,
+        key: &str,
+    ) -> Option<Box<swage_config::ResolvedConfig>> {
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))?;
+        let saved = config.models.listings.checks.get(route.provider_id)?;
+        if saved.endpoint != swage_config::ListingEndpoint::of(route.endpoint) {
+            return None;
+        }
+        let read = self.key(route.endpoint).await.ok()?;
+        if read.as_deref().map(key_mark) == saved.key {
+            return None;
+        }
+        let mut current = Box::new(config.clone());
+        Self::forget_findings(
+            &mut current,
+            &BTreeSet::from([route.provider_id.to_string()]),
+        );
+        Some(current)
+    }
+
+    fn forget_findings(config: &mut swage_config::ResolvedConfig, stale: &BTreeSet<String>) {
+        config
+            .models
+            .listings
+            .checks
+            .retain(|id, _| !stale.contains(id));
+        // A scoped turn may already have discovered another model's API.
+        // Reproject only the affected rows, preserving that choice.
+        for row in config
+            .models
+            .entries
+            .values_mut()
+            .chain(config.models.withheld.values_mut())
+        {
+            if stale.contains(&row.provider_id) {
+                row.checked = Default::default();
+                row.served_api = config
+                    .providers
+                    .entries
+                    .get(&row.provider_id)
+                    .and_then(|provider| provider.settled_api(None));
+            }
+        }
+    }
+
+    /// The connection to `model` on `provider`'s endpoint, for work that
+    /// makes its requests with these keys: the key marked is the one
+    /// [`key`](Self::key) goes on giving that work. To learn which connection
+    /// the next request would use, ask keys made anew.
+    pub(crate) async fn connection(
+        &self,
+        provider: &swage_config::ProviderEndpointConfig,
+        model: &swage_config::ModelEndpointConfig,
+    ) -> Result<ModelConnection, ProviderError> {
+        let key = self.key(provider).await?;
+        Ok(ModelConnection::of(
+            provider,
+            model,
+            key.as_deref().map(key_mark),
+        ))
+    }
+
     async fn read_locked(
         &self,
         read: &mut Reads,
@@ -316,15 +421,23 @@ struct Stale {
 /// build and its installing. The voice provider is left as it is, with its
 /// observed speech state, unless `stale` names it.
 async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale: Stale) {
-    if !stale.chat && !stale.voice {
-        return;
-    }
-    let config = state.active_config();
-    if stale.chat {
+    let mut config = state.active_config();
+    let changed = keys.retain_current_findings(&mut config).await;
+    if stale.chat || changed {
         let provider = crate::startup::create_state_provider(state, &config, keys).await;
         let built = keys.built().await;
         state.replace_provider(provider);
         state.note_chat_keys_built(built.chat);
+    }
+    if changed {
+        config.revision += 1;
+        *state
+            .runtime_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config.clone();
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
     if stale.voice {
         let voice = crate::startup::create_voice_provider(
@@ -346,7 +459,7 @@ async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale:
 /// rebuild run on a task of their own, so a request dropped while they run
 /// does not leave a committed change unfollowed; and the rebuild follows a
 /// change that committed whatever `change` then returned, such as a failed
-/// audit write after the secret was written. Provider key changes hold
+/// audit write after the secret was written. A change of a provider key holds
 /// `state.config_updates`, so a catalogue change already building waits out
 /// the change or is followed by this rebuild.
 pub(crate) async fn rebuild_for_secret<T, F>(
@@ -360,16 +473,16 @@ where
 {
     let state = state.clone();
     let task = async move {
-        // Only provider keys participate in a catalogue build. Waiting for
-        // somebody to unlock a login must not delay an unrelated key expiry.
+        // Only a provider key is in a catalogue build. Waiting for somebody to
+        // unlock a login, or to clear a notice about one, must not delay an
+        // unrelated key expiry.
         let manager = state
             .secret_manager
             .as_ref()
             .clone()
             .storing_in(&state.active_config().runtime.logins);
-        if let Some(secret) = state.storage.get_secret(id).await?
-            && secret.material_kind != "provider_key"
-        {
+        let secret = state.storage.get_secret(id).await?;
+        if secret.is_none_or(|secret| secret.material_kind != "provider_key") {
             return change(manager).await;
         }
         let _config_update = Arc::clone(&state.config_updates).lock_owned().await;
@@ -412,7 +525,15 @@ async fn follow_secret_change(state: &AppState, id: Uuid) {
         chat: sends.iter().any(|id| built.chat.contains_key(*id)),
         voice: sends.iter().any(|id| built.voice_sends_for(id)),
     };
-    rebuild_running_providers(state, &ProviderKeys::new(&state.secret_manager), stale).await;
+    // Before the rebuild, whose providers answer for the key as it now is.
+    for provider_id in &sends {
+        state
+            .provider_standings
+            .key_changed(provider_id, &config.providers.entries[*provider_id]);
+    }
+    if !sends.is_empty() {
+        rebuild_running_providers(state, &ProviderKeys::new(&state.secret_manager), stale).await;
+    }
     // A turn on a provider built from its own configuration may send the
     // secret though no running provider does.
     state.note_provider_keys_changed();
@@ -459,12 +580,36 @@ pub(crate) async fn follow_key_changes(
     if changed.is_empty() {
         return;
     }
+    for provider_id in &changed {
+        state
+            .provider_standings
+            .key_found_changed(provider_id, &config.providers.entries[provider_id]);
+    }
     let stale = Stale {
         chat: changed.iter().any(|id| built.chat.contains_key(id)),
         voice: changed.iter().any(|id| built.voice_sends_for(id)),
     };
     rebuild_running_providers(state, keys, stale).await;
     state.note_provider_keys_changed();
+}
+
+/// Before the chat providers are built for `config`, note those whose key now
+/// reads otherwise than the running ones were built with.
+pub(crate) async fn note_keys_found_changed(
+    state: &AppState,
+    keys: &ProviderKeys,
+    config: &swage_config::ResolvedConfig,
+) {
+    for (provider_id, was) in state.keys_built().chat {
+        if let Some(provider) = config.providers.entries.get(&provider_id)
+            && let Ok(key) = keys.key(provider).await
+            && BuiltKey::of(&Ok(key)) != was
+        {
+            state
+                .provider_standings
+                .key_found_changed(&provider_id, provider);
+        }
+    }
 }
 
 /// Whether the running voice provider was built with the key `config`'s
@@ -490,6 +635,7 @@ pub(crate) async fn voice_key_unchanged(
 /// revoked or rotated since it began from its next model call on, not until
 /// it ends. Without such a change it is the provider it was given.
 pub(crate) struct KeyFollowingProvider {
+    provider_id: Option<String>,
     model_id: String,
     inner: Arc<FollowedProvider>,
 }
@@ -559,10 +705,12 @@ impl KeyFollowingProvider {
     pub(crate) fn new(
         state: &AppState,
         resolved_at: u64,
+        provider_id: Option<&str>,
         provider: Arc<dyn LlmProvider>,
         resolve: ResolveProvider,
     ) -> Self {
         Self {
+            provider_id: provider_id.map(str::to_owned),
             model_id: provider.model_id().to_owned(),
             inner: Arc::new(FollowedProvider {
                 current: std::sync::RwLock::new((resolved_at, provider)),
@@ -576,6 +724,10 @@ impl KeyFollowingProvider {
 
 #[async_trait::async_trait]
 impl LlmProvider for KeyFollowingProvider {
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.provider_id.as_deref()
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -1172,6 +1324,42 @@ mod tests {
         ));
     }
 
+    /// Clearing a notice waits for the login it is about, whose store the
+    /// person may be asked to unlock, and changes no provider's key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clearing_a_password_store_notice_leaves_the_providers_alone() {
+        use swage_protocol::hosting::{SecretProblem, SecretProblemKind};
+
+        let (state, _home) = gateway();
+        let notice = Uuid::new_v4();
+        state
+            .storage
+            .record_password_store_notice(
+                Uuid::new_v4(),
+                SecretProblem {
+                    secret_id: notice,
+                    name: "mail (unused entry)".into(),
+                    kind: SecretProblemKind::LeftInOwnStore,
+                    detail: "It may still be there.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let changes = state.provider_key_changes();
+        // A change of the providers is under way meanwhile.
+        let _held = state.config_updates.lock().await;
+        tokio::time::timeout(
+            crate::test_support::HANG_BOUND,
+            rebuild_for_secret(&state, notice, move |secrets| async move {
+                secrets.remove_secret(notice).await
+            }),
+        )
+        .await
+        .expect("the notice waits for no provider")
+        .unwrap();
+        assert_eq!(state.provider_key_changes(), changes);
+    }
+
     /// A key that has reached its end is no more used by the provider that was
     /// built with it than by one built since.
     #[tokio::test(flavor = "multi_thread")]
@@ -1220,7 +1408,9 @@ mod tests {
         let store = swage_protocol::client::runtime_settings::LoginsConfig {
             save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
             read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
-            remove_command: format!("echo attempt >> '{at}/attempts'; sleep 60"),
+            remove_command: format!(
+                "echo attempt >> '{at}/attempts'; sleep 60; rm '{at}/'$SWAGE_LOGIN_ID"
+            ),
         };
         state.runtime_config.write().unwrap().runtime.logins = store.clone();
         let manager = state.secret_manager.as_ref().clone().storing_in(&store);
@@ -1429,6 +1619,134 @@ mod tests {
         assert_ne!(running_built(&state, "local"), first);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_checks_for_the_account_still_in_use_survive_a_key_change() {
+        use swage_config::{Checked, CheckedCapabilities, OpenAiApi};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _home) = gateway();
+        let path = dir.path().join("edited");
+        let edited = file_secret(&state.secret_manager, &path, Some("sk-first")).await;
+        let kept = file_secret(
+            &state.secret_manager,
+            &dir.path().join("stable"),
+            Some("sk-stable"),
+        )
+        .await;
+        save_providers(
+            &state,
+            "http://127.0.0.1:9/v1",
+            &edited.reference,
+            Some(&kept.reference),
+        )
+        .await;
+        let mut config = state.active_config();
+        for (id, model) in [("local", "m0"), ("other", "m1")] {
+            let BuiltKey::Sent(mark) = running_built(&state, id) else {
+                panic!("key unreadable")
+            };
+            let found = CheckedCapabilities {
+                api: Some(Checked {
+                    answer: Some(OpenAiApi::Responses),
+                    failed: false,
+                    checked_at: chrono::Utc::now(),
+                }),
+                ..Default::default()
+            };
+            config.models.listings.record_check(
+                id,
+                &config.providers.entries[id],
+                model,
+                None,
+                found,
+                mark,
+            );
+        }
+        config.models.serve(&config.providers);
+        let initial = config.clone();
+        assert!(
+            !ProviderKeys::new(&state.secret_manager)
+                .retain_current_findings(&mut config)
+                .await
+        );
+        assert_eq!(
+            config.models.entries["local:m0"].served_api.unwrap().value,
+            OpenAiApi::Responses
+        );
+        *state.runtime_config.write().unwrap() = config;
+
+        // A key that cannot be read for a while loses nothing found with it,
+        // on the running gateway or in what another model's check saves.
+        let sweep = async || {
+            let keys = ProviderKeys::new(&state.secret_manager);
+            follow_key_changes(&state, &keys, &CancellationToken::new()).await;
+        };
+        let served = || state.active_config().models.entries["local:m0"].served_api;
+        write_key(&path, None);
+        sweep().await;
+        assert_eq!(running_built(&state, "local"), BuiltKey::Unread);
+        let config = state.active_config();
+        let other = ProviderKeys::new(&state.secret_manager)
+            .connection(
+                &config.providers.entries["other"],
+                &config.models.entries["other:m1"],
+            )
+            .await
+            .unwrap();
+        let saved = crate::settings::model_check::keep_check_findings(
+            &state,
+            crate::settings::model_check::CheckFindings {
+                provider_id: "other",
+                connection: &other,
+                upstream: None,
+                found: CheckedCapabilities {
+                    supports_tools: Some(Checked {
+                        answer: Some(true),
+                        failed: false,
+                        checked_at: chrono::Utc::now(),
+                    }),
+                    asked_over: Some(OpenAiApi::Responses),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(saved);
+        let on_disk = swage_config::ModelListings::load(&state.config_root).unwrap();
+        assert!(on_disk.checks.contains_key("local"));
+        write_key(&path, Some("sk-first"));
+        sweep().await;
+        assert_eq!(served().unwrap().value, OpenAiApi::Responses);
+
+        let before = state.active_config().revision;
+        write_key(&path, Some("sk-second"));
+        follow_key_changes(
+            &state,
+            &ProviderKeys::new(&state.secret_manager),
+            &CancellationToken::new(),
+        )
+        .await;
+        let current = state.active_config();
+        assert_eq!(current.revision, before + 1);
+        assert!(current.models.entries["local:m0"].served_api.is_none());
+        assert_eq!(
+            current.models.entries["other:m1"].served_api.unwrap().value,
+            OpenAiApi::Responses
+        );
+        assert!(!current.models.listings.checks.contains_key("local"));
+
+        // On restart the file still names the earlier account.
+        let mut loaded = initial;
+        assert!(
+            ProviderKeys::new(&state.secret_manager)
+                .retain_current_findings(&mut loaded)
+                .await
+        );
+        assert!(!loaded.models.listings.checks.contains_key("local"));
+        assert!(loaded.models.listings.checks.contains_key("other"));
+    }
+
     /// Once shutdown has been asked for, the sweep builds nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_sweep_builds_nothing_once_shutdown_is_asked() {
@@ -1632,6 +1950,7 @@ mod tests {
         let turn = KeyFollowingProvider::new(
             &state,
             resolved_at,
+            None,
             Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
                 "built with the old key",
                 "m0",

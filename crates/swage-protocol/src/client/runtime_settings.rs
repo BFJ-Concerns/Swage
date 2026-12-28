@@ -675,14 +675,14 @@ runtime_settings! {
     /// `SWAGE_LOGIN_ID` and the login's name in `SWAGE_LOGIN_NAME`. A login
     /// that is replaced gets a new entry, with an id of its own.
     section logins in "automation" as LoginsConfig / PartialLoginsConfig {
-        /// A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
+        /// A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there, and saves a new one only where it can tell that nothing would be written over. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
         #[schemars(extend("x-settings-host-reach" = true))]
         save_command: String = String::new() => {
             label: "Command that saves a login",
             levels: [Global],
             input_label: "Save a login with",
         },
-        /// A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. It must fail or print nothing where there is no such entry.
+        /// A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. Where there is no such entry it must succeed and print nothing, unless all three commands use SWAGE_LOGIN_ID, when it may fail as well: a locked store fails too, and Swage cannot tell the two apart.
         #[schemars(extend("x-settings-host-reach" = true))]
         read_command: String = String::new() => {
             label: "Command that reads a login",

@@ -7,6 +7,14 @@
           "type": "boolean"
         },
         "delivered_to": {
+          "description": "Successful routes, including development channels that take no messages.",
+          "items": {
+            "$ref": "#/$defs/DeliveryTarget"
+          },
+          "type": "array"
+        },
+        "failed_to": {
+          "description": "Definite failures alongside a confirmed or unconfirmed delivery.",
           "items": {
             "$ref": "#/$defs/DeliveryTarget"
           },
@@ -29,6 +37,13 @@
         "session_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "uncertain_to": {
+          "description": "These destinations may already have the reply. Check before resending.",
+          "items": {
+            "$ref": "#/$defs/DeliveryTarget"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -85,6 +100,16 @@
         "status": {
           "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
           "type": "string"
+        },
+        "uncertain_replies": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UncertainReplies"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -423,6 +448,10 @@
           "format": "uuid",
           "type": "string"
         },
+        "status": {
+          "description": "The recorded outcome. An uncertain delivery may have arrived.",
+          "type": "string"
+        },
         "target": {
           "$ref": "#/$defs/DeliveryTarget"
         },
@@ -437,8 +466,32 @@
       "required": [
         "session_id",
         "target",
+        "status",
         "content",
         "delivered_at"
+      ],
+      "type": "object"
+    },
+    "UncertainReplies": {
+      "description": "Chat replies that went out without confirmation, with the latest\ndestination so the operator can check there before sending again.",
+      "properties": {
+        "conversation": {
+          "type": "string"
+        },
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latest_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "count",
+        "latest_at",
+        "conversation"
       ],
       "type": "object"
     }

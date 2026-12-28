@@ -40,6 +40,8 @@ export interface RunDecision {
   dispositions: WorkflowFindingDisposition[];
   answeredBy: WorkflowRunEventSource | null;
   answeredAt: string | null;
+  /** Which of the run's events the script took as the answer, where it asked by event. */
+  answeringEvent: string | null;
   refused: RefusedAnswer[];
 }
 
@@ -104,7 +106,7 @@ function answerTo(
     if (payload.note != null && typeof payload.note !== "string") continue;
     const note = typeof payload.note === "string" && payload.note.trim() !== "" ? payload.note : null;
     const dispositions = Array.isArray(payload.dispositions) ? payload.dispositions.filter(isDisposition) : [];
-    return { entry, verdict, note, dispositions, source: result.source };
+    return { entry, verdict, note, dispositions, source: result.source, event: String(result.seq) };
   }
   return null;
 }
@@ -137,6 +139,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
       dispositions: answer?.dispositions ?? [],
       answeredBy: answer?.source ?? null,
       answeredAt: answer?.entry.completed_at ?? null,
+      answeringEvent: answer?.event ?? null,
       refused: [],
     });
   }
@@ -160,6 +163,7 @@ export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
     dispositions: [],
     answeredBy: hold.answered_by ?? null,
     answeredAt: hold.answered_at ?? null,
+    answeringEvent: null,
     refused: hold.rejections.map((rejection) => ({
       id: rejection.id,
       verdict: rejection.attempted_verdict,

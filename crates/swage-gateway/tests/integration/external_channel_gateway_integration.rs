@@ -75,8 +75,15 @@ impl LlmProvider for MockProvider {
 }
 
 async fn start_test_server(provider: impl LlmProvider + 'static) -> SocketAddr {
+    start_channel_server(provider, None).await.0
+}
+
+async fn start_channel_server(
+    provider: impl LlmProvider + 'static,
+    telegram: Option<swage_gateway::telegram::TelegramClient>,
+) -> (SocketAddr, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-    let state = AppState::for_test(
+    let mut state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider),
@@ -84,9 +91,10 @@ async fn start_test_server(provider: impl LlmProvider + 'static) -> SocketAddr {
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
+    state.telegram = telegram.map(Arc::new);
     let router: Router = build_router(state);
 
-    start_live_server(router).await.0
+    (start_live_server(router).await.0, storage)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -272,6 +280,310 @@ fn channel_target(integration: &str, account: &str, conversation: &str) -> Value
         "account": account,
         "conversation": conversation,
     })
+}
+
+fn telegram_service() -> Router {
+    Router::new().route(
+        "/bottest/getMe",
+        post(|| async { Json(json!({"ok": true, "result": {"id": 12345}})) }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_telegram_refusal_does_not_erase_the_parts_already_received() {
+    use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
+    use swage_storage::{MessageStore, TurnStore};
+    for (parts, status) in [
+        (1, StatusCode::TOO_MANY_REQUESTS),
+        (2, StatusCode::FORBIDDEN),
+        (1, StatusCode::GATEWAY_TIMEOUT),
+        (1, StatusCode::BAD_GATEWAY),
+        (0, StatusCode::TOO_MANY_REQUESTS),
+        (1, StatusCode::OK),
+    ] {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let service = telegram_service().route(
+            "/bottest/sendMessage",
+            post(move |Json(body): Json<Value>| async move {
+                let text = body["text"].as_str().unwrap();
+                tx.send(text.len()).unwrap();
+                if text == "!" { status } else { StatusCode::OK }
+            }),
+        );
+        let (service, _server) = start_live_server(service).await;
+        let client = TelegramClient::new(TelegramClientConfig {
+            base_url: format!("http://{service}"),
+            token: "test".into(),
+            request_timeout: std::time::Duration::from_secs(5),
+        })
+        .unwrap();
+        let (addr, storage) = start_channel_server(
+            MockProvider::new(vec![vec![
+                StreamChunk::Delta {
+                    content: format!("{}!", "a".repeat(4096 * parts)),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]]),
+            Some(client),
+        )
+        .await;
+        let telegram = channel_target("telegram", "bot", "777");
+        let (http, body) = post_json(
+            addr,
+            "/api/channels/dev-dm/inbound",
+            json!({
+                "account":"work","user_id":"alice","text":"hello",
+                "routing":{"deliver_to_origin":false,"explicit_targets":[telegram]}
+            }),
+        )
+        .await;
+        for _ in 0..parts {
+            assert_eq!(requests.try_recv().unwrap(), 4096);
+        }
+        assert_eq!(requests.try_recv().unwrap(), 1);
+        assert!(requests.try_recv().is_err());
+        let records = storage.list_delivery_records().await.unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        if parts == 0 {
+            assert_eq!(record.status, "failed");
+            assert_eq!(http, StatusCode::BAD_GATEWAY);
+        } else if status == StatusCode::OK {
+            assert_eq!(record.status, "sent");
+            assert_eq!(body["delivered_to"], json!([telegram]));
+        } else {
+            assert_eq!(record.status, "uncertain");
+            assert_eq!(http, StatusCode::ACCEPTED);
+            assert_eq!(body["uncertain_to"], json!([telegram]));
+            assert_eq!(body["delivered_to"], json!([]));
+            let turn = storage
+                .get_turn(record.turn_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let messages = storage
+                .list_messages_by_thread(turn.thread_id)
+                .await
+                .unwrap();
+            let notice = &messages
+                .iter()
+                .find(|m| {
+                    m.origin == swage_storage::MessageOrigin::Platform && m.content.contains("777")
+                })
+                .unwrap()
+                .content;
+            assert!(
+                notice.contains(if parts == 1 {
+                    "first part"
+                } else {
+                    "first 2 parts"
+                }),
+                "{notice}"
+            );
+            assert!(
+                notice.contains(
+                    if matches!(
+                        status,
+                        StatusCode::GATEWAY_TIMEOUT | StatusCode::BAD_GATEWAY
+                    ) {
+                        "may also have arrived"
+                    } else {
+                        "not delivered"
+                    }
+                ),
+                "{notice}"
+            );
+            assert!(
+                record
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .contains(&format!("part {parts}"))
+            );
+            let (_, channels) = get_json(addr, "/api/channels").await;
+            let channel = channels["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["integration"] == "telegram")
+                .unwrap();
+            assert_eq!(channel["uncertain_replies"]["conversation"], "777");
+            assert_eq!(channel["delivery_count"], 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_responses_distinguish_unconfirmed_replies_from_failures() {
+    check_inbound_delivery(StatusCode::GATEWAY_TIMEOUT, "uncertain").await;
+    check_inbound_delivery(StatusCode::BAD_GATEWAY, "uncertain").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_responses_keep_confirmed_deliveries_alongside_refusals() {
+    check_inbound_delivery(StatusCode::OK, "sent").await;
+    check_inbound_delivery(StatusCode::FORBIDDEN, "failed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_page_cannot_refuse_a_reply_already_taken() {
+    use axum::{response::Redirect, routing::get};
+    let pages = Router::new()
+        .route("/refused", get(|| async { StatusCode::FORBIDDEN }))
+        .route("/loop", get(|| async { Redirect::to("/loop") }))
+        .route("/received", get(|| async { StatusCode::OK }));
+    let (pages, _server) = start_live_server(pages).await;
+    for (page, expected) in [
+        (format!("http://{pages}/refused"), "uncertain"),
+        ("http://127.0.0.1:0/missing".to_owned(), "uncertain"),
+        (format!("http://{pages}/loop"), "uncertain"),
+        (format!("http://{pages}/received"), "sent"),
+    ] {
+        check_inbound_delivery(Redirect::to(&page), expected).await;
+    }
+}
+
+async fn check_inbound_delivery(
+    answer: impl axum::response::IntoResponse + Clone + Send + Sync + 'static,
+    expected: &str,
+) {
+    use swage_gateway::telegram::{TelegramClient, TelegramClientConfig};
+    let (tx, mut received) = mpsc::unbounded_channel();
+    let destination = post(move |Json(body): Json<Value>| {
+        tx.send(body).unwrap();
+        std::future::ready(answer.clone())
+    });
+    let service = telegram_service()
+        .route("/bottest/sendMessage", destination.clone())
+        .route("/hook", destination)
+        .route("/refuse", post(|| async { StatusCode::FORBIDDEN }));
+    let (service, _server) = start_live_server(service).await;
+    let telegram = channel_target("telegram", "bot", "777");
+    let webhook = json!({"kind":"webhook","url":format!("http://{service}/hook")});
+    let refused = json!({"kind":"webhook","url":format!("http://{service}/refuse")});
+    for (path, origin) in [
+        ("dev-dm", channel_target("dev_dm", "work", "alice")),
+        (
+            "dev-thread",
+            channel_target("dev_thread", "work", "room/topic"),
+        ),
+    ] {
+        for target in [&telegram, &webhook] {
+            for (mixed, reverse) in [(false, false), (true, false), (true, true)] {
+                let client = TelegramClient::new(TelegramClientConfig {
+                    base_url: format!("http://{service}"),
+                    token: "test".into(),
+                    request_timeout: std::time::Duration::from_secs(5),
+                })
+                .unwrap();
+                let (addr, storage) = start_channel_server(
+                    MockProvider::new(vec![vec![
+                        StreamChunk::Delta {
+                            content: "once".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ]]),
+                    Some(client),
+                )
+                .await;
+                let mut request = if path == "dev-dm" {
+                    json!({"account":"work","user_id":"alice","text":"hello"})
+                } else {
+                    json!({"account":"work","channel_id":"room","thread_id":"topic","text":"hello"})
+                };
+                request["routing"] = if !mixed {
+                    json!({"deliver_to_origin":false,"explicit_targets":[target]})
+                } else if reverse {
+                    json!({"home_target":refused,"explicit_targets":[target]})
+                } else {
+                    json!({"home_target":target,"explicit_targets":[refused]})
+                };
+                if mixed && expected == "uncertain" {
+                    request["routing"]["store_local_output"] = json!(true);
+                }
+                let (status, body) =
+                    post_json(addr, &format!("/api/channels/{path}/inbound"), request).await;
+                let sent = received.try_recv().unwrap();
+                assert!(sent["text"] == "once" || sent["content"] == "once");
+                assert!(received.try_recv().is_err());
+                if expected == "failed" {
+                    // A development origin takes no messages. It alone
+                    // cannot turn outright refusals into a partial send.
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                    assert_eq!(body["code"], "delivery_failed");
+                    continue;
+                }
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                let mut delivered = Vec::new();
+                if mixed {
+                    delivered.push(origin.clone());
+                }
+                if expected == "sent" {
+                    delivered.push(target.clone());
+                    assert!(body.get("uncertain_to").is_none());
+                } else {
+                    if mixed {
+                        delivered.push(json!({"kind":"local_storage"}));
+                    }
+                    assert_eq!(body["uncertain_to"], json!([target]));
+                    use swage_storage::{MessageStore, TurnStore};
+                    let records = storage.list_delivery_records().await.unwrap();
+                    let record = records.iter().find(|r| r.target == *target).unwrap();
+                    let turn = storage
+                        .get_turn(record.turn_id.unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let messages = storage
+                        .list_messages_by_thread(turn.thread_id)
+                        .await
+                        .unwrap();
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|m| m.origin == swage_storage::MessageOrigin::Platform
+                                && m.content.contains("may have arrived"))
+                    );
+                    if target == &telegram {
+                        let (_, channels) = get_json(addr, "/api/channels").await;
+                        assert!(
+                            channels["channels"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|c| c["uncertain_replies"]["conversation"] == "777")
+                        );
+                    }
+                }
+                assert_eq!(body["delivered_to"], json!(delivered));
+                if mixed {
+                    assert_eq!(body["failed_to"], json!([refused]));
+                }
+                let (_, log) = get_json(
+                    addr,
+                    &format!(
+                        "/api/deliveries/log?session_id={}",
+                        body["session_id"].as_str().unwrap()
+                    ),
+                )
+                .await;
+                let entries = log["deliveries"].as_array().unwrap();
+                assert_eq!(
+                    entries.len(),
+                    delivered.len() + usize::from(mixed) + usize::from(expected != "sent")
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry["target"] == *target && entry["status"] == expected)
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

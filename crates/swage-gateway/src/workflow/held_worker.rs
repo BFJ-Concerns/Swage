@@ -1,9 +1,9 @@
 //! Workers a script keeps open across calls.
 //!
-//! A held worker is settled when it is opened: its model, effort, placement
-//! and grants. Each later turn is checked against that, its idle time is
-//! read against its route's staleness threshold, and every worker still
-//! open is closed when its run ends.
+//! A held worker is settled when it is opened: its model, effort, placement,
+//! grants and what its briefing is made of. Each later turn is checked
+//! against that, its idle time is read against its route's staleness
+//! threshold, and every worker still open is closed when its run ends.
 
 use std::sync::Arc;
 
@@ -37,14 +37,20 @@ pub(super) struct HeldWorkerTurnState {
 
 /// Whether a turn may be sent to this worker.
 ///
-/// Model, effort, placement and requested grants are settled when a worker is
-/// opened. Wanting a bigger model or more effort partway through is a fresh
-/// dispatch — a new worker with its own context — never a switch under a
-/// conversation the provider has already seen.
+/// Model, effort, placement, requested grants and what its briefing is made
+/// of are settled when a worker is opened. Wanting a bigger model or more
+/// effort partway through is a fresh dispatch — a new worker with its own
+/// context — never a switch under a conversation the provider has already
+/// seen.
+///
+/// What the briefing is made of is the engine's to hold to: the script's side
+/// sends each turn the `elements`, `variables` and `assembly` the worker was
+/// opened with, and the opening's record does not name them.
 pub(super) fn check_held_worker_turn(
     worker: &HeldWorker,
     worker_id: Uuid,
     request: &AgentCallRequest,
+    legacy: bool,
 ) -> Result<(), String> {
     let fixed = [
         (
@@ -97,14 +103,24 @@ pub(super) fn check_held_worker_turn(
             "HeldWorkerError: worker {worker_id} fixes model at creation"
         ));
     }
-    if (request.session.is_none() && request.fallback_model != worker.open.fallback_model)
-        || (request.session.is_some() && request.fallback_model.is_some())
-        || request.elements.is_some()
-        || request.variables.is_some()
-        || request.assembly.is_some()
+    let changes_fallback = (request.session.is_none()
+        && request.fallback_model != worker.open.fallback_model)
+        || (request.session.is_some() && request.fallback_model.is_some());
+    // The release refused composition here, before taking a journal
+    // position. A script can have caught that refusal and parked.
+    if legacy
+        && (changes_fallback
+            || request.elements.is_some()
+            || request.variables.is_some()
+            || request.assembly.is_some())
     {
         return Err(format!(
             "HeldWorkerError: worker {worker_id} cannot change fallback model or context composition after creation"
+        ));
+    }
+    if changes_fallback {
+        return Err(format!(
+            "HeldWorkerError: worker {worker_id} cannot change fallback model after creation"
         ));
     }
     let opened_session = worker

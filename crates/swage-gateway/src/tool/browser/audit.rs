@@ -132,8 +132,7 @@ impl BrowserAudit {
         let (verb, attempt) = self.verbs();
         // Opening an address can end at a message box, with the page still
         // where it was.
-        let done = receipt.acknowledged
-            || (outcome == "completed" && self.tool_name != "browser_navigate");
+        let done = receipt.acknowledged || (outcome == "completed" && self.only_reads());
         let summary_verb = if done {
             verb.to_owned()
         } else {
@@ -181,6 +180,8 @@ impl BrowserAudit {
                 "target_name": target.map(|target| &target.name),
                 "navigated": receipt.navigated,
                 "message_box": receipt.message_box,
+                "answered_window_open": receipt.answered_window_open,
+                "pictures_withheld": receipt.pictures_withheld,
                 "artifacts": {"full_snapshot": artifacts[0], "screenshot": artifacts[1]},
             }),
         }
@@ -355,6 +356,7 @@ mod tests {
             navigated: Some(false),
             message_box: Some(BrowserPageDialog {
                 id: 1,
+                site: Some("https://example.test".into()),
                 kind: BrowserPageDialogKind::Leaving,
                 message: String::new(),
                 suggestion: None,

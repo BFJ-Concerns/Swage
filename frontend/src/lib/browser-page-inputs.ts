@@ -67,15 +67,24 @@ interface Asked {
   tell: (left: BrowserPageInput[]) => void;
 }
 
+/** What was done on one window, which goes to the page in one request. */
+interface Batch {
+  window: string | undefined;
+  inputs: BrowserPageInput[];
+  asked: Asked[];
+}
+
 const lengthOf = (text: string) => [...text].length;
 
 /** What the page did not take of `asked`, by how far it says it got. */
-function leftOf(asked: Asked, { done, typed }: BrowserPageInputResponse): BrowserPageInput[] {
+function leftOf(asked: Asked, { done, typed, resume }: BrowserPageInputResponse): BrowserPageInput[] {
   return asked.inputs.flatMap(({ input, at, textBefore }) => {
     if (at < done) return [];
     if (at > done || input.kind !== "text") return [input];
     const text = [...input.text].slice(Math.max(typed - textBefore, 0)).join("");
-    return text ? [{ ...input, text }] : [];
+    if (!text) return [];
+    // A code may have got as far as a later one of its boxes.
+    return [{ ...input, text, into: input.into == null ? input.into : resume ?? input.into }];
   });
 }
 
@@ -85,16 +94,25 @@ function leftOf(asked: Asked, { done, typed }: BrowserPageInputResponse): Browse
  * slow connection falls no further behind.
  */
 export class InputQueue {
-  #waiting: BrowserPageInput[] = [];
-  #asked: Asked[] = [];
+  #waiting: Batch[] = [];
   #sending: Promise<void> | null = null;
-  readonly #send: (inputs: BrowserPageInput[]) => Promise<BrowserPageInputResponse>;
+  readonly #send: (inputs: BrowserPageInput[], window: string | undefined) => Promise<BrowserPageInputResponse>;
   readonly #failed: (error: unknown) => void;
+  readonly #window: () => string | undefined;
 
-  /** `failed` is told why inputs were not carried out: the page's own reason as a string, or the error of a request that had no answer. */
-  constructor(send: (inputs: BrowserPageInput[]) => Promise<BrowserPageInputResponse>, failed: (error: unknown) => void) {
+  /**
+   * `failed` is told why inputs were not carried out: the page's own reason as
+   * a string, or the error of a request that had no answer. `window` names the
+   * window the person is looking at, which is the one an input is for.
+   */
+  constructor(
+    send: (inputs: BrowserPageInput[], window: string | undefined) => Promise<BrowserPageInputResponse>,
+    failed: (error: unknown) => void,
+    window: () => string | undefined = () => undefined,
+  ) {
     this.#send = send;
     this.#failed = failed;
+    this.#window = window;
   }
 
   /**
@@ -102,15 +120,23 @@ export class InputQueue {
    * no more of a text than the page did not take.
    */
   add(...inputs: BrowserPageInput[]): Promise<BrowserPageInput[]> {
+    const window = this.#window();
+    let batch = this.#waiting.at(-1);
+    if (!batch || batch.window !== window) {
+      batch = { window, inputs: [], asked: [] };
+      this.#waiting.push(batch);
+    }
+    const waiting = batch.inputs;
     const placed = inputs.map((input) => {
-      const last = this.#waiting.at(-1);
+      const last = waiting.at(-1);
       const both = last && merged(last, input);
       const textBefore = both && last.kind === "text" ? lengthOf(last.text) : 0;
-      if (both) this.#waiting[this.#waiting.length - 1] = both;
-      else this.#waiting.push(input);
-      return { input, at: this.#waiting.length - 1, textBefore };
+      if (both) waiting[waiting.length - 1] = both;
+      else waiting.push(input);
+      return { input, at: waiting.length - 1, textBefore };
     });
-    const left = new Promise<BrowserPageInput[]>((tell) => this.#asked.push({ inputs: placed, tell }));
+    const { asked } = batch;
+    const left = new Promise<BrowserPageInput[]>((tell) => asked.push({ inputs: placed, tell }));
     this.#sending ??= this.#drain();
     return left;
   }
@@ -123,15 +149,11 @@ export class InputQueue {
   async #drain(): Promise<void> {
     // What is done at once goes in one request.
     await null;
-    while (this.#waiting.length > 0) {
-      const inputs = this.#waiting;
-      const asked = this.#asked;
-      this.#waiting = [];
-      this.#asked = [];
+    for (let batch = this.#waiting.shift(); batch; batch = this.#waiting.shift()) {
       let got: BrowserPageInputResponse = { done: 0, typed: 0 };
       let failed: unknown;
       try {
-        got = await this.#send(inputs);
+        got = await this.#send(batch.inputs, batch.window);
         failed = got.stopped;
       } catch (error) {
         failed = error;
@@ -139,15 +161,14 @@ export class InputQueue {
       let dropped: Asked[] = [];
       if (failed != null) {
         // What was done after it was meant for a page that took it.
-        dropped = this.#asked;
+        dropped = this.#waiting.flatMap(({ asked }) => asked);
         this.#waiting = [];
-        this.#asked = [];
         this.#failed(failed);
       }
       // The last is told first, so that each puts what it is given back
       // before all that was done after it.
       for (const { inputs, tell } of dropped.reverse()) tell(inputs.map(({ input }) => input));
-      for (const one of [...asked].reverse()) one.tell(leftOf(one, got));
+      for (const one of batch.asked.reverse()) one.tell(leftOf(one, got));
     }
     this.#sending = null;
   }

@@ -245,12 +245,55 @@ struct Session {
     withdraws_at_an_open_question: bool,
     /// What the turns' work came with.
     limits: crate::turn::Limits,
+    /// Stop the turn once this piece of its reply is shown.
+    stops_once_shown: Option<&'static str>,
 }
 
 struct Ran {
     result: Result<OutboundMessage, AgentError>,
     events: Vec<AgentEvent>,
     turn_id: Uuid,
+}
+
+/// Tell what the turn cost where `event` says that it completed, as the turn's
+/// projection does with the attempts it was `told` of.
+pub(super) async fn announce_cost(state: &AppState, told: &[AgentEvent], event: &AgentEvent) {
+    let AgentEvent::TurnCompleted {
+        turn_id,
+        input_tokens,
+        output_tokens,
+        cached_input,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let total = crate::turn::projection::compute_turn_cost(
+        *turn_id,
+        &json!({ "provider_attempts": attempts(told) }),
+        &state.active_config().runtime.pricing,
+        None,
+        *input_tokens,
+        *output_tokens,
+        *cached_input,
+    )
+    .await;
+    if let Some(total) = total {
+        let total = swage_storage::TurnCost::whole(total);
+        state.storage.update_cost(*turn_id, total).await.unwrap();
+    }
+}
+
+/// The last each request handed to a program is known to have come to.
+pub(super) fn attempts(told: &[AgentEvent]) -> Vec<ProviderAttemptRecord> {
+    let mut attempts: Vec<ProviderAttemptRecord> = Vec::new();
+    for event in told {
+        if let AgentEvent::ProviderAttempt { record, .. } = event {
+            attempts.retain(|known| known.id != record.id);
+            attempts.push(record.clone());
+        }
+    }
+    attempts
 }
 
 impl Ran {
@@ -340,6 +383,7 @@ impl Session {
             stops_at_an_open_question: false,
             withdraws_at_an_open_question: false,
             limits: crate::turn::Limits::NONE,
+            stops_once_shown: None,
         }
     }
 
@@ -487,15 +531,31 @@ impl Session {
             step_failures: self.steps.as_ref().map(|steps| Arc::clone(&steps.failures)),
             failure_wording: crate::turn::TurnFailureWording::new("a-model", None),
         };
+        // As the turn's coordinator does before it hands the turn over.
+        let costs = crate::completion_record::turn_cost::TurnCosts::watch(&self.state, turn.id);
+        crate::model_calls::record_installed_program_turn(
+            &self.state,
+            self.session_id,
+            turn.id,
+            self.program.name(),
+            self.provider_id,
+        )
+        .await;
         let state = self.state.clone();
         let mut answers = self.answers.clone().into_iter();
         let stops = self.stops_at_an_open_question;
+        let stops_once_shown = self.stops_once_shown;
         let withdrawn = self
             .withdraws_at_an_open_question
             .then(|| self.folder.path().join("withdrawn"));
         let person = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(event) = events.recv().await {
+                announce_cost(&state, &seen, &event).await;
+                if matches!(&event, AgentEvent::Token { content } if stops_once_shown == Some(content.as_str()))
+                {
+                    cancellation.cancel();
+                }
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                     if let Some(withdrawn) = &withdrawn {
                         std::fs::write(withdrawn, "").unwrap();
@@ -536,6 +596,8 @@ impl Session {
             playing.parts.lock().unwrap().is_empty(),
             "the program was run fewer times than expected: {result:?}"
         );
+        let events = person.await.unwrap();
+        drop(costs);
         let played = std::mem::take(&mut *playing.played.lock().unwrap());
         for part in played {
             tokio::time::timeout(Duration::from_secs(5), part)
@@ -545,7 +607,7 @@ impl Session {
         }
         Ran {
             result,
-            events: person.await.unwrap(),
+            events,
             turn_id: turn.id,
         }
     }
@@ -605,27 +667,41 @@ fn claude_opens(conversation: &str) -> Value {
 }
 
 async fn claude_says(stage: &mut Stage, message: &str, text: &str) {
+    claude_begins(stage, message, text).await;
+    stage
+        .say(
+            json!({ "type": "stream_event", "event": { "type": "message_delta", "usage": {
+                "input_tokens": 10, "cache_read_input_tokens": null, "output_tokens": 5,
+            }}}),
+        )
+        .await;
+}
+
+/// A message as far as its text, without the end that tells its last counts.
+async fn claude_begins(stage: &mut Stage, message: &str, text: &str) {
+    stage.say(claude_starts(message)).await;
     for event in [
-        json!({ "type": "message_start", "message": {
-            "id": message, "model": "claude-a",
-            "usage": {
-                "input_tokens": 10, "cache_read_input_tokens": 200,
-                "cache_creation_input_tokens": 30, "output_tokens": 1,
-                "cache_creation": {
-                    "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20,
-                },
-            },
-        }}),
         json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text" } }),
         json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
-        json!({ "type": "message_delta", "usage": {
-            "input_tokens": 10, "cache_read_input_tokens": null, "output_tokens": 5,
-        }}),
     ] {
         stage
             .say(json!({ "type": "stream_event", "event": event }))
             .await;
     }
+}
+
+/// The start of a message, which tells what its prompt took.
+fn claude_starts(message: &str) -> Value {
+    json!({ "type": "stream_event", "event": { "type": "message_start", "message": {
+        "id": message, "model": "claude-a",
+        "usage": {
+            "input_tokens": 10, "cache_read_input_tokens": 200,
+            "cache_creation_input_tokens": 30, "output_tokens": 1,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20,
+            },
+        },
+    }}})
 }
 
 fn claude_done() -> Value {
@@ -1038,43 +1114,50 @@ async fn what_was_delivered_after_the_person_spoke_goes_with_what_they_asked() {
 
 #[tokio::test]
 async fn a_conversation_the_program_no_longer_has_starts_over_whole() {
-    let session = Session::new(Program::ClaudeCode).await;
-    let first = vec![system("Be brief."), user("One?")];
-    session
-        .run(
-            first.clone(),
-            "One?",
-            [claude_replies("lost", "One.", |_, _| {})],
-        )
-        .await;
-    let mut second = first;
-    second.extend([assistant("One."), user("Two?")]);
-    let ran = session
-        .run(
-            second,
-            "Two?",
-            [
-                part(|mut stage: Stage| async move {
-                    stage.everything_heard().await;
-                    stage
-                        .say(json!({
-                            "type": "result", "subtype": "error_during_execution",
-                            "is_error": true, "errors": ["No conversation found"],
-                        }))
-                        .await;
-                }),
-                claude_replies("new", "Two.", |stage, _| {
-                    assert_eq!(stage.argument("--resume"), None);
-                    assert!(
+    // Whether the program had put the prompt to its model by the time it gave
+    // up, of which nothing had come.
+    for asked in [false, true] {
+        let session = Session::new(Program::ClaudeCode).await;
+        let first = vec![system("Be brief."), user("One?")];
+        session
+            .run(
+                first.clone(),
+                "One?",
+                [claude_replies("lost", "One.", |_, _| {})],
+            )
+            .await;
+        let mut second = first;
+        second.extend([assistant("One."), user("Two?")]);
+        let ran = session
+            .run(
+                second,
+                "Two?",
+                [
+                    part(move |mut stage: Stage| async move {
+                        stage.everything_heard().await;
+                        if asked {
+                            stage.say(claude_starts("m1")).await;
+                        }
                         stage
-                            .argument_file("--append-system-prompt-file")
-                            .contains("[assistant] One.")
-                    );
-                }),
-            ],
-        )
-        .await;
-    assert_eq!(ran.reply(), "Two.");
+                            .say(json!({
+                                "type": "result", "subtype": "error_during_execution",
+                                "is_error": true, "errors": ["No conversation found"],
+                            }))
+                            .await;
+                    }),
+                    claude_replies("new", "Two.", |stage, _| {
+                        assert_eq!(stage.argument("--resume"), None);
+                        assert!(
+                            stage
+                                .argument_file("--append-system-prompt-file")
+                                .contains("[assistant] One.")
+                        );
+                    }),
+                ],
+            )
+            .await;
+        assert_eq!(ran.reply(), "Two.", "asked: {asked}");
+    }
 }
 
 /// The person sees a reply once the steps after it are done with it, and
@@ -1153,6 +1236,53 @@ async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
         error.contains("Check that it is installed there"),
         "{error}"
     );
+}
+
+/// Where it is Swage that could not make ready what the program is handed, the
+/// person is told that and not to see whether the program is installed.
+#[tokio::test]
+async fn what_swage_could_not_make_ready_is_not_blamed_on_a_missing_program() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let data = session.folder.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("program-runs"), "").unwrap();
+    let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = ran.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("could not be written"), "{error}");
+    assert!(!error.contains("installed there"), "{error}");
+    assert_eq!(ran.attempt().outcome, ProviderAttemptOutcome::NotSent);
+}
+
+/// A person who lets Claude Code work on its own setup may still be on their
+/// plan. Where that sign-in runs out they are told to sign in again.
+#[tokio::test]
+async fn a_plan_whose_sign_in_ran_out_says_what_to_run_on_the_person_s_own_setup_too() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.on_own_setup = true;
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("none")).await;
+                stage
+                    .say(json!({
+                        "type": "assistant", "error": "authentication_failed",
+                        "message": { "content": [{ "type": "text", "text": "401" }] },
+                    }))
+                    .await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "success", "is_error": true,
+                        "result": "401 OAuth token has expired",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    let error = ran.result.unwrap_err().to_string();
+    assert!(error.contains("`claude auth login`"), "{error}");
 }
 
 /// A program signed in with a key or a cloud account works as well as on the
@@ -1954,6 +2084,32 @@ async fn a_command_antigravity_was_running_as_its_turn_ended_is_shown_as_cancell
 }
 
 #[tokio::test]
+async fn a_program_loses_reads_in_a_withdrawn_folder_except_where_still_granted() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![ApprovalDecisionValue::Rejected; 2];
+    let workspace = session.workspace();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(move |mut stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                let notes = workspace.join("notes.md");
+                assert!(leave_for(&mut stage, reading(&notes)).await);
+                std::fs::write(workspace.with_file_name("withdrawn"), "").unwrap();
+                assert!(!leave_for(&mut stage, reading(&notes)).await);
+                assert!(leave_for(&mut stage, reading(&workspace.join(".git/config"))).await);
+                assert!(!leave_for(&mut stage, reading(Path::new("notes.md"))).await);
+                antigravity_ends(&mut stage, &prompt, "Done.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Done.");
+    // The run has to ask for the folder now, whichever way a file is named.
+    assert_eq!(ran.questions(), ["file_read", "file_read"]);
+}
+
+#[tokio::test]
 async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
     let mut session = Session::new(Program::Antigravity).await;
     session.answers = vec![ApprovalDecisionValue::Approved];
@@ -1967,10 +2123,7 @@ async fn leave_the_session_lost_while_the_person_thought_is_not_given() {
         )
         .await;
     assert_eq!(ran.questions(), ["file_write"]);
-    assert_eq!(
-        session.actions().await[0]["reason"],
-        "what the session may reach narrowed while it was reviewed"
-    );
+    assert_eq!(session.actions().await[0]["allowed"], false);
 }
 
 /// Outside the workspace, Antigravity's own file actions name their places as
@@ -2262,4 +2415,204 @@ async fn a_resumed_program_that_fails_once_let_act_is_not_asked_again() {
         )
         .await;
     assert!(matches!(ran.result, Err(AgentError::ProviderFailed(_))));
+}
+
+impl Session {
+    /// A session whose turns cost a microcent a token.
+    async fn priced(program: Program) -> Self {
+        let session = Self::new(program).await;
+        let mut config = session.state.active_config();
+        for model in ["claude-a", "gemini-a"] {
+            config.runtime.pricing.models.insert(
+                model.into(),
+                swage_config::ModelPricing {
+                    input_price_per_mtok: 1_000_000,
+                    output_price_per_mtok: 1_000_000,
+                    ..Default::default()
+                },
+            );
+        }
+        session.state.replace_runtime(
+            config,
+            session.state.active_provider(),
+            ToolDispatcher::allow_all(vec![]),
+        );
+        session
+    }
+
+    /// What is known of the turn's cost, and its total where that is all.
+    async fn cost(&self, ran: &Ran) -> (Option<i64>, Option<i64>) {
+        crate::completion_record::completion_records_written(Duration::from_secs(5)).await;
+        let turn = self.turn(ran.turn_id).await;
+        (turn.known_cost_microcents, turn.cost_microcents)
+    }
+}
+
+/// How a program's work is cut short.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CutShort {
+    SaysItFailed,
+    Dies,
+    PersonStops,
+}
+
+impl CutShort {
+    async fn end(self, stage: &mut Stage) {
+        match self {
+            Self::SaysItFailed => {
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "error_during_execution",
+                        "is_error": true, "result": "The program broke.",
+                    }))
+                    .await;
+            }
+            Self::Dies => {}
+            // Still at work when the turn lets go of it.
+            Self::PersonStops => {
+                while stage.output.write_all(b"\n").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }
+}
+
+/// A program cut short leaves the turn charged for what it had told of its
+/// calls, as a part of a cost not known whole: what it did not get to tell
+/// is missing from it. Claude Code tells a call's prompt as the call starts
+/// and its reply as it ends, so a call cut off in between counts for what
+/// was told by then.
+#[tokio::test]
+async fn a_program_cut_short_leaves_the_turn_what_it_told_of_its_calls() {
+    for cut in [
+        CutShort::SaysItFailed,
+        CutShort::Dies,
+        CutShort::PersonStops,
+    ] {
+        // A finished call read 240 tokens and wrote 5; one cut off had told
+        // of the 240 and the first it wrote.
+        for (finished, begun, known) in [(2, false, 490), (0, true, 241), (1, true, 486)] {
+            let mut session = Session::priced(Program::ClaudeCode).await;
+            session.stops_once_shown = (cut == CutShort::PersonStops).then_some("The last.");
+            let ran = session
+                .run(
+                    vec![user("Go.")],
+                    "Go.",
+                    [part(move |mut stage: Stage| async move {
+                        stage.everything_heard().await;
+                        stage.say(claude_opens("conversation-1")).await;
+                        for call in 0..finished {
+                            let last = !begun && call + 1 == finished;
+                            let text = if last { "The last." } else { "One moment." };
+                            claude_says(&mut stage, &format!("m{call}"), text).await;
+                        }
+                        if begun {
+                            claude_begins(&mut stage, "cut", "The last.").await;
+                        }
+                        cut.end(&mut stage).await;
+                    })],
+                )
+                .await;
+            assert!(ran.result.is_err(), "{:?}", ran.result);
+            assert_eq!(
+                session.cost(&ran).await,
+                (Some(known), None),
+                "{cut:?} after {finished} finished calls, another begun: {begun}"
+            );
+            // A restart prices the turn from these.
+            let kept = session
+                .storage
+                .db
+                .lock()
+                .await
+                .prompt_cache_observations
+                .clone();
+            let kept: u32 = kept
+                .iter()
+                .map(|call| call.input_tokens.unwrap() + call.output_tokens.unwrap())
+                .sum();
+            assert_eq!(i64::from(kept), known);
+        }
+    }
+}
+
+/// A call that broke off and was made again is counted with the one that
+/// took its place, and leaves a turn that completes without a total: how
+/// much more the first took was never told.
+#[tokio::test]
+async fn a_call_the_program_made_again_counts_for_what_it_had_told() {
+    for (broke_off, cost) in [(false, (Some(245), Some(245))), (true, (Some(486), None))] {
+        let session = Session::priced(Program::ClaudeCode).await;
+        let ran = session
+            .run(
+                vec![user("Go.")],
+                "Go.",
+                [part(move |mut stage: Stage| async move {
+                    stage.everything_heard().await;
+                    stage.say(claude_opens("conversation-1")).await;
+                    if broke_off {
+                        claude_begins(&mut stage, "m1", "One mo").await;
+                    }
+                    claude_says(&mut stage, "m2", "Done.").await;
+                    stage.say(claude_done()).await;
+                })],
+            )
+            .await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(session.cost(&ran).await, cost, "broke off: {broke_off}");
+    }
+}
+
+/// Antigravity counts its calls together as it goes, and what it had
+/// counted is kept where its work is cut short.
+#[tokio::test]
+async fn antigravity_cut_short_leaves_the_turn_what_it_had_counted() {
+    for cut in [
+        CutShort::SaysItFailed,
+        CutShort::Dies,
+        CutShort::PersonStops,
+    ] {
+        let mut session = Session::priced(Program::Antigravity).await;
+        session.stops_once_shown = (cut == CutShort::PersonStops).then_some("The last.");
+        let ran = session
+            .run(
+                vec![user("Go.")],
+                "Go.",
+                [part(move |mut stage: Stage| async move {
+                    let (prompt, _) = antigravity_opens(&mut stage).await;
+                    for update in [
+                        json!({ "sessionUpdate": "usage_update", "_meta": { "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 40, "cachedReadTokens": 60, "outputTokens": 7,
+                            },
+                        }}}),
+                        json!({
+                            "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+                            "content": { "type": "text", "text": "The last." },
+                        }),
+                    ] {
+                        stage
+                            .say(json!({
+                                "jsonrpc": "2.0", "method": "session/update",
+                                "params": { "update": update },
+                            }))
+                            .await;
+                    }
+                    if cut == CutShort::SaysItFailed {
+                        stage
+                            .say(json!({
+                                "jsonrpc": "2.0", "id": prompt["id"],
+                                "error": { "code": -32000, "message": "The program broke." },
+                            }))
+                            .await;
+                    } else {
+                        cut.end(&mut stage).await;
+                    }
+                })],
+            )
+            .await;
+        assert!(ran.result.is_err(), "{:?}", ran.result);
+        assert_eq!(session.cost(&ran).await, (Some(107), None), "{cut:?}");
+    }
 }

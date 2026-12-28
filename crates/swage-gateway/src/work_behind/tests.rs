@@ -431,6 +431,7 @@ async fn model_calls_follow_immediate_and_queued_continuations_without_sharing_t
                         turn_id: Some(id),
                         ..swage_storage::fixtures::new_model_call("test", "finished")
                     },
+                    None,
                     vec![],
                 )
                 .await
@@ -991,6 +992,7 @@ async fn a_schedules_calls_elsewhere_are_listed_with_the_work_that_asked_for_the
                 turn_id: Some(turn),
                 ..swage_storage::fixtures::new_model_call("test", "finished")
             },
+            None,
             vec![],
         )
         .await
@@ -1020,4 +1022,74 @@ async fn a_schedules_calls_elsewhere_are_listed_with_the_work_that_asked_for_the
         swage_protocol::client::conversation::SessionOrigin::Direct
     );
     assert!(listed(opener).await.calls.is_empty());
+}
+
+/// Poll `work` until it has waited `waits` times, then drop it: a caller
+/// that goes away part way through. `None` where it had not finished.
+async fn dropped_after<T>(waits: usize, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = Box::pin(work);
+    let mut waited = 0;
+    std::future::poll_fn(move |cx| match work.as_mut().poll(cx) {
+        std::task::Poll::Ready(done) => std::task::Poll::Ready(Some(done)),
+        std::task::Poll::Pending if waited == waits => std::task::Poll::Ready(None),
+        std::task::Poll::Pending => {
+            waited += 1;
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// An agent whose change to a schedule is cut short is behind what the
+/// schedule fires exactly where the change was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_change_cut_short_leaves_its_agents_work_only_with_a_change_made() {
+    let on = Installation::new().await;
+    let state = &on.state;
+    let mut finished = false;
+    let mut both = [false; 2];
+    for waits in 0..200 {
+        let agent = on.conversation().await;
+        let target = on.conversation().await;
+        let schedule = on
+            .schedule(SessionPolicy::Continuation { session_id: target }, None)
+            .await;
+        let change = crate::schedule::update_schedule_change(
+            state,
+            schedule,
+            UpdateScheduleRequest {
+                message: Some("Changed.".into()),
+                ..Default::default()
+            },
+            "schedule",
+            Some(AskedIn::session(agent)),
+            crate::turn::Limits::NONE,
+        );
+        // Something else is always using the store, so that the change waits
+        // its turn at each read and write of it.
+        let busy = tokio::spawn({
+            let state = on.state.clone();
+            async move {
+                loop {
+                    let _ = state.storage.get_schedule(schedule).await;
+                }
+            }
+        });
+        finished = dropped_after(waits, change).await.is_some();
+        busy.abort();
+        let _ = busy.await;
+        let stored = state.storage.get_schedule(schedule).await.unwrap().unwrap();
+        let changed = stored.message == "Changed.";
+        let kept = kept(state, "schedule", schedule).await.unwrap();
+        assert_eq!(
+            kept.is_some_and(|kept| kept.sessions.contains(&agent)),
+            changed,
+            "after {waits} waits"
+        );
+        both[usize::from(changed)] = true;
+        if finished {
+            break;
+        }
+    }
+    assert!(finished && both == [true, true], "every wait is tried");
 }

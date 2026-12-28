@@ -257,6 +257,13 @@
   }
 </script>
 
+{#snippet restore(secret: SecretResponse)}
+  <button
+    type="button" class="btn small" aria-label={`Restore ${secret.name}`} disabled={busy}
+    onclick={() => change(() => generated.restoreSecret(secret.id), `${secret.name} can be used again.`, "Nothing was changed. Try again.")}
+  >Restore</button>
+{/snippet}
+
 {#snippet lastUse(secret: SecretResponse)}
   {secret.last_used_at ? `Last used ${momentWords(secret.last_used_at)}` : "Not used yet"}
 {/snippet}
@@ -372,10 +379,7 @@
                   onclick={() => change(() => generated.revokeSecret(login.id), revocationWords(login.name), "Nothing was changed. Try again.")}
                 >Revoke</button>
               {:else}
-                <button
-                  type="button" class="btn small" aria-label={`Restore ${login.name}`} disabled={busy}
-                  onclick={() => change(() => generated.restoreSecret(login.id), `${login.name} can be used again.`, "Nothing was changed. Try again.")}
-                >Restore</button>
+                {@render restore(login)}
               {/if}
               <button type="button" class="btn small" aria-label={`Remove ${login.name}`} disabled={busy} onclick={() => show(login.id, "remove")}>Remove</button>
             </div>
@@ -441,6 +445,7 @@
             {#if secret.status === "revoked"}<small>{RESTORATION}</small>{/if}
             <small>This is {secret.presented_by_swage}. {@render lastUse(secret)}.</small>
           </div>
+          {#if secret.status === "revoked"}<div class="actions">{@render restore(secret)}</div>{/if}
         </li>
       {/each}
     </ul>
@@ -457,6 +462,7 @@
     <p class="settings-group-lead">
       Do your commands file a login under its name? Then Swage can read and remove it but not replace it, because the new one would be written over the one in use.
       Change such a login in your password store itself, and Swage reads what is there. To replace logins here, have all three commands go by <code>SWAGE_LOGIN_ID</code>.
+      A new login is saved only where the command that reads one succeeds and prints nothing for a login that is not there. If it fails, Swage cannot tell an empty place from a locked store, and saves nothing.
       Logins you have already stored go on being read as they were.
     </p>
   {/if}

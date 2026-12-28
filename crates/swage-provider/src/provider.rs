@@ -9,6 +9,9 @@ use swage_core::{
     NativeReasoningFormat, ProviderAttemptDestination, ProviderError, ReasoningReplay, StreamChunk,
     TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
 };
+use swage_protocol::client::settings::InstructionLayout;
+
+use crate::corrections::Corrections;
 
 /// Whether a stream chunk commits the current provider attempt because response
 /// content the user could observe has escaped the reliability wrappers.
@@ -271,11 +274,15 @@ where
     // the aborts reach the tasks beneath.
     let withdrawn = crate::withdrawal::child_of_current();
     let withdraw_on_drop = withdrawn.clone().drop_guard();
+    let departing = crate::departure::Departing::current();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut task = Some(AbortTaskOnDrop(tokio::spawn(
-            purpose.carried(crate::withdrawal::within(withdrawn, forwarder(tx))),
-        )));
+        // OpenAI streams can have large futures. Pass a pointer through
+        // the task-local scopes so their poll frames fit a worker stack.
+        let stream = Box::pin(forwarder(tx));
+        let mut task = Some(AbortTaskOnDrop(tokio::spawn(purpose.carried(
+            crate::withdrawal::within(withdrawn, departing.carry(stream)),
+        ))));
         futures::stream::poll_fn(move |cx| {
             let _ = &withdraw_on_drop;
             use std::task::Poll;
@@ -338,6 +345,11 @@ pub struct ProviderConfig {
     pub(crate) switches_reasoning_itself: bool,
     /// How a Chat Completions request asks its endpoint's prompt cache.
     pub(crate) chat_prompt_cache: ChatPromptCache,
+    /// How Chat Completions sends this model its instructions.
+    pub(crate) instruction_layout: InstructionLayout,
+    /// What refusals over this connection have taught, shared with every
+    /// adapter built for it.
+    pub(crate) corrections: Corrections,
     /// The upstream provider a relay is asked to try first, by the name its
     /// replies give it.
     pub(crate) upstream: Option<String>,
@@ -418,6 +430,8 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            instruction_layout: InstructionLayout::Auto,
+            corrections: Corrections::default(),
             upstream: None,
             several_tool_calls: false,
         }
@@ -437,6 +451,8 @@ impl ProviderConfig {
             asks_for_short_replies: false,
             switches_reasoning_itself: false,
             chat_prompt_cache: ChatPromptCache::Automatic,
+            instruction_layout: InstructionLayout::Auto,
+            corrections: Corrections::default(),
             upstream: None,
             several_tool_calls: false,
         }
@@ -506,6 +522,21 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_chat_prompt_cache(mut self, cache: ChatPromptCache) -> Self {
         self.chat_prompt_cache = cache;
+        self
+    }
+
+    /// Choose how this model receives instructions over Chat Completions.
+    #[must_use]
+    pub fn with_instruction_layout(mut self, layout: InstructionLayout) -> Self {
+        self.instruction_layout = layout;
+        self
+    }
+
+    /// Start with what `corrections` holds and add to it what this adapter
+    /// learns: the handle every adapter for the same connection is given.
+    #[must_use]
+    pub fn with_corrections(mut self, corrections: Corrections) -> Self {
+        self.corrections = corrections;
         self
     }
 
@@ -689,6 +720,8 @@ impl
                 &provider.protocol,
                 provider.request_base_url(),
             ),
+            instruction_layout: model.capabilities.instruction_layout,
+            corrections: Corrections::default(),
             upstream: None,
             several_tool_calls: false,
         })
@@ -709,8 +742,8 @@ pub enum CallObservation {
     /// The endpoint refused the request last sent. With `resending`, the
     /// call goes on to correct it: what follows is told of the request
     /// that replaces it, which has not left yet. Otherwise this is why the
-    /// replacement itself was refused, where the call goes on to fail for
-    /// the first refusal instead.
+    /// replacement itself failed, refused or never sent, where the call goes
+    /// on to fail for the first refusal instead.
     Refused {
         message: String,
         resending: bool,
@@ -858,7 +891,9 @@ pub trait LlmProvider: Send + Sync {
     /// call learns as it goes — the body it sent
     /// ([`CallObservation::RequestSent`]), the serving model and usage
     /// reported by the endpoint — so a caller keeps them even when
-    /// the call then fails. The default reports nothing. The
+    /// the call then fails or is given up. An adapter reports each request
+    /// as it leaves: a call that ends having reported none and with no reply
+    /// is recorded as never sent. The default reports nothing. The
     /// `Arc<dyn LlmProvider>` forwarder and the builder's `ArcProvider` must
     /// delegate explicitly, as for `count_tokens`.
     async fn complete_reporting(

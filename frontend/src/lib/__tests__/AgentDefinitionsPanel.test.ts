@@ -47,6 +47,7 @@ describe("AgentDefinitionsPanel", () => {
   it("distinguishes tools missing at the start from tools denied throughout", async () => {
     const definitions = [makeAgentDefinition("steward", "global", {
       display_name: "Steward",
+      unmatched_denials: ["former-group", "old-group"],
       tool_permissions: { allow: ["*", "settings", "shell", "topic", "scheduling"] },
       tools_without_effect: [
         { name: "scheduling", reason: "installation_bundle" },
@@ -63,6 +64,7 @@ describe("AgentDefinitionsPanel", () => {
     await vi.waitFor(() => expect(document.querySelector("article li")).not.toBeNull());
 
     const details = document.querySelector("article")!;
+    expect(details.textContent).toMatch(/former-group, old-group.*withhold no tools/);
     expect(details.textContent).toMatch(/start/i);
     const rules = Array.from(details.querySelectorAll("li"), (item) => item.textContent);
     expect(rules).toHaveLength(4);

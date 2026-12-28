@@ -590,6 +590,16 @@
         "status": {
           "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
           "type": "string"
+        },
+        "uncertain_replies": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UncertainReplies"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1186,6 +1196,13 @@
           "description": "The tools `tool_permissions` names that the agent is not given in\nthis scope, each with why.",
           "items": {
             "$ref": "#/$defs/ToolWithoutEffect"
+          },
+          "type": "array"
+        },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
           },
           "type": "array"
         }
@@ -1992,6 +2009,10 @@
     "ModelCallSession": {
       "description": "A session some of the listed calls are recorded under.",
       "properties": {
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -2007,6 +2028,7 @@
       "required": [
         "id",
         "agent_id",
+        "agent_display_name",
         "origin"
       ],
       "type": "object"
@@ -2366,6 +2388,10 @@
         "activity": {
           "type": "string"
         },
+        "agent_display_name": {
+          "description": "What the agent is called, a workflow's worker with no agent of its\nown included.",
+          "type": "string"
+        },
         "agent_id": {
           "type": "string"
         },
@@ -2410,6 +2436,13 @@
             "null"
           ]
         },
+        "opening_message": {
+          "description": "The first non-empty message the person sent, for naming the session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "parent_session_id": {
           "format": "uuid",
           "type": [
@@ -2439,7 +2472,7 @@
         "workflow_worker": {
           "anyOf": [
             {
-              "$ref": "#/$defs/OperatorWorkflowWorker"
+              "$ref": "#/$defs/SessionWorkflowWorker"
             },
             {
               "type": "null"
@@ -2458,6 +2491,7 @@
         "has_running_turn",
         "awaiting_approval",
         "agent_id",
+        "agent_display_name",
         "activity"
       ],
       "type": "object"
@@ -2533,10 +2567,37 @@
       },
       "type": "object"
     },
+    "OperatorWorkflowQuestion": {
+      "description": "A question a workflow run has asked and nobody has answered.",
+      "properties": {
+        "asks": {
+          "description": "What is asked, in a line; the run's page has it whole. Absent where\nthe workflow gave the question no words.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "description": "The workflow's own name for where in its work the question arose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "OperatorWorkflowRunSummary": {
       "properties": {
         "activity": {
           "type": "string"
+        },
+        "agent_display_name": {
+          "description": "What the agent that started the run is called.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "agent_id": {
           "type": [
@@ -2572,6 +2633,13 @@
             "null"
           ]
         },
+        "questions": {
+          "description": "What the run is waiting to be told, first asked first.",
+          "items": {
+            "$ref": "#/$defs/OperatorWorkflowQuestion"
+          },
+          "type": "array"
+        },
         "started_at": {
           "format": "date-time",
           "type": "string"
@@ -2585,38 +2653,8 @@
         "name",
         "state",
         "activity",
-        "started_at"
-      ],
-      "type": "object"
-    },
-    "OperatorWorkflowWorker": {
-      "description": "The workflow run a session works for, and what the run has it do.",
-      "properties": {
-        "label": {
-          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "run_given": {
-          "description": "What the run was started with, as its own summary gives it.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "run_id": {
-          "format": "uuid",
-          "type": "string"
-        },
-        "run_name": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "run_id",
-        "run_name"
+        "started_at",
+        "questions"
       ],
       "type": "object"
     },
@@ -3511,7 +3549,7 @@
     "RotateSecretRequest": {
       "properties": {
         "external_reference": {
-          "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it.",
+          "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it, and it is refused for a login that was saved in\nthe person's own password store, which stays there.",
           "type": [
             "string",
             "null"
@@ -3521,7 +3559,7 @@
           "description": "Replaces the notes kept with the secret; left out, they stay."
         },
         "value": {
-          "description": "The new value, for a `managed` secret.",
+          "description": "The new value, for a `managed` secret and for a login that was saved in\nthe person's own password store. That login's value is saved there\nagain, in an entry of its own, and the secret is read from it.",
           "type": [
             "string",
             "null"
@@ -3538,7 +3576,7 @@
           "type": "string"
         },
         "next_to_send": {
-          "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+          "description": "Whether sending the run again, with no destination named, sends it\nhere. Destinations that may have the message go together once no\ndestination is known to lack it.",
           "type": "boolean"
         },
         "partly_received": {
@@ -4541,7 +4579,7 @@
           "$ref": "#/$defs/ManagedSecretEncryptionDiagnostics"
         },
         "problems": {
-          "description": "The active secrets among them that need the person's attention.",
+          "description": "The active secrets among them that need the person's attention, and what\nmay be left in the person's own password store.",
           "items": {
             "$ref": "#/$defs/SecretProblem"
           },
@@ -4601,7 +4639,7 @@
         },
         {
           "const": "left_in_own_store",
-          "description": "It was kept only until a time that has come, and nothing can use it,\nbut its value is still in the person's own password store: the\ncommands that work the store have changed since it was saved there.",
+          "description": "A value is left in the person's own password store, or may be. Either a\nlogin's time has come and the commands that work the store have changed\nsince it was saved, so it was not removed. Or the login was removed,\nreplaced or not saved to the end, and its entry could not be seen to\ngo; `secret_id` is then the notice's own, and removing that clears the\nnotice.",
           "type": "string"
         }
       ]
@@ -4908,6 +4946,37 @@
       ],
       "type": "object"
     },
+    "SessionWorkflowWorker": {
+      "description": "The workflow run a session works for, and what the run has it do.",
+      "properties": {
+        "label": {
+          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_given": {
+          "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_name"
+      ],
+      "type": "object"
+    },
     "SettingChange": {
       "description": "One setting a configuration change altered: what the settings surface\ncalls it, and its value before and after.",
       "properties": {
@@ -5153,7 +5222,7 @@
         },
         {
           "const": "installation_bundle",
-          "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+          "description": "The name is a tool bundle of the installation's. An allow list\nreads only the bundles its own definition sets out.",
           "type": "string"
         }
       ]
@@ -5229,6 +5298,29 @@
       "required": [
         "thread_id",
         "agent_id"
+      ],
+      "type": "object"
+    },
+    "UncertainReplies": {
+      "description": "Chat replies that went out without confirmation, with the latest\ndestination so the operator can check there before sending again.",
+      "properties": {
+        "conversation": {
+          "type": "string"
+        },
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latest_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "count",
+        "latest_at",
+        "conversation"
       ],
       "type": "object"
     },

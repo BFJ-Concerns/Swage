@@ -6,8 +6,10 @@ description: Running a gateway in a container — data volume, bind address and 
 
 | Setting | Value |
 |---|---|
-| `SWAGE_HOME` | A directory on a mounted volume; holds the store, `config.toml`, the log and `run/` |
-| `[server] host`, `port` | `0.0.0.0` and the port to publish |
+| `SWAGE_HOME` | A directory on a mounted volume; holds the store, `config.toml`, `secrets/managed-secret.key` and `run/`. With `--foreground` no log file is written: the output is the container's |
+| Binary | A release build (`just install <dir>` or `just release`), which embeds the web UI; a debug build answers a browser with 503 where its build machine's `frontend/dist` is absent. x86-64 with glibc |
+| Launch record | A writable directory outside `SWAGE_HOME`: `$XDG_RUNTIME_DIR/swage-launches`, else `/run/user/<uid>/swage-launches`, else `~/.local/state/swage-launches`. The start is refused where none can be made, or where the last lies in the data root |
+| `[server] host`, `port` | `0.0.0.0` and the port to publish. An address in the data root's `service.json` overrides them: `swage gateway clear-defaults`, or `--host` and `--port` on the start |
 | Published port | To the host's loopback only: `-p 127.0.0.1:3000:3000` |
 | Container permissions | Creating user namespaces, which bubblewrap needs and a runtime's default security profile commonly withholds |
 | Installed in the container | `bwrap`, and a CA certificate store, without which no HTTPS connection can be made |

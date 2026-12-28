@@ -113,22 +113,42 @@ pub struct LlmResponse {
 
 /// Whether an attempt's request may have left for its endpoint, shared by
 /// the transport sending it and whoever reads the attempt's stream. The
-/// transport marks it once it is handed the request, from when the request
-/// may be on its way (a connection the client already holds sends it at
-/// once); nothing unmarks it. A reader that stops the stream reads it
-/// directly, so no chunk still on its way can leave it wrong.
+/// transport marks it as it puts the request on a connection to its
+/// endpoint, and a reader giving the stream up stops it. Whichever is first
+/// settles it: a request marked may have left, and one stopped is not sent.
+/// So a reader never waits on a chunk still on its way to know which.
 #[derive(Clone, Default)]
-pub struct RequestDeparture(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct RequestDeparture(std::sync::Arc<std::sync::atomic::AtomicU8>);
 
 impl RequestDeparture {
-    /// The transport has been handed the request.
-    pub fn mark(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    const HELD: u8 = 0;
+    const LEFT: u8 = 1;
+    const STOPPED: u8 = 2;
+
+    /// Settle a request still held as `to`, and give what it settled as.
+    fn settle(&self, to: u8) -> u8 {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.0.compare_exchange(Self::HELD, to, SeqCst, SeqCst) {
+            Ok(_) => to,
+            Err(settled) => settled,
+        }
     }
 
-    /// Whether the request may have left: the transport was handed it.
+    /// The request is about to leave. `false` where its reader has given it
+    /// up: it is not to be sent then.
+    pub fn mark(&self) -> bool {
+        self.settle(Self::LEFT) == Self::LEFT
+    }
+
+    /// Give the request up, so that it does not leave from here on. `true`
+    /// where it may have left already.
+    pub fn stop(&self) -> bool {
+        self.settle(Self::STOPPED) == Self::LEFT
+    }
+
+    /// Whether the request may have left.
     pub fn may_have_left(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::LEFT
     }
 }
 
@@ -270,13 +290,18 @@ pub enum StreamChunk {
     ProviderRequestNotSent,
     /// The endpoint refused the request last sent. With `resending`, the
     /// stream goes on to correct it: what follows is told of the request
-    /// that replaces it, which has not left yet. Otherwise this is why the
-    /// replacement itself was refused, ahead of the first refusal, which
-    /// the stream then ends on.
-    ProviderRequestRefused { message: String, resending: bool },
+    /// that replaces it, whose departure this is, so that a reader stopping
+    /// here knows whether it left. Otherwise this is why the replacement
+    /// itself was refused, ahead of the first refusal, which the stream
+    /// then ends on.
+    ProviderRequestRefused {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resending: Option<RequestDeparture>,
+    },
     /// The current attempt's request is ready and has not left: a wrapper
-    /// may still be deciding on it. The transport marks the
-    /// [`RequestDeparture`] as soon as it is handed the request, so a
+    /// may still be deciding on it, or its connection be opening. The
+    /// transport marks the [`RequestDeparture`] as the request leaves, so a
     /// caller that stops the stream reads there, without waiting on a
     /// later chunk, whether the attempt may have sent anything.
     ProviderRequestHeld(RequestDeparture),

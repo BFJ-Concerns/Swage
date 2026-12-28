@@ -528,11 +528,11 @@ impl Tool for AgentDefinitionTool {
                     "description": "The allow list narrows the tools this agent starts with. The deny list keeps tools unavailable throughout the run. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
                         "allow": string_array(&format!("The tools the agent starts with: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. The agent starts with a tool only where this list and the applicable {allow_rules} both reach it and no rule denies it. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
-                        "deny": string_array("Tool names, bundles from this definition and patterns withheld even when allowed."),
+                        "deny": string_array("Tool names, bundles and patterns withheld even when allowed. A bundle is one defined in `bundles` beside this list or, where none there has the name, one from the installation's settings."),
                         "bundles": {
                             "type": "object",
                             "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Bundle name to the tool names it stands for. Only these bundles apply to `allow` and `deny`. The object is empty when none are defined here."
+                            "description": "Bundle name to the tool names it stands for. Only these bundles apply to `allow`; `deny` can also name one from the installation's settings. The object is empty when none are defined here."
                         }
                     },
                     "required": ["allow", "deny", "bundles"],
@@ -708,6 +708,7 @@ impl Tool for AgentDefinitionTool {
                 let write = gateway.agent_definition_writes.lock().await;
                 let id = agent_id(&params)?;
                 let topic_id = scope(&params, gateway, ctx).await?;
+                let guard = gateway.config_updates.lock().await;
                 let Some(current) = stored(gateway, &id, topic_id).await? else {
                     return Err(invalid(format!(
                         "no agent definition '{id}' exists {}; use action 'create' to add one",
@@ -758,10 +759,15 @@ impl Tool for AgentDefinitionTool {
                         current.output_max_retries,
                     ),
                 };
-                let change =
-                    service::upsert_agent_definition(gateway, definition, NAME, session_id(ctx))
-                        .await
-                        .map_err(map)?;
+                let change = service::upsert_agent_definition_locked(
+                    gateway,
+                    guard,
+                    definition,
+                    NAME,
+                    session_id(ctx),
+                )
+                .await
+                .map_err(map)?;
                 let result = changed(gateway, change).await;
                 drop(write);
                 tools_question::tell(gateway, ctx, notice).await;
@@ -897,6 +903,36 @@ mod tests {
         let ctx = GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
             .with_app_state(Some(state.clone()));
         (ctx, state, storage, topic.id)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partial_update_keeps_a_bundle_rename_already_under_way() {
+        let (ctx, state, _, _) = session_ctx().await;
+        let mut create = heron(None);
+        let denying = |name: &str| json!({"allow":["*"],"deny":[name],"bundles":{}});
+        create["tool_permissions"] = denying("review");
+        AgentDefinitionTool.execute(create, &ctx).await.unwrap();
+        let saving = state.config_updates.lock().await;
+        let current = stored(&state, "heron", None).await.unwrap().unwrap();
+        let mut edit = Box::pin(AgentDefinitionTool.execute(
+            json!({
+                "action":"update","id":"heron","display_name":"Changed"
+            }),
+            &ctx,
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut edit)
+                .await
+                .is_err()
+        );
+        service::replace_agent_tool_permissions(&state, &current, denying("checks"))
+            .await
+            .unwrap();
+        drop(saving);
+        edit.await.unwrap();
+        let saved = stored(&state, "heron", None).await.unwrap().unwrap();
+        assert_eq!(saved.display_name, "Changed");
+        assert_eq!(saved.tool_permissions, Some(denying("checks")));
     }
 
     fn heron(scope: Option<&str>) -> Value {

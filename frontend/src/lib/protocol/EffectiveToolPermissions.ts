@@ -17,6 +17,10 @@ sent?: Array<string> | null,
  */
 without_effect?: Array<ToolWithoutEffect>,
 /**
+ * Deny entries that match no tool here, even through a bundle or pattern.
+ */
+unmatched_denials?: Array<string>,
+/**
  * Starting grants by name or `*` for all tools, subject to `deny`.
  * A run can obtain other tools by name unless denied.
  */

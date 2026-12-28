@@ -45,27 +45,9 @@ pub(crate) struct RestartRequester {
     pub(crate) agent_id: String,
 }
 
-/// Endpoint limits shared by turn-specific adapters until the live provider
-/// is replaced. In-flight adapters retain the old connection's generation.
-#[derive(Default)]
-pub(crate) struct RouteOutputLimits(
-    Mutex<HashMap<(String, String), Arc<swage_provider::anthropic::StatedOutputLimits>>>,
-);
-
-impl RouteOutputLimits {
-    pub(crate) fn for_endpoint(
-        &self,
-        provider: &str,
-        endpoint: &str,
-    ) -> Arc<swage_provider::anthropic::StatedOutputLimits> {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry((provider.to_owned(), endpoint.to_owned()))
-            .or_default()
-            .clone()
-    }
-}
+/// Endpoint limits shared by adapters using the same model, API and account.
+pub(crate) type RouteOutputLimits =
+    crate::model_connection::HeldByConnection<Arc<swage_provider::anthropic::StatedOutputLimits>>;
 
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
@@ -208,6 +190,10 @@ impl RunningTurn {
                 return;
             }
             ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            // A call's latest word stands in place of what it said before,
+            // and its end in place of them all.
+            ServerEvent::ToolProgress { call_id, .. } => self.forget_progress(call_id),
+            ServerEvent::ToolEnd { call_id, .. } => self.forget_progress(call_id),
             _ => {}
         }
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content })
@@ -256,6 +242,16 @@ impl RunningTurn {
         }
         self.frames.push(kept_event);
         self.kept_at.push(std::time::Instant::now());
+    }
+
+    fn forget_progress(&mut self, of: &str) {
+        let said = self.frames.iter().rposition(
+            |frame| matches!(frame, ServerEvent::ToolProgress { call_id, .. } if call_id == of),
+        );
+        if let Some(index) = said {
+            self.frames.remove(index);
+            self.kept_at.remove(index);
+        }
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -417,6 +413,10 @@ pub struct GatewayState {
     /// The checks of what each model does on its provider, waiting and
     /// under way.
     pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
+    /// What last stopped the gateway using each provider.
+    pub(crate) provider_standings: Arc<crate::provider_standing::ProviderStandings>,
+    /// What refusals have taught of the requests each model connection takes.
+    pub(crate) model_corrections: Arc<crate::model_connection::HeldCorrections>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -519,8 +519,8 @@ pub struct GatewayState {
     /// turn has to say, and what a destination answered, is not lost at exit.
     pub(crate) sends: tokio_util::task::TaskTracker,
 
-    /// Workspace operations that finish after a dropped HTTP request.
-    pub(crate) workspace_changes: tokio_util::task::TaskTracker,
+    /// Settings and workspace changes that finish even if the caller leaves.
+    pub(crate) committed_changes: tokio_util::task::TaskTracker,
 
     /// Waiting gates retain their slot while a decision is being recorded.
     /// The sender is claimed under the map lock; an empty slot means another
@@ -668,10 +668,10 @@ impl AppState {
         }
     }
 
-    /// Drain admitted workspace changes after HTTP handlers have exited.
-    pub(crate) async fn drain_workspace_changes(&self) {
-        self.workspace_changes.close();
-        self.workspace_changes.wait().await;
+    /// Wait for writes and their records once callers have stopped.
+    pub(crate) async fn drain_committed_changes(&self) {
+        self.committed_changes.close();
+        self.committed_changes.wait().await;
     }
 
     /// Worktrees that must survive startup recovery for replay or integration.
@@ -767,6 +767,8 @@ impl AppState {
         config_root: PathBuf,
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
+        let provider_standings = Arc::new(crate::provider_standing::ProviderStandings::default());
+        provider_standings.announce_on(broadcast.clone());
         let tool_dispatcher = Arc::new(tool_dispatcher);
         let installed_programs = Arc::new(crate::installed_program::process::Installed::new(
             config_root.clone(),
@@ -816,6 +818,8 @@ impl AppState {
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
             model_checks: Arc::default(),
+            provider_standings,
+            model_corrections: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -850,7 +854,7 @@ impl AppState {
             restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
             sends: tokio_util::task::TaskTracker::new(),
-            workspace_changes: tokio_util::task::TaskTracker::new(),
+            committed_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             questions_being_followed: Default::default(),
             hook_registry,
@@ -1611,6 +1615,42 @@ mod tests {
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
         turn.keep(&ServerEvent::ToolPreparationEnded);
         assert_eq!(turn.previews().count(), 0);
+    }
+
+    #[test]
+    fn a_running_calls_latest_word_alone_is_sent_again_and_none_once_it_ends() {
+        let said = |turn: &RunningTurn| {
+            turn.replay()
+                .filter_map(|frame| match frame {
+                    ServerEvent::ToolProgress {
+                        call_id, message, ..
+                    } => Some(format!("{call_id}: {message}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        for (call_id, message) in [("a", "10 of 40"), ("b", "started"), ("a", "20 of 40")] {
+            turn.keep(&ServerEvent::ToolProgress {
+                call_id: call_id.into(),
+                message: message.into(),
+                parent_call_id: None,
+            });
+        }
+        assert_eq!(said(&turn), ["b: started", "a: 20 of 40"]);
+        turn.keep(&ServerEvent::ToolEnd {
+            call_id: "a".into(),
+            tool: "import".into(),
+            result: serde_json::Value::Null,
+            status: "success".into(),
+            execution: None,
+            admitted_as: None,
+            duration_ms: 1,
+            truncated: false,
+            total_bytes: None,
+            parent_call_id: None,
+        });
+        assert_eq!(said(&turn), ["b: started"]);
     }
 
     #[test]

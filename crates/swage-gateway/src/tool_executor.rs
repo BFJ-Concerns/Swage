@@ -80,6 +80,9 @@ pub struct GatewayToolContext {
     _admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
+    /// The folders the session has as this call is made, which `base` leaves
+    /// out so that a call made under this one asks again.
+    pub(crate) folders: crate::turn::SessionFolders,
     pub(crate) python_execution: Option<PythonExecution>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     storage: Arc<dyn Storage>,
@@ -165,6 +168,11 @@ impl GatewayToolContext {
                 .and_then(|host| host.invocation.clone())
                 .or_else(|| ctx.turn_id().map(ToolInvocation::Turn)),
             base: serialise_tool_context(ctx),
+            folders: ctx
+                .as_any()
+                .downcast_ref::<Self>()
+                .map(|host| host.folders.clone())
+                .unwrap_or_default(),
             python_execution: None,
             ws_tx,
             storage,
@@ -495,6 +503,9 @@ pub struct GatewayExecutionStrategy {
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     /// Resolved device for the current turn.
     device: Option<RegisteredDevice>,
+    /// Whether the turn works in a folder it was given, which can be taken
+    /// away while it runs.
+    works_in_given_folder: bool,
     /// Canonical secret resolution surface.
     secret_manager: Arc<SecretManager>,
     /// Durable storage surfaced to authorised host-side tools.
@@ -546,6 +557,7 @@ impl GatewayExecutionStrategy {
             python_execution: None,
             ws_tx,
             device,
+            works_in_given_folder: false,
             secret_manager,
             storage,
             app_state,
@@ -556,6 +568,20 @@ impl GatewayExecutionStrategy {
             admission: None,
             plugin_completion_config: None,
         }
+    }
+
+    /// Close the turn's working folder to its calls once the person takes
+    /// it away, where `source` says that it was theirs to give.
+    pub(crate) fn with_working_folder_from(
+        mut self,
+        source: Option<swage_agent::config::ToolRootSource>,
+    ) -> Self {
+        use swage_agent::config::ToolRootSource;
+        self.works_in_given_folder = match source {
+            Some(ToolRootSource::AttachedWorkspace | ToolRootSource::WorkerPlacement) => true,
+            Some(ToolRootSource::ManagedScratch) | None => false,
+        };
+        self
     }
 
     /// Hand host-side tools a dispatcher for the session's own calls.
@@ -660,8 +686,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
     /// A call that would hand a secret to a site is asked about as that,
     /// and one the secret's scope does not cover is refused with nobody
     /// asked. So is one that would attach a folder by a path leading to
-    /// another, since the question names the path the call gives. A sandboxed
-    /// call of a skill is asked about as the skill.
+    /// another, since the question names the path the call gives, and one
+    /// that would act in the person's place on the agent's own work, which no
+    /// answer allows. A sandboxed call of a skill is asked about as the skill.
     async fn review_subject(
         &self,
         tool: &dyn Tool,
@@ -687,6 +714,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 name: tool.name().to_owned(),
                 message,
             });
+        }
+        if let Some(state) = &self.app_state {
+            crate::tool::resource::refuse_own_work(state, tool.name(), params, ctx).await?;
         }
         let Some(state) = self
             .app_state
@@ -717,13 +747,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         }
         // The note reads the places the call would run with, folders
         // attached during the turn included, as `execute` does.
-        let mut gateway_ctx = self.gateway_context(ctx);
-        crate::turn::refresh_attachment_roots(
-            &self.storage,
-            ctx.session_id(),
-            &mut gateway_ctx.base.allowed_paths,
-        )
-        .await;
+        let gateway_ctx = self.file_access_context(ctx).await;
         tool.approval_note(params, &gateway_ctx).await
     }
 
@@ -942,12 +966,10 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         });
         if let Some(access) = runs_programs {
             gateway_ctx.program_environment = access.login_environment();
-            let own = of_this_call
-                .as_ref()
-                .and_then(|logins| logins.environment());
-            if let Some(own) = own {
-                gateway_ctx.call_environment = vec![own];
-            }
+            gateway_ctx.call_environment = of_this_call
+                .iter()
+                .map(|logins| logins.environment())
+                .collect();
         }
         let started = chrono::Utc::now();
         let mut result = loop {
@@ -997,7 +1019,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 admission.hand_over(tool_name, &arguments).await;
             }
         };
-        drop(of_this_call);
+        let logins_call = of_this_call.map(|logins| logins.id());
         if let Some(access) = runs_programs {
             if !unconfined {
                 let kept = match &self.turn_sandbox {
@@ -1016,7 +1038,9 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                     access.explain(call, kept, &mut result).await;
                 }
             }
-            access.explain_logins(tool, &mut result).await;
+            if let Some(call) = logins_call {
+                access.explain_logins(call, tool, &mut result).await;
+            }
         }
         crate::tool::result_images::save_result_images(
             &mut result,
@@ -1054,21 +1078,24 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 }
 
 impl GatewayExecutionStrategy {
-    /// The context a call runs with in the gateway, the folders attached to
-    /// its session so far and those opened to the turn by a yes or by naming
-    /// them among the places it may read.
+    /// The context a call runs with in the gateway, the folders its session
+    /// has as the call is made and those opened to the turn by a yes or by
+    /// naming them among the places it may reach.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
-        let known = gateway_ctx.base.allowed_paths.len();
-        crate::turn::refresh_attachment_roots(
+        gateway_ctx.folders = crate::turn::session_folders(
             &self.storage,
+            self.app_state.as_ref(),
             ctx.session_id(),
-            &mut gateway_ctx.base.allowed_paths,
+            self.works_in_given_folder.then(|| ctx.working_directory()),
         )
         .await;
         if let Some(access) = &self.access {
             gateway_ctx.taken_places = access
-                .settle_places(&mut gateway_ctx.base.allowed_paths, known)
+                .settle_places(
+                    &mut gateway_ctx.base.allowed_paths,
+                    &mut gateway_ctx.folders.roots,
+                )
                 .await;
         }
         // A process started for the call runs where a command would now.
@@ -1102,8 +1129,8 @@ impl GatewayExecutionStrategy {
     }
 
     /// Run the call under `gateway_ctx`, the context it runs with in the
-    /// gateway, its attachment roots already refreshed; on the host where it
-    /// is `unconfined`.
+    /// gateway, with the folders its session has now; on the host where it is
+    /// `unconfined`.
     async fn run_call(
         &self,
         tool: &dyn Tool,
@@ -1212,10 +1239,52 @@ impl GatewayExecutionStrategy {
                     name: tool_name.to_string(),
                     message: "device execution needs the live gateway state".to_string(),
                 })?;
+            // A place the person allowed in answer to a question stays open
+            // there too.
+            if gateway_ctx.folders.working_folder_withdrawn
+                && !ctx
+                    .allowed_paths()
+                    .iter()
+                    .any(|allowed| ctx.working_directory().starts_with(allowed))
+            {
+                return Err(ToolError::ExecutionFailed {
+                    name: tool_name.to_string(),
+                    message: format!(
+                        "{} is no longer open to this session, so nothing was run in it",
+                        ctx.working_directory().display()
+                    ),
+                }
+                .before_execution());
+            }
+            // The device cannot mount a worker's folder read-only for a
+            // command. Native file calls can be checked individually above.
+            if gateway_ctx.folders.read_only_placement.is_some()
+                && self
+                    .call_policy
+                    .is_some_and(|policy| policy.session.requests_sandbox())
+                && tool.effect(&resolved_params) == swage_tool::session_policy::CallEffect::Run
+            {
+                return Err(ToolError::ExecutionFailed {
+                    name: tool_name.to_string(),
+                    message: format!(
+                        "This worker may only read {}. The paired machine cannot enforce that for commands, so nothing was run.",
+                        ctx.working_directory().display()
+                    ),
+                }
+                .before_execution());
+            }
             ctx.mark_execution_started();
             // Gateway runtime storage is not a path on the paired machine.
             let mut device_ctx = serialise_tool_context(ctx);
             device_ctx.tool_output_directory = None;
+            device_ctx.allowed_paths.extend(
+                crate::turn::paths_within_device_workspaces(
+                    &gateway_ctx.folders.roots,
+                    &device.workspace_roots,
+                )
+                .filter(|path| !ctx.allowed_paths().contains(path))
+                .cloned(),
+            );
             return crate::device::execute_on_remote_device(
                 state,
                 device,
@@ -1899,6 +1968,76 @@ mod tests {
             .await
             .expect("the person's answer for the folder still holds");
         assert_eq!(output["output"], "attached mid-turn");
+    }
+
+    /// A folder taken away is closed to the calls sent to a paired machine
+    /// as well: nothing more is run in it there, unless the person also
+    /// allowed the place in answer to a question.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_sent_to_a_device_to_run_in_a_folder_taken_away() {
+        let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
+        let topic_id = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .topic_id;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let attachment = state
+            .storage
+            .create_workspace_attachment(swage_storage::NewWorkspaceAttachment {
+                topic_id,
+                label: "attached".into(),
+                path: root.to_string_lossy().into_owned(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let executor = GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            Some(RegisteredDevice {
+                device_id: "laptop".into(),
+                label: None,
+                kind: crate::device::DeviceKind::AttachedDevice,
+                shared_token_secret_ref: None,
+                workspace_root: root.clone(),
+                workspace_roots: vec![root.clone()],
+                capabilities: vec!["observing".into()],
+                registered_at: chrono::Utc::now(),
+            }),
+            Arc::clone(&state.secret_manager),
+            Arc::clone(&state.storage),
+            Some(state.clone()),
+        )
+        .with_working_folder_from(Some(swage_agent::config::ToolRootSource::AttachedWorkspace));
+        let mut ctx = MockToolContext::new("agent", session_id.to_string());
+        ctx.working_directory = root;
+        let tool = ObservingTool::new(json!({}));
+        let run = async |ctx: &MockToolContext| {
+            executor.execute(&tool, "observing", &json!({}), ctx).await
+        };
+        let received = crate::device::tests::operations_received(&state, "laptop", async {
+            run(&ctx).await.unwrap();
+            state
+                .storage
+                .set_workspace_trust(attachment.id, false)
+                .await
+                .unwrap();
+            let refused = run(&ctx).await.unwrap_err();
+            assert_eq!(
+                refused.execution(),
+                swage_protocol::client::conversation::ToolExecution::refused()
+            );
+            ctx.allowed_paths = vec![ctx.working_directory.clone()];
+            run(&ctx).await.unwrap();
+        })
+        .await;
+        assert_eq!(received, ["observing", "observing"]);
     }
 
     /// A tool that names an image file has it read once, as the call's own

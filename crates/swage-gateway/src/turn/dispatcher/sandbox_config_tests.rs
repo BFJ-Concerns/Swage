@@ -1004,7 +1004,7 @@ fn worker_placement_replaces_other_filesystem_authority() {
         "worker_placement_can_write": false,
     });
 
-    apply_worker_placement_permission(&mut policy, &agent_config, Some(&metadata));
+    apply_worker_placement_permission(&mut policy, &agent_config, Some(LocationAccess::Read));
 
     assert!(policy.attachments.is_empty());
     let roots = PolicyRoots {
@@ -1079,14 +1079,7 @@ fn a_placed_worker_keeps_the_access_of_the_folders_nearest_to_its_files() {
             read_only_limits: vec![reference.clone()],
             ..Default::default()
         };
-        apply_worker_placement_permission(
-            &mut policy,
-            &agent_config,
-            Some(&serde_json::json!({
-                "worker_placement_cwd": placement,
-                "worker_placement_can_write": true,
-            })),
-        );
+        apply_worker_placement_permission(&mut policy, &agent_config, Some(LocationAccess::Write));
         let sandbox = build_sandbox_config(
             &agent_config,
             Some(&policy),

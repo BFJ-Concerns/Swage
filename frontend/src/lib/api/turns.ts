@@ -10,6 +10,7 @@ export function setBaseUrl(url: string): void {
 }
 
 import type { AssemblyReport } from "../protocol/AssemblyReport";
+import type { TurnChange } from "../protocol/TurnChange";
 import type { TurnIsolationView } from "../protocol/TurnIsolationView";
 import * as generated from "../protocol/client";
 import { ApiError } from "./error";
@@ -24,6 +25,8 @@ export interface TurnContextRecord extends TurnCostFigures {
   running: boolean;
   // Whether its commands ran sandboxed; null until its tools were set up.
   isolation: TurnIsolationView | null;
+  // What plugins and saved workflows changed, in the order they changed it.
+  changes?: TurnChange[];
 }
 
 /**
@@ -45,6 +48,7 @@ export async function fetchTurnContext(
       costMicrocents: context.cost_microcents ?? null,
       knownCostMicrocents: context.known_cost_microcents ?? null,
       costPending: context.cost_pending,
+      changes: context.changes ?? [],
     };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {

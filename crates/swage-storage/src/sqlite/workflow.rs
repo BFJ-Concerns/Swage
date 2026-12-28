@@ -7,10 +7,10 @@ use swage_core::StorageError;
 
 use crate::model::{
     GatewayInterruptionCounts, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
-    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunFinalisation, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion,
+    NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, OpenWorkflowQuestion,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunFinalisation,
+    WorkflowRunHoldAnswer, WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord,
+    WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::WorkflowStore;
@@ -125,6 +125,7 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRecord> {
             })?,
         error_message: row.get(17)?,
         engine_version: row.get(18)?,
+        legacy_worker_options_through: row.get::<_, Option<i64>>(31)?.map(|value| value as u64),
         dispatch_bound_agent_ids: serde_json::from_str(&row.get::<_, String>(21)?).map_err(
             |error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -177,7 +178,7 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRecord> {
                 )
             })?,
         dispatching_session_id: row.get::<_, Option<String>>(27)?.map(uuid).transpose()?,
-        limits_handed_on: super::optional_json(row, 31)?,
+        limits_handed_on: super::optional_json(row, 32)?,
         interruptions: serde_json::from_str(&row.get::<_, String>(28)?).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 28,
@@ -247,7 +248,7 @@ const RUN_COLUMNS: &str = "id, topic_id, parent_run_id, parent_seq, script_versi
     COALESCE((SELECT script_id FROM workflow_script_versions WHERE id = workflow_runs.script_version_id), inline_workflow_id), \
     COALESCE((SELECT name FROM workflow_scripts WHERE id = (SELECT script_id FROM workflow_script_versions WHERE id = workflow_runs.script_version_id)), inline_workflow_name), \
     COALESCE((SELECT version FROM workflow_script_versions WHERE id = workflow_runs.script_version_id), inline_workflow_version), \
-    carrying_skill, task, source, source_hash, args_json, budget_json, state, final_output_json, handover_json, error_message, engine_version, created_at, completed_at, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, wake_at, inherited_worker_placement_json, workflow_call_tools_json, terminal_account_json, dispatching_session_id, interruptions_json, timer_wake_at, models_json, limits_handed_on_json";
+    carrying_skill, task, source, source_hash, args_json, budget_json, state, final_output_json, handover_json, error_message, engine_version, created_at, completed_at, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, wake_at, inherited_worker_placement_json, workflow_call_tools_json, terminal_account_json, dispatching_session_id, interruptions_json, timer_wake_at, models_json, legacy_worker_options_through, limits_handed_on_json";
 const JOURNAL_COLUMNS: &str = "id, run_id, seq, completed_order, kind, status, args_hash, request_json, result_json, terminal_metadata_json, error_message, effect_kind, idempotency_key, target_kind, started_at, completed_at, dispatch_json, dispatch_attempts_json, termination_json";
 const RUN_EVENT_COLUMNS: &str = "id, run_id, journal_entry_id, seq, kind, payload_json, source_surface, source_agent_id, source_session_id, source_turn_id, posted_at, delivered_wake_seq, delivered_at";
 
@@ -409,6 +410,21 @@ const ANSWERED_QUESTION: &str = "EXISTS (
       AND (json_type(q.payload_json,'$.options') IS NULL
            OR json_extract(a.payload_json,'$.verdict') IN
               (SELECT value FROM json_each(q.payload_json,'$.options'))))";
+
+/// The questions run `?1` posted as events that nobody has answered, `q` the
+/// event and `asked` the journal entry that posted it.
+fn open_event_questions() -> String {
+    format!(
+        "workflow_run_events q
+         JOIN workflow_journal asked ON asked.id = q.journal_entry_id
+         WHERE asked.status = 'completed' AND q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
+           AND json_type(q.payload_json,'$.nonce') = 'text'
+           AND json_extract(q.payload_json,'$.nonce') <> ''
+           AND json_array_length(q.payload_json,'$.options') > 0
+           AND NOT EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.options') WHERE type <> 'text')
+           AND NOT {ANSWERED_QUESTION}"
+    )
+}
 
 #[async_trait]
 impl WorkflowStore for SqliteStorage {
@@ -691,18 +707,96 @@ impl WorkflowStore for SqliteStorage {
             conn.query_row(
                 &format!("SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
-                    (SELECT COUNT(*) FROM workflow_run_events q
-                     JOIN workflow_journal asked ON asked.id = q.journal_entry_id
-                     WHERE asked.status = 'completed' AND q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
-                       AND json_type(q.payload_json,'$.nonce') = 'text'
-                       AND json_extract(q.payload_json,'$.nonce') <> ''
-                       AND json_array_length(q.payload_json,'$.options') > 0
-                       AND NOT EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.options') WHERE type <> 'text')
-                       AND NOT {ANSWERED_QUESTION})
-                 END FROM workflow_runs WHERE id = ?1"),
+                    (SELECT COUNT(*) FROM {})
+                 END FROM workflow_runs WHERE id = ?1", open_event_questions()),
                 [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))
             ).optional()
         }).await
+    }
+
+    async fn open_workflow_questions(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<OpenWorkflowQuestion>, StorageError> {
+        self.with_conn(move |conn| {
+            let going: Option<bool> = conn
+                .query_row(
+                    "SELECT state NOT IN ('completed','failed','cancelled') FROM workflow_runs WHERE id = ?1",
+                    [run_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if going != Some(true) {
+                return Ok(Vec::new());
+            }
+            let mut questions = conn
+                .prepare(
+                    "SELECT id, content FROM workflow_run_holds
+                     WHERE run_id = ?1 AND state = 'open' ORDER BY seq",
+                )?
+                .query_map([run_id.to_string()], |row| {
+                    Ok(OpenWorkflowQuestion {
+                        hold_id: Some(uuid(row.get(0)?)?),
+                        nonce: None,
+                        stage: None,
+                        content: serde_json::Value::String(row.get(1)?),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let posted = conn
+                .prepare(&format!(
+                    "SELECT q.payload_json FROM {} ORDER BY q.seq",
+                    open_event_questions()
+                ))?
+                .query_map([run_id.to_string()], |row| {
+                    let mut payload: serde_json::Value = json_column(row, 0)?.unwrap_or_default();
+                    let text = |value: &serde_json::Value| {
+                        value
+                            .as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                    };
+                    Ok(OpenWorkflowQuestion {
+                        hold_id: None,
+                        nonce: text(&payload["nonce"]),
+                        stage: text(&payload["stage"]),
+                        content: payload["content"].take(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            questions.extend(posted);
+            Ok(questions)
+        })
+        .await
+    }
+
+    async fn workflow_call_labels(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<(Uuid, String)>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(
+                "SELECT turn_id, label FROM (
+                     SELECT json_extract(attempt.value,'$.turn_id') AS turn_id,
+                            json_extract(call.request_json,'$.label') AS label
+                     FROM workflow_journal call, json_each(call.dispatch_attempts_json) attempt
+                     WHERE call.run_id = ?1 AND call.kind = 'agent_call'
+                     UNION
+                     SELECT json_extract(attempt.value,'$.turn_id'),
+                            json_extract(call.request_json,'$.label')
+                     FROM workflow_journal call, json_each(call.dispatch_json,'$.attempts') attempt
+                     WHERE call.run_id = ?1 AND call.kind = 'agent_call'
+                     UNION
+                     SELECT json_extract(result_json,'$.turn_id'), json_extract(request_json,'$.label')
+                     FROM workflow_journal WHERE run_id = ?1 AND kind = 'agent_call'
+                 ) WHERE turn_id IS NOT NULL AND label IS NOT NULL",
+            )?
+            .query_map([run_id.to_string()], |row| {
+                Ok((uuid(row.get(0)?)?, row.get(1)?))
+            })?
+            .collect()
+        })
+        .await
     }
 
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError> {

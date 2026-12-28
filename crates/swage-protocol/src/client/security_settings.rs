@@ -75,7 +75,7 @@ pub struct RelaxedCheck {
 }
 
 /// The security checks as a session in the scope runs under them.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct EffectiveSecurityChecks {
     pub sandbox_enabled: bool,
@@ -175,6 +175,12 @@ pub struct SecuritySettingsResponse {
     pub effective: EffectiveSecurityChecks,
     pub overrides: SecurityOverrides,
     pub relaxed: Vec<RelaxedCheck>,
+    /// The install's checks as its configuration file has them, where a
+    /// hand edit left it otherwise than `effective`. They take effect when
+    /// the gateway next starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub after_restart: Option<EffectiveSecurityChecks>,
 }
 
 /// Changes to a scope's security overrides. Absent fields leave stored

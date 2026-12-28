@@ -158,6 +158,7 @@ impl SubscriptionState {
             | ServerEvent::ToolPreparing { .. }
             | ServerEvent::SkillsLoaded { .. }
             | ServerEvent::ToolStart { .. }
+            | ServerEvent::ToolProgress { .. }
             | ServerEvent::ToolEnd { .. } => self.is_subscribed(ObservabilityChannel::Tools),
 
             // A recorded message joining the conversation is primary UI,

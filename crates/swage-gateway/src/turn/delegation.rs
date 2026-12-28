@@ -9,8 +9,8 @@ use super::{
     available_skills_for_agent, build_agent_config_for_topic_workspace, build_approval_registrar,
     build_assembly_elements, build_gateway_dispatcher_for_unattended_execution,
     build_session_environment, configuration_hierarchy, dispatch_bounds_for_turn,
-    effective_tool_permissions_record, load_active_skills_for_agent, load_agent_config,
-    load_session_config, load_trusted_workspace_policy, mpsc, operator_guidance_rules,
+    load_active_skills_for_agent, load_agent_config, load_session_config,
+    load_trusted_workspace_policy, mpsc, operator_guidance_rules,
     reauthorise_session_worker_placement, resolve_authorised_worker_directory,
     resolve_requested_skills_for_agent, resolve_swage_root, select_context_assembly,
     shutdown_sandbox_guard, turn_reasoning_replay,
@@ -29,6 +29,7 @@ use swage_core::{DelegateCompletionMode, GatewayError};
 use swage_protocol::client::permission::PermissionChoice;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
+use swage_provider::live_work::LiveWork;
 use swage_storage::SessionRuntime;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -254,6 +255,12 @@ pub(crate) fn delegated_context_assembler(
 
 #[async_trait::async_trait]
 impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
+    fn failure_explanation(&self) -> Option<Arc<dyn swage_agent::FailureExplanation>> {
+        Some(Arc::new(super::TurnFailureWording::for_config(
+            &self.config,
+        )))
+    }
+
     async fn assemble(
         &self,
         session: &swage_storage::Session,
@@ -282,17 +289,18 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 let observe_end = observe_end.unwrap_or_else(|| {
                     let state = self.state.clone();
                     let session_id = session.id;
+                    let work = LiveWork::current().unwrap_or_default();
                     let costs = crate::completion_record::turn_cost::TurnCosts::of(turn_id);
                     Box::new(move |_: swage_storage::TurnState| {
                         Box::pin(async move {
                             if state.child_turn_ends.claim(turn_id) {
                                 // The parent can drop this future after the claim.
                                 // The task owns the telling through its last hook.
-                                let telling = tokio::spawn(async move {
+                                let telling = tokio::spawn(work.within(async move {
                                     let _costs = costs;
                                     super::tell_turn_end(&state, session_id, turn_id, None, None)
                                         .await;
-                                });
+                                }));
                                 if let Err(error) = telling.await {
                                     tracing::warn!(%turn_id, %error, "child end-hook task failed");
                                 }
@@ -461,21 +469,22 @@ impl GatewayDelegatedContextAssembler {
         let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         let session_id = session.id;
         if !end_hooks.is_empty() {
-            crate::completion_record::turn_cost::wait_for_hooks(turn_id);
+            crate::completion_record::turn_cost::expect_more_after_reply(turn_id);
         }
         let ends = Arc::clone(&self.state.child_turn_ends);
         // The hooks finish whether or not the parent still waits for them,
         // and the child is charged for what they do.
+        let work = LiveWork::current().unwrap_or_default();
         let costs = crate::completion_record::turn_cost::TurnCosts::of(turn_id);
         *observe_end = Some(Box::new(move |state| {
             Box::pin(async move {
                 if !ends.claim(turn_id) {
                     return;
                 }
-                let telling = tokio::spawn(async move {
+                let telling = tokio::spawn(work.within(async move {
                     let _costs = costs;
                     super::observe_turn_end(&end_hooks, session_id, turn_id, state).await;
-                });
+                }));
                 if let Err(error) = telling.await {
                     tracing::warn!(%turn_id, %error, "child end-hook task failed");
                 }
@@ -510,18 +519,23 @@ impl GatewayDelegatedContextAssembler {
                     }),
                     &model_choices,
                 );
-                Some(
-                    tools
-                        .bind(
-                            session,
-                            turn_id,
-                            conversation_position,
-                            call_hook,
-                            admission,
-                        )
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
-                )
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                let bound = tools
+                    .bind(
+                        session,
+                        turn_id,
+                        cancel_token,
+                        conversation_position,
+                        call_hook,
+                        admission,
+                    )
+                    .await;
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                Some(bound.map_err(|error| AgentError::InvalidConfig(error.to_string()))?)
             }
             None => None,
         };
@@ -533,18 +547,13 @@ impl GatewayDelegatedContextAssembler {
         .await;
         // The child's own dispatcher holds every tool it is sent: a plugin's
         // tool that is a variant joins only once the session and turn exist.
-        let mut effective_tool_permissions = dispatcher.as_ref().map_or_else(
-            || self.effective_tool_permissions.clone(),
-            |dispatcher| {
-                effective_tool_permissions_record(
-                    dispatcher.permissions(),
-                    &dispatcher.enforced_approvals(),
-                    &dispatcher.offered(),
-                    &self.config.tools_without_effect,
-                    dispatcher.registry(),
-                )
-            },
-        );
+        let mut effective_tool_permissions = dispatcher
+            .as_ref()
+            .zip(self.delegated_tools.as_ref())
+            .map_or_else(
+                || self.effective_tool_permissions.clone(),
+                |(dispatcher, tools)| tools.rule_sources.record(dispatcher),
+            );
         // A child on a model that takes no tools is offered none, and its
         // context names none.
         let tools_withheld = super::runtime_launch::tools_withheld(&self.config);
@@ -812,6 +821,7 @@ impl GatewayDelegatedContextAssembler {
             context_program: context_program.account,
             succession,
             hooks: hook_account,
+            steps: active_graph.graph.added_steps(),
             branches: Vec::new(),
         });
         super::redact_report_texts(&self.state, &mut assembly_report).await;
@@ -1015,7 +1025,9 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 *input_tokens,
                 *output_tokens,
                 *cached_input,
-            ) {
+            )
+            .await
+            {
                 self.state
                     .storage
                     .update_cost(*turn_id, swage_storage::TurnCost::whole(cost))
@@ -1125,6 +1137,14 @@ async fn announce_delegated_outcome(
             }
             ServerEvent::Cancelled { turn_id }
         }
+        TurnState::Failed if turn.provider_failure.is_some() => ServerEvent::TurnFailed {
+            turn_id,
+            code: "agent_error".into(),
+            message: turn
+                .failure_message
+                .unwrap_or_else(|| turn.state.to_string()),
+            provider_failure: turn.provider_failure,
+        },
         TurnState::Failed | TurnState::Refused | TurnState::Interrupted => ServerEvent::Error {
             code: match turn.state {
                 TurnState::Refused => "provider_refused",
@@ -1220,7 +1240,7 @@ pub(crate) async fn track_delegated_session(
                     };
                     state.child_turn_ends.watch(turn_id);
                     let costs = crate::completion_record::turn_cost::TurnCosts::watch(state, turn_id);
-                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner, cause, costs };
+                    let mut registration = RegisteredChild { work: LiveWork::current().unwrap_or_default(), state: state.clone(), session_id, turn_id, owner, cause, costs };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(child); }
                     // From here a Stop reaches the child, which may begin.
@@ -1308,6 +1328,7 @@ async fn deliver_after_delegated_turn(state: &AppState, session_id: Uuid, turn_i
 /// the registration tells them, so they are told once. Its queue stays
 /// standing, as after any stop.
 struct RegisteredChild {
+    work: LiveWork,
     cause: AuthorityStop,
     state: AppState,
     session_id: Uuid,
@@ -1362,7 +1383,7 @@ impl Drop for RegisteredChild {
         // Drop is synchronous; the cleanup awaits storage and the registry.
         // Shutdown waits for it, so the child's ending is not lost at exit.
         let record_writes = self.state.record_writes.clone();
-        std::mem::drop(record_writes.spawn(async move {
+        std::mem::drop(record_writes.spawn(self.work.clone().within(async move {
             use swage_storage::TurnState;
             let _costs = costs;
             match state.storage.get_turn(turn_id).await {
@@ -1403,7 +1424,7 @@ impl Drop for RegisteredChild {
             // A stopped child leaves its queue standing.
             let _ = owner.release(TurnState::Cancelled).await;
             crate::service::announce_session_updated(&state.broadcast, session_id);
-        }));
+        })));
     }
 }
 
@@ -2123,15 +2144,8 @@ impl DelegationHandler for GatewayDelegationHandler {
         };
         if let Some(placement) = placement.as_ref() {
             tool_root = ResolvedToolRoot::worker_placement(placement.path.clone());
-            target_agent_config = target_agent_config.with_tool_root(
-                &tool_root.path,
-                vec![tool_root.path.clone()],
-                tool_root.source,
-            );
-            // A placed worker's directory is its whole filesystem authority.
-            target_agent_config.remembered_answers.retain(|subject| {
-                subject.kind() != swage_protocol::client::question::QuestionKind::Location
-            });
+            target_agent_config =
+                super::configuration::place_worker(target_agent_config, &tool_root);
         }
         target_agent_config.approval_prompts_enabled = false;
         let target_context_transfer_config = target_resolved
@@ -2173,8 +2187,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                 handed_on: handed_on.clone(),
             },
             "delegated turn",
-            // The child executes without a session; its build's audit belongs
-            // to the sender's.
+            // The child's session binds after this build, so the build's
+            // audit belongs to the sender.
             BuildAuditOwner::turn(Some(sender_session_id), sender_turn_id),
         )
         .await
@@ -2271,13 +2285,9 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_agent_id.to_string(),
                 tool_root,
                 child_events.clone(),
-                effective_tool_permissions_record(
-                    target_dispatcher.permissions(),
-                    &target_dispatcher.enforced_approvals(),
-                    &target_dispatcher.offered(),
-                    &target_resolved.tools_without_effect,
-                    target_dispatcher.registry(),
-                ),
+                target_dispatcher_build
+                    .rule_sources
+                    .record(&target_dispatcher),
                 composition.clone(),
                 target_dispatcher.offered(),
                 target_dispatcher_build.delegated_tools,
@@ -2366,12 +2376,12 @@ impl DelegationHandler for GatewayDelegationHandler {
                 // accumulate the parents' turn frames on the same stack. The
                 // tracking runs with it, so a dropped wait aborts both and the
                 // child's registration releases it.
-                let child_task =
-                    AbortOnDropHandle::new(tokio::spawn(swage_provider::withdrawal::within(
-                        child_withdrawal.clone(),
-                        async move {
-                            let execution =
-                                Box::pin(executor.execute_delegation(
+                let child_task = AbortOnDropHandle::new(tokio::spawn(
+                    LiveWork::current().unwrap_or_default().within(
+                        swage_provider::withdrawal::within(
+                            child_withdrawal.clone(),
+                            async move {
+                                let execution = Box::pin(executor.execute_delegation(
                                     &delegate_msg,
                                     Some(sender_turn_id),
                                     Some(sender_session_id),
@@ -2389,21 +2399,23 @@ impl DelegationHandler for GatewayDelegationHandler {
                                     }),
                                     child_effort,
                                 ));
-                            track_delegated_session(
-                                &tracking_state,
-                                child_cancel_token,
-                                child_withdrawal,
-                                stopped,
-                                cause,
-                                child_events_rx,
-                                started_rx,
-                                None,
-                                execution,
-                            )
-                            .await
-                        }
-                        .in_current_span(),
-                    )));
+                                track_delegated_session(
+                                    &tracking_state,
+                                    child_cancel_token,
+                                    child_withdrawal,
+                                    stopped,
+                                    cause,
+                                    child_events_rx,
+                                    started_rx,
+                                    None,
+                                    execution,
+                                )
+                                .await
+                            }
+                            .in_current_span(),
+                        ),
+                    ),
+                ));
                 let result = child_task.await.unwrap_or_else(|error| {
                     Err(swage_core::ToolError::ExecutionFailed {
                         name: "delegate".into(),
@@ -2489,9 +2501,8 @@ impl DelegationHandler for GatewayDelegationHandler {
                 let placement = placement.clone();
                 let retain_worktree = child.is_some();
 
-                tokio::spawn(swage_provider::withdrawal::within(
-                    child_withdrawal.clone(),
-                    async move {
+                tokio::spawn(LiveWork::current().unwrap_or_default().within(
+                    swage_provider::withdrawal::within(child_withdrawal.clone(), async move {
                         let execution = Box::pin(
                             executor.execute_delegation(
                                 &delegate_msg,
@@ -2551,7 +2562,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                                 );
                             }
                         }
-                    },
+                    }),
                 ));
 
                 let mut detached = registered_rx.await.map_err(|_| {

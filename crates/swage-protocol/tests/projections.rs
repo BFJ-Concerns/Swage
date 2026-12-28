@@ -116,6 +116,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export how far browser page input got");
     client::browser_page::CloseBrowserPageRequest::export_all(&cfg)
         .expect("export closing a browser page");
+    client::browser_page::CloseBrowserPageResponse::export_all(&cfg)
+        .expect("export the result of closing a browser page");
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
@@ -210,6 +212,11 @@ fn typescript_bindings_are_regenerated() {
     client::conversation::CreateConversationRequest::export_all(&cfg)
         .expect("export create conversation request");
     client::conversation::ConversationDetail::export_all(&cfg).expect("export conversation detail");
+    client::conversation::ConversationSearchQuery::export_all(&cfg)
+        .expect("export conversation search query");
+    client::conversation::ConversationSearchResponse::export_all(&cfg)
+        .expect("export conversation matches");
+    client::conversation::ThreadQuery::export_all(&cfg).expect("export thread query");
     client::conversation::ConversationThreadDetail::export_all(&cfg)
         .expect("export conversation thread");
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");

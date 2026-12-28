@@ -8,10 +8,15 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Mutex, mpsc, oneshot},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{JsonRpcError, RequestId};
+
+/// How long the person is given to finish a sign-in. The server says nothing
+/// of one they gave up.
+const SIGN_IN_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -43,6 +48,10 @@ pub struct ServerRequest {
 pub enum ThreadEvent {
     Notification(ServerEvent),
     Request(ServerRequest),
+    /// The server is being asked to stop what goes on on the thread
+    /// ([`AppServerClient::mark_stop`]): it sent what comes before this
+    /// without knowing of that.
+    StopAsked,
 }
 
 /// Who is listening to which thread. One app server carries every session's
@@ -59,8 +68,14 @@ struct Routes {
     /// announces no such thread; it names the turn being worked for on each
     /// turn the thread starts.
     workers: HashMap<String, String>,
-    /// The threads started over this connection.
-    started: HashSet<String>,
+    /// The threads started over this connection, each with what the server
+    /// answered as it started it.
+    started: HashMap<String, Value>,
+    /// The turns the server has said began, or ended.
+    announced: HashSet<String>,
+    /// The sign-ins begun over this connection and not finished, with when
+    /// each began. Only the server that began one can finish it.
+    sign_ins: HashMap<String, Instant>,
     next_listener: u64,
     closed: bool,
 }
@@ -113,14 +128,27 @@ impl Routes {
     /// Hand `event` to the listener of the thread it names, giving it back
     /// where nobody is listening.
     fn deliver(&mut self, event: ThreadEvent) -> Result<(), ThreadEvent> {
-        if let ThreadEvent::Notification(notification) = &event
-            && notification.method == "turn/started"
-        {
-            self.note_turn(&notification.params);
+        if let ThreadEvent::Notification(notification) = &event {
+            let params = &notification.params;
+            let method = notification.method.as_str();
+            if let "turn/started" | "turn/completed" = method
+                && let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str)
+            {
+                self.announced.insert(turn.to_owned());
+            }
+            match method {
+                "turn/started" => self.note_turn(params),
+                "account/login/completed" => match params["loginId"].as_str() {
+                    Some(id) => drop(self.sign_ins.remove(id)),
+                    None => self.sign_ins.clear(),
+                },
+                _ => {}
+            }
         }
         let params = match &event {
             ThreadEvent::Notification(notification) => &notification.params,
             ThreadEvent::Request(request) => &request.params,
+            ThreadEvent::StopAsked => return Err(event),
         };
         let listener = params
             .get("threadId")
@@ -260,22 +288,58 @@ impl AppServerClient {
         }
     }
 
-    /// Whether any thread is being listened to, as one is for as long as a
-    /// turn runs on it.
-    pub fn is_listened_to(&self) -> bool {
-        !lock(&self.routes).listeners.is_empty()
+    /// Whether the server is needed for something under way: a thread is
+    /// being listened to, as one is for as long as a turn runs on it, or the
+    /// person is signing in.
+    pub fn is_in_use(&self) -> bool {
+        let mut routes = lock(&self.routes);
+        routes
+            .sign_ins
+            .retain(|_, began| began.elapsed() < SIGN_IN_LIMIT);
+        !routes.listeners.is_empty() || !routes.sign_ins.is_empty()
+    }
+
+    /// Remember that the server began the sign-in `id`, until it says that it
+    /// is over.
+    pub fn note_sign_in(&self, id: &str) {
+        lock(&self.routes)
+            .sign_ins
+            .insert(id.to_owned(), Instant::now());
     }
 
     /// Remember that `thread_id` was started over this connection, with what
-    /// only a start can ask for.
-    pub fn note_started(&self, thread_id: &str) {
-        lock(&self.routes).started.insert(thread_id.to_owned());
+    /// only a start can ask for, and what the server `answered` to that.
+    pub fn note_started(&self, thread_id: &str, answered: Value) {
+        lock(&self.routes)
+            .started
+            .insert(thread_id.to_owned(), answered);
     }
 
     /// Whether `thread_id` was started over this connection, so by the app
     /// server that is still running.
     pub fn has_started(&self, thread_id: &str) -> bool {
-        lock(&self.routes).started.contains(thread_id)
+        lock(&self.routes).started.contains_key(thread_id)
+    }
+
+    /// What the server answered as it started `thread_id` over this
+    /// connection.
+    pub fn started_with(&self, thread_id: &str) -> Option<Value> {
+        lock(&self.routes).started.get(thread_id).cloned()
+    }
+
+    /// Whether the server has said that the turn `turn_id` began. It answers
+    /// a request for one before it has, and cannot stop it until then.
+    pub fn has_announced(&self, turn_id: &str) -> bool {
+        lock(&self.routes).announced.contains(turn_id)
+    }
+
+    /// Tell whoever listens to `thread_id`, among what the server sends, that
+    /// it is now being asked to stop what goes on there.
+    pub fn mark_stop(&self, thread_id: &str) {
+        if let Some(listener) = lock(&self.routes).listener(thread_id) {
+            // One that has gone wants to know nothing more.
+            let _ = listener.events.send(ThreadEvent::StopAsked);
+        }
     }
 
     pub async fn closed(&self) {

@@ -1429,6 +1429,7 @@ mod tests {
         let json_with_preview = serde_json::json!({
             "id": id,
             "agent_id": "gateway",
+            "agent_display_name": "Swage default",
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
             "message_preview": "Hello, world",
@@ -1437,6 +1438,7 @@ mod tests {
         let json_no_preview = serde_json::json!({
             "id": id,
             "agent_id": "gateway",
+            "agent_display_name": "Swage default",
             "created_at": "2025-01-01T00:00:00Z",
             "last_activity": "2025-01-01T01:00:00Z",
             "message_preview": null,
@@ -1462,6 +1464,7 @@ mod tests {
                 {
                     "id": Uuid::new_v4(),
                     "agent_id": "gateway",
+                    "agent_display_name": "Swage default",
                     "created_at": "2025-01-01T00:00:00Z",
                     "last_activity": "2025-01-01T01:00:00Z",
                     "message_preview": null,

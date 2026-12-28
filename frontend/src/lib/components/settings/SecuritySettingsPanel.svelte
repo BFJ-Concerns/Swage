@@ -4,6 +4,8 @@
   import { fetchInstallSecuritySettings, saveInstallSecuritySettings, fetchTopicSecuritySettings, saveTopicSecuritySettings } from "../../api/settings";
   import type { SecuritySettingsResponse } from "../../protocol/SecuritySettingsResponse";
   import type { SaveSecuritySettingsRequest } from "../../protocol/SaveSecuritySettingsRequest";
+  import type { EffectiveSecurityChecks } from "../../protocol/EffectiveSecurityChecks";
+  import { ApiError } from "../../api/error";
   import type { RequireApprovalEntry } from "../../protocol/RequireApprovalEntry";
   import type { AccessGateMode } from "../../protocol/AccessGateMode";
   import type { SandboxNetwork } from "../../protocol/SandboxNetwork";
@@ -16,8 +18,8 @@
   import WayMeaning from "../WayMeaning.svelte";
   import WebsiteSignIn from "./WebsiteSignIn.svelte";
   import { CHECK_LABELS, relaxedBy, topicsWithOwnChecks, type TopicOwnChecks } from "../../security-settings";
-  import { waitsUnder } from "../../waits-for-yes";
-  import { OFFERED_WAYS, WAYS_OF_RUNNING, type PermissionChoice } from "../../ways-of-running";
+  import { waitsUnder, waitsWords } from "../../waits-for-yes";
+  import { ASK_BEFORE_CHANGES, OFFERED_WAYS, WAYS_OF_RUNNING, type PermissionChoice } from "../../ways-of-running";
   import { listTopics } from "../../api/topics";
   import { listed } from "../../utils/listed";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
@@ -64,7 +66,7 @@
   let reachLines = $state<Record<ReachList, string>>({ local_sockets: "", egress_hosts: "", browser_hosts: "" });
   let busy = $state(false);
   let loadError = $state<string | null>(null);
-  let saveError = $state<string | null>(null);
+  let saveError = $state<{ message: string; refused: boolean } | null>(null);
   let notice = $state("");
   type Control = Exclude<keyof SaveSecuritySettingsRequest, "list_baseline">;
   // A refresh can show newer overrides beside a draft. Compare each
@@ -83,7 +85,30 @@
     none: "None",
     proxy: "Through the recording proxy",
   };
-
+  const approvalWords = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry
+    : [entry.tool, entry.timeout != null && `after ${entry.timeout} seconds`, entry.timeout_policy].filter(Boolean).join(", ");
+  // Each check by its name here, and what a set of checks makes of it.
+  const CHECK_WORDS: [string, (checks: EffectiveSecurityChecks) => string][] = [
+    [labels.permission_preset, (checks) => WAYS_OF_RUNNING[checks.permission_preset].name],
+    [ASK_BEFORE_CHANGES, (checks) => checks.ask_before_changes ? "On" : "Off"],
+    [labels.sandbox_enabled, (checks) => checks.sandbox_enabled ? "On" : "Off"],
+    [labels.sandbox_network, (checks) => NETWORK_LABELS[checks.sandbox_network]],
+    [labels.local_sockets, (checks) => checks.local_sockets.join(", ") || "none"],
+    [labels.egress_hosts, (checks) => checks.egress_hosts.join(", ") || "none"],
+    [labels.browser_hosts, (checks) => checks.browser_hosts.join(", ") || "none"],
+    [labels.environment_passthrough, (checks) => checks.environment_passthrough.join(", ") || "none"],
+    [labels.require_approval, (checks) => checks.require_approval.map(approvalWords).join("; ") || "none"],
+    [labels.waits_for_yes, (checks) => checks.waits_for_yes.map(waitsWords).join("; ") || "nothing"],
+    [labels.access_gate, (checks) => checks.access_gate],
+    ["Questions", (checks) => checks.questions_skipped ? "skipped (dangerously_skip_permissions)" : "asked"],
+  ];
+  // What the install's file holds otherwise than what is running.
+  const waiting = $derived.by(() => {
+    const [now, then] = [security?.effective, security?.after_restart];
+    if (!now || !then) return [];
+    return CHECK_WORDS.map(([name, words]) => ({ name, now: words(now), then: words(then) }))
+      .filter((check) => check.now !== check.then);
+  });
   // The list of hosts does nothing under any other network.
   const proxied = $derived(security?.effective.sandbox_network === "proxy");
   const effectivePreset = $derived(security?.effective.permission_preset ?? "workspace");
@@ -272,10 +297,18 @@
         else await reload();
       }
       showControls(security!);
-      await onSaved?.();
       notice = security!.relaxed.length ? "Saved. New turns use these settings." : `Saved. Every shipped check is in force for ${scopeLabel}.`;
-    } catch (err) { saveError = err instanceof Error ? err.message : "Failed to save security settings."; }
-    finally { busy = false; }
+    } catch (err) {
+      const refused = err instanceof ApiError && err.status < 500;
+      saveError = { message: err instanceof Error ? err.message : "Swage did not answer.", refused };
+      // Without a refusal the save may have landed all the same.
+      if (!refused) await reload();
+    }
+    if (notice) {
+      try { await onSaved?.(); }
+      catch { notice += " The other Settings pages could not be read again, so reload before you change anything there."; }
+    }
+    busy = false;
   }
 </script>
 
@@ -298,7 +331,7 @@
   <div class="settings-group-head"><h2>In force now</h2></div>
   <p class="settings-group-lead">Every check Swage ships with is on unless it is relaxed here. A saved change applies from the next turn, with no restart, and relaxing a check is recorded in the audit trail.</p>
   {#if loadError}<p class="notice error" role="alert"><span>{loadError}</span></p>{/if}
-  {#if saveError}<p class="notice error" role="alert"><span>{saveError}</span></p>{/if}
+  {#if loadError && security}<p class="setting-note">What is shown below was read before this, and may have changed since.</p>{/if}
   {#if security}
     <div class="in-force" aria-label="Effective security checks">
       <p>{labels.permission_preset}: {WAYS_OF_RUNNING[effectivePreset].name}</p>
@@ -319,6 +352,14 @@
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>
+    {#if waiting.length}
+      <div class="notice warning" role="status" aria-label="Checks after a restart">
+        <div>
+          <strong>config.toml holds other settings than those running now.</strong> They take effect when Swage restarts:
+          <ul>{#each waiting as check (check.name)}<li>{check.name}: {check.then} (now {check.now})</li>{/each}</ul>
+        </div>
+      </div>
+    {/if}
     <div class="relaxed" aria-label="Relaxed checks">
       {#each security.relaxed as entry (entry.check)}
         <p class="notice warning"><span><strong>{CHECK_LABELS[entry.check]} — {relaxedBy(entry)}</strong><br />{entry.detail}</span></p>
@@ -342,6 +383,7 @@
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy}>
         <div class="settings-group-head"><h2>Change the checks</h2></div>
+        {#if waiting.length}<p class="settings-group-lead">These controls show what config.toml holds, not what is running now. What you change and save here applies to both. The rest of the file waits for a restart.</p>{/if}
         <div class="setting stacked">
           <label class="setting-text" for="security-preset">{labels.permission_preset}</label>
           <div class="setting-control stack">
@@ -424,6 +466,13 @@
           </div>
         {/if}
         <button type="submit" class="btn primary reactive">{busy ? "Saving…" : "Save security settings"}</button>
+        {#if saveError}
+          <p class="notice error" role="alert"><span>
+            {#if saveError.refused}Not saved, so the checks in force are as they were. Your changes are still here to save again.
+            {:else}This may not have been saved. In force now, above, shows what is running.{/if}
+            <br />{saveError.message}
+          </span></p>
+        {/if}
       </fieldset>
     </form>
     {#if notice}<p class="notice success" role="status"><span>{notice}</span></p>{/if}
@@ -439,6 +488,11 @@
     gap: 0.3rem;
     color: var(--ink-soft);
     font-size: var(--font-body-sm);
+  }
+
+  ul {
+    margin: var(--space-1) 0 0;
+    padding-left: var(--space-5);
   }
 
   .relaxed {

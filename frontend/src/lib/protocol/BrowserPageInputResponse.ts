@@ -11,9 +11,15 @@ export type BrowserPageInputResponse = {
 done: number,
 /**
  * Where the one after those is a `text`, how many of its characters the
- * page took, counted as Unicode code points.
+ * page has confirmed, counted as Unicode code points. A page that was slow
+ * to answer may have taken more.
  */
 typed: number,
+/**
+ * The field the rest of that text goes in, where it was named. A code in
+ * several boxes goes on in the one it had reached.
+ */
+resume?: string | null,
 /**
  * Why the rest were not carried out, in words for the person. Absent
  * where all of them were.

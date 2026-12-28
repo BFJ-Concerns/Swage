@@ -11,4 +11,10 @@ export type SecuritySettingsResponse = {
 /**
  * Tools currently registered with the gateway, available to the approval picker.
  */
-available_tools: Array<string>, scope: SettingsScope, effective: EffectiveSecurityChecks, overrides: SecurityOverrides, relaxed: Array<RelaxedCheck>, };
+available_tools: Array<string>, scope: SettingsScope, effective: EffectiveSecurityChecks, overrides: SecurityOverrides, relaxed: Array<RelaxedCheck>,
+/**
+ * The install's checks as its configuration file has them, where a
+ * hand edit left it otherwise than `effective`. They take effect when
+ * the gateway next starts.
+ */
+after_restart?: EffectiveSecurityChecks | null, };

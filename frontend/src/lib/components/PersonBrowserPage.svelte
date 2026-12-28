@@ -23,9 +23,11 @@
   interface Props {
     pageId: string;
     onNavigate?: (path: string) => void;
+    onPageOpened?: (sessionId: string | null, pageId: string) => void;
+    onPicturesWithheld?: (sessionId: string, pageId: string) => void;
   }
 
-  let { pageId, onNavigate }: Props = $props();
+  let { pageId, onNavigate, onPageOpened, onPicturesWithheld }: Props = $props();
 
   // One of these is for one page, whatever the address bar goes on to: what
   // is done here never reaches another. A new page is given a new one.
@@ -44,8 +46,8 @@
   // Why the last thing done did not reach the page.
   let refused = $state<string | null>(null);
   // What the person has typed in place of the page's address, where the page
-  // was then, and whether they have asked for it.
-  let address = $state.raw<{ typed: string; from: string; sent: boolean } | null>(null);
+  // was then, whether they have asked for it, and whether it did not open.
+  let address = $state.raw<{ typed: string; from: string; sent: boolean; failed: boolean } | null>(null);
   // How the person is ending their use of the page, if they are.
   let ending = $state<"finish" | "close" | null>(null);
   // Whether Swage has been told. Nothing takes that back.
@@ -54,13 +56,18 @@
   let parts = $state.raw<{ parts: BrowserPagePart[]; missing: boolean } | null>(null);
   const moved = $derived(address !== null && !!view?.address && view.address !== address.from);
 
+  // Another window can interrupt a prompt. Drafts belong only to this
+  // page and are forgotten when the box is answered or no boxes remain.
+  let drafts = $state<Record<number, string>>({});
+
   const queue = new InputQueue(
-    (inputs) => generated.useBrowserPage(id, { inputs }),
+    (inputs, window) => generated.useBrowserPage(id, { inputs, window }),
     (error) => {
       if (typeof error === "string") refused = error;
       else if (error instanceof ApiError) refused = error.message;
       else refused = "Swage did not answer, so that may not have reached the page. Check the page before you try again.";
     },
+    () => view?.window,
   );
 
   /** Resolves to what the page did not take, once that is known. */
@@ -76,13 +83,15 @@
   }
 
   function show(next: BrowserPageView): void {
-    if (!next.dialog) parts = { parts: next.parts, missing: next.parts_missing };
-    // The failure notice and Chromium's error page can arrive in either
-    // order. Keep the address to correct through both.
-    if (address?.sent && next.address !== address.from) {
-      address = next.problem || next.address.startsWith("chrome-error:")
-        ? { ...address, from: next.address }
-        : null;
+    if (!next.dialog) {
+      drafts = {};
+      parts = { parts: next.parts, missing: next.parts_missing };
+    }
+    // One that did not open is kept to be put right. The notice can come
+    // before the page has left where it was.
+    if (address?.sent) {
+      if (next.problem) address = { ...address, from: next.address, failed: true };
+      else if (address.failed || next.address !== address.from) address = null;
     }
     view = next;
   }
@@ -98,7 +107,9 @@
 
     async function learnSession(): Promise<void> {
       const { pages } = await generated.listBrowserPages();
-      if (followed) sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
+      if (!followed) return;
+      sessionId = pages.find((page) => page.id === id)?.session_id ?? null;
+      onPageOpened?.(sessionId, id);
     }
 
     async function follow(): Promise<void> {
@@ -169,8 +180,10 @@
       if (how === "finish") await queue.settled();
       if (refused || overtaken()) return;
       told = true;
-      await generated.closeBrowserPage(id, { finished: how === "finish" });
-      if (!overtaken()) onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
+      const closed = await generated.closeBrowserPage(id, { finished: how === "finish" });
+      if (overtaken()) return;
+      if (sessionId && closed.agent_pictures_withheld) onPicturesWithheld?.(sessionId, id);
+      onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
       if (overtaken()) return;
       if (error instanceof ApiError && error.is("not_found")) ended = error.message;
@@ -187,7 +200,7 @@
     event.preventDefault();
     const typed = address?.typed.trim();
     if (!typed) return;
-    address = { typed, from: view?.address ?? "", sent: true };
+    address = { typed, from: view?.address ?? "", sent: true, failed: false };
     void act({ kind: "open", address: typed });
   }
 
@@ -198,7 +211,7 @@
 
   function writeAddress(typed: string): void {
     const from = address && !address.sent ? address.from : view?.address ?? "";
-    address = { typed, from, sent: false };
+    address = { typed, from, sent: false, failed: false };
   }
 
   function dropAddress(): void {
@@ -222,6 +235,9 @@
       <div class="way-out">
         {#if sessionId}
           <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
+          {#if view?.agent_pictures_withheld}
+            <p class="notice" role="status">To protect what you typed, the agent gets no pictures until this page closes. It can still read the text. A page opened afresh can be pictured.</p>
+          {/if}
           <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={ending !== null} onclick={() => void close("finish")}>Hand back to agent</button>
           <button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close without finishing</button>
         {:else}
@@ -276,7 +292,10 @@
     {#if view?.dialog}
       <!-- A page may ask something else as soon as it is answered. That is a
            new message, with none of the last answer in it. -->
-      {#key view.dialog.id}<BrowserPageMessage address={view.address} dialog={view.dialog} onInput={act} />{/key}
+      {#key view.dialog.id}
+        {@const dialog = view.dialog}
+        <BrowserPageMessage {dialog} onInput={act} bind:written={drafts[dialog.id]} />
+      {/key}
     {/if}
 
     <BrowserPageScreen picture={view?.picture ?? null} title={view?.title ?? ""} onInput={act} />

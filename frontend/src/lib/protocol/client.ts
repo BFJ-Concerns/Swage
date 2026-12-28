@@ -23,6 +23,7 @@ import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
 import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
+import type { CloseBrowserPageResponse } from "./CloseBrowserPageResponse";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDeletionResponse } from "./ConversationDeletionResponse";
@@ -31,6 +32,7 @@ import type { ConversationEffortResponse } from "./ConversationEffortResponse";
 import type { ConversationListResponse } from "./ConversationListResponse";
 import type { ConversationModelResponse } from "./ConversationModelResponse";
 import type { ConversationResponse } from "./ConversationResponse";
+import type { ConversationSearchResponse } from "./ConversationSearchResponse";
 import type { ConversationThreadDetail } from "./ConversationThreadDetail";
 import type { CreateChannelLinkCodeRequest } from "./CreateChannelLinkCodeRequest";
 import type { CreateConversationBranchRequest } from "./CreateConversationBranchRequest";
@@ -155,6 +157,14 @@ import { ApiError } from "../api/error";
 /** The header the gateway's own page sets on a request that can change
  * something; another site's page cannot send it. */
 export const PAGE_REQUEST_HEADER = "x-swage-page-request";
+
+/** Set on `POST /api/secrets`, adds a login that nobody asked for: one that
+ * would answer an agent's waiting request is refused. */
+export const SEPARATE_LOGIN_HEADER = "x-swage-separate-login";
+
+/** Carries to `PUT /api/secrets/{id}/details` the `updated_at` the secret
+ * was read with: a change of one that has changed since is refused. */
+export const SECRET_VERSION_HEADER = "x-swage-secret-version";
 
 let baseUrl = "";
 
@@ -303,6 +313,15 @@ export async function createConversation(body?: CreateConversationRequest): Prom
   return request<ConversationResponse>("POST", `/api/conversations`, body);
 }
 
+/** Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Excludes copies inherited by branches and results of earlier conversation searches. Each match shows a masked excerpt, time and speaker. Identify the conversation by its opening words in `opening_message` when available. Open a match with `get_thread`. For the next page, repeat the search with `next_cursor` unchanged as `query.cursor`. */
+export async function searchConversations(text: string, cursor?: string | null): Promise<ConversationSearchResponse> {
+  const query = new URLSearchParams();
+  query.set("text", text);
+  if (cursor != null) query.set("cursor", cursor);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<ConversationSearchResponse>("GET", `/api/conversations/search${suffix}`);
+}
+
 /** The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead. */
 export async function listRecentSessions(topicId?: string | null, archived?: boolean): Promise<RecentSessionsResponse> {
   const query = new URLSearchParams();
@@ -372,9 +391,14 @@ export async function createConversationBranch(id: string, body: CreateConversat
   return request<ConversationBranchResponse>("POST", `/api/conversations/${encodeURIComponent(id)}/branches`, body);
 }
 
-/** Read one thread with its messages and, for a branch, its lineage. */
-export async function getThread(id: string): Promise<ConversationThreadDetail> {
-  return request<ConversationThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}`);
+/** Read the whole thread and its branch lineage with `thread_id` as `path.id`. Add `message_id` as `query.around_message_id` to read just that message and its neighbours. For a match in a tool result, also pass the match's `call_id` as `query.around_call_id` and the original search text as `query.text` to open the matching passage. */
+export async function getThread(id: string, aroundMessageId?: string | null, aroundCallId?: string | null, text?: string | null): Promise<ConversationThreadDetail> {
+  const query = new URLSearchParams();
+  if (aroundMessageId != null) query.set("around_message_id", aroundMessageId);
+  if (aroundCallId != null) query.set("around_call_id", aroundCallId);
+  if (text != null) query.set("text", text);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<ConversationThreadDetail>("GET", `/api/threads/${encodeURIComponent(id)}${suffix}`);
 }
 
 /** Abandon a branch: it keeps its history and lineage but takes no further turns. */
@@ -669,6 +693,16 @@ export async function deleteSurfaceModule(surfaceId: string, moduleId: string): 
   return request<DeleteSurfaceModuleResponse>("DELETE", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}`);
 }
 
+/** Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands. */
+export async function restoreSurfaceModule(surfaceId: string, moduleId: string): Promise<SurfaceResponse> {
+  return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/restore`);
+}
+
+/** Put a removed note back on its module as it was. Refused where the module is no longer on the surface. */
+export async function restoreSurfaceAnnotation(surfaceId: string, annotationId: string): Promise<SurfaceAnnotationView> {
+  return request<SurfaceAnnotationView>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/annotations/${encodeURIComponent(annotationId)}/restore`);
+}
+
 /** Place a module at a position among its surface's modules (0 first; past the end is last). Answers with the surface in its new order. */
 export async function moveSurfaceModule(surfaceId: string, moduleId: string, body: MoveSurfaceModuleRequest): Promise<SurfaceResponse> {
   return request<SurfaceResponse>("POST", `/api/surfaces/${encodeURIComponent(surfaceId)}/modules/${encodeURIComponent(moduleId)}/position`, body);
@@ -694,7 +728,7 @@ export async function listSecrets(): Promise<SecretListResponse> {
   return request<SecretListResponse>("GET", `/api/secrets`);
 }
 
-/** Store a secret, whose value the gateway keeps or reads from its environment or a file on its host. */
+/** Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused. */
 export async function createSecret(body: CreateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets`, body);
 }
@@ -709,7 +743,7 @@ export async function getSecret(id: string): Promise<SecretResponse> {
   return request<SecretResponse>("GET", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
-/** Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. */
+/** Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused. */
 export async function changeSecret(id: string, body: ChangeSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("PUT", `/api/secrets/${encodeURIComponent(id)}/details`, body);
 }
@@ -719,7 +753,7 @@ export async function removeSecret(id: string): Promise<SecretRemovalResponse> {
   return request<SecretRemovalResponse>("DELETE", `/api/secrets/${encodeURIComponent(id)}`);
 }
 
-/** Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on. */
+/** Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there. */
 export async function rotateSecret(id: string, body: RotateSecretRequest): Promise<SecretResponse> {
   return request<SecretResponse>("POST", `/api/secrets/${encodeURIComponent(id)}/rotate`, body);
 }
@@ -901,8 +935,8 @@ export async function useBrowserPage(id: string, body: BrowserPageInputRequest):
 }
 
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */
-export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<void> {
-  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
+export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<CloseBrowserPageResponse> {
+  return request<CloseBrowserPageResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
 }
 
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */

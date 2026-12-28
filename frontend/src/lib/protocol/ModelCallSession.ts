@@ -6,6 +6,11 @@ import type { SessionOrigin } from "./SessionOrigin";
  */
 export type ModelCallSession = { id: string, agent_id: string,
 /**
+ * What the agent is called, a workflow's worker with no agent of its
+ * own included.
+ */
+agent_display_name: string,
+/**
  * What opened the session: for work the asked-about session set going,
  * the delegation, workflow run or memory pass that led to it.
  */

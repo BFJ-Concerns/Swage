@@ -289,22 +289,20 @@ pub(crate) async fn answer_run_hold(
     }
     if matches!(run.state.as_str(), "completed" | "failed" | "cancelled") {
         return Err(ApiError::conflict(format!(
-            "workflow run {} is already {}",
-            hold.run_id, run.state
+            "The run is already {}, so it takes no answer.",
+            run.state
         )));
     }
     if hold.state == "answered" {
         return Err(ApiError::conflict(format!(
-            "hold {} was already answered with {}",
-            hold.id,
-            hold.verdict.as_deref().unwrap_or("a verdict")
+            "This question was already answered, with {}.",
+            hold.verdict.as_deref().unwrap_or("another verdict")
         )));
     }
     if hold.state != "open" {
-        return Err(ApiError::conflict(format!(
-            "hold {} is already closed",
-            hold.id
-        )));
+        return Err(ApiError::conflict(
+            "This question is closed and takes no answer.".into(),
+        ));
     }
     let verdict = request.verdict.trim().to_owned();
     let note = request
@@ -332,10 +330,9 @@ pub(crate) async fn answer_run_hold(
             .await
             .map_err(internal)?;
         if recorded.is_none() {
-            return Err(ApiError::conflict(format!(
-                "hold {} is no longer open on a resumable run",
-                hold.id
-            )));
+            return Err(ApiError::conflict(
+                "This question is closed and takes no answer.".into(),
+            ));
         }
         let _ = state.broadcast.send(ServerEvent::WorkflowRunUpdated {
             run_id: hold.run_id,
@@ -369,8 +366,8 @@ pub(crate) async fn answer_run_hold(
             .map_err(internal)?
             .ok_or_else(|| ApiError::not_found("workflow run", hold.run_id))?;
         return Err(ApiError::conflict(format!(
-            "hold {} did not settle; workflow run {} is {}",
-            hold.id, hold.run_id, settled_run.state
+            "The answer was not taken: the question was settled first, or the run is {}.",
+            settled_run.state
         )));
     }
     #[cfg(test)]

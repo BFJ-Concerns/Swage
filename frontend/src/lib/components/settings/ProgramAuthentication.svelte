@@ -33,7 +33,7 @@
 </script>
 
 <div class="setting">
-  <div class="setting-text">{program.account}<small>This provider uses the sign-in its program holds in place of a key. Swage asks the program whether you are signed in and reads nothing else of it.</small></div>
+  <div class="setting-text">{program.account}<small>This provider uses the sign-in its program holds in place of a key. Swage asks the program whether you are signed in{#if program.mayUseOwnSetup && ownSetup}. It also reads the part of your {program.name} settings described below, which can hold an address or a key.{:else} and which models it offers, and reads nothing else of it.{/if}</small></div>
   <div class="setting-control stack">
     {#if state?.status === "not_on_plan"}
       <p class="sign-in-guidance">{program.name} is signed in, but not with your {program.account}, so its turns would be billed another way and Swage runs none in it.{worksOn}{#if program.mayUseOwnSetup && startedBy} Swage starts it with <code>{startedBy}</code>, which may be what sets it up that way. If so, empty “{commandLabel}” below and check again.{/if} To use that account, run <code>{signInCommand}</code> in a terminal on the computer Swage runs on, then check again.{#if program.mayUseOwnSetup} To run turns on what it is set up with, turn on “{ownSetupLabel}”.{/if}</p>

@@ -850,11 +850,8 @@ test("searches a provider's listed models without asking the gateway again as yo
 
   // The list filters locally as the search term changes.
   const search = page.getByRole("searchbox", { name: /Search .+'s models/ });
-  const entered = page.waitForResponse((response) =>
-    /\/api\/settings\/providers\/[^/]+\/models/.test(new URL(response.url()).pathname));
-  await search.focus();
-  await entered;
   const readsBeforeTyping = listingReads.length;
+  await search.focus();
   await search.pressSequentially("preferred");
   await expect(models.filter({ hasText: /^preferred-model$/ })).toBeVisible();
   await expect(models.filter({ hasText: /^claude-opus-4-6$/ })).toHaveCount(0);
@@ -1014,9 +1011,10 @@ test("shows a failed branched send beside its request", async ({ page }) => {
   await page.getByRole("button", { name: "Edit message", exact: true }).click();
   await page.getByRole("textbox", { name: "Edit message" }).fill(edited);
   await page.getByRole("button", { name: "Send edited message" }).click();
-  const request = page.getByLabel("Your message").filter({ hasText: edited });
-  const error = request.getByRole("alert");
-  await expect(error).toBeVisible();
+  // The page looks in the conversation's record before it says so.
+  const request = page.getByLabel("Waiting message").filter({ hasText: edited });
+  await expect(request).toContainText("This message did not arrive: Swage has no record of it.");
+  const error = page.getByRole("alert").filter({ hasText: "Full error" });
   await error.getByText("Full error", { exact: true }).click();
   await expect(error).toContainText("The gateway rejected this send.");
 });
@@ -1843,7 +1841,7 @@ test("gives back after a reload a message that had not gone, and sends nothing f
   await page.reload();
   await expect(composer).toHaveValue(prompt);
   await expect(page.getByRole("alert").filter({
-    hasText: "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+    hasText: "Your message was not sent. Swage has no record of it. Send it again.",
   })).toBeVisible();
   const detail = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
   expect(detail.messages.map((message: { content: string }) => message.content)).not.toContain(prompt);

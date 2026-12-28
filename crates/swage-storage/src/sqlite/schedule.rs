@@ -487,10 +487,12 @@ impl ScheduleStore for SqliteStorage {
         let updated_at = Utc::now().to_rfc3339();
         let id_text = id.to_string();
 
+        let beside = update.beside;
         let affected = self
             .with_conn(move |conn| {
                 super::secret::keep_ends_reached(conn, Utc::now())?;
-                conn.execute(
+                let tx = conn.unchecked_transaction()?;
+                let affected = tx.execute(
                     "UPDATE schedules
                  SET message = CASE WHEN ?1 THEN ?2 ELSE message END,
                      status = CASE WHEN ?3 THEN ?4 ELSE status END,
@@ -533,7 +535,12 @@ impl ScheduleStore for SqliteStorage {
                         &script_json,
                         &expected_delivery,
                     ],
-                )
+                )?;
+                if let Some(event) = beside.filter(|_| affected > 0) {
+                    super::audit::insert_audit_event(&tx, event)?;
+                }
+                tx.commit()?;
+                Ok(affected)
             })
             .await?;
         if affected == 0

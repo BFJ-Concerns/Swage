@@ -1824,15 +1824,31 @@ impl LlmProvider for AnthropicProvider {
     ) -> Result<Option<u64>, ProviderError> {
         let body = self.build_count_request(request);
         let client = self.make_http_client(false)?;
-        let response: CountTokensResponse = client
+        // Counts have no completion report. Keep the departure's rewrite
+        // until we know whether preparation must name the refused model.
+        let mut rewritten = None;
+        let mut response: Result<CountTokensResponse, _> = client
             .post_json(
                 ProviderCallPurpose::CountTokens,
                 ANTHROPIC_COUNT_TOKENS_PATH,
                 &body,
-                |_| {},
+                |sent| rewritten = sent,
             )
-            .await?;
-        Ok(Some(response.input_tokens))
+            .await;
+        if let Err(ProviderError::Auth { model, .. }) = &mut response {
+            #[derive(Deserialize)]
+            struct Sent {
+                model: String,
+            }
+            model.get_or_insert_with(|| {
+                rewritten
+                    .and_then(|bytes| serde_json::from_slice::<Sent>(&bytes).ok())
+                    .map(|sent| sent.model)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(body.model)
+            });
+        }
+        response.map(|count| Some(count.input_tokens))
     }
 
     async fn complete(

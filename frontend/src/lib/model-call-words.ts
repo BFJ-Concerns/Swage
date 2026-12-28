@@ -4,6 +4,7 @@
 // requests.
 
 import type { ModelCallPurpose } from "./protocol/ModelCallPurpose";
+import type { ModelCallView } from "./protocol/ModelCallView";
 import type { ProgramTurnCalls } from "./protocol/ProgramTurnCalls";
 import type { PromptCacheVerdict } from "./protocol/PromptCacheVerdict";
 
@@ -65,6 +66,25 @@ export function costWords(microcents: number): string {
   return `$${dollars.toFixed(dollars >= 1 ? 2 : 4)}`;
 }
 
+/**
+ * A cost known only to be at least this much, never said as more than it
+ * is; null where it is too small for its amount to show.
+ */
+export function leastCostWords(microcents: number): string | null {
+  const shown = MICROCENTS_PER_DOLLAR / (microcents >= MICROCENTS_PER_DOLLAR ? 100 : 10_000);
+  if (microcents < shown) return null;
+  return `at least ${costWords(Math.floor(microcents / shown) * shown)}`;
+}
+
+/**
+ * What a call that was sent cost. One that broke off may have used more than
+ * its provider had reported by then.
+ */
+export function callCostWords({ cost_microcents: cost, outcome }: Pick<ModelCallView, "cost_microcents" | "outcome">): string | null {
+  if (cost == null) return null;
+  return outcome === "interrupted" || outcome === "failed" ? leastCostWords(cost) ?? "Unknown" : costWords(cost);
+}
+
 /** What a turn is known to have cost, as its context report gives it. */
 export interface TurnCostFigures {
   // The whole cost in microcents; null where any part of it is unknown.
@@ -80,8 +100,8 @@ export function turnCostWords({ costMicrocents, knownCostMicrocents, costPending
   if (costMicrocents != null) return costWords(costMicrocents);
   if (costPending) return "not final yet";
   // A known part too small to show says no more than that the cost is unknown.
-  if (knownCostMicrocents == null || knownCostMicrocents < MICROCENTS_PER_DOLLAR / 10_000) return "unknown";
-  return `at least ${costWords(knownCostMicrocents)}; the cost of some model calls is unknown`;
+  const least = knownCostMicrocents == null ? null : leastCostWords(knownCostMicrocents);
+  return least ? `${least}; the cost of some model calls is unknown` : "unknown";
 }
 
 /** The tokens a call was reported to use; a count that is missing says so. */

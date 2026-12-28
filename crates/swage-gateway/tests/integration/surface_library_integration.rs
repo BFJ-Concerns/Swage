@@ -797,7 +797,32 @@ async fn an_entry_is_retagged_and_renamed_in_place_and_the_record_keeps_what_it_
         2
     );
 
+    // Two editors start with ops and daily. Neither has seen the other's edit.
+    for (body, expected) in [
+        (
+            json!({"add_tags": ["North"]}),
+            json!(["ops", "daily", "north"]),
+        ),
+        (
+            json!({"add_tags": [" Plans ", "plans", "daily"], "remove_tags": [" OPS "]}),
+            json!(["daily", "north", "plans"]),
+        ),
+    ] {
+        let (status, result) = http_json(&router, "PUT", &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["tags"], expected);
+    }
+    let (_, catalogue) = http_json(&router, "GET", "/api/surface-library", None).await;
+    assert_eq!(
+        catalogue["entries"][0]["tags"],
+        json!(["daily", "north", "plans"])
+    );
+
     for (body, what) in [
+        (
+            json!({"tags": [], "add_tags": ["new"]}),
+            "one way to edit tags",
+        ),
         (json!({ "name": "   " }), "a name"),
         (json!({ "description": "" }), "a description"),
     ] {

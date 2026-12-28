@@ -280,6 +280,9 @@ pub struct ConversationSummary {
     pub id: Uuid,
     /// The agent definition the session runs under.
     pub agent_id: String,
+    /// What the agent is called, a workflow's worker with no agent of its
+    /// own included.
+    pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
     /// A previous release's model choice that could not be matched.
@@ -571,6 +574,14 @@ impl std::str::FromStr for MessageOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ProviderFailure {
+    /// True only when the key was unavailable or the provider refused it.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub key_failure: bool,
+    /// A plugin stopped the request or its reply.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub stopped_by_plugin: bool,
     pub provider_id: Option<String>,
     pub model: String,
     pub cause: String,
@@ -681,6 +692,20 @@ pub enum SessionOrigin {
     },
 }
 
+/// The workflow run a session works for, and what the run has it do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct SessionWorkflowWorker {
+    pub run_id: Uuid,
+    pub run_name: String,
+    /// What the run was started with, in a line. Absent where it was started
+    /// with nothing.
+    pub run_given: Option<String>,
+    /// What the workflow calls the piece of work the session is doing, or
+    /// did last. Absent where the workflow gave it no name.
+    pub label: Option<String>,
+}
+
 /// One session as the recent-sessions list shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -692,7 +717,13 @@ pub struct RecentSession {
     /// The topic's display name, including the current name of the default topic.
     pub topic_name: String,
     pub agent_id: String,
+    /// What the agent is called, a workflow's worker with no agent of its
+    /// own included.
+    pub agent_display_name: String,
     pub origin: SessionOrigin,
+    /// The workflow run this session is a worker of, when it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_worker: Option<SessionWorkflowWorker>,
     pub created_at: DateTime<Utc>,
     /// When the latest user or assistant message landed — the list's order.
     pub last_activity: DateTime<Utc>,
@@ -719,7 +750,7 @@ pub struct RecentSession {
 #[ts(optional_fields = nullable)]
 pub enum RecentSessionsSource {
     /// A conversation a person opened.
-    Conversation { session: RecentSession },
+    Conversation { session: Box<RecentSession> },
     /// A schedule whose runs opened sessions; `message` is the schedule's
     /// standing instruction.
     Schedule { id: Uuid, message: String },
@@ -748,6 +779,53 @@ pub struct RecentSessionsEntry {
 #[ts(optional_fields = nullable)]
 pub struct RecentSessionsResponse {
     pub entries: Vec<RecentSessionsEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationSearchQuery {
+    pub text: String,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ThreadQuery {
+    pub around_message_id: Option<Uuid>,
+    pub around_call_id: Option<String>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationMatch {
+    /// The session list's alternative label when there are no typed opening words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub session_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<Uuid>,
+    pub archived: bool,
+    pub thread_id: Uuid,
+    pub message_id: Uuid,
+    pub timestamp: DateTime<Utc>,
+    pub speaker: MessageOrigin,
+    pub agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationSearchResponse {
+    pub matches: Vec<ConversationMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Filters for the recent-sessions list across topics.

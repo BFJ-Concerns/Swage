@@ -22,6 +22,7 @@
 // reload starts with none.
 
 import { fromStore, get, writable } from "svelte/store";
+import type { EntryEdit } from "./library-edit";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
 /** What every draft says of the last attempt to save it. */
@@ -59,6 +60,22 @@ export interface LibrarySave extends Saved {
   newTag: string;
 }
 
+// A module or a note the person took off a surface, for as long as they are
+// offered it back: until they take it or dismiss the offer.
+export interface Removed {
+  id: string;
+  /** The module a note was on; null where a module itself was removed. */
+  noteOn: string | null;
+  /** What was removed, said as a sentence. */
+  said: string;
+  /** The modules that came after a removed module, nearest first. */
+  before: readonly string[];
+  /** It is being put back. */
+  undoing: boolean;
+  /** Why it could not be put back, to be said beside the offer. */
+  error: string | null;
+}
+
 /** Everything being written on one surface. */
 export interface SurfaceWriting {
   /** The surface's new name, while it is being renamed. */
@@ -72,6 +89,8 @@ export interface SurfaceWriting {
   notes: Readonly<Record<string, Writing>>;
   /** Notes being reworded, by note. */
   rewordings: Readonly<Record<string, Writing>>;
+  /** What the person removed and can still have back, oldest first. */
+  removed: readonly Removed[];
   // Why something done to the surface that left nothing typed was refused:
   // a move, a removal, a tick.
   error: string | null;
@@ -86,30 +105,6 @@ export interface NewSurfaceForm {
   entryId: string;
   creating: boolean;
   error: string | null;
-}
-
-/** The change being made to a library entry's name, description and tags. */
-export interface EntryEdit extends Saved {
-  // The entry as the form opened on it, or as the form's last save left it.
-  // A save sends only what differs from this, so what somebody else changed
-  // meanwhile in a field the person left alone is kept.
-  from: {
-    name: string;
-    description: string;
-    tags: readonly string[];
-    /** When the entry last changed to this: what tells it from a later reading of the entry. */
-    updated_at: string;
-  };
-  name: string;
-  description: string;
-  // The change to the entry's tags, as the tags taken off and the tags
-  // added, each whole. It is kept as a change and never as the list it
-  // would leave: the entry's tags are read where the change is shown or
-  // saved, so a tag somebody else has added meanwhile is still there.
-  removed: readonly string[];
-  added: readonly string[];
-  /** A further tag as it is being typed, not yet added to the rest. */
-  newTag: string;
 }
 
 /** A library entry being added to a session as a surface, and what came of it. */
@@ -158,6 +153,10 @@ export interface SurfaceDrafts {
   // Say something of the surface that belongs to no draft: why a move, a
   // removal or a tick was refused, or what a save to the library did.
   say(surfaceId: string, said: Partial<Pick<SurfaceWriting, "error" | "librarySaved">>): void;
+  // Offer something just removed back, in place of any earlier offer of it.
+  offerBack(surfaceId: string, removed: Removed): void;
+  /** Change an offer that still stands, or with null withdraw it. */
+  changeOffer(surfaceId: string, id: string, change: Partial<Removed> | null): void;
   /** Module sources being rewritten, by surface and module. */
   readonly edits: Drafts<[surfaceId: string, moduleId: string], ModuleEdit>;
   /** Notes being left, by surface and the module each is for. */
@@ -173,6 +172,7 @@ export interface SurfaceDrafts {
   writeNewSurface(sessionId: string, change: Partial<NewSurfaceForm>): void;
   readonly entries: EntryEdits;
   /** How adding a library entry to a session stands: not asked for, where it was not. */
+  additionsFor(sessionId: string): [string, Addition][];
   addition(sessionId: string, entryId: string): Addition;
   /** Record how one stands, or with null forget it. */
   writeAddition(sessionId: string, entryId: string, next: Addition | null): void;
@@ -186,6 +186,7 @@ export const NOTHING_WRITTEN: SurfaceWriting = {
   edits: {},
   notes: {},
   rewordings: {},
+  removed: [],
   error: null,
 };
 
@@ -311,6 +312,20 @@ export function createSurfaceDrafts(): SurfaceDrafts {
         return next.error === now.error && next.librarySaved === now.librarySaved ? now : next;
       });
     },
+    offerBack(surfaceId, removed): void {
+      write(surfaceId, (now) => ({
+        ...now,
+        removed: [...now.removed.filter((other) => other.id !== removed.id), removed],
+      }));
+    },
+    changeOffer(surfaceId, id, change): void {
+      write(surfaceId, (now) => ({
+        ...now,
+        removed: change === null
+          ? now.removed.filter((offer) => offer.id !== id)
+          : now.removed.map((offer) => (offer.id === id ? { ...offer, ...change } : offer)),
+      }));
+    },
     edits: manyToASurface((now) => now.edits, (now, edits) => ({ ...now, edits })),
     notes: manyToASurface((now) => now.notes, (now, notes) => ({ ...now, notes })),
     rewordings: manyToASurface((now) => now.rewordings, (now, rewordings) => ({ ...now, rewordings })),
@@ -334,6 +349,12 @@ export function createSurfaceDrafts(): SurfaceDrafts {
         return entries.current;
       },
       ...entryEdits,
+    },
+    additionsFor(sessionId) {
+      const prefix = additionOf(sessionId, "");
+      return Object.entries(additions.current)
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, addition]) => [key.slice(prefix.length), addition]);
     },
     addition(sessionId, entryId): Addition {
       return additions.current[additionOf(sessionId, entryId)] ?? NOT_ADDED;

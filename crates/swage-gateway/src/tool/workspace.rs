@@ -585,7 +585,53 @@ async fn workspace_write_access(
         return Ok(());
     }
     let attachments = workspace_attachment_access(ctx, tool_name).await?;
+    require_placement_write_access(ctx, &attachments, path, tool_name)?;
     require_attachment_write_access(&attachments, path, tool_name)
+}
+
+/// Refuse a write by a placed worker into the directory it may only read,
+/// save in a folder attached inside it, which has a grant of its own.
+fn require_placement_write_access(
+    ctx: &dyn ToolContext,
+    attachments: &[crate::turn::WorkspaceAttachmentAccess],
+    path: &Path,
+    tool_name: &str,
+) -> Result<(), ToolError> {
+    let Some(placement) = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|gateway| gateway.folders.read_only_placement.as_ref())
+        .and_then(|placement| {
+            if path.starts_with(placement) {
+                Some(placement.clone())
+            } else {
+                placement
+                    .canonicalize()
+                    .ok()
+                    .filter(|root| path.starts_with(root))
+            }
+        })
+    else {
+        return Ok(());
+    };
+    let granted_inside = attachments.iter().any(|access| {
+        access.grant.is_trusted
+            && access.grant.can_write
+            && access.grant.path != placement
+            && access.grant.path.starts_with(&placement)
+            && path.starts_with(&access.grant.path)
+    });
+    if granted_inside {
+        return Ok(());
+    }
+    Err(ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message: format!(
+            "Permission denied: this session may only read {}: {}",
+            placement.display(),
+            path.display()
+        ),
+    })
 }
 
 async fn workspace_attachment_access(
@@ -830,8 +876,10 @@ async fn native_file_write_access(
                     || path.starts_with(Path::new(&access.attachment.path))
             })
         {
-            // This path belongs to the paired machine. Only its receiver
-            // can resolve it; traversing the host filesystem is unrelated.
+            // A worktree can be outside every attachment. Its placement
+            // still limits writes, even though only the paired machine
+            // can resolve the requested path.
+            require_placement_write_access(ctx, &attachments, &path, tool_name)?;
             continue;
         }
         let path = resolve_existing_prefix(&path, requested).map_err(|message| {
@@ -841,6 +889,7 @@ async fn native_file_write_access(
             }
         })?;
         require_runtime_read_only(ctx, &path, tool_name)?;
+        require_placement_write_access(ctx, &attachments, &path, tool_name)?;
         require_attachment_write_access(&attachments, &path, tool_name)?;
     }
     Ok(())
@@ -1155,27 +1204,31 @@ pub(crate) fn resolve_missing(path: &Path) -> Option<PathBuf> {
 }
 
 fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<PathBuf>, String> {
-    let mut roots = vec![granted_root(ctx, ctx.working_directory())?];
+    let folders = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .map(|gateway| &gateway.folders);
+    let mut roots = Vec::new();
+    if !folders.is_some_and(|folders| folders.working_folder_withdrawn) {
+        roots.push(granted_root(ctx, ctx.working_directory())?);
+    }
     let taken = taken_places(ctx)
         .iter()
         .filter(|(_, taken)| taken.includes(access))
         .map(|(path, _)| path);
     for path in ctx.allowed_paths().iter().chain(taken) {
-        if leads_away(ctx, path).is_some() {
-            continue;
+        if let Some(root) = root_at(ctx, path)?
+            && !roots.contains(&root)
+        {
+            roots.push(root);
         }
-        let root = if !path.exists() {
-            resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy())?
-        } else if path.is_file() {
-            // A single file allowed on its own, such as a masked one the
-            // person was asked about.
-            path.canonicalize().map_err(|error| {
-                format!("Granted file is unavailable: {}: {error}", path.display())
-            })?
-        } else {
-            canonical_existing_root(path)?
-        };
-        if !roots.contains(&root) {
+    }
+    // An attached folder that cannot be looked at opens nothing, and closes
+    // none of the others.
+    for path in folders.into_iter().flat_map(|folders| &folders.roots) {
+        if let Ok(Some(root)) = root_at(ctx, path)
+            && !roots.contains(&root)
+        {
             roots.push(root);
         }
     }
@@ -1191,6 +1244,26 @@ fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<Pa
     }
     roots.extend(active_skill_read_roots(ctx));
     Ok(roots)
+}
+
+/// The place a granted `path` opens, or `None` where it now leads to one the
+/// grant was not for.
+fn root_at(ctx: &dyn ToolContext, path: &Path) -> Result<Option<PathBuf>, String> {
+    if leads_away(ctx, path).is_some() {
+        return Ok(None);
+    }
+    if !path.exists() {
+        return resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).map(Some);
+    }
+    if path.is_file() {
+        // A single file allowed on its own, such as a masked one the person
+        // was asked about.
+        return path
+            .canonicalize()
+            .map(Some)
+            .map_err(|error| format!("Granted file is unavailable: {}: {error}", path.display()));
+    }
+    canonical_existing_root(path).map(Some)
 }
 
 fn active_skill_read_roots(ctx: &dyn ToolContext) -> Vec<PathBuf> {

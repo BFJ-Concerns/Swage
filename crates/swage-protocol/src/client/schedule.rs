@@ -315,8 +315,8 @@ pub struct RunDelivery {
     #[ts(optional, as = "Option<_>")]
     pub partly_received: bool,
     /// Whether sending the run again, with no destination named, sends it
-    /// here. A destination that may have the message is left until every
-    /// other has it.
+    /// here. Destinations that may have the message go together once no
+    /// destination is known to lack it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub next_to_send: bool,
@@ -331,6 +331,17 @@ pub struct SendRunAgainRequest {
     /// outstanding. With none named, it goes to each marked `next_to_send`.
     #[serde(default)]
     pub destination: Option<u32>,
+    /// The deliveries the person saw selected, in run order. Where given,
+    /// send nothing if the selection or any of those attempts has changed.
+    #[serde(default)]
+    pub expected: Option<Vec<ExpectedDelivery>>,
+}
+
+/// The destination and latest attempt shown before sending again.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ExpectedDelivery {
+    pub position: u32,
+    pub at: DateTime<Utc>,
 }
 
 /// The latest run of a schedule to have sent anything, where some of it did

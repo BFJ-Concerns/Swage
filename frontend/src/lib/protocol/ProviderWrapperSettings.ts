@@ -22,6 +22,11 @@ saved: Array<PlacedProviderWrapper>,
  */
 problem?: string | null,
 /**
+ * Opaque identifier for the bytes of a file that could be read but could not be
+ * interpreted as a wrapper list. Without it an unreadable file cannot be replaced.
+ */
+unreadable_revision?: string | null,
+/**
  * Whether the saved list differs from the one in force, which a
  * restart settles.
  */

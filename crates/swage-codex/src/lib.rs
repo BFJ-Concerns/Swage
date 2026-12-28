@@ -3,6 +3,7 @@
 //! This crate deliberately contains no Swage permission or storage policy. It
 //! speaks the app-server protocol; the gateway decides what requests mean.
 
+pub mod auth;
 mod client;
 pub mod fake;
 mod protocol;

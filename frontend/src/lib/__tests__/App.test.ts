@@ -58,6 +58,7 @@ const summaries = [
   {
     id: "conv-1",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",
     message_preview: "Release checklist review",
@@ -66,6 +67,7 @@ const summaries = [
   {
     id: "conv-2",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     created_at: "2026-08-29T10:05:00Z",
     last_activity: "2026-08-29T10:05:00Z",
     message_preview: "Ledger migration",
@@ -716,6 +718,19 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
       expect(button("Add to session", library)).toBeUndefined();
       expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("shows the rescued draft when the library was opened from the active session", async () => {
+      const signal = mockSessionSignal();
+      await mountAppOnConversation();
+      button("Surfaces", sessionRegion)!.click();
+      await vi.waitFor(() => expect(document.querySelector(surfacesPane)).not.toBeNull());
+      flushSync(() => button("Library", surfacesPane)!.click());
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+      writeDraftText("conv-1", "Half a thought");
+      deleteElsewhere("conv-1");
+      signal({ type: "session_updated", session_id: "conv-1" });
+      await vi.waitFor(() => expect(button("Open new conversation")?.isConnected).toBe(true));
     });
 
     it("says where the words kept for a session went when it is deleted elsewhere with only its library in view", async () => {
@@ -1477,6 +1492,19 @@ describe("ambient channel control path", () => {
     // The one just written is the gateway's to answer for on this connection.
     expect(waiting()[1].textContent).toContain("Written as the page reconnected");
     expect(note(waiting()[1])).toBe("sending");
+  });
+
+  it("says that a message did not arrive where the gateway answered it with an error alone and the record lacks it", async () => {
+    vi.mocked(getConversation).mockImplementation(async (id: string) => ({ ...detail(id), root_thread_id: "root-1" }));
+    onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+    await mountAppOnConversation();
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    await sendDraft();
+    wsClient.onEvent.mock.lastCall![0]({ type: "error", code: "internal_error", message: "The sandbox could not be started." });
+    const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+    await vi.waitFor(() => expect(waiting()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
+    expect(waiting()!.textContent).toContain("This message did not arrive: Swage has no record of it.");
+    expect(document.body.textContent).toContain("The sandbox could not be started.");
   });
 
   describe("what the browser kept from before the page was reloaded", () => {

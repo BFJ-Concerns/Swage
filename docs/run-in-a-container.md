@@ -5,12 +5,22 @@ description: Run a gateway inside a container — the data volume, the published
 # Run in a container
 
 This guide sets up a gateway inside a container and checks that the commands
-its agents run stay sandboxed there. It assumes you have a `swage` binary; the
-[README](../README.md#quick-start) covers building one.
+its agents run stay sandboxed there. It needs a release build of `swage`,
+which has the web UI in it: `just install <directory>` in the source
+repository makes one (see [Install a
+build](interfaces-and-tooling.md#install-a-build)). A debug build looks for
+the web UI on the machine that built it. The image has to be x86-64 with
+glibc, such as Debian or Ubuntu.
 
 1. **Put the data root on a volume.** Mount a volume and point `SWAGE_HOME` at
-   a directory on it. The store, `config.toml`, the log and the runtime
+   a directory on it. The store, `config.toml`, the secret key and the runtime
    metadata under `run/` all live there.
+
+   The gateway also keeps a record of its start outside the data root, in
+   `/run/user/<uid>` where that exists and otherwise under `.local/state` in
+   the user's home directory. So give the user it runs as a home that it can
+   write to and that is not the data root or inside it. `XDG_RUNTIME_DIR` can
+   name another directory.
 
 2. **Listen on every address inside the container.** In `config.toml` in the
    data root:
@@ -21,12 +31,16 @@ its agents run stay sandboxed there. It assumes you have a `swage` binary; the
    port = 3000
    ```
 
+   A volume from an earlier installation may hold a saved address, which comes
+   before these. `swage gateway clear-defaults` removes it.
+
 3. **Publish the port to the host's loopback only**, for example with
    `-p 127.0.0.1:3000:3000`, so that no other machine can reach it.
 
 4. **Give the container what the sandbox needs.** Install the `bubblewrap` and
-   `ca-certificates` packages in it (the names on Debian and Ubuntu). Without
-   the certificates the gateway cannot connect to any provider over HTTPS.
+   `ca-certificates` packages in it (the names on Debian and Ubuntu), and
+   `curl` for the check in step 6. Without the certificates the gateway cannot
+   connect to any provider over HTTPS.
 
    Bubblewrap runs each command in namespaces of its own, which a container
    runtime's default security profile commonly refuses. With Docker, the

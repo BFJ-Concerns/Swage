@@ -144,6 +144,24 @@ fn request() -> CompletionRequest {
 }
 
 #[tokio::test]
+async fn key_refusal_in_a_successful_reply_survives_translation() {
+    let (base_url, server) = serve_once("200 OK", json!({"error":{"code":"invalid_api_key"}}));
+    let provider = TranslatedProvider::new(
+        ProviderConfig::new("held-key", "engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(StreamChunk::ProviderFailure(ProviderError::Auth { .. }))
+        ),
+        "{chunks:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply() {
     let (base_url, server) = serve_once("200 OK", tool_reply());
     let provider = TranslatedProvider::new(

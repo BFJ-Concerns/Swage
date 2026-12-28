@@ -291,6 +291,9 @@
     {#if hasDetail}<span class="chevron" aria-hidden="true"><Icon name="chevron" size={0.7} /></span>{/if}
   </button>
 
+  {#if isInProgress && toolCall.progress}
+    <p class="progress">{toolCall.progress}</p>
+  {/if}
   {#if childIncomplete}
     <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
@@ -514,6 +517,14 @@
 
   .outcome.stopped {
     color: var(--ink-mute);
+  }
+
+  .progress {
+    margin: 0 0 0.2rem 1.45rem;
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
   }
 
   .detail {

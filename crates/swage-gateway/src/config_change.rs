@@ -54,6 +54,8 @@ pub struct ConfigChangeCaller<'a> {
     session_id: Option<Uuid>,
     /// Where to ask about a change made through an agent's route.
     pub(crate) agent: Option<&'a AgentCaller>,
+    /// What in the session made the change.
+    asker: Option<crate::work_behind::Asker>,
 }
 
 impl<'a> ConfigChangeCaller<'a> {
@@ -61,11 +63,13 @@ impl<'a> ConfigChangeCaller<'a> {
         source: "operator_http",
         session_id: None,
         agent: None,
+        asker: None,
     };
 
     /// The gateway removing a login kept only until now.
     pub const LOGIN_ENDED: Self = Self {
         source: "login_ended",
+        asker: None,
         session_id: None,
         agent: None,
     };
@@ -75,6 +79,7 @@ impl<'a> ConfigChangeCaller<'a> {
         source: "model_listing",
         session_id: None,
         agent: None,
+        asker: None,
     };
 
     /// Swage putting back what an agent changed and the person did not keep.
@@ -82,6 +87,7 @@ impl<'a> ConfigChangeCaller<'a> {
         source: "not_kept",
         session_id: None,
         agent: None,
+        asker: None,
     };
 
     /// The gateway keeping what a check of a model on its provider found.
@@ -89,6 +95,7 @@ impl<'a> ConfigChangeCaller<'a> {
         source: "model_check",
         session_id: None,
         agent: None,
+        asker: None,
     };
 
     /// A person's message making another model the conversation's own,
@@ -97,6 +104,7 @@ impl<'a> ConfigChangeCaller<'a> {
         source: "model_choice",
         session_id: None,
         agent: None,
+        asker: None,
     };
 
     /// Use the dispatched tool's name and the session from its execution context.
@@ -105,11 +113,21 @@ impl<'a> ConfigChangeCaller<'a> {
             source: name,
             session_id: Some(calling_session(name, context)?),
             agent: None,
+            asker: crate::work_behind::Asker::of_tool(context),
         })
     }
 
     pub(crate) fn audit_fields(&self) -> (&'a str, Option<Uuid>) {
         (self.source, self.session_id)
+    }
+
+    /// What an agent that made the change made it in; `None` for a change of
+    /// the person's or the gateway's own.
+    pub(crate) fn asked_in(&self) -> Option<crate::work_behind::AskedIn> {
+        Some(crate::work_behind::AskedIn {
+            session_id: self.session_id?,
+            asker: self.asker,
+        })
     }
 
     /// Who a store that changes a secret or a grant is told made the change.
@@ -134,6 +152,7 @@ impl<'a> ConfigChangeCaller<'a> {
 pub(crate) struct HeldConfigChangeCaller {
     source: std::sync::Arc<str>,
     session_id: Option<Uuid>,
+    asker: Option<crate::work_behind::Asker>,
 }
 
 impl HeldConfigChangeCaller {
@@ -142,6 +161,7 @@ impl HeldConfigChangeCaller {
             source: &self.source,
             session_id: self.session_id,
             agent: None,
+            asker: self.asker,
         }
     }
 }
@@ -151,6 +171,7 @@ impl From<ConfigChangeCaller<'_>> for HeldConfigChangeCaller {
         Self {
             source: caller.source.into(),
             session_id: caller.session_id,
+            asker: caller.asker,
         }
     }
 }
@@ -267,6 +288,7 @@ impl RouteCaller {
             source,
             session_id,
             agent: self.agent(),
+            asker: self.agent().and_then(AgentCaller::asker),
         }
     }
 

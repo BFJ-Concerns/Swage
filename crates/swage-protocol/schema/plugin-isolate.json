@@ -684,6 +684,13 @@
             "null"
           ]
         },
+        "unmatched_denials": {
+          "description": "Deny entries that match no tool here, even through a bundle or pattern.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "without_effect": {
           "description": "Names in the agent's definition that give it no tools at the start\nof the turn, each with why.",
           "items": {
@@ -2370,6 +2377,15 @@
       ],
       "description": "One message of a context a step or a context program hands on.\n\nAn assistant message may carry `supplied_reasoning`, in either shape:\nreasoning the plugin wrote or another model call produced, which the\nmodel is sent as reasoning that led to the message, in its provider's own\nform, where it accepts supplied reasoning (`swage.model()` says whether\nit does). Where it does not, the reasoning is left out and the turn's\nrecord says why. A message that also carries the model's own `reasoning`\ncannot take supplied reasoning: clear `reasoning` to supply it in its\nplace.\n\nA user message may carry `delivered: true`, in either shape: it is\nmaterial delivered to the agent, such as a delegated agent's result or\na notice, and not someone's message to it. A message the step received\ncarries the mark where the host holds it, and keeps it when handed back\nas it came. A step marks a user message it writes that nobody sent the\nagent, such as reference material it placed in the conversation, and\nleaves a request unmarked. When the conversation is cut down to fit,\nit opens on an unmarked user message, kept ahead of the latest messages\nwhere the cut falls after it, and on a marked one only where no user\nmessage is unmarked; a summary keeps such a message as the request it\nserves. The mark is refused on a message under another role."
     },
+    "StepPosition": {
+      "description": "Where a step runs when the kernel reaches its slot. Steps on the same side\nrun in declaration order. The body transforms the slot's input into its\noutput. Steps before it transform the input and steps after it transform\nthe output.",
+      "enum": [
+        "before",
+        "body",
+        "after"
+      ],
+      "type": "string"
+    },
     "SuccessionAccount": {
       "anyOf": [
         {
@@ -2848,7 +2864,7 @@
         },
         {
           "const": "installation_bundle",
-          "description": "The name is a tool bundle of the installation's. A definition reads\nonly the bundles it defines itself.",
+          "description": "The name is a tool bundle of the installation's. An allow list\nreads only the bundles its own definition sets out.",
           "type": "string"
         }
       ]
@@ -2872,6 +2888,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "steps": {
+          "description": "The steps added before and after the kernel's own, each naming the\nplugin that placed it where one did.",
+          "items": {
+            "$ref": "#/$defs/TurnStep"
+          },
+          "type": "array"
         },
         "succession": {
           "$ref": "#/$defs/SuccessionAccount"
@@ -2928,6 +2951,77 @@
       "required": [
         "model_id",
         "provider"
+      ],
+      "type": "object"
+    },
+    "TurnSlot": {
+      "description": "A named step of the turn the kernel runs: what a plugin fills or\nreplaces.",
+      "oneOf": [
+        {
+          "const": "context_program",
+          "description": "Assembles the model's context from the turn's elements.",
+          "type": "string"
+        },
+        {
+          "const": "succession",
+          "description": "Summarises history into a successor when the context is over the\nthreshold. The successor a thread takes after running into a wall is\ndiagnosed by the provider's readers, not summarised, and stays the\nkernel's.",
+          "type": "string"
+        },
+        {
+          "const": "model_call",
+          "description": "Sends the assembled context to the model and takes its reply for one\nround of the turn.",
+          "type": "string"
+        },
+        {
+          "const": "tool_dispatch",
+          "description": "Runs the model's tool calls through the session's gates.",
+          "type": "string"
+        },
+        {
+          "const": "curator",
+          "description": "Writes memory pages from what the conversation said.",
+          "type": "string"
+        },
+        {
+          "const": "judge",
+          "description": "Judges a request the session's grants do not cover.",
+          "type": "string"
+        }
+      ]
+    },
+    "TurnStep": {
+      "description": "One step of the graph.",
+      "properties": {
+        "filler": {
+          "$ref": "#/$defs/StepFiller"
+        },
+        "id": {
+          "description": "The step's own name in the graph, unique across the live path and\nits branches.",
+          "type": "string"
+        },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this step, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
+        },
+        "position": {
+          "$ref": "#/$defs/StepPosition"
+        },
+        "slot": {
+          "$ref": "#/$defs/TurnSlot",
+          "description": "The kernel site at which this step is reached."
+        }
+      },
+      "required": [
+        "id",
+        "slot",
+        "filler"
       ],
       "type": "object"
     }

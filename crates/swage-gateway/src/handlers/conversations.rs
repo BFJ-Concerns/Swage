@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use swage_protocol::client::conversation::{
     ConversationDetail, ConversationEffortResponse, ConversationModelResponse,
-    SetConversationEffortRequest, SetConversationModelRequest,
+    ConversationSearchQuery, SetConversationEffortRequest, SetConversationModelRequest,
+    ThreadQuery,
 };
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
@@ -317,18 +318,74 @@ pub async fn abandon_thread(
     ))
 }
 
+pub async fn search_conversations(
+    State(state): State<AppState>,
+    Query(query): Query<ConversationSearchQuery>,
+) -> Result<Response, ApiError> {
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
+    let page = svc.search_conversations(query).await?;
+    Ok(typed_response(
+        state.storage.as_ref(),
+        page,
+        crate::answer_masking::mask_conversation_search,
+    ))
+}
+
 /// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
 pub async fn get_thread_detail(
     State(state): State<AppState>,
+    Query(query): Query<ThreadQuery>,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
-    let resp = svc.get_thread_detail(thread_id).await?;
-    Ok(typed_response(
-        state.storage.as_ref(),
-        resp,
-        mask_thread_detail,
-    ))
+    let focus = match (query.around_message_id, query.around_call_id, query.text) {
+        (_, None, None) => None,
+        (Some(_), Some(call), Some(text)) => Some((call, text)),
+        _ => return Err(ApiError::validation(
+            "Opening a tool result requires around_message_id, around_call_id and text together."
+                .into(),
+        )),
+    };
+    let registry = state.storage.registered_secret_values();
+    loop {
+        // A new value may cross either the branch preview or the focused
+        // passage. Retry the complete read, including the decision to match.
+        let secrets = registry.current();
+        let mut resp = svc.get_thread_detail(thread_id).await?;
+        #[cfg(test)]
+        let _ = REGISTER_DURING_READ.try_with(|value| registry.replace(vec![value.clone()]));
+        if let Some(id) = query.around_message_id {
+            let index = resp
+                .messages
+                .iter()
+                .position(|message| message.id == id)
+                .ok_or_else(|| ApiError::not_found("message", id))?;
+            if let Some((call, text)) = &focus {
+                let result = ConversationService::focus_result(
+                    &mut resp.messages[index],
+                    call,
+                    text,
+                    secrets.clone(),
+                );
+                if registry.current() != secrets {
+                    continue;
+                }
+                result?;
+            }
+            const NEIGHBOURS: usize = 3;
+            resp.messages.truncate(index + NEIGHBOURS + 1);
+            resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
+        }
+        let response = typed_response(state.storage.as_ref(), resp, mask_thread_detail);
+        if registry.current() == secrets {
+            return Ok(response);
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static REGISTER_DURING_READ: String;
 }
 
 #[cfg(test)]

@@ -567,6 +567,9 @@ fn browser_journeys(args: impl Iterator<Item = String>) -> Result<()> {
     run_command("Running browser journeys", journeys)
 }
 
+// Both runners need the stand-in binary for Codex's integration tests.
+const TEST_FEATURES: &str = "swage-codex/fake-app-server";
+
 /// The gate and repeated measurements must schedule the same workspace.
 fn workspace_tests() -> Command {
     command(
@@ -575,6 +578,8 @@ fn workspace_tests() -> Command {
             "nextest",
             "run",
             "--workspace",
+            "--features",
+            TEST_FEATURES,
             "--profile",
             "ci",
             "--success-output",
@@ -613,6 +618,8 @@ fn run_test_suite() -> Result<()> {
                 [
                     "test",
                     "--workspace",
+                    "--features",
+                    TEST_FEATURES,
                     "--no-fail-fast",
                     "--",
                     "--show-output",

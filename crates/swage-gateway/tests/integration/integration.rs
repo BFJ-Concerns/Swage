@@ -1143,7 +1143,7 @@ async fn a_failed_turn_keeps_its_explanation_after_reload() {
         json!({"type": "send_message", "content": "Hello?"}),
     )
     .await;
-    let event = ws_recv_until(&mut ws_read, |e| e["type"] == "error").await;
+    let event = ws_recv_until(&mut ws_read, |e| e["type"] == "turn_failed").await;
     assert!(
         event["message"]
             .as_str()

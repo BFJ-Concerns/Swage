@@ -319,6 +319,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::conversations::list_conversations),
         )
         .route(
+            "/api/conversations/search",
+            get(handlers::conversations::search_conversations),
+        )
+        .route(
             "/api/sessions",
             get(handlers::conversations::list_recent_sessions),
         )
@@ -546,8 +550,16 @@ fn api_routes() -> Router<AppState> {
             post(surface::move_surface_module_handler),
         )
         .route(
+            "/api/surfaces/{surface_id}/modules/{module_id}/restore",
+            post(surface::restore_surface_module_handler),
+        )
+        .route(
             "/api/surfaces/{surface_id}/annotations/{annotation_id}/resolve",
             post(surface::resolve_surface_annotation_handler),
+        )
+        .route(
+            "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore",
+            post(surface::restore_surface_annotation_handler),
         )
         .route(
             "/api/surfaces/{surface_id}/annotations",

@@ -31,7 +31,7 @@ impl Default for ServerConfig {
 }
 
 /// LLM provider protocol variant.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// OpenAI, or an endpoint compatible with it. As a provider's
@@ -242,8 +242,8 @@ impl Default for ModelEndpointConfig {
 }
 
 pub use swage_protocol::client::settings::{
-    CapabilitySource, Checked, CheckedCapabilities, EffortParameters, ListedCapabilities,
-    ModelAnswers, ModelCapabilitiesConfig, OpenAiApi, ReasoningReplay,
+    CapabilitySource, Checked, CheckedCapabilities, EffortParameters, InstructionLayout,
+    ListedCapabilities, ModelAnswers, ModelCapabilitiesConfig, OpenAiApi, ReasoningReplay,
 };
 
 impl ModelEndpointConfig {
@@ -836,11 +836,16 @@ impl Protocol {
         }
     }
 
+    /// The adapters that send Chat Completions messages.
+    pub fn uses_chat_completions(&self) -> bool {
+        matches!(self, Self::OpenAi | Self::OpenRouter)
+    }
+
     /// Whether this protocol's adapter can put an effort level and an
     /// on/off switch under fields a model names: the Chat Completions
     /// adapter, which also serves OpenRouter.
     pub fn carries_effort_parameters(&self) -> bool {
-        matches!(self, Self::OpenAi | Self::OpenRouter)
+        self.uses_chat_completions()
     }
 
     /// Whether this protocol's adapter puts a reply-length preference in a
@@ -1792,11 +1797,20 @@ pub struct ResolvedConfig {
     /// as `declared_skills` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_without_effect: Vec<swage_protocol::client::context::ToolWithoutEffect>,
+    /// Each deny entry with its own bundle members, before the dispatcher
+    /// joins lists and expands bundles. A tool can join the registry later.
+    #[serde(skip)]
+    pub original_denials: Vec<(String, Vec<String>)>,
     /// Which of the tool lists this configuration carries come from a topic's
     /// or an agent's file and not from the installation. Runtime-only, set as
     /// the layers are merged.
     #[serde(skip)]
     pub scoped_tool_lists: ScopedToolLists,
+    /// The tool bundles this configuration defines, kept once narrowing its
+    /// grants has put tools in their place: the deny rules of a definition
+    /// applied later still name them. Runtime-only.
+    #[serde(skip)]
+    pub narrowed_tool_bundles: Option<std::collections::BTreeMap<String, Vec<String>>>,
     /// Scheduler settings, including local run-history retention.
     pub scheduling: SchedulingConfig,
     /// The declared runtime sections, such as `[judge]`, `[voice]` and
@@ -1866,6 +1880,15 @@ impl ResolvedConfig {
     ) {
         self.permission_preset = choice.preset;
         self.ask_before_changes = choice.ask_before_changes;
+    }
+
+    /// The tool bundles a rule written for this configuration can name,
+    /// whatever has narrowed its grants since.
+    #[must_use]
+    pub fn tool_bundles(&self) -> &std::collections::BTreeMap<String, Vec<String>> {
+        self.narrowed_tool_bundles
+            .as_ref()
+            .unwrap_or(&self.runtime.tools.permissions.bundles)
     }
 
     /// The catalogue model a session under this configuration is served by,
@@ -2107,6 +2130,37 @@ mod tests {
         );
         assert_eq!(off.control, swage_core::EffortControl::Disabled);
         assert!(model.effort_parameters(&Protocol::OpenAi).is_some());
+    }
+
+    #[test]
+    fn instruction_layout_round_trips_per_model_and_defaults_to_auto() {
+        let model = ModelEndpointConfig {
+            provider_id: "local".into(),
+            model_id: "m".into(),
+            ..Default::default()
+        };
+        assert!(!toml::to_string(&model).unwrap().contains("capabilities"));
+        assert_eq!(
+            model.capabilities.instruction_layout,
+            InstructionLayout::Auto
+        );
+        for (layout, expected) in [
+            ("single_system", InstructionLayout::SingleSystem),
+            ("in_user_message", InstructionLayout::InUserMessage),
+            ("auto", InstructionLayout::Auto),
+        ] {
+            let text = format!(
+                "provider_id = 'local'\nmodel_id = 'm'\n[capabilities]\ninstruction_layout = '{layout}'"
+            );
+            let parsed: ModelEndpointConfig = toml::from_str(&text).unwrap();
+            assert_eq!(parsed.capabilities.instruction_layout, expected);
+            let saved = toml::to_string(&parsed).unwrap();
+            assert_eq!(saved.contains("instruction_layout"), layout != "auto");
+            assert_eq!(
+                toml::from_str::<ModelEndpointConfig>(&saved).unwrap(),
+                parsed
+            );
+        }
     }
 
     /// Unset, a model's reasoning is sent back on every request wherever

@@ -604,14 +604,11 @@ async fn the_reply_goes_where_the_schedule_sends_when_its_workflow_asked_or_its_
             .unwrap();
         assert_eq!(queued.len(), 1);
         assert!(!queued[0].attended);
-        let targets = crate::channel_gateway::reply_targets(
-            &state,
-            session_id,
-            Uuid::new_v4(),
-            (&queued[0]).into(),
-        )
-        .await
-        .unwrap();
+        let targets =
+            crate::channel_gateway::reply_targets(&state, session_id, (&queued[0]).into())
+                .await
+                .unwrap()
+                .output;
         assert_eq!(targets.len(), 1, "workflow: {through_a_workflow}");
         assert_eq!(
             serde_json::to_value(&targets[0]).unwrap()["conversation"],
@@ -836,7 +833,7 @@ async fn a_refusal_during_an_unlock_leaves_no_login_or_grant() {
             save_command: format!(
                 "cat > '{at}/saved' && until [ -e '{at}/go' ]; do sleep 0.01; done"
             ),
-            read_command: format!("cat '{at}/saved'"),
+            read_command: format!("[ ! -e '{at}/saved' ] || cat '{at}/saved'"),
             remove_command: format!("rm '{at}/saved'"),
         };
 
@@ -948,4 +945,161 @@ async fn a_separate_addition_cannot_answer_a_request_that_just_arrived() {
         state.storage.waiting_login_requests(None).await.unwrap(),
         [waiting]
     );
+}
+
+/// A request still waiting when a later turn asks for the same login is that
+/// turn's from then on: its Stop ends it, and its chat hears of the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_again_from_a_later_turn_makes_the_request_that_turns() {
+    use swage_storage::TurnState::Completed;
+    let to = |chat: &str| swage_protocol::client::delivery::DeliveryTarget::Channel {
+        integration: swage_protocol::client::delivery::ExternalChannelIntegration::DevDm,
+        account: "bot".into(),
+        conversation: chat.into(),
+    };
+    for (stopped, answered) in [(None, true), (Some(0), true), (Some(1), false)] {
+        let (state, session_id) = conversation().await;
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+        let thread =
+            crate::thread_selection::resolve_thread_for_session(&*state.storage, session_id, None)
+                .await
+                .unwrap();
+        let mut turns = Vec::new();
+        let mut requests = Vec::new();
+        for chat in ["first", "second"] {
+            let turn = state
+                .storage
+                .create_attributed_turn(
+                    swage_storage::model::NewTurn {
+                        thread_id: thread.id,
+                        agent_id: ASKER.into(),
+                        state: Completed,
+                        user_input: Some("fetch my mail".into()),
+                        parent_turn_id: None,
+                    },
+                    swage_storage::model::TurnAttribution {
+                        attended: true,
+                        delivery_targets: crate::channel_gateway::stored_destinations(&[
+                            crate::channel_gateway::ReplyDestination::Named(to(chat)),
+                        ])
+                        .unwrap(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id;
+            if chat == "first" {
+                scheduled(&state, turn).await;
+            }
+            let mut wanted = mail(session_id);
+            wanted.turn_id = Some(turn);
+            requests.push(ask(&state, wanted).await.unwrap().id);
+            turns.push(turn);
+        }
+        assert_eq!(requests[0], requests[1], "the person has one box");
+        if let Some(stopped) = stopped {
+            state
+                .storage
+                .record_turn_questions_stopped(turns[stopped], crate::turn::STOPPED_BY_PERSON)
+                .await
+                .unwrap();
+        }
+        decline(&state, requests[0]).await.unwrap();
+        let queued = state
+            .storage
+            .list_queued_turn_inputs(session_id)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), usize::from(answered), "stopped: {stopped:?}");
+        for input in queued {
+            let targets =
+                crate::channel_gateway::reply_targets(&state, session_id, (&input).into())
+                    .await
+                    .unwrap();
+            assert_eq!(targets.replied, [to("second")]);
+            assert!(targets.output.is_empty(), "{:?}", targets.output);
+        }
+    }
+}
+
+/// The agent is not told of a login that leaves it out, however that login
+/// stands, and the person is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_leaves_the_agent_out_is_not_told_of_once_it_cannot_be_used() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = conversation().await;
+    let bank = stored(&state, "mail", json!({ "agents": ["diary"] })).await;
+    state
+        .secret_manager
+        .revoke_secret(bank["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap();
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    assert_eq!(request.state, swage_storage::LoginRequestState::Waiting);
+    // The agent it was given to is told what became of it.
+    let mut diary = mail(session_id);
+    diary.agent_id = "diary".into();
+    let refused = ask(&state, diary).await.unwrap_err();
+    assert!(refused.to_string().contains("cannot be used"), "{refused}");
+}
+
+/// What the person made is theirs to see even where the other requests it
+/// meets cannot be settled just then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_login_is_answered_as_saved_where_settling_other_requests_fails() {
+    use swage_storage::store::{SessionStore, TopicStore};
+    let _env = crate::secret::tests::with_secret_env().await;
+    let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session_id = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        std::sync::Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let mut bank = mail(session_id);
+    bank.name = "bank".into();
+    let bank = ask(&state, bank).await.unwrap();
+    ask(&state, mail(session_id)).await.unwrap();
+    // The other request, for "mail", cannot be settled.
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER unsettled BEFORE UPDATE OF state ON login_requests
+                 WHEN OLD.name = 'mail' BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let (status, made) = call(
+        &state,
+        "POST",
+        "/api/secrets/generate",
+        json!({
+            "name": "mail", "material_kind": "password", "owner_kind": "operator",
+            "scope_kind": "global", "scope_id": null, "metadata": null,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert!(made["revealed_value"].is_string(), "{made}");
+    let (status, settled) = call(
+        &state,
+        "POST",
+        &format!("/api/login-requests/{}/store", bank.id),
+        json!({ "name": "bank", "value": VALUE, "material_kind": "password" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(settled["state"], "stored");
 }

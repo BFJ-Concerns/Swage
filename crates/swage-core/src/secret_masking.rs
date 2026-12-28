@@ -14,7 +14,8 @@ mod stream;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use uuid::Uuid;
 
@@ -62,6 +63,9 @@ struct RegisteredSet {
     /// Values a program or a page has been given. What was given one can go
     /// on printing it whatever has become of the secret since.
     given: HashSet<String>,
+    /// A program can write new values before it says that it has. Count
+    /// overlapping requests so the first answer cannot end the last watch.
+    renewing: HashMap<RenewingFile, usize>,
     /// The secrets whose value could not be read when it was last asked for
     /// on its own.
     unread: HashSet<Uuid>,
@@ -69,6 +73,40 @@ struct RegisteredSet {
     clock: u64,
     /// When the newest finished reading began.
     newest_read: u64,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct RenewingFile {
+    path: PathBuf,
+    fields: &'static [&'static str],
+}
+
+/// A file whose values can change until a program answers.
+#[must_use = "keep this until the program finishes renewing its credentials"]
+pub struct RenewingSecretFile {
+    values: RegisteredSecretValues,
+    file: RenewingFile,
+}
+
+impl Drop for RenewingSecretFile {
+    fn drop(&mut self) {
+        let mut set = self.values.write();
+        if let Some(count) = set.renewing.get_mut(&self.file) {
+            *count -= 1;
+            if *count == 0 {
+                set.renewing.remove(&self.file);
+            }
+        }
+    }
+}
+
+impl RegisteredSet {
+    /// Whether the value kept for `secret` is from a reading begun after `began`.
+    fn read_since(&self, secret: Uuid, began: u64) -> bool {
+        self.last_read
+            .get(&secret)
+            .is_some_and(|last| last.began > began)
+    }
 }
 
 #[derive(Debug)]
@@ -156,7 +194,50 @@ impl SecretValuesRead {
                 .collect()
         };
         set.current = Arc::new(masked_values(values));
-        Arc::clone(&set.current)
+        if set.renewing.is_empty() {
+            return Arc::clone(&set.current);
+        }
+        drop(set);
+        self.values.current()
+    }
+}
+
+/// One reading of a single secret, from
+/// [`RegisteredSecretValues::begin_read_of`]. What it says of the secret stands
+/// unless a value given or read since says otherwise: the secret can have been
+/// given another place to be read from meanwhile.
+#[must_use = "a reading changes the set only when its outcome is told"]
+pub struct SecretValueRead {
+    values: RegisteredSecretValues,
+    secret: Uuid,
+    began: u64,
+}
+
+impl SecretValueRead {
+    /// Mask `value`, which was read for the secret. It stays while readings of
+    /// every value name the secret and read nothing for it.
+    pub fn found(self, value: &str) {
+        let mut set = self.values.write();
+        if !set.read_since(self.secret, self.began) {
+            let read = ReadValue {
+                value: value.to_owned(),
+                began: self.began,
+            };
+            set.last_read.insert(self.secret, read);
+            set.unread.remove(&self.secret);
+        }
+        let mut values = set.current.as_ref().clone();
+        values.push(value.to_owned());
+        set.current = Arc::new(masked_values(values));
+    }
+
+    /// Take note that the secret could not be read, until it is. What was last
+    /// read for it stays masked.
+    pub fn failed(self) {
+        let mut set = self.values.write();
+        if !set.read_since(self.secret, self.began) {
+            set.unread.insert(self.secret);
+        }
     }
 }
 
@@ -243,21 +324,22 @@ impl RegisteredSecretValues {
         }
     }
 
-    /// Mask `value`, which was just read for `secret` on its own, in place of
-    /// the value last read for it. It stays while readings of every value
-    /// name the secret and read nothing for it.
-    pub fn keep_read(&self, secret: Uuid, value: &str) {
+    /// Open a reading of `secret` on its own, before it is read.
+    pub fn begin_read_of(&self, secret: Uuid) -> SecretValueRead {
         let mut set = self.write();
         set.clock += 1;
-        let read = ReadValue {
-            value: value.to_owned(),
+        SecretValueRead {
+            values: self.clone(),
+            secret,
             began: set.clock,
-        };
-        set.last_read.insert(secret, read);
-        set.unread.remove(&secret);
-        let mut values = set.current.as_ref().clone();
-        values.push(value.to_owned());
-        set.current = Arc::new(masked_values(values));
+        }
+    }
+
+    /// Mask `value`, which `secret` has just been given, in place of the value
+    /// last read for it. It stays while readings of every value name the
+    /// secret and read nothing for it.
+    pub fn keep_read(&self, secret: Uuid, value: &str) {
+        self.begin_read_of(secret).found(value);
     }
 
     /// Mask `value` from now until this process ends: it is about to be given
@@ -265,16 +347,12 @@ impl RegisteredSecretValues {
     /// revoked, removed or given another value.
     pub fn keep_given(&self, value: &str) {
         let mut set = self.write();
-        set.given.insert(value.to_owned());
+        if !set.given.insert(value.to_owned()) {
+            return;
+        }
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
         set.current = Arc::new(masked_values(values));
-    }
-
-    /// Take note that `secret` could not be read just now, until it is
-    /// ([`Self::keep_read`]). What was last read for it stays masked.
-    pub fn note_unread(&self, secret: Uuid) {
-        self.write().unread.insert(secret);
     }
 
     /// Whether the last reading of `secret` on its own failed.
@@ -315,15 +393,58 @@ impl RegisteredSecretValues {
         }
     }
 
+    /// Keep each value a program writes at these JSON pointers hidden,
+    /// including values it has since replaced. A missing file or a partial
+    /// rewrite leaves every earlier value in place.
+    pub fn keep_json_fields(&self, bytes: &[u8], fields: &[&str]) {
+        let Ok(document) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return;
+        };
+        for field in fields {
+            if let Some(value) = document.pointer(field).and_then(serde_json::Value::as_str)
+                && !value.is_empty()
+            {
+                self.keep_given(value);
+            }
+        }
+    }
+
+    /// While the program can renew its credentials, read them at the point
+    /// of masking. A notification or a poll can arrive after the first use.
+    pub fn renewing_json_fields(
+        &self,
+        path: PathBuf,
+        fields: &'static [&'static str],
+    ) -> RenewingSecretFile {
+        let file = RenewingFile { path, fields };
+        *self.write().renewing.entry(file.clone()).or_default() += 1;
+        RenewingSecretFile {
+            values: self.clone(),
+            file,
+        }
+    }
+
+    fn for_masking(&self) -> RwLockReadGuard<'_, RegisteredSet> {
+        let read = || self.set.read().unwrap_or_else(|poison| poison.into_inner());
+        let set = read();
+        if set.renewing.is_empty() {
+            return set;
+        }
+        // Live streams and record writers need a synchronous snapshot.
+        // Never hold the registry lock over a file read.
+        let files: Vec<_> = set.renewing.keys().cloned().collect();
+        drop(set);
+        for file in files {
+            if let Ok(bytes) = std::fs::read(file.path) {
+                self.keep_json_fields(&bytes, file.fields);
+            }
+        }
+        read()
+    }
+
     /// The values as they stand, longest first.
     pub fn current(&self) -> Arc<Vec<String>> {
-        Arc::clone(
-            &self
-                .set
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .current,
-        )
+        Arc::clone(&self.for_masking().current)
     }
 
     /// Whether the set masks `value`, or `value` is too short to be masked.
@@ -338,8 +459,7 @@ impl RegisteredSecretValues {
     /// before a replacement can take effect. The operation must not re-enter
     /// the registry.
     pub fn with_current<T>(&self, use_values: impl FnOnce(&[String]) -> T) -> T {
-        let set = self.set.read().unwrap_or_else(|poison| poison.into_inner());
-        use_values(&set.current)
+        use_values(&self.for_masking().current)
     }
 
     /// Mask every registered value in `text` ([`mask_record_text`]).

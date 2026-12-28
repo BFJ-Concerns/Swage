@@ -103,6 +103,7 @@
           Running <span class="tool">{displayedTool(summary.running)}</span>
           {#if summary.running.summary && !summary.running.admitted_as}<span class="headline">{summary.running.summary}</span>{/if}
         </span>
+        {#if summary.running.progress}<span class="progress">{summary.running.progress}</span>{/if}
       {/if}
       {#if hasReasoning}
         <span class:thinking>{reasoningLabel}</span>
@@ -240,7 +241,8 @@
   }
 
   .ran,
-  .running {
+  .running,
+  .progress {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

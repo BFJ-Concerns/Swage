@@ -1,7 +1,7 @@
 //! What a model is shown when a website opens a message box in this session's
 //! browser: the introduction placed above the box in a snapshot, the fallback
-//! wording and button names for a leaving question, and the tool errors when a
-//! call arrives while a box is open or after it has already closed.
+//! wording and button names for a leaving question, notices after an answer
+//! in a separate window, and errors when a call cannot proceed.
 
 /// Placed above a message box the website opened, in the snapshot returned in
 /// place of the page. The same text introduces every kind of box; code renders
@@ -20,6 +20,30 @@ pub(crate) const LEAVE: &str = "Leave";
 
 /// Button name for choosing to stay on a leaving question.
 pub(crate) const STAY: &str = "Stay";
+
+pub(crate) const MAIN_PAGE: &str = "This snapshot shows the main page. ";
+
+pub(crate) const WINDOW_CLOSED: &str = "The separate window where you answered the message \
+     box has closed.";
+
+pub(crate) const WHEN_CLOSED: &str =
+    "That alone does not tell you what the website did with your answer.";
+
+pub(crate) const WINDOW_STILL_OPEN: &str = "The separate window where you answered the message \
+     box is still open, but you cannot see inside it.";
+
+pub(crate) const WHEN_OPEN: &str =
+    "The window being open does not tell you what the website did with your answer.";
+
+/// Prefix an observation error after answering a box in a separate window.
+pub(crate) const ERROR_WINDOW_CLOSED: &str =
+    "Box answered. Separate window closed. Site response unknown.";
+
+pub(crate) const ERROR_WINDOW_STILL_OPEN: &str =
+    "Box answered. Separate window open. Site response unknown.";
+
+/// Follow with the reason the site was refused or could not be identified.
+pub(crate) const CANNOT_ANSWER: &str = "A box blocks the page. Use `browser_hand_over`.";
 
 /// Tool error when another browser call arrives while a website's message box
 /// is open. Kept on one short line so the whole message reaches the model after

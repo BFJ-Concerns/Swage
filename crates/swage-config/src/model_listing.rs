@@ -96,6 +96,9 @@ pub struct ListedModel {
 /// serves nothing once its provider reaches another.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderChecks {
+    /// Which account answered, even when its key is replaced in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<crate::KeyMark>,
     pub endpoint: ListingEndpoint,
     /// Every model checked on this endpoint, keyed by the provider's model
     /// id, whether or not the provider's listing names it.
@@ -113,7 +116,7 @@ pub struct CheckedModel {
     pub findings: BTreeMap<CheckApi, ApiFindings>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckApi {
     ChatCompletions,
@@ -155,30 +158,29 @@ impl ApiFindings {
         }
         let named = CheckedCapabilities::agreed(&self.upstreams);
         let unnamed = &self.found;
-        fn latest(
-            named: Option<Checked<bool>>,
-            unnamed: Option<Checked<bool>>,
-        ) -> Option<Checked<bool>> {
-            if named.map(|n| n.checked_at) > unnamed.map(|u| u.checked_at) {
-                Checked::newest(unnamed, named)
+        let latest = |question: fn(&CheckedCapabilities) -> Option<Checked<bool>>| {
+            let agreed = question(&named);
+            let anonymous = question(unnamed);
+            if agreed.map(|n| n.checked_at) >= anonymous.map(|u| u.checked_at) {
+                // A failure at one upstream can mask disagreement, or a
+                // missing answer, at another. Only an isolated failure can
+                // fall back to an earlier answer from the relay itself.
+                if self.upstreams.len() > 1 && agreed.is_some_and(|a| a.failed) {
+                    return agreed;
+                }
+                Checked::newest(anonymous, agreed)
             } else {
-                Checked::newest(named, unnamed)
+                Checked::newest(agreed, anonymous)
             }
-        }
+        };
 
         let mut current = CheckedCapabilities {
             asked_over: named.asked_over,
-            accepts_supplied_reasoning: latest(
-                named.accepts_supplied_reasoning,
-                unnamed.accepts_supplied_reasoning,
-            ),
-            drops_earlier_reasoning: latest(
-                named.drops_earlier_reasoning,
-                unnamed.drops_earlier_reasoning,
-            ),
-            reads_images: latest(named.reads_images, unnamed.reads_images),
-            supports_tools: latest(named.supports_tools, unnamed.supports_tools),
-            several_tool_calls: latest(named.several_tool_calls, unnamed.several_tool_calls),
+            accepts_supplied_reasoning: latest(|answers| answers.accepts_supplied_reasoning),
+            drops_earlier_reasoning: latest(|answers| answers.drops_earlier_reasoning),
+            reads_images: latest(|answers| answers.reads_images),
+            supports_tools: latest(|answers| answers.supports_tools),
+            several_tool_calls: latest(|answers| answers.several_tool_calls),
             api: None,
             through: Vec::new(),
         };
@@ -222,7 +224,7 @@ pub struct ListingProgram {
 }
 
 impl PartialEq for ListingEndpoint {
-    /// Release 0.3.0 kept a program's listing without saying how the program
+    /// Releases 0.3.0 and 0.4.0 kept a program's listing without saying how the program
     /// was started, and let none work on its own setup. Such a listing is
     /// the provider's until it is next read, unless the provider's program
     /// now works on that: a program is asked for its models only when a
@@ -442,22 +444,24 @@ impl ModelListings {
         model_id: &str,
         upstream: Option<&str>,
         mut found: CheckedCapabilities,
+        key: Option<crate::KeyMark>,
     ) -> bool {
         let endpoint = ListingEndpoint::of(provider);
         let before = self.checks.get(provider_id).cloned();
+        if before
+            .as_ref()
+            .is_some_and(|held| held.endpoint != endpoint || held.key != key)
+        {
+            self.checks.remove(provider_id);
+        }
         let checks = self
             .checks
             .entry(provider_id.to_owned())
             .or_insert_with(|| ProviderChecks {
-                endpoint: endpoint.clone(),
+                endpoint,
+                key,
                 models: BTreeMap::new(),
             });
-        if checks.endpoint != endpoint {
-            *checks = ProviderChecks {
-                endpoint,
-                models: BTreeMap::new(),
-            };
-        }
         let model = checks.models.entry(model_id.to_owned()).or_default();
         model.api = Checked::newest(model.api, found.api.take());
         if !found.is_empty() {
@@ -818,10 +822,24 @@ mod tests {
     fn a_check_s_findings_reach_the_row_while_its_provider_reaches_the_endpoint_checked() {
         let mut listings = listed(&["alpha"]);
         let endpoint = provider("http://a/v1");
-        assert!(listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false))));
-        assert!(listings.record_check("local", &endpoint, "unlisted", None, dropped(None)));
+        assert!(listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            None,
+            dropped(Some(false)),
+            None
+        ));
+        assert!(listings.record_check("local", &endpoint, "unlisted", None, dropped(None), None));
         assert!(
-            !listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false))),
+            !listings.record_check(
+                "local",
+                &endpoint,
+                "alpha",
+                None,
+                dropped(Some(false)),
+                None
+            ),
             "the same finding again changes nothing"
         );
 
@@ -846,6 +864,28 @@ mod tests {
         assert!(listings.checks.is_empty());
     }
 
+    #[test]
+    fn replacing_a_key_discards_checks_of_all_models_under_the_old_account() {
+        let mut listings = listed(&["alpha", "beta"]);
+        let endpoint = provider("http://a/v1");
+        for (model, key) in [("alpha", 1), ("beta", 1), ("beta", 2)] {
+            listings.record_check(
+                "local",
+                &endpoint,
+                model,
+                None,
+                dropped(Some(true)),
+                Some(crate::KeyMark::from_keyed_digest(&[key; 48])),
+            );
+            listings = serde_json::from_str(&listings.to_json()).unwrap();
+            assert_eq!(
+                listings.found_of("local", &endpoint, "alpha").0.is_empty(),
+                key == 2
+            );
+            assert!(listings.for_provider("local", &endpoint).is_some());
+        }
+    }
+
     /// What is found through one upstream provider is kept apart from what
     /// is found through another, and from the endpoint's own answer.
     #[test]
@@ -858,6 +898,7 @@ mod tests {
             "alpha",
             Some("one"),
             dropped(Some(true)),
+            None,
         );
         listings.record_check(
             "local",
@@ -865,6 +906,7 @@ mod tests {
             "alpha",
             Some("two"),
             dropped(Some(false)),
+            None,
         );
 
         let kept = &listings.checks["local"].models["alpha"].findings[&CheckApi::ChatCompletions];
@@ -887,6 +929,7 @@ mod tests {
             "alpha",
             Some("two"),
             dropped(Some(true)),
+            None,
         );
         let answer = read(&listings).drops_earlier_reasoning.unwrap().answer;
         assert_eq!(answer, Some(true));
@@ -911,7 +954,7 @@ mod tests {
             ..dropped(Some(true))
         };
         let record = |listings: &mut ModelListings, upstream, found| {
-            listings.record_check("local", &endpoint, "alpha", Some(upstream), found);
+            listings.record_check("local", &endpoint, "alpha", Some(upstream), found, None);
         };
         record(&mut listings, "one", dropped(Some(true)));
         record(&mut listings, "two", with_tools.clone());
@@ -969,13 +1012,13 @@ mod tests {
                 supports_tools: answer(1, true),
                 ..Default::default()
             };
-            listings.record_check("local", &endpoint, "alpha", Some("one"), tools);
+            listings.record_check("local", &endpoint, "alpha", Some("one"), tools, None);
             let images = CheckedCapabilities {
                 asked_over: endpoint.api,
                 reads_images: answer(2, true),
                 ..Default::default()
             };
-            listings.record_check("local", &endpoint, "alpha", None, images);
+            listings.record_check("local", &endpoint, "alpha", None, images, None);
             let mut models = catalogue(
                 &[("mine", row("alpha"))],
                 serde_json::from_str(&listings.to_json()).unwrap(),
@@ -1009,7 +1052,7 @@ mod tests {
                         reads_images,
                         ..Default::default()
                     };
-                    listings.record_check("local", &endpoint, "alpha", name, finding);
+                    listings.record_check("local", &endpoint, "alpha", name, finding, None);
                 }
                 let (found, _) = listings.found_of("local", &endpoint, "alpha");
                 assert_eq!(found.reads_images, answer(2, !earlier));
@@ -1034,7 +1077,7 @@ mod tests {
                     reads_images: answer(second, value),
                     ..Default::default()
                 };
-                listings.record_check("local", &endpoint, "alpha", name, finding);
+                listings.record_check("local", &endpoint, "alpha", name, finding, None);
                 let (found, _) = listings.found_of("local", &endpoint, "alpha");
                 assert_eq!(
                     found.reads_images.unwrap().answer,
@@ -1042,6 +1085,37 @@ mod tests {
                     "check {second}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn failed_upstream_cannot_restore_an_older_anonymous_answer() {
+        for endpoint in relay_routes() {
+            let mut listings = ModelListings::default();
+            for (name, images) in [
+                (None, answer(1, true)),
+                (Some("one"), answer(2, false)),
+                (
+                    Some("two"),
+                    Some(Checked {
+                        checked_at: chrono::DateTime::from_timestamp(3, 0).unwrap(),
+                        failed: true,
+                        answer: None,
+                    }),
+                ),
+            ] {
+                let finding = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    reads_images: images,
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", name, finding, None);
+            }
+            let (found, _) = listings.found_of("local", &endpoint, "alpha");
+            let images = found.reads_images.unwrap();
+            assert_eq!(images.answer, None);
+            assert!(images.failed);
+            assert_eq!(found.through, ["one", "two"]);
         }
     }
 
@@ -1057,7 +1131,7 @@ mod tests {
                     several_tool_calls: answer(1, false),
                     ..Default::default()
                 };
-                listings.record_check("local", &endpoint, "alpha", first, earlier);
+                listings.record_check("local", &endpoint, "alpha", first, earlier, None);
                 let later = CheckedCapabilities {
                     asked_over: endpoint.api,
                     accepts_supplied_reasoning: Some(Checked {
@@ -1069,7 +1143,7 @@ mod tests {
                     several_tool_calls: answer(2, true),
                     ..Default::default()
                 };
-                listings.record_check("local", &endpoint, "alpha", next, later);
+                listings.record_check("local", &endpoint, "alpha", next, later, None);
                 let (found, _) = listings.found_of("local", &endpoint, "alpha");
                 assert_eq!(found.accepts_supplied_reasoning, answer(1, true));
                 assert_eq!(found.drops_earlier_reasoning, answer(2, true));
@@ -1101,7 +1175,7 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                listings.record_check("local", &endpoint, "alpha", upstream, finding);
+                listings.record_check("local", &endpoint, "alpha", upstream, finding, None);
                 listings = serde_json::from_str(&listings.to_json()).unwrap();
                 for (known, expected) in [
                     (OpenAiApi::ChatCompletions, true),
@@ -1125,7 +1199,14 @@ mod tests {
     fn findings_reach_the_row_only_over_the_api_they_were_asked_over() {
         let mut listings = ModelListings::default();
         let mut endpoint = provider("http://a/v1");
-        listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false)));
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            None,
+            dropped(Some(false)),
+            None,
+        );
         let read = |endpoint: &ProviderEndpointConfig| {
             listings
                 .found_of("local", endpoint, "alpha")

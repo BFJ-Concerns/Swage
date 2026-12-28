@@ -13,6 +13,7 @@
 //! whatever has become of its plugin: taking it out is a choice about what
 //! calls may leave without, and is never made for the person.
 
+use sha2::{Digest, Sha384};
 use swage_config::{PlacedWrapper, ProviderCallPlacement};
 use swage_protocol::client::plugin::{
     PlacedProviderWrapper, PlacedWrapperEvidence, ProviderWrapperChoice, ProviderWrapperSettings,
@@ -26,13 +27,15 @@ use crate::state::AppState;
 
 /// The saved list, whether it awaits a restart, and what can be added.
 pub async fn read(state: &AppState) -> Result<ProviderWrapperSettings, ApiError> {
-    Ok(settings(state, load(state).await?))
+    let reading = load(state).await?;
+    let revision = reading.unreadable_revision();
+    Ok(settings(state, reading.placement, revision))
 }
 
 /// Whether the saved list differs from the one in force, which a restart
 /// settles. A list no start could read is none it would take up.
 pub async fn restart_required(state: &AppState) -> Result<bool, ApiError> {
-    Ok(awaits_restart(state, &load(state).await?))
+    Ok(awaits_restart(state, &load(state).await?.placement))
 }
 
 fn awaits_restart(state: &AppState, saved: &Result<ProviderCallPlacement, String>) -> bool {
@@ -58,21 +61,26 @@ pub async fn save(
                 .into(),
         ));
     }
-    let _config_update = state.config_updates.lock().await;
+    let config_update = state.config_updates.clone().lock_owned().await;
     let placement = ProviderCallPlacement {
         wrappers: placed(request.wrappers),
     };
     placement
         .check_each_placed_once()
         .map_err(ApiError::validation)?;
-    let prior = load(state).await?;
-    // A file that cannot be read as a list is not an empty list. A save made
-    // from what was read of it was told so and replaces it, as the page says
-    // it will; one that names no list it was made from would write over what
-    // was put there by hand without anybody having been told.
-    let kept: &[PlacedWrapper] = match &prior {
-        Ok(prior) => prior.wrappers.as_slice(),
-        Err(problem) if request.replaces.is_none() => {
+    let reading = load(state).await?;
+    let prior = &reading.placement;
+    let kept: &[PlacedWrapper] = match prior {
+        Ok(prior) if request.replace_unreadable.is_none() => &prior.wrappers,
+        Ok(_) => return Err(changed()),
+        Err(_)
+            if request.replaces.as_deref() == Some(&[])
+                && request.replace_unreadable.is_some()
+                && request.replace_unreadable == reading.unreadable_revision() =>
+        {
+            &[]
+        }
+        Err(problem) => {
             return Err(ApiError::new(
                 swage_protocol::client::error::ErrorCode::Conflict,
                 format!(
@@ -82,15 +90,11 @@ pub async fn save(
                 ),
             ));
         }
-        Err(_) => &[],
     };
     if let Some(replaces) = request.replaces
         && placed(replaces) != kept
     {
-        return Err(ApiError::new(
-            swage_protocol::client::error::ErrorCode::Conflict,
-            "Nothing was saved: the saved list has changed since it was read here. Check it as it is now, then make your change again.",
-        ));
+        return Err(changed());
     }
     if let Some(problem) = placement
         .wrappers
@@ -103,28 +107,49 @@ pub async fn save(
         )));
     }
 
-    if prior.as_ref() != Ok(&placement) {
-        write(state, placement.clone()).await?;
-        let (source, session_id) = caller.audit_fields();
-        record_config_change(
-            state,
-            ConfigChange {
-                entity_kind: PLACEMENT_ENTITY,
-                entity_id: swage_config::PROVIDER_CALLS_FILE,
-                action: "save_provider_wrappers",
-                source,
-                session_id,
-                summary: "What stands around provider calls changed, from the next start",
-                prior_state: prior.as_ref().ok().map(snapshot),
-                new_state: Some(snapshot(&placement)),
-            },
-        )
-        .await?;
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+    if prior.as_ref() == Ok(&placement) {
+        return Ok(settings(state, Ok(placement), None));
     }
-    Ok(settings(state, Ok(placement)))
+
+    // A stopped call can abandon the lock wait or the read. From the
+    // write onwards, shutdown waits for publication and the audit entry.
+    let expected = reading.bytes.ok_or_else(changed)?;
+    let prior_state = prior.as_ref().ok().map(snapshot);
+    let (source, session_id) = caller.audit_fields();
+    let source = source.to_owned();
+    let changes = state.committed_changes.clone();
+    let state = state.clone();
+    changes
+        .spawn(async move {
+            let _config_update = config_update;
+            let state = &state;
+            write(state, placement.clone(), expected).await?;
+            #[cfg(test)]
+            crate::settings::config_write_pause::wait(&ProviderCallPlacement::path(
+                &state.config_root,
+            ))
+            .await;
+            record_config_change(
+                state,
+                ConfigChange {
+                    entity_kind: PLACEMENT_ENTITY,
+                    entity_id: swage_config::PROVIDER_CALLS_FILE,
+                    action: "save_provider_wrappers",
+                    source: &source,
+                    session_id,
+                    summary: "What stands around provider calls changed, from the next start",
+                    prior_state,
+                    new_state: Some(snapshot(&placement)),
+                },
+            )
+            .await?;
+            let _ = state
+                .broadcast
+                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+            Ok(settings(state, Ok(placement), None))
+        })
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
 }
 
 fn placed(chosen: Vec<ProviderWrapperChoice>) -> Vec<PlacedWrapper> {
@@ -142,22 +167,66 @@ fn snapshot(placement: &ProviderCallPlacement) -> serde_json::Value {
     serde_json::to_value(placement).expect("a placement serialises")
 }
 
-/// The file's list, or why it cannot be read as one.
-async fn load(state: &AppState) -> Result<Result<ProviderCallPlacement, String>, ApiError> {
+fn changed() -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::Conflict,
+        "Nothing was saved: the saved list has changed since it was read here. Check it as it is now, then make your change again.",
+    )
+}
+
+struct Reading {
+    placement: Result<ProviderCallPlacement, String>,
+    bytes: Option<Vec<u8>>,
+}
+
+impl Reading {
+    // Only a complete read that failed to parse can authorise replacement.
+    fn unreadable_revision(&self) -> Option<String> {
+        self.placement.as_ref().err()?;
+        Some(
+            Sha384::digest(self.bytes.as_ref()?)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+}
+
+async fn load(state: &AppState) -> Result<Reading, ApiError> {
     let root = state.config_root.clone();
-    tokio::task::spawn_blocking(move || {
-        ProviderCallPlacement::load(&root).map_err(|problem| problem.to_string())
+    tokio::task::spawn_blocking(move || match ProviderCallPlacement::read_bytes(&root) {
+        Ok(bytes) => Reading {
+            placement: ProviderCallPlacement::from_bytes(
+                &ProviderCallPlacement::path(&root),
+                &bytes,
+            )
+            .map_err(|problem| problem.to_string()),
+            bytes: Some(bytes),
+        },
+        Err(problem) => Reading {
+            placement: Err(problem.to_string()),
+            bytes: None,
+        },
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))
 }
 
-async fn write(state: &AppState, placement: ProviderCallPlacement) -> Result<(), ApiError> {
+async fn write(
+    state: &AppState,
+    placement: ProviderCallPlacement,
+    expected: Vec<u8>,
+) -> Result<(), ApiError> {
     let root = state.config_root.clone();
-    tokio::task::spawn_blocking(move || placement.save(&root))
-        .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(|problem| ApiError::validation(problem.to_string()))
+    let written =
+        tokio::task::spawn_blocking(move || placement.save_if_unchanged(&root, &expected))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .map_err(|problem| ApiError::validation(problem.to_string()))?;
+    if !written {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 /// The wrappers the gateway started with.
@@ -172,6 +241,7 @@ fn in_force(state: &AppState) -> &[PlacedWrapper] {
 fn settings(
     state: &AppState,
     saved: Result<ProviderCallPlacement, String>,
+    unreadable_revision: Option<String>,
 ) -> ProviderWrapperSettings {
     let restart_required = awaits_restart(state, &saved);
     let (saved, problem) = match saved {
@@ -188,6 +258,7 @@ fn settings(
             .map(|placed| described(state, placed))
             .collect(),
         problem,
+        unreadable_revision,
         offered: state
             .plugins
             .offered_wrappers()

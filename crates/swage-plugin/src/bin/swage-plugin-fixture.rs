@@ -57,6 +57,7 @@ async fn main() {
                 "count",
                 "call",
                 "log",
+                "progress",
                 "reach",
                 "reach_and_hang",
                 "hang",
@@ -212,6 +213,11 @@ async fn serve(
             let message = params["message"].as_str().unwrap_or_default().to_owned();
             let reply = host_call(id, "log", json!(message), out_tx, state).await;
             Some(result(json!({ "logged": reply.ok })))
+        }
+        "progress" => {
+            let message = params["message"].as_str().unwrap_or_default().to_owned();
+            let reply = host_call(id, "progress", json!(message), out_tx, state).await;
+            Some(result(json!({ "told": reply.ok })))
         }
         "reach" | "reach_and_hang" => {
             let socket = std::env::var(swage_sandbox::egress::EGRESS_SOCKET_ENV)

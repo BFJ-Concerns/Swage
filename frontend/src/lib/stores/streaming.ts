@@ -16,7 +16,7 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 import type { QuestionSubject } from "../protocol/QuestionSubject";
 import { stopConversationTurn } from "../api/conversations";
 import {
-  appendText, callsOf, endCall, hasReplyOutput, startCall, textOf, withCalls, type MessagePart, type RunEntry,
+  appendText, callsOf, endCall, reportCall, hasReplyOutput, startCall, textOf, withCalls, type MessagePart, type RunEntry,
 } from "../message-parts";
 import type { ConversationDetail, MessageView, ServerEvent, ToolCallView, TurnPrompt } from "../types";
 import type { ConversationStore } from "./conversations";
@@ -1013,7 +1013,8 @@ export function createStreamingStore(
         if (stream.recoveredTurnId &&
             (event.type === "token" || event.type === "reasoning" || event.type === "context_compaction" ||
              event.type === "tool_preparing" || event.type === "tool_arguments" ||
-             event.type === "tool_preparation_ended" || event.type === "tool_start" || event.type === "tool_end")) return;
+             event.type === "tool_preparation_ended" || event.type === "tool_start" ||
+             event.type === "tool_progress" || event.type === "tool_end")) return;
         // A replay is whole at its closing frame, or at the frame that ends
         // its turn where the turn ended first: the output it built is drawn.
         if (stream.replay && endsReplay.has(event.type)) {
@@ -1059,6 +1060,10 @@ export function createStreamingStore(
           case "tool_start":
             accountForPendingRequest(ownerId, stream);
             writeOutput(stream, (parts) => startCall(parts, event));
+            break;
+
+          case "tool_progress":
+            writeOutput(stream, (parts) => reportCall(parts, event));
             break;
 
           case "tool_end":

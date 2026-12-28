@@ -11,6 +11,8 @@
 
   A decision the run asks for is answered here: a control for each verdict
   it takes and a place for a note, with what was answered shown afterwards.
+  Where somebody else's answer comes first, what the person had written or
+  pressed is said not to have counted, and kept until they discard it.
   A run the gateway stopped under, and could not carry on by itself, is
   resumed here too.
 -->
@@ -21,6 +23,7 @@
     cancelWorkflowRun,
     resumeWorkflowRun,
   } from "../api/workflow-runs";
+  import { ApiError } from "../api/error";
   import type { WorkflowFindingDisposition } from "../protocol/WorkflowFindingDisposition";
   import { describeAnswerer, runDecisions, runTakesAnswers, triageQuestion, type RunDecision } from "../workflow-decisions";
   import RenderedMarkdown from "./RenderedMarkdown.svelte";
@@ -97,6 +100,12 @@
   let notes = $state<Record<string, string>>({});
   let choices = $state<Record<string, WorkflowFindingDisposition[]>>({});
 
+  const DISPOSITIONS: Record<WorkflowFindingDisposition["disposition"], string> = {
+    fix: "Fix",
+    "accept-with-note": "Accept with a note",
+    "contract-question": "Contract question",
+  };
+
   function choose(key: string, finding: number, action: string, note?: string) {
     const remaining = (choices[key] ?? []).filter((choice) => choice.finding !== finding);
     if (action === "fix" || action === "accept-with-note" || action === "contract-question") {
@@ -112,9 +121,44 @@
   /**
    * An answer the gateway took that the run's record does not show yet: a
    * question asked as an event is answered when the script next reads its
-   * events, which follows the answer by a moment.
+   * events, which follows the answer by a moment. `event` names the event an
+   * answer went as.
    */
-  let sent = $state<Record<string, { verdict: string; note: string }>>({});
+  let sent = $state<Record<string, { verdict: string; note: string; event: string | null }>>({});
+  /** The verdict last pressed for a question whose answer did not go through, by its slot. */
+  let failed = $state<Record<string, { verdict: string; note: string; heard: boolean }>>({});
+
+  /** Whether the answer the run took is the one given on this page. */
+  function answeredHere(decision: RunDecision): boolean {
+    const key = slot(decision);
+    const given = sent[key];
+    if (given) return given.event === null || given.event === decision.answeringEvent;
+    // An answer whose reply was lost on the way back may still have counted.
+    const lost = failed[key];
+    return !!lost && !lost.heard && decision.answeredBy?.surface === "operator" &&
+      decision.verdict === lost.verdict && (decision.note ?? "") === lost.note;
+  }
+
+  /**
+   * What the person wrote or pressed for a question that was settled
+   * without it, or null where there is nothing to tell them of.
+   */
+  function leftBehind(decision: RunDecision) {
+    const key = slot(decision);
+    if (decision.state === "open" || answering?.key === key || answeredHere(decision)) return null;
+    const pressed = (sent[key] ?? failed[key])?.verdict ?? null;
+    const note = (notes[key] ?? "").trim();
+    const findings = choices[key] ?? [];
+    return pressed !== null || note !== "" || findings.length > 0 ? { pressed, note, findings } : null;
+  }
+
+  function discard(decision: RunDecision) {
+    const key = slot(decision);
+    notes = { ...notes, [key]: "" };
+    delete choices[key];
+    delete sent[key];
+    delete failed[key];
+  }
 
   async function answer(decision: RunDecision, verdict: string) {
     if (!run || answering) return;
@@ -122,15 +166,18 @@
     const note = notes[key] ?? "";
     answering = { key, verdict };
     answerErrors = { ...answerErrors, [key]: "" };
+    delete failed[key];
+    let event: string | null = null;
     try {
       if (decision.holdId !== null) await answerWorkflowRunHold(run.id, decision.holdId, verdict, note);
       else if (decision.nonce !== null) {
         const dispositions = choices[key]?.map(({ finding, disposition, note }) =>
           ({ finding, disposition, note: note?.trim() || undefined }));
-        await answerWorkflowRunDecision(run.id, decision.nonce, verdict, note, dispositions);
+        event = await answerWorkflowRunDecision(run.id, decision.nonce, verdict, note, dispositions);
       }
-      sent = { ...sent, [key]: { verdict, note: note.trim() } };
+      sent = { ...sent, [key]: { verdict, note: note.trim(), event } };
     } catch (error) {
+      failed[key] = { verdict, note: note.trim(), heard: error instanceof ApiError };
       answerErrors = {
         ...answerErrors,
         [key]: error instanceof Error ? error.message : String(error),
@@ -512,7 +559,7 @@
                 </label>
               {/if}
             {:else if choice}
-              <p class="answered">{choice.disposition === "fix" ? "Fix" : choice.disposition === "accept-with-note" ? "Accept with a note" : "Contract question"}</p>
+              <p class="answered">{DISPOSITIONS[choice.disposition]}</p>
               {#if choice.note}<div class="note"><RenderedMarkdown text={choice.note} {onNavigate} /></div>{/if}
             {/if}
           </section>
@@ -575,12 +622,36 @@
     {:else}
       <p class="detail">The run ended before this was answered.</p>
     {/if}
+    {@render notTaken(decision)}
     {#each decision.refused as refusal (refusal.id)}
       <p class="detail">
         An answer of {refusal.verdict} from {describeAnswerer(refusal.source)} at {@render recordedTime(refusal.at)} was refused: this decision does not take it.
       </p>
     {/each}
   </div>
+{/snippet}
+
+{#snippet notTaken(decision: RunDecision)}
+  {@const left = leftBehind(decision)}
+  {#if left}
+    {@const why = decision.state === "answered" ? "the question was answered first" : "the run ended first"}
+    <div class="notice left-behind" role="status">
+      <p>
+        {#if left.pressed !== null}
+          Your answer, <strong>{left.pressed}</strong>, did not count: {why}.
+        {:else}
+          What you were writing was not sent: {why}.
+        {/if}
+      </p>
+      {#if left.note}<p class="note own">{left.note}</p>{/if}
+      {#each left.findings as choice (choice.finding)}
+        <p class="note own">Finding {choice.finding + 1}: {DISPOSITIONS[choice.disposition]}{choice.note?.trim() ? `. ${choice.note.trim()}` : ""}</p>
+      {/each}
+      <button type="button" class="btn small" onclick={() => discard(decision)}>
+        {left.note || left.findings.length > 0 ? "Discard what you wrote" : "Dismiss"}
+      </button>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet workerOutput(output: unknown)}
@@ -768,6 +839,17 @@
     padding-left: var(--space-3);
     border-left: 2px solid var(--rule-strong);
     color: var(--ink-soft);
+  }
+
+  .left-behind {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+
+  .note.own {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   dl {

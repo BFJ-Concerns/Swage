@@ -1045,7 +1045,7 @@ impl ReplyControlHost {
             agent_id: agent_config.agent_id.clone(),
             session_id: self.session.id.to_string(),
             working_directory: agent_config.working_directory.clone(),
-            allowed_paths: agent_config.allowed_paths.clone(),
+            allowed_paths: agent_config.standing_paths(),
             tool_output_directory: agent_config
                 .tool_output_directory
                 .clone()

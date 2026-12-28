@@ -14,9 +14,9 @@ afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.resetAllM
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
-async function open(problems: object[], backend_kind = "managed") {
+async function open(problems: object[], backend_kind = "managed", material_kind = "password") {
   component = mount(StoredSecretProblems, {
-    target: document.body, props: { problems, secrets: [{ id: "s1", backend_kind }], changed } as never,
+    target: document.body, props: { problems, secrets: [{ id: "s1", backend_kind, material_kind }], changed } as never,
   });
   await settle();
 }
@@ -45,6 +45,20 @@ it("names a secret Swage cannot read and takes its value again", async () => {
   expect(generated.rotateSecret).toHaveBeenCalledWith("s1", { value: "correct horse" });
   expect(changed).toHaveBeenCalledOnce();
   expect(document.querySelector("[role=status]")!.textContent).toBe("Mail password has its new value.");
+});
+
+it("keeps the lines of a key that is given again", async () => {
+  await open([unreadable], "managed", "ssh_key");
+  button("Give Mail password a new value")!.click();
+  await settle();
+  const field = document.querySelector<HTMLInputElement>('[aria-label="New value for Mail password"]')!;
+  const key = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n";
+  field.value = key;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  button("Save")!.click();
+  await settle();
+  expect(generated.rotateSecret).toHaveBeenCalledWith("s1", { value: key });
 });
 
 it("says who can restore a revoked login", async () => {

@@ -447,6 +447,21 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=hosted");
   });
 
+  it("keeps a feature refusal concise and links to the provider that received the rewritten request", () => {
+    const cause = 'HTTP error 403: {"error":{"message":"Summaries unavailable","code":"not_enabled"}}';
+    const message = `Model sent-model: provider 'west' at https://west.example: ${cause}`;
+    const store = makeConversationStore([{
+      role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z", model: "selected-model",
+      turn_state: "failed", failure_message: message,
+      provider_failure: { provider_id: "west", model: "sent-model", cause },
+    }]);
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore: makeStreamingStore() } });
+    flushSync();
+    expect(document.querySelector(".turn-error p")?.textContent).toBe("Request to provider west using model sent-model failed: Summaries unavailable");
+    expect(document.querySelector(".turn-error pre")?.textContent).toBe(message);
+    expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=west");
+  });
+
   it.each(["live", "recorded"])("shows the %s provider cause and route independently of the diagnostic", (when) => {
     const provider_failure = { provider_id: "office: backup", model: "large: latest", cause: "The server refused this key." };
     const message = "Diagnostic with a different route: provider primary overloaded: 503";
@@ -1173,6 +1188,25 @@ describe("turns that ended without a reply, as loaded", () => {
     expect(note).toBeDefined();
     // A Stop is somebody's choice, so it is not drawn as an error.
     expect(note?.classList.contains("stopped")).toBe(turnState === "cancelled");
+  });
+
+  it("says that a turn Swage began itself was stopped before a reply, and leaves an account of another's alone", () => {
+    const began: MessageView = {
+      role: "user", origin: "platform", content: "The login you asked for is now stored.",
+      timestamp: "2026-10-05T12:00:01Z", turn_id: "went-on", turn_state: "cancelled",
+    };
+    const show = (messages: MessageView[]) => {
+      component = mount(MessageDisplay, {
+        target: document.body,
+        props: { store: makeConversationStore(messages), streamingStore: makeStreamingStore() },
+      });
+      return document.body.textContent!.split("Stopped before a reply.").length - 1;
+    };
+    expect(show([began])).toBe(1);
+    unmount(component!);
+    document.body.innerHTML = "";
+    const asked = makeRequest({ turn_state: "cancelled", turn_id: "went-on" });
+    expect(show([asked, { ...began, content: "The step was stopped." }])).toBe(0);
   });
 
   it("says what stopped a turn in place of the bare account, and not as a failure", () => {

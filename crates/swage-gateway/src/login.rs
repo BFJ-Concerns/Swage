@@ -74,13 +74,29 @@ pub(crate) async fn remove_ended(
     state: AppState,
     stopping: CancellationToken,
 ) -> Result<(), swage_core::GatewayError> {
+    remove_ended_following(state, stopping, REMOVAL_INTERVAL).await
+}
+
+/// [`remove_ended`], looking for keys that have ended since every `interval`
+/// while the removals go on.
+async fn remove_ended_following(
+    state: AppState,
+    stopping: CancellationToken,
+    interval: std::time::Duration,
+) -> Result<(), swage_core::GatewayError> {
     let secrets = SecretManager::for_changes(&state, ConfigChangeCaller::LOGIN_ENDED)
         .stopping_on(stopping.clone());
     let ended = state.storage.ended_secrets(chrono::Utc::now()).await?;
     if ended.is_empty() {
         return Ok(());
     }
-    let sweep = secrets.remove_ended_among(ended.clone());
+    // On a task of its own: the look below waits for the store as well, and
+    // a removal that nothing polled could be handed the store's one connection
+    // and never let it go.
+    let sweep = tokio::spawn({
+        let (secrets, ended) = (secrets.clone(), ended.clone());
+        async move { secrets.remove_ended_among(ended).await }
+    });
     tokio::pin!(sweep);
     // Follow keys before the first unlock and keep checking at the usual
     // interval while a succession of unlocks holds this sweep up.
@@ -109,13 +125,33 @@ pub(crate) async fn remove_ended(
         }
         tokio::select! {
             biased;
-            () = stopping.cancelled() => return Ok(()),
-            () = &mut sweep => finished = true,
-            () = tokio::time::sleep(REMOVAL_INTERVAL) => {}
+            // It gives up a command it is running and goes no further than the
+            // login it is at.
+            () = stopping.cancelled() => {
+                follow_sweep(sweep.await);
+                return Ok(());
+            }
+            ended = &mut sweep => {
+                follow_sweep(ended);
+                finished = true;
+            }
+            () = tokio::time::sleep(interval) => {}
         }
         // A key may have expired just as an unlock finished. Do not add
         // the time spent waiting to the next interval.
-        check = state.storage.ended_secrets(chrono::Utc::now()).await?;
+        check = match state.storage.ended_secrets(chrono::Utc::now()).await {
+            Ok(ended) => ended,
+            Err(error) => {
+                tracing::warn!(%error, "keys that have ended since could not be looked for");
+                Vec::new()
+            }
+        };
+    }
+}
+
+fn follow_sweep(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = ended {
+        tracing::error!(%error, "removing logins that have reached their end broke off");
     }
 }
 
@@ -371,5 +407,123 @@ mod tests {
             let shown = resource(login).to_string();
             assert_eq!(name_asked_for(&shown), login.name);
         }
+    }
+
+    /// A store with `names` in it, each a login whose time has come.
+    async fn with_ended_logins(
+        names: impl IntoIterator<Item = String>,
+    ) -> (AppState, std::sync::Arc<swage_storage::SqliteStorage>) {
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            std::sync::Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            Default::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        for name in names {
+            let login = state
+                .secret_manager
+                .create_secret(crate::secret::CreateSecretRequest {
+                    name: name.clone(),
+                    material_kind: "password".into(),
+                    owner_kind: "operator".into(),
+                    backend_kind: "managed".into(),
+                    scope_kind: "global".into(),
+                    scope_id: None,
+                    metadata: None,
+                    value: Some(format!("the password of {name}")),
+                    external_reference: None,
+                    details: LoginDetails::default(),
+                })
+                .await
+                .unwrap();
+            // None is stored with an end that has come.
+            state
+                .storage
+                .set_secret_details(
+                    login.id,
+                    name,
+                    LoginDetails {
+                        kept_until: Some(swage_storage::KeptUntil::Date {
+                            at: chrono::Utc::now() - chrono::Duration::hours(1),
+                        }),
+                        ..Default::default()
+                    },
+                    ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+                )
+                .await
+                .unwrap();
+        }
+        (state, storage)
+    }
+
+    /// The removals go on beside a look for what has ended since, while
+    /// other work keeps the store busy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_ended_logins_never_keeps_the_store_from_others() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, storage) = with_ended_logins((0..5).map(|n| format!("login {n}"))).await;
+        let busy = tokio::spawn(async move {
+            loop {
+                storage
+                    .with_conn(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        });
+        tokio::time::timeout(
+            crate::test_support::HANG_BOUND,
+            remove_ended_following(
+                state.clone(),
+                CancellationToken::new(),
+                std::time::Duration::from_millis(1),
+            ),
+        )
+        .await
+        .expect("the store goes on answering")
+        .unwrap();
+        busy.abort();
+        assert!(state.storage.list_secrets().await.unwrap().is_empty());
+    }
+
+    /// A login goes with the record that says so, or stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_is_not_removed_without_its_record() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, storage) = with_ended_logins(["mail".to_owned()]).await;
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER unrecorded BEFORE INSERT ON audit_events
+                     WHEN NEW.event_kind = 'removed' BEGIN SELECT RAISE(ABORT, 'no'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let _ = remove_ended(state.clone(), CancellationToken::new()).await;
+        assert_eq!(state.storage.list_secrets().await.unwrap().len(), 1);
+
+        storage
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER unrecorded;"))
+            .await
+            .unwrap();
+        remove_ended(state.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(state.storage.list_secrets().await.unwrap().is_empty());
+        let events = state.storage.list_audit_events().await.unwrap();
+        let removed: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "removed")
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].metadata["name"], "mail");
+        assert_eq!(removed[0].metadata["why"], "kept only until now");
     }
 }

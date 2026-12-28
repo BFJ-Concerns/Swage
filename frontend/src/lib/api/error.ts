@@ -61,6 +61,7 @@ const ERROR_CODES = [
   "turn_in_progress",
   "already_connected",
   "provider_error",
+  "provider_unreachable",
   "provider_refused_key",
   "provider_key_unavailable",
   "sign_in_unsupported",

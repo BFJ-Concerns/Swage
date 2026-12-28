@@ -13,10 +13,12 @@
 //! A turn the person stopped stays stopped. What it asked for is settled
 //! without starting it again, and what already goes on from it stops with it.
 
-use swage_core::GatewayError;
+use swage_core::{GatewayError, StorageError};
+use swage_storage::turn_input_account::QueuedInputSource;
 use swage_storage::{
-    MessageOrigin, NewAuditEvent, NewQueuedTurnInput, PendingChannelOrigin, QueuedTurnOptions,
-    SessionOrigin, Thread, ThreadState, ThreadStore, Turn,
+    AuditEventFilter, MessageOrigin, NewAuditEvent, NewQueuedTurnInput, PendingChannelOrigin,
+    QueuedTurnOptions, SessionOrigin, Storage, TURN_STOP_REQUESTED, Thread, ThreadState,
+    ThreadStore, Turn,
 };
 use uuid::Uuid;
 
@@ -24,9 +26,53 @@ use crate::channel_gateway::ReplyDestination;
 use crate::state::AppState;
 use crate::turn::Limits;
 
+/// The event kind that records that a turn goes on although work it had taken up
+/// was stopped: an agent working for the turn stopped it.
+const WENT_ON_WITHOUT: &str = "went_on_without_stopped_work";
+
 /// As deep as a worker's helper of a worker goes. A longer chain is a fault in
 /// the stored origins.
 const MOST_HANDINGS_ON: usize = 16;
+
+/// What goes on with the turn `turn_id`, which admitted `sources`: the Stops
+/// that end it, and the schedules it answers. Work it was let go on without
+/// ([`stop_what_follows`]) no longer ends it.
+pub(crate) async fn carried_by(
+    storage: &dyn Storage,
+    turn_id: Uuid,
+    sources: &[QueuedInputSource],
+) -> Result<QueuedTurnOptions, StorageError> {
+    if !QueuedTurnOptions::carried_on(sources).continues_work() {
+        return Ok(QueuedTurnOptions::default());
+    }
+    let without: Vec<Uuid> = storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("turn".into()),
+            entity_id: Some(turn_id.to_string()),
+            event_kind: Some(WENT_ON_WITHOUT.into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?
+        .iter()
+        .filter_map(|event| event.metadata["work"].as_str()?.parse().ok())
+        .collect();
+    let mut carried = QueuedTurnOptions::default();
+    for options in sources
+        .iter()
+        .filter_map(|source| source.queue.as_ref()?.turn_options.as_ref())
+    {
+        if without.iter().any(|work| options.goes_on_from(*work)) {
+            carried.add_work(&QueuedTurnOptions {
+                resume_schedules: options.resume_schedules.clone(),
+                ..Default::default()
+            });
+        } else {
+            carried.add_work(options);
+        }
+    }
+    Ok(carried)
+}
 
 /// The conversation that takes up again what work in `session_id` asked for:
 /// the nearest one that goes on after its turn has ended.
@@ -262,6 +308,9 @@ async fn asking_place(
             options,
         }));
     };
+    // A workflow goes on when the reply that started it is stopped, and what it
+    // asks for with it, so only the turns below one can end this.
+    let mut left_running = false;
     for _ in 0..MOST_HANDINGS_ON {
         let Some(turn) = storage.get_turn(id).await? else {
             return Ok(None);
@@ -269,19 +318,26 @@ async fn asking_place(
         let Some(thread) = ThreadStore::get(storage, turn.thread_id).await? else {
             return Ok(None);
         };
-        if state
-            .turn_ownership
-            .session(thread.session_id)
-            .is_stopping(id)
-            .await
-        {
-            return Ok(None);
+        let mut carried = match storage.admitted_queued_sources(id).await? {
+            Some(sources) => carried_by(storage, id, &sources).await?,
+            None => QueuedTurnOptions::default(),
+        };
+        if left_running {
+            carried.resume_turns.clear();
+            carried.resume_runs.clear();
+        } else {
+            if state
+                .turn_ownership
+                .session(thread.session_id)
+                .is_stopping(id)
+                .await
+            {
+                return Ok(None);
+            }
+            options.resume_turns.push(id);
         }
-        options.resume_turns.push(id);
         // A turn that itself took work up again stops with that work too.
-        if let Some(sources) = storage.admitted_queued_sources(id).await? {
-            options.add_work(&QueuedTurnOptions::carried_on(&sources));
-        }
+        options.add_work(&carried);
         let Some(session) = storage.get_session(thread.session_id).await? else {
             return Ok(None);
         };
@@ -340,6 +396,7 @@ async fn asking_place(
             return Ok(None);
         };
         id = parent.id;
+        left_running = true;
     }
     Ok(None)
 }
@@ -347,6 +404,27 @@ async fn asking_place(
 /// Why the questions of a turn were left unanswered when the work it went on
 /// from was stopped.
 const WORK_STOPPED: &str = "the work this went on from was stopped";
+
+/// Whether `turn_id` was last stopped for the work it went on from, and not by
+/// a Stop of its own conversation.
+pub(crate) async fn stopped_with_its_work(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<bool, StorageError> {
+    let stops = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("turn".into()),
+            entity_id: Some(turn_id.to_string()),
+            event_kind: Some(TURN_STOP_REQUESTED.into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await?;
+    Ok(stops
+        .first()
+        .is_some_and(|stop| stop.summary == WORK_STOPPED))
+}
 
 /// End `turn_id`, which is yet to admit the answer it runs on, as stopped if
 /// the work that answer goes on from has been. Says whether it did.
@@ -379,16 +457,18 @@ pub(crate) async fn end_if_stopped(
 /// Stop what goes on from `work`, a turn or a workflow run that has just been
 /// stopped: an answer still waiting leaves its queue, and a turn already
 /// running on one is stopped. The turn of `asked_by`, the conversation of an
-/// agent that stopped the work itself, goes on.
+/// agent that stopped the work itself, goes on, and so do those that handed
+/// that agent its work.
 pub(crate) async fn stop_what_follows(state: &AppState, work: Uuid, asked_by: Option<Uuid>) {
     if let Err(error) = crate::turn_queue::drop_stopped_continuations(state).await {
         // The queue leaves it out when it is next taken from.
         tracing::warn!(%work, %error, "an answer to stopped work could not be taken from its queue");
     }
+    let stopping_it = match asked_by {
+        Some(session_id) => handed_on_from(state, session_id).await,
+        None => Vec::new(),
+    };
     for held in state.turn_ownership.held().await {
-        if Some(held.session_id) == asked_by {
-            continue;
-        }
         let sources = match state.storage.turn_input_accounts(held.turn_id).await {
             Ok(accounts) => accounts.into_iter().map(|account| account.source),
             Err(error) => {
@@ -399,7 +479,20 @@ pub(crate) async fn stop_what_follows(state: &AppState, work: Uuid, asked_by: Op
         let goes_on = sources
             .filter_map(|source| source.queue?.turn_options)
             .any(|options| options.goes_on_from(work));
-        if goes_on {
+        if goes_on && stopping_it.contains(&held.session_id) {
+            let went_on = NewAuditEvent {
+                id: format!("turn-went-on-{}", Uuid::new_v4()),
+                session_id: Some(held.session_id),
+                entity_kind: "turn".into(),
+                entity_id: held.turn_id.to_string(),
+                event_kind: WENT_ON_WITHOUT.into(),
+                summary: "Went on without work that an agent of its own stopped".into(),
+                metadata: serde_json::json!({ "work": work, "stopped_by_session": asked_by }),
+            };
+            if let Err(error) = state.storage.create_audit_event(went_on).await {
+                tracing::warn!(%work, turn_id = %held.turn_id, %error, "could not record that a turn goes on without the work it stopped");
+            }
+        } else if goes_on {
             crate::turn::stop_turn(
                 state,
                 held.session_id,
@@ -409,6 +502,39 @@ pub(crate) async fn stop_what_follows(state: &AppState, work: Uuid, asked_by: Op
             .await;
         }
     }
+}
+
+/// `session_id` and the conversations whose work it was handed.
+async fn handed_on_from(state: &AppState, session_id: Uuid) -> Vec<Uuid> {
+    let mut sessions = vec![session_id];
+    let mut current = session_id;
+    while sessions.len() <= MOST_HANDINGS_ON {
+        let above = async {
+            match state.storage.get_session(current).await? {
+                Some(session)
+                    if matches!(
+                        session.origin,
+                        SessionOrigin::Delegation { .. } | SessionOrigin::WorkflowWorker { .. }
+                    ) =>
+                {
+                    crate::session_lineage::parent_session(state, &session.origin).await
+                }
+                _ => Ok(None),
+            }
+        };
+        match above.await {
+            Ok(Some(above)) => {
+                sessions.push(above);
+                current = above;
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not tell which conversations handed on this work");
+                break;
+            }
+        }
+    }
+    sessions
 }
 
 /// Carry the original work to the new turn before its permissions are resolved.
@@ -476,7 +602,7 @@ async fn asked_from(
         }
         messages.extend(source.channel_message_ids);
     }
-    let chats: Vec<_> = crate::channel_gateway::chats_answered(state, turn.id, &messages)
+    let chats: Vec<_> = crate::channel_gateway::chats_answered(state, &messages)
         .await?
         .into_iter()
         .map(ReplyDestination::linked)

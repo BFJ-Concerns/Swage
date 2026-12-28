@@ -4,7 +4,7 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewSession, NewThread, NewTurn, NewWorkspaceAttachment, TurnState};
 use swage_storage::store::{
-    AgentMessageStore, ApprovalStore, SessionStore, TaskDefinitionStore, ThreadStore,
+    AgentMessageStore, ApprovalStore, AuditStore, SessionStore, TaskDefinitionStore, ThreadStore,
     ToolCallStore, TopicStore, TurnStore, WorkspaceAttachmentStore,
 };
 use swage_tool::tool::Tool;
@@ -37,6 +37,25 @@ fn delegate_worktree_identity_is_stable_per_tool_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
+    check_read_only_placement(vec![
+        Arc::new(SandboxedFileTool::new("file_read")),
+        Arc::new(SandboxedFileTool::new("file_write")),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_native_files_observe_read_only_placement() {
+    check_read_only_placement(vec![
+        Arc::new(crate::tool::file_read::FileReadTool {
+            max_output_bytes: 1000,
+        }),
+        Arc::new(crate::tool::file_write::FileWriteTool),
+    ])
+    .await;
+}
+
+async fn check_read_only_placement(tools: Vec<Arc<dyn Tool>>) {
     let fixture = tempfile::tempdir().expect("placement fixture");
     let attachment = fixture.path().join("read-only");
     std::fs::create_dir(&attachment).expect("read-only attachment");
@@ -106,10 +125,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider) as Arc<dyn LlmProvider>,
         sandboxed_turn_config(),
-        crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(SandboxedFileTool::new("file_read")) as Arc<dyn Tool>,
-            Arc::new(SandboxedFileTool::new("file_write")) as Arc<dyn Tool>,
-        ]),
+        crate::tool::ToolDispatcher::allow_all(tools),
         None,
         fixture.path().join("swage-home"),
     )
@@ -189,7 +205,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
     assert_eq!(calls[1].status.as_deref(), Some("error"));
     assert!(
         !attachment.join("blocked.txt").exists(),
-        "delegated read-only placement must reject the sandboxed write"
+        "delegated read-only placement must reject the write"
     );
 }
 
@@ -1223,4 +1239,398 @@ async fn a_helper_gets_a_worktree_only_of_what_its_sender_may_read() {
         let worktrees = state.worktree_host.list_owner(owner).await;
         assert_eq!(worktrees.len(), usize::from(made), "{call}");
     }
+}
+
+/// Change the attachment between two rounds of the same delegated turn.
+struct WithdrawFolder {
+    topic: Uuid,
+    attachment: Uuid,
+    revoke_trust: bool,
+}
+
+#[async_trait::async_trait]
+impl Tool for WithdrawFolder {
+    fn name(&self) -> &str {
+        "withdraw_folder"
+    }
+    fn description(&self) -> &str {
+        "Withdraw the test folder"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+    fn requires_device_execution(&self) -> bool {
+        true
+    }
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        let state = ctx
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+            .unwrap()
+            .app_state()
+            .unwrap();
+        let attachments = crate::service::WorkspaceAttachmentService::from_state(state.clone());
+        if self.revoke_trust {
+            attachments
+                .set_trust(
+                    self.topic,
+                    self.attachment,
+                    swage_protocol::client::topic::UpdateWorkspaceTrustRequest {
+                        is_trusted: false,
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            attachments
+                .detach_workspace(self.topic, self.attachment)
+                .await
+                .unwrap();
+        }
+        Ok(serde_json::json!({"output":"withdrawn"}))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_subfolder_closes_when_its_source_is_taken_away() {
+    withdraw_during_delegation(false, Withdrawal::Close).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_worktree_closes_when_its_source_is_taken_away() {
+    withdraw_during_delegation(true, Withdrawal::Close).await;
+}
+
+#[derive(Clone, Copy)]
+enum Withdrawal {
+    Close,
+    DetachWithSessionRead,
+    DetachOverReadOnlyParent,
+    RevokeOverReadOnlyParent,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_worktree_keeps_only_read_access_when_its_writable_source_is_taken_away() {
+    for change in [
+        Withdrawal::DetachWithSessionRead,
+        Withdrawal::DetachOverReadOnlyParent,
+        Withdrawal::RevokeOverReadOnlyParent,
+    ] {
+        withdraw_during_delegation(true, change).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_subfolder_keeps_only_read_access_when_its_writable_source_is_taken_away() {
+    withdraw_during_delegation(false, Withdrawal::RevokeOverReadOnlyParent).await;
+}
+
+async fn withdraw_during_delegation(worktree: bool, change: Withdrawal) {
+    let read_remains = !matches!(change, Withdrawal::Close);
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().canonicalize().unwrap().join("project");
+    let repo = project.join("repo");
+    let subfolder = repo.join("inside");
+    std::fs::create_dir_all(&subfolder).unwrap();
+    let (cwd, isolation) = if worktree {
+        init_test_git_repository(&repo);
+        (
+            &repo,
+            Some(swage_protocol::client::workflow::WorkerIsolation::Worktree),
+        )
+    } else {
+        (&subfolder, None)
+    };
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    if matches!(
+        change,
+        Withdrawal::DetachOverReadOnlyParent | Withdrawal::RevokeOverReadOnlyParent
+    ) {
+        storage
+            .create_workspace_attachment(NewWorkspaceAttachment {
+                topic_id: topic.id,
+                label: "reference".into(),
+                path: project.to_string_lossy().into_owned(),
+                permissions: vec!["read".into()],
+                is_trusted: true,
+            })
+            .await
+            .unwrap();
+    }
+    let attached = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "source".into(),
+            path: repo.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    let parent = storage
+        .create_session(NewSession {
+            active_workspace_attachment_id: Some(attached.id),
+            ..new_session(topic.id)
+        })
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: parent.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let call = |id: &str, name: &str, arguments| {
+        vec![
+            StreamChunk::ToolUse {
+                call_id: id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    // A native write checks the file tools' own grants. When the parent
+    // still allows reading, exercise the command sandbox's write mount too.
+    let writer: Arc<dyn Tool> = if read_remains {
+        Arc::new(SandboxedFileTool::new("file_write"))
+    } else {
+        Arc::new(crate::tool::file_write::FileWriteTool)
+    };
+    let write = |path| {
+        call(
+            path,
+            "file_write",
+            serde_json::json!({"path":path,"content":"marker"}),
+        )
+    };
+    let read = |id| call(id, "file_read", serde_json::json!({"path":"before"}));
+    let provider = MultiRoundMockProvider::new(vec![
+        write("before"),
+        read("first"),
+        call("withdraw", "withdraw_folder", serde_json::json!({})),
+        write("after"),
+        read("second"),
+        super::test_support::delegation_answer(),
+    ]);
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        sandboxed_turn_config(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            writer,
+            Arc::new(SandboxedFileTool::new("file_read")),
+            Arc::new(WithdrawFolder {
+                topic: topic.id,
+                attachment: attached.id,
+                revoke_trust: matches!(change, Withdrawal::RevokeOverReadOnlyParent),
+            }),
+        ]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"))
+    .with_test_sandbox();
+    if matches!(change, Withdrawal::DetachWithSessionRead) {
+        remember_for_test(
+            &state,
+            location_question(&repo, LocationAccess::Read),
+            RememberedFor::Session {
+                session_id: parent.id,
+            },
+        )
+        .await;
+    }
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
+        .handle_delegation(
+            "agent-b",
+            "Work in the given directory",
+            None,
+            None,
+            Some(cwd.to_string_lossy().into_owned()),
+            isolation,
+            None,
+            Some("worker"),
+            DispatchContextComposition::default(),
+            "place",
+            "gateway",
+            turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+            false,
+        )
+        .await
+        .unwrap();
+    let DelegationOutcome::Completed(result) = outcome else {
+        panic!("wait-mode worker did not finish");
+    };
+    let folder = std::path::Path::new(result["working_directory"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(folder.join("before")).unwrap(),
+        "marker"
+    );
+    assert!(!folder.join("after").exists());
+    let child = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .unwrap()
+        .remove(0);
+    if read_remains && worktree {
+        check_worker_file_access(&state, child.id, folder).await;
+    }
+    let thread = storage.list_by_session(child.id).await.unwrap().remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    for call in &calls[..3] {
+        assert_eq!(call.status.as_deref(), Some("success"), "{call:?}");
+    }
+    assert_eq!(calls[3].tool, "file_write");
+    assert_eq!(calls[4].tool, "file_read");
+    assert!(
+        matches!(
+            calls[3].status.as_deref(),
+            Some("refused" | "error" | "waiting")
+        ),
+        "{calls:?}"
+    );
+    if read_remains {
+        let events = storage.list_audit_events().await.unwrap();
+        let changed = events
+            .iter()
+            .find(|event| event.event_kind == "sandbox_policy_changed")
+            .expect("the worker lost write access");
+        assert_eq!(changed.session_id, Some(child.id));
+        assert_eq!(changed.entity_id, turn.id.to_string());
+        assert_eq!(calls[4].status.as_deref(), Some("success"), "{calls:?}");
+    } else {
+        assert!(
+            matches!(
+                calls[4].status.as_deref(),
+                Some("refused" | "error" | "waiting")
+            ),
+            "{calls:?}"
+        );
+    }
+    assert_eq!(
+        calls[4]
+            .result
+            .as_deref()
+            .unwrap_or_default()
+            .contains("marker"),
+        read_remains
+    );
+}
+
+/// Use the delegated child's recorded session for local and paired calls.
+/// The device should receive only the read.
+async fn check_worker_file_access(state: &AppState, session_id: Uuid, folder: &std::path::Path) {
+    use swage_tool::dispatch::ToolExecutionStrategy;
+    let config = sandboxed_turn_config();
+    let tools =
+        crate::startup::workspace_tools(&config, crate::tool::shell::ShellEnvironment::Inherited);
+    let device = crate::device::RegisteredDevice {
+        device_id: "laptop".into(),
+        label: None,
+        kind: crate::device::DeviceKind::AttachedDevice,
+        shared_token_secret_ref: None,
+        workspace_root: folder.to_owned(),
+        workspace_roots: vec![folder.to_owned()],
+        capabilities: tools.iter().map(|tool| tool.name().to_owned()).collect(),
+        registered_at: chrono::Utc::now(),
+    };
+    let executor = |device| {
+        crate::tool_executor::GatewayExecutionStrategy::new(
+            None,
+            mpsc::unbounded_channel().0,
+            device,
+            state.secret_manager.clone(),
+            state.storage.clone(),
+            Some(state.clone()),
+        )
+        .with_working_folder_from(Some(crate::turn::ToolRootSource::WorkerPlacement))
+        .with_call_policy(swage_tool::session_policy::TurnCallPolicy {
+            session: crate::turn::session_policy(&config),
+            attendance: crate::turn::TurnAttendance::Unattended,
+            sandboxed: false,
+        })
+    };
+    let mut ctx = swage_tool::context::MockToolContext::new("agent-b", session_id.to_string());
+    ctx.working_directory = folder.to_owned();
+    let paired = executor(Some(device));
+    let local = executor(None);
+    let received = crate::device::tests::operations_received(state, "laptop", async {
+        use serde_json::json;
+        use swage_protocol::client::conversation::ToolExecution;
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap()
+                .as_ref()
+        };
+        paired
+            .execute(
+                tool("file_read"),
+                "file_read",
+                &json!({"path":"before"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let write = json!({"path":"after","content":"marker"});
+        let refused = local
+            .execute(tool("file_write"), "file_write", &write, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.execution(), ToolExecution::refused());
+        assert!(!folder.join("after").exists());
+
+        let edit = json!({
+            "changes": [{
+                "path": "before",
+                "edits": [{"type":"replace", "old_text":"marker", "new_text":"changed"}]
+            }]
+        });
+        for (name, args) in [
+            ("file_write", write),
+            ("file_edit", edit),
+            ("shell", json!({"command":"touch after"})),
+        ] {
+            let refused = paired
+                .execute(tool(name), name, &args, &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.execution(), ToolExecution::refused(), "{name}");
+        }
+    })
+    .await;
+    assert_eq!(received, ["file_read"]);
 }

@@ -133,6 +133,13 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
                 text(&mut source.plugin);
             }
         }
+        for step in &mut graph.steps {
+            text(&mut step.id);
+            filler(&mut step.filler);
+            if let Some(source) = &mut step.placed_by {
+                text(&mut source.plugin);
+            }
+        }
         graph.branches.iter_mut().for_each(&text);
     }
     for attempt in provider_attempts {

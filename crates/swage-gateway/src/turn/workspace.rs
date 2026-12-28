@@ -142,50 +142,102 @@ pub(crate) async fn load_trusted_workspace_policy(
     TrustedWorkspacePolicy::from_attachments(attachments, active_workspace_attachment_id)
 }
 
-/// Add to the roots a file tool resolves paths within every folder the
-/// session's topic has attached and trusted by now, so a folder attached or
-/// trusted while a turn runs is the turn's to work in at its next call.
-/// Nothing is removed: a root can equal an attachment's path and still be
-/// the person's own location answer, which revoking the attachment's trust
-/// does not withdraw. A placed worker's directory is its whole authority,
-/// so its roots are left alone, as they are where the attachments cannot be
-/// read.
-pub(crate) async fn refresh_attachment_roots(
+/// The folders a session has at the time of one call, besides the places its
+/// calls carry themselves.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionFolders {
+    /// Each folder attached to the session's topic and trusted, or a placed
+    /// worker's own directory.
+    pub(crate) roots: Vec<PathBuf>,
+    /// The turn works in a folder it was given, and that folder has been
+    /// taken away since.
+    pub(crate) working_folder_withdrawn: bool,
+    /// A placed worker's directory, where it may only read.
+    pub(crate) read_only_placement: Option<PathBuf>,
+}
+
+impl SessionFolders {
+    /// What holds where the folders cannot be read: none of them is known
+    /// to be the session's any longer.
+    fn unknown(working_folder_was_given: bool) -> Self {
+        Self {
+            working_folder_withdrawn: working_folder_was_given,
+            ..Self::default()
+        }
+    }
+}
+
+/// Read which folders `session_id` has now, so that one attached or trusted
+/// while a turn runs is the turn's to work in at its next call, and one
+/// taken away is closed to it. `working_folder` is the folder the turn works
+/// in where that was given to it, by an attachment or a placement, and
+/// `None` where it works in a scratch folder.
+///
+/// These are kept apart from the places a call carries, since a place the
+/// person allowed in answer to a question can have the same path, and stays
+/// open when the folder is taken away.
+pub(crate) async fn session_folders(
     storage: &Arc<dyn swage_storage::store::Storage>,
+    state: Option<&crate::state::AppState>,
     session_id: &str,
-    allowed_paths: &mut Vec<PathBuf>,
-) {
+    working_folder: Option<&Path>,
+) -> SessionFolders {
     let Ok(session_id) = session_id.parse::<Uuid>() else {
-        return;
+        return SessionFolders::default();
     };
     let session = match storage.get_session(session_id).await {
-        Ok(Some(session))
-            if !super::worker_placement_metadata_present(session.metadata.as_ref()) =>
-        {
-            session
-        }
-        Ok(_) => return,
+        Ok(Some(session)) => session,
+        Ok(None) => return SessionFolders::default(),
         Err(error) => {
-            tracing::warn!(%session_id, %error, "cannot read the session to refresh its workspace roots");
-            return;
+            tracing::warn!(%session_id, %error, "cannot read the session to learn which folders it has");
+            return SessionFolders::unknown(working_folder.is_some());
         }
     };
+    if super::worker_placement_metadata_present(session.metadata.as_ref()) {
+        let Some(state) = state else {
+            return SessionFolders::default();
+        };
+        return match reauthorise_session_worker_placement(state, &session).await {
+            Ok(placement) => SessionFolders {
+                read_only_placement: placement
+                    .as_ref()
+                    .filter(|placement| !placement.can_write)
+                    .map(|placement| placement.path.clone()),
+                roots: placement
+                    .into_iter()
+                    .map(|placement| placement.path)
+                    .collect(),
+                working_folder_withdrawn: false,
+            },
+            Err(error) => {
+                tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
+                SessionFolders::unknown(working_folder.is_some())
+            }
+        };
+    }
     let attachments = match load_workspace_attachment_access(storage, session.topic_id).await {
         Ok(attachments) => attachments,
         Err(error) => {
-            tracing::warn!(%session_id, %error, "cannot read workspace attachments to refresh the turn's roots");
-            return;
+            tracing::warn!(%session_id, %error, "cannot read which folders the session has");
+            return SessionFolders::unknown(working_folder.is_some());
         }
     };
-    let granted =
-        |grant: &TrustedWorkspacePath| grant.is_trusted && (grant.can_read || grant.can_write);
-    for access in attachments
-        .iter()
-        .filter(|access| access.is_present() && granted(&access.grant))
-    {
-        if !allowed_paths.contains(&access.grant.path) {
-            allowed_paths.push(access.grant.path.clone());
-        }
+    // A folder that is missing stays given: nobody took it away, and a call
+    // that reaches for it is told where it was.
+    let roots: Vec<PathBuf> = attachments
+        .into_iter()
+        .filter(|access| {
+            access.grant.is_trusted
+                && (access.grant.can_read || access.grant.can_write)
+                && !matches!(access.place, WorkspacePlace::LeadsTo(_))
+        })
+        .map(|access| access.grant.path)
+        .collect();
+    SessionFolders {
+        working_folder_withdrawn: working_folder
+            .is_some_and(|folder| !roots.iter().any(|root| folder.starts_with(root))),
+        roots,
+        read_only_placement: None,
     }
 }
 
@@ -531,11 +583,29 @@ pub(crate) async fn reauthorise_session_worker_placement(
         return Ok(None);
     };
     let context_id = recorded.authority_context_id;
+    // A delegation borrows only its placement from the session that
+    // dispatched it. Follow a placement handed on unchanged back to that
+    // session, so its current answers decide this directory alone.
+    let mut granting_session = session.id;
+    let mut origin = session.origin.clone();
+    while let swage_storage::SessionOrigin::Delegation { parent_session_id } = origin {
+        let Some(parent) = state.storage.get_session(parent_session_id).await? else {
+            break;
+        };
+        granting_session = parent.id;
+        if recorded_placement(parent.metadata.as_ref())
+            .map_err(refused)?
+            .is_none_or(|placement| placement.authority_context_id != context_id)
+        {
+            break;
+        }
+        origin = parent.origin;
+    }
     let placement = reauthorise_recorded_placement(
         state,
         session.topic_id,
         context_id,
-        Some(session.id),
+        Some(granting_session),
         session.active_workspace_attachment_id,
         None,
         recorded,
@@ -715,6 +785,20 @@ pub(super) fn agent_config_within_device_workspaces(
             .allowed_paths
             .iter()
             .all(|path| path_within_device_workspace(path, &canonical_roots))
+}
+
+/// Those of `paths` that lie in a folder the device works in.
+pub(crate) fn paths_within_device_workspaces<'a>(
+    paths: &'a [PathBuf],
+    workspace_roots: &[PathBuf],
+) -> impl Iterator<Item = &'a PathBuf> {
+    let roots: Vec<PathBuf> = workspace_roots
+        .iter()
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+        .collect();
+    paths
+        .iter()
+        .filter(move |path| path_within_device_workspace(path, &roots))
 }
 
 pub(super) fn path_within_device_workspace(path: &Path, workspace_roots: &[PathBuf]) -> bool {

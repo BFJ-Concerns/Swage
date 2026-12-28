@@ -430,6 +430,7 @@ impl WorkflowEngine {
         program.set_global_json(
             "__workerModels",
             &serde_json::to_string(&serde_json::json!({
+                "predatesRoleWork": hosted && models.predates_role_work,
                 "keys": models.keys,
                 "families": models.families,
                 "familyNames": models.family_names,
@@ -522,7 +523,7 @@ impl WorkflowEngine {
 /// takes and deletes before the script's own source is evaluated.
 const ROLE_PRELUDE: &str = r#"
 (() => {
-                const { keys, families, familyNames } = globalThis.__workerModels;
+                const { keys, families, familyNames, predatesRoleWork } = globalThis.__workerModels;
                 const hasOwn = Object.hasOwn;
                 delete globalThis.__workerModels;
                 const known = (name) => {
@@ -564,6 +565,7 @@ const ROLE_PRELUDE: &str = r#"
                 Object.defineProperty(globalThis, "__swageRoleWork", {
                     configurable: true,
                     value: {
+                        predatesRoleWork,
                         model: (role) => keys[known(role)],
                         // Counts one call as the role's work and returns the
                         // function its reply is reported through. A call that
@@ -634,6 +636,13 @@ const ROLE_PRELUDE: &str = r#"
                     }
                     return true;
                 };
+                // A script can check for the helpers before calling them.
+                // Keep the same globals until the recorded work ends.
+                if (predatesRoleWork) {
+                    const helpers = { roleWork, familiesDiffer, isModelFamily };
+                    for (const name of Object.keys(helpers)) delete globalThis[name];
+                    globalThis.__swageRoleWork.helpers = helpers;
+                }
 })();
 "#;
 
@@ -682,6 +691,21 @@ const HOST_SHIM: &str = r#"
                         const __log = (message) => { __callSync("log", message); };
                         const __phase = (title) => { __callSync("phase", title); };
                         const __abandonTimer = (timerId) => { __callSync("abandonTimer", timerId); };
+                        // The cursor advances past the release's last command
+                        // once per replay. From then on all calls are current.
+                        let legacyOptions = true;
+                        const replayingLegacyOptions = () =>
+                            legacyOptions &&= __callSync("legacyWorkerOptions");
+                        const beforeRoleWork = legacy => legacy && __roles.predatesRoleWork;
+                        const readReply = json => {
+                            if (__roles.helpers && !replayingLegacyOptions()) {
+                                for (const [name, helper] of Object.entries(__roles.helpers)) {
+                                    if (!Object.hasOwn(globalThis, name)) Reflect.set(globalThis, name, helper);
+                                }
+                                delete __roles.helpers;
+                            }
+                            return JSON.parse(json);
+                        };
                         const __budgetSpent = () => __callSync("budgetSpent");
                         const __budgetRemaining = () => {
                             const remaining = __callSync("budgetRemaining");
@@ -699,7 +723,7 @@ const HOST_SHIM: &str = r#"
                         }
                         delete globalThis.__capabilities;
                         const unwrapHostResponse = (json) => {
-                            const response = JSON.parse(json);
+                            const response = readReply(json);
                             if (!response.ok) {
                                 const error = new Error(response.error.message);
                                 error.name = response.error.name;
@@ -711,16 +735,19 @@ const HOST_SHIM: &str = r#"
                             return response.value;
                         };
                         const identifiedAgentEnvelopes = new WeakSet();
-                        const markIdentifiedAgentEnvelope = (value) => {
+                        const markIdentifiedAgentEnvelope = (value, beforeRoles) => {
                             if (value !== null && typeof value === "object") {
+                                // Only the envelope is Swage's. The answer itself
+                                // may have a field of its own by the same name.
+                                if (beforeRoles) delete value.answeredBy;
                                 identifiedAgentEnvelopes.add(value);
                             }
                             return value;
                         };
                         // Agent responses carry a continuation token beside the
                         // value; only agentStart handles surface it.
-                        const unwrapAgentResponse = (json, request) => {
-                            const response = JSON.parse(json);
+                        const unwrapAgentResponse = (json, request, beforeRoles) => {
+                            const response = readReply(json);
                             if (!response.ok) {
                                 const error = new Error(response.error.message);
                                 error.name = response.error.name;
@@ -737,6 +764,7 @@ const HOST_SHIM: &str = r#"
                                         value: {
                                             label: request.label ?? null,
                                             phase: request.phase ?? null,
+                                            beforeRoles,
                                         },
                                     });
                                 }
@@ -744,7 +772,7 @@ const HOST_SHIM: &str = r#"
                             }
                             return {
                                 value: request.identity === true
-                                    ? markIdentifiedAgentEnvelope(response.value)
+                                    ? markIdentifiedAgentEnvelope(response.value, beforeRoles)
                                     : response.value,
                                 session: response.session ?? null,
                                 workingDirectory: response.working_directory ?? null,
@@ -776,8 +804,8 @@ const HOST_SHIM: &str = r#"
                                 default: return false;
                             }
                         };
-                        const mergeDefaults = (options) => {
-                            const merged = { ...__defaults };
+                        const mergeDefaults = (options, header = __defaults) => {
+                            const merged = { ...header };
                             for (const key of Object.keys(options)) {
                                 if (options[key] !== undefined) merged[key] = options[key];
                             }
@@ -792,14 +820,14 @@ const HOST_SHIM: &str = r#"
                         // one naming its own role does not run on the
                         // header's model. `merged` is left with no `role`,
                         // which the host is never sent.
-                        const settleRole = (merged, options) => {
+                        const settleRole = (merged, options, header = __defaults) => {
                             const own = options.role !== undefined;
                             const role = (own || options.model === undefined)
                                 ? (merged.role ?? null)
                                 : null;
                             delete merged.role;
                             if (role === null) return null;
-                            if ((own ? options : __defaults).model !== undefined) {
+                            if ((own ? options : header).model !== undefined) {
                                 const error = new Error(
                                     `opts.role and opts.model cannot both be given: work done as role '${role}' runs on that role's model`
                                 );
@@ -810,11 +838,93 @@ const HOST_SHIM: &str = r#"
                             return role;
                         };
                         const beginRoleCall = (role) => role === null ? () => {} : __roles.begin(role);
+                        // Everything about a worker that is settled as it
+                        // opens: what `session()` takes, and what the header
+                        // gives a worker once and never again.
+                        const creationBeforeRoles = new Set([
+                            "agent", "task", "tools", "skills", "model", "fallbackModel",
+                            "effort", "cwd", "isolation", "label",
+                        ]);
+                        const releaseCreationOptions = new Set([...creationBeforeRoles, "role"]);
+                        const briefingOptions = ["elements", "variables", "assembly"];
+                        const workerCreationOptions = new Set([...releaseCreationOptions, ...briefingOptions]);
+                        const creationOptionsFor = legacy => {
+                            if (beforeRoleWork(legacy)) return creationBeforeRoles;
+                            return legacy ? releaseCreationOptions : workerCreationOptions;
+                        };
+                        // What the header still gives a turn of a held worker.
+                        const heldTurnHeader = () => {
+                            const header = { ...__defaults };
+                            for (const key of workerCreationOptions) delete header[key];
+                            return header;
+                        };
+                        // Host replies use canonical UUIDs. On a miss, ask the
+                        // same parser that reads the request about other forms.
+                        const byUuid = (index, id) => id == null ? undefined :
+                            index.get(id) ?? index.get(__callSync("canonicalUuid", String(id)));
+                        // What each worker this run can go back to was opened
+                        // with, by its session.
+                        const openedWorkers = new Map();
+                        const rememberWorker = (session, opened) => {
+                            if (session && !openedWorkers.has(session.session_id)) {
+                                openedWorkers.set(session.session_id, opened);
+                            }
+                        };
+                        // The options a continued call repeats as the worker was
+                        // opened with them, and those it leaves out because the
+                        // worker's session already has them. The rest a call
+                        // chooses each time, so the header goes on giving them.
+                        const continuedCall = {
+                            repeats: ["agent", "tools", "skills"],
+                            omits: ["task", "model", "role", "cwd", "isolation"],
+                        };
+                        // The header as it stands for a call that goes on with a
+                        // worker: what the header gives a new worker is not a
+                        // change asked of one already open.
+                        const continuedHeader = (opened) => {
+                            const header = { ...__defaults };
+                            const { repeats, omits } = continuedCall;
+                            for (const key of omits) delete header[key];
+                            for (const key of repeats) {
+                                if (header[key] === undefined) continue;
+                                header[key] = opened?.options[key] ?? null;
+                            }
+                            return header;
+                        };
+                        // A variable map has no order. Elements are an ordered
+                        // list. Both belong to the worker, even when the script
+                        // edits its options or the copy on the public handle.
+                        const sameBriefing = (key, a, b) => {
+                            if (a == null || b == null) return a == null && b == null;
+                            if (key === "elements") {
+                                return Array.isArray(a) && Array.isArray(b) &&
+                                    a.length === b.length && a.every((v, i) => v === b[i]);
+                            }
+                            if (key === "variables") {
+                                return typeof a === "object" && typeof b === "object" &&
+                                    !Array.isArray(a) && !Array.isArray(b) &&
+                                    Object.keys(a).length === Object.keys(b).length &&
+                                    Object.keys(a).every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+                            }
+                            return a === b;
+                        };
                         // Returns the request the host is sent and the role
                         // the call is counted under, if it named one.
-                        const buildAgentRequest = (options) => {
-                            const merged = mergeDefaults(options);
-                            const role = settleRole(merged, options);
+                        const buildAgentRequest = (options, turnHeader, legacy) => {
+                            const session = options.session ?? null;
+                            const opened = byUuid(openedWorkers, session?.session_id);
+                            const header = turnHeader ?? (session === null ? __defaults : continuedHeader(opened));
+                            const merged = mergeDefaults(options, header);
+                            // Leave role in the ordinary option checks for a
+                            // release that refused it, in its original order.
+                            let role = beforeRoleWork(legacy) ? null : settleRole(merged, options, header);
+                            // Work the header gives a role is that role's in every
+                            // turn: the one the worker was opened for.
+                            if (turnHeader === undefined && session !== null
+                                && __defaults.role != null
+                                && options.role === undefined && options.model === undefined) {
+                                role = opened?.role ?? null;
+                            }
                             const knownOptions = new Set([
                                 "agent", "task", "tools", "skills", "model", "fallbackModel", "effort", "minEffort",
                                 "timeoutMs", "cwd", "isolation", "schema", "maxAttempts", "label", "phase", "identity",
@@ -925,21 +1035,8 @@ const HOST_SHIM: &str = r#"
                                 throw error;
                             }
                         };
-                        globalThis.agent = async (prompt, options = {}) => {
-                            validateAgentPrompt(prompt, "agent");
-                            validateAgentOptions(options, "agent");
-                            const { request, role } = buildAgentRequest(options);
-                            const requestJson = agentRequestJson(request, "agent");
-                            const answered = beginRoleCall(role);
-                            const response = unwrapAgentResponse(
-                                await __agent(prompt, requestJson),
-                                request,
-                            );
-                            answered(response.answeredBy);
-                            return response.value;
-                        };
                         globalThis.workerPlacements = async () => {
-                            const response = JSON.parse(await __workerPlacements());
+                            const response = readReply(await __workerPlacements());
                             if (!response.ok) {
                                 const error = new Error(response.error);
                                 error.name = "WorkerPlacementError";
@@ -947,57 +1044,12 @@ const HOST_SHIM: &str = r#"
                             }
                             return response.value;
                         };
-                        // Dispatch without awaiting: the returned handle
-                        // carries the result promise wait() races, plus
-                        // `label`/`done` for the script's own bookkeeping and
-                        // `session` — the worker's continuation token, set
-                        // when the call completes. Pass it back whole as the
-                        // `session` option to land the worker's next turn in
-                        // the same session: worker restates, worker proceeds,
-                        // one session. `answeredBy` is set with it: the
-                        // model that answered and its family, and null for a
-                        // call that failed or whose schema attempts ran out.
-                        globalThis.agentStart = (prompt, options = {}) => {
-                            validateAgentPrompt(prompt, "agentStart");
-                            validateAgentOptions(options, "agentStart");
-                            const { request, role } = buildAgentRequest(options);
-                            const requestJson = agentRequestJson(request, "agentStart");
-                            const handle = {
-                                label: request.label,
-                                done: false,
-                                session: request.session ?? null,
-                                workingDirectory: null,
-                                answeredBy: null,
-                            };
-                            const answered = beginRoleCall(role);
-                            handle.result = __agent(prompt, requestJson)
-                                .then((json) => {
-                                    const response = unwrapAgentResponse(json, request);
-                                    handle.done = true;
-                                    handle.session = response.session ?? handle.session;
-                                    handle.workingDirectory = response.workingDirectory;
-                                    handle.answeredBy = response.answeredBy;
-                                    answered(response.answeredBy);
-                                    return response.value;
-                                }, (error) => {
-                                    handle.done = true;
-                                    throw error;
-                                });
-                            // A wait() loser's rejection is observed by no one
-                            // by design; without this the run dies on it.
-                            handle.result.catch(() => {});
-                            return handle;
-                        };
                         // A held worker: a party the script returns to, not
                         // a fresh instance per call. Model, effort, placement
                         // and requested grants are fixed here, at creation;
                         // each turn shares everything the worker has already
                         // seen. Grants are not frozen with them — the turn
                         // path re-derives effective authority every turn.
-                        const workerCreationOptions = new Set([
-                            "agent", "task", "tools", "skills", "model", "fallbackModel",
-                            "effort", "cwd", "isolation", "label", "role",
-                        ]);
                         // What a single turn may vary. Everything else about
                         // a worker was settled when it opened, so a bigger
                         // model or more effort is a new worker, not a switch.
@@ -1014,27 +1066,36 @@ const HOST_SHIM: &str = r#"
                             if (!worker || typeof worker.workerId !== "string") {
                                 throw heldWorkerError(`${caller} requires a worker from session()`);
                             }
-                            const state = heldWorkerStates.get(worker.workerId);
+                            // A script may have caught a release's exact-string
+                            // handle check before it parked.
+                            const state = replayingLegacyOptions()
+                                ? heldWorkerStates.get(worker.workerId)
+                                : byUuid(heldWorkerStates, worker.workerId);
                             if (!state) {
                                 throw heldWorkerError(`${caller} requires a worker from session()`);
                             }
                             return state;
                         };
+                        const workerForCall = options => byUuid(heldWorkerStates, options.worker) ??
+                            byUuid(openedWorkers, options.session?.session_id)?.held;
+                        const workerView = state => state.release && replayingLegacyOptions() ? state.release : state;
                         globalThis.session = async (options = {}) => {
                             // Script-wide defaults may also contain per-turn
                             // controls such as maxAttempts. Opening a worker
                             // consumes only creation defaults; send() applies
                             // turn controls when there is a turn to govern.
+                            const legacy = replayingLegacyOptions();
+                            const creationOptions = creationOptionsFor(legacy);
                             const allDefaults = mergeDefaults({});
                             const merged = {};
-                            for (const key of workerCreationOptions) {
+                            for (const key of creationOptions) {
                                 if (allDefaults[key] !== undefined) merged[key] = allDefaults[key];
                             }
                             for (const key of Object.keys(options)) {
                                 if (options[key] !== undefined) merged[key] = options[key];
                             }
                             for (const key of Object.keys(merged)) {
-                                if (!workerCreationOptions.has(key)) {
+                                if (!creationOptions.has(key)) {
                                     throw heldWorkerError(
                                         `unknown session() option '${key}'`
                                     );
@@ -1043,7 +1104,7 @@ const HOST_SHIM: &str = r#"
                             // A worker opened as a role's work runs on that
                             // role's model, and every turn sent to it counts
                             // as that role's.
-                            const role = settleRole(merged, options);
+                            const role = beforeRoleWork(legacy) ? null : settleRole(merged, options);
                             const open = {
                                 ...(merged.agent === undefined || merged.agent === null
                                     ? {} : { agent: String(merged.agent) }),
@@ -1066,10 +1127,23 @@ const HOST_SHIM: &str = r#"
                                 ...(merged.label === undefined || merged.label === null
                                     ? {} : { label: String(merged.label) }),
                             };
+                            const briefing = {};
+                            for (const key of briefingOptions) {
+                                const value = legacy ? allDefaults[key] : merged[key];
+                                if (value != null) briefing[key] = value;
+                            }
+                            const snapshot = JSON.parse(agentRequestJson(briefing, "session"));
                             const opened = unwrapHostResponse(await __workerOpen(JSON.stringify(open)));
-                            const creation = opened.creation ?? open;
+                            // What its briefing is made of goes with each turn
+                            // and is kept here: the opening's record is matched
+                            // again when a run goes on after an upgrade, so it
+                            // stays in the form it has had.
+                            const original = opened.creation ?? open;
+                            const creation = { ...original, ...snapshot };
                             const state = {
+                                id: opened.worker_id,
                                 creation,
+                                closing: null,
                                 role,
                                 session: null,
                                 turns: 0,
@@ -1077,31 +1151,46 @@ const HOST_SHIM: &str = r#"
                                 closed: false,
                                 busy: false,
                             };
+                            // Release scripts saw the opening alone and only
+                            // send() advanced their handle. Keep that view for
+                            // replay, apart from the worker all routes resume.
+                            if (legacy) {
+                                state.release = {
+                                    creation: JSON.parse(JSON.stringify(original)),
+                                    session: null, turns: 0, answeredBy: null, busy: false,
+                                };
+                            }
                             heldWorkerStates.set(opened.worker_id, state);
                             const worker = {
                                 workerId: opened.worker_id,
                                 label: creation.label ?? null,
                             };
+                            const answer = {enumerable: true, get: () => workerView(state).answeredBy};
                             Object.defineProperties(worker, {
-                                creation: {enumerable: true, get: () => state.creation},
-                                session: {enumerable: true, get: () => state.session},
-                                turns: {enumerable: true, get: () => state.turns},
+                                creation: {enumerable: true, get: () => workerView(state) === state
+                                    ? JSON.parse(JSON.stringify(state.creation)) : state.release.creation},
+                                session: {enumerable: true, get: () => workerView(state) === state
+                                    ? state.session && {...state.session} : state.release.session},
+                                turns: {enumerable: true, get: () => workerView(state).turns},
                                 // Who answered the latest turn: its model and
                                 // family, and null where that turn did not
                                 // answer or none has been sent.
-                                answeredBy: {enumerable: true, get: () => state.answeredBy},
+                                ...(beforeRoleWork(legacy) ? {} : {answeredBy: answer}),
                                 closed: {enumerable: true, get: () => state.closed},
-                                busy: {enumerable: true, get: () => state.busy},
+                                busy: {enumerable: true, get: () => workerView(state).busy},
                             });
+                            if (beforeRoleWork(legacy)) {
+                                // An old handle gains attribution on its first
+                                // fresh turn, if the script still allows it.
+                                state.showAnswer = () => {
+                                    if (!Object.hasOwn(worker, "answeredBy")) {
+                                        Reflect.defineProperty(worker, "answeredBy", answer);
+                                    }
+                                };
+                            }
                             return worker;
                         };
-                        // One turn on a held worker. Turns are sequential: a
-                        // second send while one is in flight is refused rather
-                        // than quietly queued, so the script's own ordering is
-                        // the ordering the journal records.
-                        globalThis.send = async (worker, prompt, options = {}) => {
-                            const state = requireWorker(worker, "send()");
-                            validateAgentPrompt(prompt, "send");
+                        const validateSendOptions = (options, legacy) => {
                             for (const key of Object.keys(options)) {
                                 if (options[key] === undefined) continue;
                                 // A turn option is admitted even where creation
@@ -1109,64 +1198,152 @@ const HOST_SHIM: &str = r#"
                                 // in the record without touching the worker's
                                 // envelope.
                                 if (workerTurnOptions.has(key)) continue;
-                                if (workerCreationOptions.has(key)) {
+                                if (creationOptionsFor(legacy).has(key)) {
                                     throw heldWorkerError(
                                         `'${key}' is fixed when a worker is created; open a new worker instead of changing it mid-session`
                                     );
                                 }
                                 throw heldWorkerError(`unknown send() option '${key}'`);
                             }
-                            if (state.closed) {
+                        };
+                        const heldTurn = (state, options, legacy) => {
+                            const view = legacy ? state.release : state;
+                            if (state.closed || (!legacy && state.closing)) {
                                 throw heldWorkerError("this worker is closed; open a new one to keep working");
                             }
-                            if (state.busy) {
+                            if (view.busy) {
                                 throw heldWorkerError("this worker is already taking a turn; a worker's turns are sequential");
                             }
-                            const { fallback_model: fallbackModel, ...creation } = state.creation;
-                            // The worker's role and model were settled when it
-                            // opened, so a turn names no role of its own and
-                            // takes none from the header.
-                            const { request } = buildAgentRequest({
-                                ...creation,
-                                fallbackModel,
-                                role: null,
-                                schema: options.schema,
-                                maxAttempts: options.maxAttempts,
-                                timeoutMs: options.timeoutMs,
-                                label: options.label ?? state.creation.label,
-                                session: state.session,
-                                worker: worker.workerId,
-                            });
-                            if (state.session !== null) {
-                                delete request.model;
-                                delete request.cwd;
-                                delete request.isolation;
-                                delete request.fallback_model;
+                            const { fallback_model, ...creation } = view.creation;
+                            if (!legacy) {
+                                for (const key of briefingOptions) {
+                                    if (options[key] !== undefined && !sameBriefing(key, creation[key], options[key])) {
+                                        throw heldWorkerError(`the worker fixes ${key} at creation`);
+                                    }
+                                }
+                                if (options.role !== undefined && options.role !== state.role) {
+                                    throw heldWorkerError("the worker fixes its role at creation");
+                                }
                             }
-                            const answered = beginRoleCall(state.role);
-                            state.answeredBy = null;
-                            state.busy = true;
-                            try {
-                                const response = unwrapAgentResponse(
-                                    await __agent(prompt, JSON.stringify(request)), request
-                                );
-                                state.session = response.session ?? state.session;
-                                state.turns += 1;
-                                state.answeredBy = response.answeredBy;
-                                answered(response.answeredBy);
-                                return response.value;
-                            } finally {
-                                state.busy = false;
+                            // Inherit even when the script named just the worker id.
+                            // The gateway checks explicit changes against the opening.
+                            const header = legacy ? {...__defaults} : heldTurnHeader();
+                            Object.assign(header, creation, {worker: state.id, session: view.session});
+                            if (!beforeRoleWork(legacy)) header.role = null;
+                            if (fallback_model != null) header.fallbackModel = fallback_model;
+                            if (view.session !== null) {
+                                delete header.model;
+                                delete header.cwd;
+                                delete header.isolation;
+                                delete header.fallbackModel;
                             }
+                            const { request } = buildAgentRequest(options, header, legacy);
+                            return { request, role: state.role };
+                        };
+                        // Every route takes the worker before dispatch and gives
+                        // it back when the reply (including a failure) settles.
+                        // agentStart validates synchronously and exposes the
+                        // handle. agent and send return only its result promise.
+                        const startCall = (caller, prompt, options, worker) => {
+                            const legacy = replayingLegacyOptions();
+                            // A caught refusal can itself be input to the next
+                            // recorded call. Keep the release validation order.
+                            const releaseSend = legacy && caller === "send";
+                            let state = releaseSend ? requireWorker(worker, "send()") : undefined;
+                            validateAgentPrompt(prompt, caller);
+                            if (!releaseSend) validateAgentOptions(options, caller);
+                            if (caller === "send") {
+                                state ??= requireWorker(worker, "send()");
+                                validateSendOptions(options, legacy);
+                                const creation = legacy ? state.release.creation : state.creation;
+                                options = {...options, label: options.label ?? creation.label};
+                            } else if (!legacy) {
+                                state = workerForCall(options);
+                            }
+                            const { request, role } = state
+                                ? heldTurn(state, options, legacy)
+                                : buildAgentRequest(options, legacy ? __defaults : undefined, legacy);
+                            // A direct call in a release built an ordinary
+                            // request. Bind the result without rewriting it.
+                            if (legacy && !releaseSend) state = workerForCall(request);
+                            const requestJson = releaseSend ? JSON.stringify(request) : agentRequestJson(request, caller);
+                            const beforeRoles = beforeRoleWork(legacy);
+                            const handle = {
+                                label: request.label,
+                                done: false,
+                                session: legacy ? request.session : request.session && {...request.session},
+                                workingDirectory: null,
+                                ...(beforeRoles ? {} : {answeredBy: null}),
+                            };
+                            if (!legacy && state?.showAnswer) {
+                                state.showAnswer();
+                                delete state.showAnswer;
+                            }
+                            const answered = beginRoleCall(role);
+                            const turns = state ? [state] : [];
+                            if (releaseSend) turns.push(state.release);
+                            for (const turn of turns) {
+                                turn.busy = true;
+                                turn.answeredBy = null;
+                            }
+                            handle.result = (async () => {
+                                let json, response;
+                                try {
+                                    json = await __agent(prompt, requestJson);
+                                    response = unwrapAgentResponse(json, request, beforeRoles);
+                                    handle.session = response.session ?? handle.session;
+                                    handle.workingDirectory = response.workingDirectory;
+                                    if (!beforeRoles) handle.answeredBy = response.answeredBy;
+                                    for (const turn of turns) {
+                                        if (response.session) turn.session = {...response.session};
+                                        turn.turns += 1;
+                                        turn.answeredBy = response.answeredBy;
+                                    }
+                                    rememberWorker(response.session, {held: state, options: request, role});
+                                    answered(response.answeredBy);
+                                    return response.value;
+                                } finally {
+                                    // A release handle stayed unfinished if
+                                    // the reply itself reported an error.
+                                    handle.done = !legacy || json === undefined || response !== undefined;
+                                    for (const turn of turns) turn.busy = false;
+                                }
+                            })();
+                            return handle;
+                        };
+                        const callResult = (...args) => {
+                            try { return startCall(...args).result; }
+                            catch (error) { return Promise.reject(error); }
+                        };
+                        globalThis.send = (worker, prompt, options = {}) => callResult("send", prompt, options, worker);
+                        globalThis.agent = (prompt, options = {}) => callResult("agent", prompt, options);
+                        globalThis.agentStart = (prompt, options = {}) => {
+                            const handle = startCall("agentStart", prompt, options);
+                            // A wait() loser's rejection is observed by no one.
+                            handle.result.catch(() => {});
+                            return handle;
                         };
                         globalThis.close = async (worker) => {
                             const state = requireWorker(worker, "close()");
                             if (state.closed) return;
-                            if (state.busy) {
+                            if (workerView(state).busy) {
                                 throw heldWorkerError("this worker is already taking a turn; close it after the turn settles");
                             }
-                            unwrapHostResponse(await __workerClose(worker.workerId));
-                            state.closed = true;
+                            const finish = json => {
+                                unwrapHostResponse(json);
+                                state.closed = true;
+                            };
+                            // Both releases sent each overlapping close to
+                            // the host. Its refusal took no journal position
+                            // but could become input to a later command.
+                            if (replayingLegacyOptions()) {
+                                finish(await __workerClose(state.id));
+                                return;
+                            }
+                            if (state.closing) return state.closing;
+                            state.closing = __workerClose(state.id).then(finish);
+                            try { await state.closing; }
+                            finally { state.closing = null; }
                         };
                         // What the worker's idle gap actually is, against the
                         // threshold of the route its model draws on — recorded
@@ -1305,7 +1482,7 @@ const HOST_SHIM: &str = r#"
                                             output: null,
                                             failure: { message: error.message },
                                             answeredBy: null,
-                                        });
+                                        }, identity.beforeRoles);
                                     }
                                     return null;
                                 }
@@ -1333,7 +1510,7 @@ const HOST_SHIM: &str = r#"
                                                 output: null,
                                                 failure: { message: error.message },
                                                 answeredBy: null,
-                                            });
+                                            }, identity.beforeRoles);
                                         }
                                         return null;
                                     }
@@ -1514,6 +1691,7 @@ mod tests {
     /// composition) is observable from the host side.
     fn role_models(keys: &[(&str, Option<&str>)]) -> RoleModels {
         RoleModels {
+            predates_role_work: false,
             keys: keys
                 .iter()
                 .map(|(role, key)| ((*role).to_owned(), key.map(str::to_owned)))
@@ -1999,6 +2177,36 @@ mod tests {
         );
     }
 
+    /// A header's role is the work of the worker a call goes back to as much
+    /// as of a new one, so the call is made as the role's and counted as it,
+    /// and names no model a second time.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_that_continues_an_earlier_one_goes_on_with_its_role() {
+        for (header, opening, reviewer) in [
+            (r#"{ role: "reviewer" }"#, "{}", 2),
+            (r#"{ role: "writer" }"#, r#"{ role: "reviewer" }"#, 2),
+            // A worker opened on a model of its own is nobody's role.
+            (r#"{ role: "reviewer" }"#, r#"{ model: "other" }"#, 0),
+        ] {
+            let host = answered_by(&[("strong", None), ("strong", None)]);
+            let source = format!(
+                r#"
+                export const defaults = {header};
+                const read = agentStart("read", {opening});
+                await read.result;
+                await agent("read on", {{ session: read.session }});
+                return roleWork("reviewer").calls;
+                "#
+            );
+            let models = role_models(&[("reviewer", Some("strong")), ("writer", Some("quick"))]);
+            let calls = run_with_roles(&host, &models, &source).await.expect(header);
+            assert_eq!(calls, json!(reviewer), "{header} {opening}");
+            let requests = host.agent_requests.lock().unwrap();
+            assert!(requests[0].model.is_some());
+            assert_eq!(requests[1].model, None, "{header} {opening}");
+        }
+    }
+
     /// The count is rebuilt from the replies alone, so a run executed again
     /// against the same recorded replies reports the same work.
     #[tokio::test(flavor = "current_thread")]
@@ -2123,6 +2331,7 @@ mod tests {
     }
 
     struct SurfaceHost {
+        legacy_until_event: bool,
         agent_requests: Mutex<Vec<AgentCallRequest>>,
         resolved_working_directories: Mutex<Vec<Option<String>>>,
         placement_requests: Mutex<
@@ -2163,6 +2372,7 @@ mod tests {
     impl SurfaceHost {
         fn new() -> Self {
             Self {
+                legacy_until_event: false,
                 agent_requests: Mutex::new(Vec::new()),
                 resolved_working_directories: Mutex::new(Vec::new()),
                 placement_requests: Mutex::new(Vec::new()),
@@ -2204,6 +2414,10 @@ mod tests {
 
     #[async_trait]
     impl WorkflowHost for SurfaceHost {
+        fn replaying_legacy_worker_options(&self) -> bool {
+            self.legacy_until_event && self.awaited_events.lock().expect("awaits").is_empty()
+        }
+
         async fn run_agent_call(
             &self,
             request: AgentCallRequest,
@@ -2415,6 +2629,357 @@ mod tests {
         async fn captured_sources(&self, _: CancellationToken) -> Result<Value, String> {
             Ok(self.captured_sources.clone())
         }
+    }
+
+    async fn replay_until_event(source: &str) -> (Value, Vec<AgentCallRequest>) {
+        let host = Arc::new(SurfaceHost {
+            legacy_until_event: true,
+            ..SurfaceHost::new()
+        });
+        let output = WorkflowEngine::new(EngineLimits::default())
+            .execute_hosted(
+                source,
+                "null",
+                CancellationToken::new(),
+                Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+            )
+            .await
+            .expect("script replays and continues");
+        let requests = std::mem::take(&mut *host.agent_requests.lock().unwrap());
+        (serde_json::from_str(&output).unwrap(), requests)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_before_role_work_replays_the_original_refusals_on_all_routes() {
+        let host = Arc::new(SurfaceHost {
+            legacy_until_event: true,
+            ..SurfaceHost::new()
+        });
+        let models = RoleModels {
+            predates_role_work: true,
+            ..role_models(&[("reader", Some("strong"))])
+        };
+        let result = run_with_roles(
+            &host,
+            &models,
+            r#"
+            const w = await session({role: undefined});
+            const helpers = () => [typeof roleWork, typeof familiesDiffer, typeof isModelFamily];
+            const before = helpers();
+            const refusals = [];
+            for (const role of [null, "reader"]) {
+                const options = {role};
+                for (const call of [
+                    () => session(options),
+                    () => send(w, "try", options),
+                    () => agent("try", options),
+                    () => agentStart("try", options).result
+                ]) {
+                    try { await call(); }
+                    catch (e) { refusals.push(e.name + ": " + e.message); }
+                }
+            }
+            await agent(refusals.join("|"));
+            await awaitEvent({kinds: ["operator.continue"]});
+            const next = await session({role: "reader"});
+            await send(next, "fresh");
+            return [before, helpers(), roleWork("reader").calls];
+            "#,
+        )
+        .await
+        .unwrap();
+        let refusals = [
+            "HeldWorkerError: unknown session() option 'role'",
+            "HeldWorkerError: unknown send() option 'role'",
+            "UnknownAgentOptionError: unknown agent() option 'role'",
+            "UnknownAgentOptionError: unknown agent() option 'role'",
+        ];
+        let requests = host.agent_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].prompt, refusals.repeat(2).join("|"));
+        assert_eq!(host.opened_workers.lock().unwrap().len(), 2);
+        assert_eq!(requests[1].model.as_deref(), Some("strong"));
+        assert_eq!(
+            result,
+            json!([vec!["undefined"; 3], vec!["function"; 3], 1])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_preserves_the_worker_handle_and_identified_answer_fields_of_each_release() {
+        for predates_role_work in [true, false] {
+            let host = Arc::new(SurfaceHost {
+                legacy_until_event: true,
+                ..SurfaceHost::new()
+            });
+            host.agent_outputs.lock().unwrap().extend([
+                Ok(json!({"answeredBy": "user data"})),
+                Err(WorkflowHostError::SchemaExhausted {
+                    host_reference: None,
+                    message: "no valid object".into(),
+                }),
+                Err("unavailable".into()),
+                Ok(json!("")),
+            ]);
+            let models = RoleModels {
+                predates_role_work,
+                ..Default::default()
+            };
+            let result = run_with_roles(
+                &host,
+                &models,
+                r#"
+                const w = await session();
+                const h = agentStart("read", {identity: true});
+                const pending = JSON.stringify(h);
+                const answer = await h.result;
+                const empty = await agent("empty", {identity: true, schema: {type: "object"}});
+                const [failed] = await parallel([() => agent("failed", {identity: true})]);
+                const [blank] = await pipeline([0], () => agent("blank", {identity: true}));
+                await agent(JSON.stringify([w, JSON.parse(pending), h, answer, empty, failed, blank]));
+                await awaitEvent({kinds: ["operator.continue"]});
+                const fresh = agentStart("fresh", {identity: true});
+                const value = await fresh.result;
+                return [fresh, value, await session()];
+                "#,
+            )
+            .await
+            .unwrap();
+            let requests = host.agent_requests.lock().unwrap();
+            let saved: Vec<Value> = serde_json::from_str(&requests[4].prompt).unwrap();
+            for item in &saved {
+                assert_eq!(
+                    item.get("answeredBy").is_none(),
+                    predates_role_work,
+                    "{item}"
+                );
+            }
+            assert_eq!(saved[3]["output"]["answeredBy"], "user data");
+            for item in &saved[4..] {
+                assert!(item["failure"]["message"].is_string());
+            }
+            for item in result.as_array().unwrap() {
+                assert!(item.get("answeredBy").is_some(), "{item}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn caught_worker_refusals_reproduce_the_recorded_agent_inputs() {
+        let (result, requests) = replay_until_event(
+            r#"
+            const w = await session();
+            for (const key of ["variables", "elements", "assembly"]) {
+                try { await send(w, "try", {[key]: null}); }
+                catch (e) { await agent(e.name + ": " + e.message); }
+                try { await session({unknown: true, [key]: null}); }
+                catch (e) { await agent(e.message); }
+            }
+            try { await send(null, 4); } catch (e) { await agent(e.name); }
+            try { await send(w, "try", null); } catch (e) { await agent(e.name); }
+            await send(w, "empty options", []);
+            await awaitEvent({kinds: ["operator.continue"]});
+            try { await send(w, "now", {variables: null}); }
+            catch (e) { return e.message; }
+            "#,
+        )
+        .await;
+        assert_eq!(
+            requests.iter().map(|r| &r.prompt).collect::<Vec<_>>(),
+            [
+                "HeldWorkerError: unknown send() option 'variables'",
+                "unknown session() option 'unknown'",
+                "HeldWorkerError: unknown send() option 'elements'",
+                "unknown session() option 'unknown'",
+                "HeldWorkerError: unknown send() option 'assembly'",
+                "unknown session() option 'unknown'",
+                "HeldWorkerError",
+                "TypeError",
+                "empty options",
+            ]
+        );
+        assert!(result.as_str().unwrap().contains("fixed"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_keeps_the_released_creation_view_and_the_private_briefing() {
+        let (result, requests) = replay_until_event(
+            r#"
+            export const defaults = {
+                variables: {owner: "Ada"}, elements: ["owner"], assembly: "focused"
+            };
+            const w = await session({model: "pinned"});
+            const saved = w.creation;
+            await agent(JSON.stringify(w.creation), {variables: null, elements: null, assembly: null});
+            const same = saved === w.creation;
+            await awaitEvent({kinds: ["operator.continue"]});
+            saved.model = "other";
+            w.creation.variables.owner = "Ben";
+            await send(w, "fresh");
+            return same;
+            "#,
+        )
+        .await;
+        assert_eq!(requests[0].prompt, r#"{"model":"pinned"}"#);
+        assert_eq!(result, json!(true));
+        let fresh = &requests[1];
+        assert_eq!(fresh.model.as_deref(), Some("pinned"));
+        assert_eq!(fresh.variables.as_ref().unwrap()["owner"], "Ada");
+        assert_eq!(fresh.elements.as_ref().unwrap(), &["owner"]);
+        assert_eq!(fresh.assembly.as_deref(), Some("focused"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_rebuilds_direct_turns_without_changing_the_recorded_worker_view() {
+        let (result, requests) = replay_until_event(
+            r#"
+            const w = await session({model: "pinned"});
+            const first = agentStart("first", {worker: w.workerId, model: w.creation.model});
+            const busy = w.busy;
+            await first.result;
+            await agent("second", {session: first.session});
+            const before = [busy, w.turns, w.session, w.answeredBy];
+            await awaitEvent({kinds: ["operator.continue"]});
+            await send(w, "third");
+            const next = agentStart("fourth", {session: first.session});
+            const during = w.busy;
+            let refused = false;
+            try { await close(w); } catch (e) { refused = true; }
+            await next.result;
+            await close(w);
+            let closed = false;
+            try { await agent("after close", {session: first.session}); }
+            catch (e) { closed = true; }
+            return [before, during, refused, closed, w.turns];
+            "#,
+        )
+        .await;
+        assert_eq!(result, json!([[false, 0, null, null], true, true, true, 4]));
+        assert_eq!(requests.len(), 4);
+        let saved = requests[1].session.as_ref().expect("saved session");
+        for request in &requests[2..] {
+            assert_eq!(request.worker, Some(uuid::Uuid::from_u128(1)));
+            assert_eq!(request.session.as_ref(), Some(saved));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_closed_before_the_wait_stays_closed_by_its_saved_session() {
+        let (result, requests) = replay_until_event(
+            r#"
+            const w = await session();
+            const h = agentStart("first", {worker: w.workerId});
+            await h.result;
+            await close(w);
+            await awaitEvent({kinds: ["operator.continue"]});
+            try { await agentStart("again", {session: h.session}).result; }
+            catch (e) { return e.name; }
+            "#,
+        )
+        .await;
+        assert_eq!(result, json!("HeldWorkerError"));
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saved_session_spellings_share_the_worker_before_and_after_close() {
+        let (result, requests) = replay_until_event(
+            r#"
+            export const defaults = {variables: {owner: "Ada"}};
+            const w = await session({model: "pinned"});
+            const compact = w.workerId.replaceAll("-", "");
+            let oldRefusal;
+            try { await send({workerId: compact}, "try"); }
+            catch (e) { oldRefusal = e.name; }
+            const h = agentStart("first", {worker: compact, model: "pinned", variables: null});
+            await h.result;
+            await awaitEvent({kinds: ["operator.continue"]});
+            const id = h.session.session_id;
+            const aliases = [id.toUpperCase(), id.replaceAll("-", ""), "{" + id + "}", "urn:uuid:" + id]
+                .map(session_id => ({...h.session, session_id}));
+            const next = agentStart("second", {session: aliases[0]});
+            const busy = w.busy;
+            let during;
+            try { await close(w); } catch (e) { during = e.name; }
+            await next.result;
+            await agent("third", {worker: "urn:uuid:" + w.workerId});
+            await close(w);
+            const refused = [];
+            for (const session of aliases) {
+                try { await agent("after close", {session}); }
+                catch (e) { refused.push(e.name); }
+            }
+            return [oldRefusal, busy, during, w.turns, refused];
+            "#,
+        )
+        .await;
+        assert_eq!(
+            result,
+            json!([
+                "HeldWorkerError",
+                true,
+                "HeldWorkerError",
+                3,
+                vec!["HeldWorkerError"; 4]
+            ])
+        );
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            assert_eq!(request.worker, requests[0].worker);
+            assert_eq!(
+                request.session.as_ref().unwrap().session_id,
+                uuid::Uuid::from_u128(0xA)
+            );
+            assert_eq!(request.variables.as_ref().unwrap()["owner"], "Ada");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fresh_worker_and_its_saved_session_accept_the_same_uuid_spellings_as_dispatch() {
+        let (result, requests) = replay_until_event(
+            r#"
+            await awaitEvent({kinds: ["operator.continue"]});
+            const w = await session({variables: {owner: "Ada"}});
+            const h = agentStart("first", {worker: w.workerId});
+            await h.result;
+            const sessionRef = {
+                session_id: h.session.session_id.toUpperCase(),
+                thread_id: h.session.thread_id.toUpperCase(),
+            };
+            const alias = {workerId: "{" + w.workerId + "}"};
+            let changed, closed;
+            try { await agent("change", {session: sessionRef, variables: {owner: "Eve"}}); }
+            catch (e) { changed = e.name; }
+            await send(alias, "second");
+            await close(alias);
+            try { await agentStart("after close", {session: sessionRef}).result; }
+            catch (e) { closed = e.name; }
+            return [changed, closed, w.closed, w.turns];
+            "#,
+        )
+        .await;
+        assert_eq!(
+            result,
+            json!(["HeldWorkerError", "HeldWorkerError", true, 2])
+        );
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ordinary_continuation_keeps_the_opening_skills_with_a_compact_session_id() {
+        let (_, requests) = replay_until_event(
+            r#"
+            export const defaults = {skills: ["default"]};
+            const h = agentStart("first", {skills: ["chosen"]});
+            await h.result;
+            await awaitEvent({kinds: ["operator.continue"]});
+            const session = {...h.session, session_id: h.session.session_id.replaceAll("-", "")};
+            return await agent("again", {session});
+            "#,
+        )
+        .await;
+        assert_eq!(requests[1].skills.as_ref().unwrap(), &["chosen"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

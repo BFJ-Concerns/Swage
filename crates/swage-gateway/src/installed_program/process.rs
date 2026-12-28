@@ -137,7 +137,7 @@ impl Launcher for Installed {
 pub(crate) struct Running {
     input: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     output: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
-    errors: Arc<Mutex<String>>,
+    errors: Arc<Mutex<Vec<u8>>>,
     /// What reads the error output, until it has read all of it.
     reading_errors: Option<JoinHandle<()>>,
     process: Option<ChildProcessManager>,
@@ -173,17 +173,26 @@ impl Running {
     fn keep_errors(&mut self, mut from: impl AsyncRead + Send + Unpin + 'static) {
         let kept = Arc::clone(&self.errors);
         self.reading_errors = Some(tokio::spawn(async move {
+            // A cut key's suffix is no longer recognisable to the masker.
+            // Discard it through the next separator, even across reads. Keep
+            // bytes until display so a split UTF-8 character stays intact.
+            let mut skipping_word = false;
             let mut piece = [0; 1024];
             while let Ok(read @ 1..) = from.read(&mut piece).await {
                 let mut kept = kept.lock().unwrap_or_else(|error| error.into_inner());
-                kept.push_str(&String::from_utf8_lossy(&piece[..read]));
+                kept.extend_from_slice(&piece[..read]);
                 let excess = kept.len().saturating_sub(ERROR_OUTPUT_KEPT);
                 if excess > 0 {
-                    let excess = kept.ceil_char_boundary(excess);
-                    // From the start of a word: the end of a key would not be
-                    // known for one.
-                    let word = kept[excess..].find(char::is_whitespace);
-                    kept.drain(..word.map_or(excess, |word| excess + word));
+                    skipping_word = !kept[excess - 1].is_ascii_whitespace();
+                    kept.drain(..excess);
+                }
+                if skipping_word {
+                    if let Some(end) = kept.iter().position(u8::is_ascii_whitespace) {
+                        kept.drain(..=end);
+                        skipping_word = false;
+                    } else {
+                        kept.clear();
+                    }
                 }
             }
         }));
@@ -195,7 +204,7 @@ impl Running {
             .errors
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        kept.trim().to_owned()
+        String::from_utf8_lossy(&kept).trim().to_owned()
     }
 
     pub(crate) async fn send(&mut self, message: &Value) -> std::io::Result<()> {
@@ -366,6 +375,19 @@ mod tests {
         }
         assert_eq!(running.errors(), "oh no");
         running.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_key_cut_from_error_output_stays_out_until_the_next_word() {
+        // The cut falls inside the key, with several more reads of it to
+        // come. The program can stop there or go on to give a useful error.
+        let key = "x".repeat(2 * ERROR_OUTPUT_KEPT + 1);
+        for (after, expected) in [("", ""), ("\npermission denied", "permission denied")] {
+            let mut running = Running::over(tokio::io::sink(), tokio::io::empty());
+            let errors = format!("refused {key}tail{after}");
+            running.keep_errors(std::io::Cursor::new(errors));
+            assert_eq!(running.output().await.unwrap().errors, expected);
+        }
     }
 
     #[tokio::test]

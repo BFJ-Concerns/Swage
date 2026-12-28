@@ -235,6 +235,25 @@
   });
 
   const browser = $derived(route?.browser ?? null);
+  const picturesWithheldFor = $state<Partial<Record<string, string>>>({});
+  function clearPictureNotice(id: string): void {
+    delete picturesWithheldFor[id];
+  }
+
+  function openedPage(sessionId: string | null, pageId: string): void {
+    // A page closed elsewhere may already be missing from the open list.
+    const session = sessionId ?? Object.keys(picturesWithheldFor).find((id) => picturesWithheldFor[id] === pageId);
+    if (session) clearPictureNotice(session);
+  }
+
+  // The browser can lead to a different session's page. Wait until the
+  // page identifies its session before retiring that hand-back notice.
+  let previousSession: string | null = null;
+  $effect(() => {
+    const session = route?.conversationId ?? null;
+    if (!browser && previousSession && previousSession !== session) clearPictureNotice(previousSession);
+    previousSession = session;
+  });
   const settingsTab = $derived(route?.settingsTab ?? null);
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
@@ -471,7 +490,9 @@
       {:else if browser}
         <main class="scroll-page reading-band" use:fieldClearing>
           {#if browser.pageId}
-            {#key browser.pageId}<PersonBrowserPage pageId={browser.pageId} {onNavigate} />{/key}
+            {#key browser.pageId}<PersonBrowserPage pageId={browser.pageId} {onNavigate}
+              onPageOpened={openedPage}
+              onPicturesWithheld={(id, pageId) => { picturesWithheldFor[id] = pageId; }} />{/key}
           {:else}
             {#key route}
               <BrowserPages sessionId={browser.sessionId} website={browser.website} {onNavigate} />
@@ -501,6 +522,12 @@
         <main class="opening"><p role="status">Opening session…</p></main>
       {:else}
         <main class="conversation reading-band" use:fieldClearing>
+          {#if sessionInView && picturesWithheldFor[sessionInView]}
+            <div class="notice" role="status">
+              <span>You handed the page back. To protect what you typed, the agent can read the text but gets no pictures until that page closes. A page opened afresh can be pictured.</span>
+              <button type="button" class="btn" onclick={() => sessionInView && clearPictureNotice(sessionInView)}>Dismiss</button>
+            </div>
+          {/if}
           <ConversationChannel
             {conversationStore}
             {connectionStore}

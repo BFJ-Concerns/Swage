@@ -126,6 +126,7 @@ describe("TopicSettingsPage", () => {
       {
         id: "session-1",
         agent_id: "gateway",
+        agent_display_name: "Swage default",
         created_at: "2026-05-26T10:00:00Z",
         last_activity: "2026-05-26T10:05:00Z",
         message_preview: "Review the release",
@@ -210,7 +211,11 @@ describe("TopicSettingsPage", () => {
       .find((section) => section.querySelector("h2")?.textContent === "Delete this topic")!;
     const lead = group.querySelector(".settings-group-lead")!.textContent;
     expect(lead).toContain("stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders");
-    expect(lead).toContain("Attached folders and surfaces saved to the library are kept.");
+    expect(lead).toContain("Attached folders are kept.");
+    buttonNamed("Delete topic…").click();
+    await flushUi();
+    expect(group.textContent).toContain("Library entries saved from this topic");
+    expect(group.textContent).toContain("New copies will have empty modules");
   });
 
   it("deletes the topic the way its owner gives, then leaves for another place", async () => {
@@ -250,9 +255,9 @@ describe("TopicSettingsPage", () => {
 
   it("labels latest failures and interruptions in topic sessions and leaves recovery unmarked", async () => {
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
-      { id: "failed", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Failed reply", has_interrupted_turn: false, latest_turn_state: "failed" },
-      { id: "interrupted", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Interrupted reply", has_interrupted_turn: true, latest_turn_state: "interrupted" },
-      { id: "recovered", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Recovered reply", has_interrupted_turn: true, latest_turn_state: "completed" },
+      { id: "failed", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Failed reply", has_interrupted_turn: false, latest_turn_state: "failed" },
+      { id: "interrupted", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Interrupted reply", has_interrupted_turn: true, latest_turn_state: "interrupted" },
+      { id: "recovered", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Recovered reply", has_interrupted_turn: true, latest_turn_state: "completed" },
     ]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "sessions" } });
     await flushUi();
@@ -276,7 +281,7 @@ describe("TopicSettingsPage", () => {
 
   it("says that a topic session was stopped without marking it as trouble", async () => {
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
-      { id: "stopped", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Stopped reply", has_interrupted_turn: false, latest_turn_state: "cancelled" },
+      { id: "stopped", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Stopped reply", has_interrupted_turn: false, latest_turn_state: "cancelled" },
     ]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "sessions" } });
     await flushUi();
@@ -291,6 +296,7 @@ describe("TopicSettingsPage", () => {
       {
         id: "session-1",
         agent_id: "gateway",
+        agent_display_name: "Swage default",
         created_at: "2026-05-26T10:00:00Z",
         last_activity: "2026-05-26T10:05:00Z",
         message_preview: "Review **the release** and [read the notes](https://example.com/notes).",
@@ -313,7 +319,7 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props });
     await flushUi();
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
-      { id: "session-1", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Review the release", has_interrupted_turn: false, latest_turn_state: "failed" },
+      { id: "session-1", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Review the release", has_interrupted_turn: false, latest_turn_state: "failed" },
     ]);
     tab.set("sessions");
     await flushUi();
@@ -322,7 +328,7 @@ describe("TopicSettingsPage", () => {
     expect(topicsApi.listTopicSessions).toHaveBeenCalledTimes(2);
 
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
-      { id: "session-1", agent_id: "gateway", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Review the release", has_interrupted_turn: false, latest_turn_state: "completed" },
+      { id: "session-1", agent_id: "gateway", agent_display_name: "Swage default", created_at: "2026-10-01T00:00:00Z", last_activity: "2026-10-01T00:00:00Z", message_preview: "Review the release", has_interrupted_turn: false, latest_turn_state: "completed" },
     ]);
     expect(onSessionSignal).toBeDefined();
     onSessionSignal?.({ type: "session_updated", session_id: "session-1" });

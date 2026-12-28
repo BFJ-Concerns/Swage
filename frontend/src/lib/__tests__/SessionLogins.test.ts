@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
 import SessionLogins from "../components/SessionLogins.svelte";
 import { createSeparateLogin, fetchScheduleRuns, listSchedules } from "../api/operator";
 import { makeSchedule } from "./fixtures/schedules";
@@ -33,14 +34,20 @@ afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.clearAllM
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
+let showIn: (sessionId: string) => Promise<void>;
 async function show() {
-  component = mount(SessionLogins, {
-    target: document.body,
-    props: {
-      sessionId: "s1", agentId: "writer", agents: [{ id: "writer", display_name: "Writer" }],
-      openChannel: () => ({ onSignal: (handler) => { signal = handler; }, onReconnect: () => {}, close: () => {} }),
-    },
-  }) as typeof component;
+  const shown = writable("s1");
+  const session = fromStore(shown);
+  const props = {
+    get sessionId() { return session.current; },
+    agentId: "writer", agents: [{ id: "writer", display_name: "Writer" }],
+    openChannel: () => ({ onSignal: (handler: typeof signal) => { signal = handler; }, onReconnect: () => {}, close: () => {} }),
+  };
+  showIn = async (sessionId) => {
+    shown.set(sessionId);
+    await settle();
+  };
+  component = mount(SessionLogins, { target: document.body, props }) as typeof component;
   await settle();
 }
 const button = (label: string) => Array.from(document.querySelectorAll("button"))
@@ -256,4 +263,109 @@ it("closes a draft whose request was answered elsewhere without a word to the ag
   await settle();
   expect(document.querySelector("[role=dialog]")).toBeNull();
   expect(generated.declineLoginRequest).not.toHaveBeenCalled();
+});
+
+it("keeps what was typed while the box is put away or another conversation is open", async () => {
+  const asked = request();
+  vi.mocked(generated.listLoginRequests).mockImplementation(async (session) => ({
+    requests: session === "s2" ? [request({ id: "r2", session_id: "s2", name: "bank" })] : [asked],
+  }) as never);
+  await show();
+  type("half a passw");
+  await settle();
+  button("Later").click();
+  await settle();
+  expect(value()).toBeNull();
+  flushSync(() => component.reopenRequests());
+  await settle();
+  expect(value()!.value).toBe("half a passw");
+
+  await showIn("s2");
+  expect(document.querySelector("[role=dialog]")!.textContent).toContain("bank");
+  expect(value()!.value).toBe("");
+  await showIn("s1");
+  expect(value()!.value).toBe("half a passw");
+
+  // Once it is stored it is kept here no longer.
+  vi.mocked(generated.storeRequestedLogin).mockResolvedValue(request({ state: "stored" }) as never);
+  button("Store login").click();
+  await settle();
+  await showIn("s2");
+  await showIn("s1");
+  expect(value()!.value).toBe("");
+});
+
+it("restores each conversation’s own login when switching between two unfinished drafts", async () => {
+  function begin(name: string, password: string) {
+    flushSync(() => component.open());
+    const input = document.querySelector<HTMLInputElement>('input[placeholder="Work mail"]')!;
+    input.value = name;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    type(password);
+  }
+
+  await show();
+  begin("mail", "first password");
+  choose("Keep it", "conversation");
+  await showIn("s2");
+  begin("calendar", "second password");
+  await settle();
+
+  await showIn("s1");
+  expect(value()?.value).toBe("first password");
+  type("finished password");
+  await settle();
+  await showIn("s2");
+  expect(value()?.value).toBe("second password");
+  await showIn("s1");
+  vi.mocked(createSeparateLogin).mockResolvedValue({} as never);
+  button("Store login").click();
+  await settle();
+  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({
+    name: "mail", value: "finished password",
+    details: expect.objectContaining({ kept_until: { kind: "conversation", session_id: "s1" } }),
+  }));
+  await showIn("s2");
+  expect(value()?.value).toBe("second password");
+});
+
+it("keeps a login being added unasked while another conversation is open", async () => {
+  await show();
+  flushSync(() => component.open());
+  await settle();
+  type("half a passw");
+  await settle();
+  await showIn("s2");
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+  await showIn("s1");
+  expect(document.querySelector("[role=dialog]")!.getAttribute("aria-label")).toBe("Add a login");
+  expect(value()!.value).toBe("half a passw");
+  button("Cancel").click();
+  await settle();
+  flushSync(() => component.open());
+  await settle();
+  expect(value()!.value).toBe("");
+});
+
+it("shows an error from letting an agent use a login with that request alone", async () => {
+  const already_stored = {
+    id: "l1", name: "Mail", material_kind: "password", scope_kind: "global", details: { agents: ["diary"] },
+  };
+  const second = request({ id: "r2", name: "bank" });
+  asks(request(), second);
+  await show();
+  type("s3cret");
+  await settle();
+  asks(request({ already_stored }), second);
+  signal({ type: "session_updated", session_id: "s1" } as ServerEvent);
+  await settle();
+  vi.mocked(generated.allowStoredLogin).mockRejectedValue(new Error("The login has changed."));
+  button("Let Writer use Mail").click();
+  await settle();
+  expect(document.querySelector("[role=alert]")!.textContent).toContain("The login has changed.");
+  vi.mocked(generated.declineLoginRequest).mockResolvedValue(request({ state: "declined" }) as never);
+  button("Don’t store it").click();
+  await settle();
+  expect(document.querySelector("[role=dialog]")!.textContent).toContain("bank");
+  expect(document.querySelector("[role=alert]")).toBeNull();
 });

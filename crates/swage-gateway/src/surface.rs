@@ -17,7 +17,7 @@
 
 use axum::extract::{Query, State};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -471,7 +471,14 @@ pub async fn update_library_entry(
         // Who made the change; the store adds what the entry had and has.
         metadata: author.signed(json!({})),
     };
+    if request.tags.is_some() && (request.add_tags.is_some() || request.remove_tags.is_some()) {
+        return Err(GatewayError::ValidationError(
+            "replace the tag list or change individual tags in one request".into(),
+        ));
+    }
     let change = LibraryEntryChange {
+        add_tags: normalised_tags(request.add_tags.as_deref().unwrap_or_default()),
+        remove_tags: normalised_tags(request.remove_tags.as_deref().unwrap_or_default()),
         name: name.map(str::to_owned),
         description: description.map(str::to_owned),
         tags: request.tags.as_deref().map(normalised_tags),
@@ -901,43 +908,30 @@ pub async fn delete_surface_module(
     let author = author.into();
     let surface = surface_or_invalid(state, surface_id).await?;
     module_on_surface(state, &surface, module_id).await?;
+    // The event holds the whole of what went: it is what the module is put
+    // back from, so neither lands without the other.
+    let signature = author.signed(json!({ "module_id": module_id }));
+    let mut event = surface_event(&surface, "surface_module_deleted", "module removed from");
     let removed = state
         .storage
-        .remove_surface_module(module_id)
+        .remove_surface_module(
+            module_id,
+            Box::new(move |removed| {
+                event.metadata = json!(removed);
+                if let (Some(metadata), Value::Object(signature)) =
+                    (event.metadata.as_object_mut(), signature)
+                {
+                    metadata.extend(signature);
+                }
+                event
+            }),
+        )
         .await?
         .ok_or_else(|| {
             GatewayError::ValidationError(format!(
                 "module {module_id} disappeared during the removal"
             ))
         })?;
-
-    state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: Some(surface.session_id),
-            entity_kind: "surface".into(),
-            entity_id: surface.id.to_string(),
-            event_kind: "surface_module_deleted".into(),
-            summary: format!("module removed from surface: {}", surface.title),
-            metadata: author.signed(json!({
-                "module_id": removed.module.id,
-                "kind": removed.module.kind,
-                "position": removed.module.position,
-                "source": removed.module.source,
-                "annotations": removed
-                    .annotations
-                    .iter()
-                    .map(|annotation| json!({
-                        "id": annotation.id,
-                        "author": annotation.author,
-                        "body": annotation.body,
-                        "tags": annotation.tags,
-                    }))
-                    .collect::<Vec<_>>(),
-            })),
-        })
-        .await?;
 
     let _ = state.broadcast.send(ServerEvent::SurfaceUpdated {
         surface_id: surface.id,
@@ -947,6 +941,83 @@ pub async fn delete_surface_module(
         deleted: true,
         annotations_removed: removed.annotations.len() as u32,
     })
+}
+
+/// An event of `surface`'s history, `did` saying what was done to it; its
+/// metadata is the caller's to fill in.
+fn surface_event(surface: &swage_storage::Surface, event_kind: &str, did: &str) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: Some(surface.session_id),
+        entity_kind: "surface".into(),
+        entity_id: surface.id.to_string(),
+        event_kind: event_kind.into(),
+        summary: format!("{did} surface: {}", surface.title),
+        metadata: Value::Null,
+    }
+}
+
+/// Put a removed module back where it was, with the notes that were on it,
+/// and answer with the surface as it then stands. Asked again, it changes
+/// nothing.
+pub async fn restore_surface_module(
+    state: &AppState,
+    surface_id: Uuid,
+    module_id: Uuid,
+    author: impl Into<Author<'_>>,
+) -> Result<SurfaceResponse, GatewayError> {
+    let author = author.into();
+    let surface = surface_or_invalid(state, surface_id).await?;
+    let event = NewAuditEvent {
+        metadata: author.signed(json!({ "module_id": module_id })),
+        ..surface_event(&surface, "surface_module_restored", "module put back on")
+    };
+    state
+        .storage
+        .restore_surface_module(surface_id, module_id, event)
+        .await?
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "this surface's history holds no removed module with that id to put back".into(),
+            )
+        })?;
+    let _ = state.broadcast.send(ServerEvent::SurfaceUpdated {
+        surface_id,
+        module_id: Some(module_id),
+    });
+    surface_response(state, surface_id).await
+}
+
+/// Put a removed note back on its module as it was. Asked again, it changes
+/// nothing.
+pub async fn restore_surface_annotation(
+    state: &AppState,
+    surface_id: Uuid,
+    annotation_id: Uuid,
+    author: impl Into<Author<'_>>,
+) -> Result<SurfaceAnnotationView, GatewayError> {
+    let author = author.into();
+    let surface = surface_or_invalid(state, surface_id).await?;
+    let event = NewAuditEvent {
+        metadata: author.signed(json!({ "annotation_id": annotation_id })),
+        ..surface_event(&surface, "surface_annotation_restored", "note put back on")
+    };
+    let restored = state
+        .storage
+        .restore_surface_annotation(surface_id, annotation_id, event)
+        .await?
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "the note cannot be put back: the module it was on is no longer on this surface, \
+                 or the surface's history holds no such note"
+                    .into(),
+            )
+        })?;
+    let _ = state.broadcast.send(ServerEvent::SurfaceUpdated {
+        surface_id,
+        module_id: Some(restored.module_id),
+    });
+    Ok(annotation_view(restored))
 }
 
 /// Place a module at a position among its surface's modules — 0 first, past
@@ -1138,8 +1209,7 @@ pub async fn update_surface_annotation(
     Ok(annotation_view(updated))
 }
 
-/// Remove an annotation. The trail retains what it said, so the deletion is
-/// recoverable by re-writing the note, never by an undo mechanism.
+/// Remove an annotation. Undo restores the note from the deletion event.
 pub async fn delete_surface_annotation(
     state: &AppState,
     annotation_id: Uuid,
@@ -1178,13 +1248,13 @@ async fn delete_surface_annotation_after_read(
         session_id,
         &existing,
         "surface_annotation_deleted",
-        Some(&existing),
+        None,
         None,
         author,
     );
     if !state
         .storage
-        .delete_surface_annotation_with_audit(existing.clone(), audit_event)
+        .delete_surface_annotation_with_audit(annotation_id, audit_event)
         .await?
     {
         return Err(GatewayError::Storage(StorageError::NotFound {
@@ -1394,6 +1464,26 @@ pub async fn delete_surface_module_handler(
 ) -> Result<Json<DeleteSurfaceModuleResponse>, ApiError> {
     Ok(Json(
         delete_surface_module(&state, surface_id, module_id, &caller).await?,
+    ))
+}
+
+pub async fn restore_surface_module_handler(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path((surface_id, module_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<SurfaceResponse>, ApiError> {
+    Ok(Json(
+        restore_surface_module(&state, surface_id, module_id, &caller).await?,
+    ))
+}
+
+pub async fn restore_surface_annotation_handler(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path((surface_id, annotation_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<SurfaceAnnotationView>, ApiError> {
+    Ok(Json(
+        restore_surface_annotation(&state, surface_id, annotation_id, &caller).await?,
     ))
 }
 
@@ -1801,6 +1891,156 @@ mod tests {
             }
             other => panic!("expected a surface_updated signal, got {other:?}"),
         }
+    }
+
+    /// A removed module is put back as it was: in its place, with its own id,
+    /// revision and delivery, and with each note its author's. Asking twice
+    /// puts back one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_module_is_put_back_whole_and_in_its_place() {
+        let (state, storage, surface_id, first, _) = seeded().await;
+        let append = async |source: &str| {
+            let written = write_surface_module(
+                &state,
+                surface_id,
+                WriteSurfaceModuleRequest {
+                    module_id: None,
+                    kind: None,
+                    source: source.into(),
+                    expected_revision: None,
+                },
+                "gateway",
+                Some(ModuleDelivery::Turn {
+                    turn_id: Uuid::new_v4(),
+                    delivered_at: chrono::Utc::now(),
+                }),
+            )
+            .await
+            .unwrap();
+            appended(written).id
+        };
+        let middle = append("# Middle").await;
+        let last = append("# Last").await;
+        let kept = create_surface_annotation(
+            &state,
+            surface_id,
+            annotation(middle, "by the agent"),
+            "gateway",
+        )
+        .await
+        .unwrap();
+        let resolved =
+            create_surface_annotation(&state, surface_id, annotation(middle, "done"), "user")
+                .await
+                .unwrap();
+        resolve_surface_annotation(&state, surface_id, resolved.id, "user")
+            .await
+            .unwrap();
+        let as_seen = async || {
+            serde_json::to_value(surface_response(&state, surface_id).await.unwrap().modules)
+                .unwrap()
+        };
+        let before = as_seen().await;
+
+        delete_surface_module(&state, surface_id, middle, "user")
+            .await
+            .unwrap();
+        // What was moved since stays where it was put.
+        move_surface_module(
+            &state,
+            surface_id,
+            last,
+            MoveSurfaceModuleRequest { position: 0 },
+            "gateway",
+        )
+        .await
+        .unwrap();
+        let restored = restore_surface_module(&state, surface_id, middle, "user")
+            .await
+            .unwrap();
+        assert_eq!(
+            restored
+                .modules
+                .iter()
+                .map(|module| module.id)
+                .collect::<Vec<_>>(),
+            [middle, last, first],
+            "it goes back before the module it stood before"
+        );
+        move_surface_module(
+            &state,
+            surface_id,
+            last,
+            MoveSurfaceModuleRequest { position: 2 },
+            "gateway",
+        )
+        .await
+        .unwrap();
+        move_surface_module(
+            &state,
+            surface_id,
+            first,
+            MoveSurfaceModuleRequest { position: 0 },
+            "gateway",
+        )
+        .await
+        .unwrap();
+        assert_eq!(as_seen().await, before, "notes, revision and delivery too");
+        assert!(before.to_string().contains(&kept.id.to_string()));
+
+        restore_surface_module(&state, surface_id, middle, "user")
+            .await
+            .unwrap();
+        assert_eq!(as_seen().await, before, "asked again, nothing changes");
+        let recorded = storage.list_audit_events().await.unwrap();
+        let restorations: Vec<_> = recorded
+            .iter()
+            .filter(|event| event.event_kind == "surface_module_restored")
+            .collect();
+        assert_eq!(restorations.len(), 1);
+        assert_eq!(restorations[0].metadata["author"], "user");
+        assert!(
+            restore_surface_module(&state, surface_id, Uuid::new_v4(), "user")
+                .await
+                .is_err()
+        );
+    }
+
+    /// A removed note goes back on its module in its author's name, and not
+    /// where the module itself has gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_note_is_put_back_while_its_module_is_there() {
+        let (state, _, surface_id, module_id, _) = seeded().await;
+        let note = create_surface_annotation(
+            &state,
+            surface_id,
+            annotation(module_id, "check this figure"),
+            "gateway",
+        )
+        .await
+        .unwrap();
+        delete_surface_annotation(&state, note.id, "user")
+            .await
+            .unwrap();
+        let restored = restore_surface_annotation(&state, surface_id, note.id, "user")
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&note).unwrap()
+        );
+
+        delete_surface_annotation(&state, note.id, "user")
+            .await
+            .unwrap();
+        delete_surface_module(&state, surface_id, module_id, "user")
+            .await
+            .unwrap();
+        assert!(
+            restore_surface_annotation(&state, surface_id, note.id, "user")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2224,6 +2464,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn undo_restores_the_edit_made_while_deletion_was_in_flight() {
+        let (state, storage, surface_id, module_id, _) = seeded().await;
+        let note =
+            create_surface_annotation(&state, surface_id, annotation(module_id, "draft"), "user")
+                .await
+                .unwrap();
+        let earlier = storage
+            .get_surface_annotation(note.id)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .update_surface_annotation(note.id, "final", &["ready".into()], "assistant")
+            .await
+            .unwrap();
+        let removed = storage
+            .get_surface_annotation(note.id)
+            .await
+            .unwrap()
+            .unwrap();
+        delete_surface_annotation_after_read(&state, note.id, earlier, "user".into())
+            .await
+            .unwrap();
+        restore_surface_annotation(&state, surface_id, note.id, "user")
+            .await
+            .unwrap();
+        let restored = storage
+            .get_surface_annotation(note.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(json!(restored), json!(removed));
+        let deletion = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_kind == "surface_annotation_deleted")
+            .unwrap();
+        assert_eq!(deletion.metadata["prior_body"], "final");
+        assert_eq!(deletion.metadata["prior_tags"], json!(["ready"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_deletion_audit_rolls_back_the_annotation_removal() {
         let (state, storage, surface_id, module_id, _) = seeded().await;
         let annotation = create_surface_annotation(
@@ -2269,7 +2553,7 @@ mod tests {
 
         assert!(
             storage
-                .delete_surface_annotation_with_audit(existing, audit,)
+                .delete_surface_annotation_with_audit(existing.id, audit)
                 .await
                 .is_err()
         );

@@ -46,9 +46,8 @@ a **Reasoning** entry to read it again. Where there are no calls, open
 **Reasoning** directly. Saved conversations keep these entries too.
 Some providers send only a summary or no readable reasoning at all.
 
-The answer appears as the model writes it, including any registered secret
-it repeats. When the turn ends, the saved answer takes its place, with
-registered secrets masked and with any change a hook made.
+The answer appears as the model writes it. The value of a secret stored in
+Swage is masked in it, and in the reasoning, as they arrive.
 
 When the provider names a tool before it finishes writing the arguments,
 open **Preparing** to see the arguments so far and follow them as they
@@ -84,12 +83,15 @@ choose the topic. You can edit its name and description, choose a starting
 agent, manage folders, default surfaces and tags, browse its sessions and
 adjust its security settings. Renaming a topic keeps its files in place.
 
-Deleting a topic leaves your attached folders alone. Its settings, local
-agents and memory stay under `topics/<slug>` in the Swage data folder.
-The slug is the **Name in addresses** in the topic’s settings. Swage lists
-the folders it kept, including files from schedules or earlier work under
-`scratch/topics/<slug>/sessions`. Creating another topic with the same
-name gives it a fresh folder.
+Deleting a topic stops the work running in it and deletes its sessions with
+their messages and surfaces, its schedules and the session folders Swage made.
+It leaves your attached folders alone, and surfaces saved to the library stay
+there. The topic's settings, local agents and memory stay under
+`topics/<slug>` in the Swage data folder. The slug is the **Name in
+addresses** in the topic’s settings. Swage lists the folders it kept,
+including files from schedules or earlier work under
+`scratch/topics/<slug>/sessions`. Creating another topic with the same name
+gives it a fresh folder.
 
 ## Attach a workspace
 
@@ -98,7 +100,7 @@ An attached folder is available to all sessions in that topic. To keep
 a project separate, choose **New topic** in Settings, give it a name and
 open its **Folders** tab.
 
-The workspaces section shows an empty list and a folder field. Click
+The tab shows an empty list and a folder field. Click
 **Browse folders…** to find the directory you want this topic to work with —
 for example, the project you want agents to know about — or type its full
 path. Browsing shows the folders of the machine the gateway runs on, in the
@@ -108,12 +110,14 @@ gateway runs as, and leaves hidden folders out until you choose **Show
 hidden folders**. It lists any folder that account can read, to anyone who
 can use the gateway, and never the files in one.
 
-**Agents may change files in it** is selected by default. Leave it selected for coding,
-or clear it for a repository the agent should only read. Click **Attach
-the folder**. The first folder you attach to a topic becomes the working
-folder for conversations without an explicit workspace selection. Until a
-trusted working folder is available, tools work in the session's own
-scratch directory.
+**Agents may change files in it** is selected by default. Leave it selected
+for coding, or clear it for a repository the agent should only read. Click
+**Attach folder**. The first folder you attach to a topic becomes the working
+folder for conversations without an explicit workspace selection, and its row
+is marked **the working folder**. To make another folder the working one, ask
+an agent to attach it as the topic's default, detaching it first if it is
+already attached. Until a trusted working folder is available, tools work in
+the session's own scratch directory.
 
 If you move or rename an attached folder, Swage never makes a new one in
 its place. The next message you send brings a notice in the conversation
@@ -145,10 +149,12 @@ instructions or conventions in that file, agents read them alongside the
 global guidance in `~/.swage/AGENTS.md`.
 
 A read-only attachment still blocks writes unless a more specific trusted
-writable attachment governs the path. A remembered answer cannot override
-the read-only restriction, and neither can handing the work on: an agent
-given work in a folder has there what the nearest attached folder gives, in
-its commands and its file tools, whoever handed it the work.
+writable attachment governs the path. A remembered answer cannot override the
+read-only restriction, and neither can handing the work on: an agent given
+work in a folder has there what the nearest attached folder gives, in its
+commands and its file tools, whoever handed it the work. Commands are held to
+this by the sandbox, so a command run without it, as in an **Unrestricted**
+session, can still write there.
 
 [Agents and permissions](agents-and-permissions.md#operator-guidance-agentsmd)
 explains how workspace guidance layers into the full instruction chain and
@@ -157,18 +163,21 @@ what happens when multiple workspaces are attached.
 ## Stop trusting or detach
 
 Trust is reversible. **Stop trusting** marks the workspace untrusted without
-removing the attachment: from the next turn the topic's agents get no file
-access to it and its `AGENTS.md` is no longer read. A turn already running
-when you stop trusting it keeps the folder for its file tools until it ends,
-but its sandboxed commands lose it at once. **Trust** on an untrusted row
+removing the attachment. File tools and sandboxed commands lose that access
+at their next call, including in a running turn. The next turn also stops
+reading the folder's `AGENTS.md`. **Trust** on an untrusted row
 restores the configured access.
 
-**Detach** removes the workspace from the topic entirely, without touching
-the directory. You can detach the workspace sessions are working in: their
-next turns work in the topic's remaining default workspace, or in their
-scratch directory if there is none, and no other attachment becomes the
-default on its own. A turn already working in a folder you detach, or stop
-trusting, has its next sandboxed command refused.
+**Detach** removes the workspace from the topic entirely, without touching the
+directory. You can detach the workspace sessions are working in: their next
+turns work in the topic's remaining default workspace, or in their scratch
+directory if there is none, and no other attachment becomes the default on its
+own. Detaching a folder or stopping trust removes the access that attachment
+gave. A parent folder you trust or a separate permission you gave in answer
+to a question may still cover it. If that leaves only read access, sandboxed
+commands can still run there and read files, but cannot write to them.
+Without read access to the working folder, the next sandboxed command is
+refused. File tools ask for access if they need the folder again.
 
 ## Choose an agent
 

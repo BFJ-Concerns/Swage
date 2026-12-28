@@ -34,6 +34,7 @@
   let error = $state<string | null>(null);
   let notice = $state("");
 
+  const isAKeyFile = (id: string) => secrets.some((secret) => secret.id === id && secret.material_kind === "ssh_key");
   const takesAValue = (id: string) => secrets.some((secret) => secret.id === id && (secret.backend_kind === "managed" || secret.in_own_store));
 
   async function change<T>(act: () => Promise<T>, done: string | ((came: T) => string), failed: string, finished?: () => void): Promise<void> {
@@ -103,7 +104,11 @@
             </div>
             {#if problem.secret_id in replacements}
               <form class="actions" inert={busy} onsubmit={(event) => replace(event, problem)}>
-                <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${problem.name}`} bind:value={replacements[problem.secret_id]} {@attach (field) => field.focus()} />
+                {#if isAKeyFile(problem.secret_id)}
+                  <textarea class="input mono" rows="4" autocomplete="off" spellcheck="false" aria-label={`New value for ${problem.name}`} bind:value={replacements[problem.secret_id]} {@attach (field) => field.focus()}></textarea>
+                {:else}
+                  <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${problem.name}`} bind:value={replacements[problem.secret_id]} {@attach (field) => field.focus()} />
+                {/if}
                 <button type="submit" class="btn small primary" disabled={busy || !replacements[problem.secret_id]}>Save</button>
                 <button type="button" class="btn small" disabled={busy} onclick={() => stopReplacing(problem.secret_id)}>Cancel</button>
                 {#if replacements[problem.secret_id]}<small>The new value is not saved until you choose “Save”.</small>{/if}

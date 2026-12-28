@@ -755,6 +755,7 @@ async fn run_curator_pass(
     let input = swage_protocol::plugin::isolate::CuratorInput {
         brief: brief.clone(),
     };
+    let filled_by = body.as_ref().map(PluginSlot::served_as);
     let visited = async {
         let answered = match body {
             Some(slot) => {
@@ -807,7 +808,7 @@ async fn run_curator_pass(
             {
                 return Err(GatewayError::ValidationError(format!(
                     "{}: the curator slot's answer does not match the pass its turn recorded",
-                    pass.served.served
+                    filled_by.as_deref().unwrap_or_default()
                 )));
             }
         }
@@ -898,11 +899,13 @@ async fn record_body_visit(
             step,
         },
         crate::turn_graph::steps::StepRecord {
+            source: None,
             session_id: pass.session_id,
             turn_id: pass.turn_id,
             site: TurnSlot::Curator.as_str(),
             implementation: Some(&served.served),
             fallback: served.fallback.as_deref(),
+            location: None,
             input: Some(&json!(input)),
             failures: None,
             cancellation: None,
@@ -1026,7 +1029,7 @@ async fn curator_body(
         MEMORY_CURATOR_AGENT_ID,
         &state.config_root,
     );
-    match crate::plugin::slot::slot_for_plugin(state, &draw.name, &context, Some(topic_id)) {
+    match crate::plugin::slot::slot_for_draw(state, &draw, &context, Some(topic_id)) {
         Ok(mut slot) => {
             slot.use_provider(state, provider);
             slot.serve_turn(&crate::plugin::slot::ServingTurn {
@@ -1281,7 +1284,7 @@ impl CuratorSteps {
             let input = serde_json::to_value(CuratorInput { brief }).expect("curator input");
             brief = self
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let input: CuratorInput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     if input.brief.trim().is_empty() {
@@ -1316,7 +1319,7 @@ impl CuratorSteps {
             .expect("curator output");
             let edited = self
                 .runner
-                .transform(call, input, |value| {
+                .transform(call, None, input, |value| {
                     let output: CuratorOutput =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     if output.curator_session_id != pass.curator_session_id
@@ -2709,6 +2712,12 @@ mod tests {
         assert!(steps.iter().all(|event| event.metadata["site"] == "curator"
             && event.metadata["revision"] == revision.revision
             && event.metadata["turn_id"] == json!(pass.turn_id)));
+        let changes = crate::turn::changes::turn_changes(&state, pass.turn_id, &[], false)
+            .await
+            .unwrap();
+        use swage_protocol::client::context::TurnChangePart;
+        let changed: Vec<_> = changes.iter().map(|change| change.changed).collect();
+        assert_eq!(changed, [TurnChangePart::Message, TurnChangePart::Reply]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

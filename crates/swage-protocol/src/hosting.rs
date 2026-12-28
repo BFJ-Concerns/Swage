@@ -151,6 +151,9 @@ pub struct OperatorSessionSummary {
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     pub message_preview: Option<String>,
+    /// The first non-empty message the person sent, for naming the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_message: Option<String>,
     pub has_interrupted_turn: bool,
     pub has_active_connection: bool,
     pub has_running_turn: bool,
@@ -158,25 +161,15 @@ pub struct OperatorSessionSummary {
     pub awaiting_approval: bool,
     pub ending: Option<OperatorSessionEnding>,
     pub agent_id: String,
+    /// What the agent is called, a workflow's worker with no agent of its
+    /// own included.
+    pub agent_display_name: String,
     pub parent_session_id: Option<Uuid>,
     /// The schedule or workflow run that opened this session, when applicable.
     pub source: Option<String>,
     /// The workflow run this session is a worker of, when it is one.
-    pub workflow_worker: Option<OperatorWorkflowWorker>,
+    pub workflow_worker: Option<crate::client::conversation::SessionWorkflowWorker>,
     pub activity: String,
-}
-
-/// The workflow run a session works for, and what the run has it do.
-#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
-#[ts(optional_fields = nullable)]
-pub struct OperatorWorkflowWorker {
-    pub run_id: Uuid,
-    pub run_name: String,
-    /// What the run was started with, as its own summary gives it.
-    pub run_given: Option<String>,
-    /// What the workflow calls the piece of work the session is doing, or
-    /// did last. Absent where the workflow gave it no name.
-    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -193,6 +186,17 @@ pub struct OperatorDeviceSummary {
     pub disconnected_at: Option<DateTime<Utc>>,
 }
 
+/// A question a workflow run has asked and nobody has answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorWorkflowQuestion {
+    /// The workflow's own name for where in its work the question arose.
+    pub stage: Option<String>,
+    /// What is asked, in a line; the run's page has it whole. Absent where
+    /// the workflow gave the question no words.
+    pub asks: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct OperatorWorkflowRunSummary {
@@ -200,6 +204,8 @@ pub struct OperatorWorkflowRunSummary {
     pub name: String,
     pub state: String,
     pub agent_id: Option<String>,
+    /// What the agent that started the run is called.
+    pub agent_display_name: Option<String>,
     pub parent_session_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
     pub activity: String,
@@ -207,6 +213,8 @@ pub struct OperatorWorkflowRunSummary {
     /// What the run was started with, in a line. Absent where it was started
     /// with nothing.
     pub given: Option<String>,
+    /// What the run is waiting to be told, first asked first.
+    pub questions: Vec<OperatorWorkflowQuestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -749,6 +757,9 @@ pub struct ModelCallView {
 pub struct ModelCallSession {
     pub id: Uuid,
     pub agent_id: String,
+    /// What the agent is called, a workflow's worker with no agent of its
+    /// own included.
+    pub agent_display_name: String,
     /// What opened the session: for work the asked-about session set going,
     /// the delegation, workflow run or memory pass that led to it.
     pub origin: crate::client::conversation::SessionOrigin,
@@ -1015,6 +1026,10 @@ pub struct EffectiveAgentDefinitionResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub tools_without_effect: Vec<crate::client::context::ToolWithoutEffect>,
+    /// Deny entries that match no tool here, even through a bundle or pattern.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub unmatched_denials: Vec<String>,
     pub skills: Vec<String>,
     #[ts(optional, type = "unknown")]
     pub output_schema: Option<serde_json::Value>,
@@ -1450,13 +1465,27 @@ pub struct CreateSecretRequest {
     pub details: LoginDetails,
 }
 
+/// The header, set to anything, with which `POST /api/secrets` adds a login
+/// that nobody asked for. An addition that would answer an agent's waiting
+/// request is then refused. Without it, the login answers the request.
+pub const SEPARATE_LOGIN_HEADER: &str = "x-swage-separate-login";
+
+/// The header that carries, to `PUT /api/secrets/{id}/details`, the
+/// `updated_at` the secret had when it was read. The change is refused where
+/// the secret has changed since. Without it, the change is made whatever the
+/// secret has become.
+pub const SECRET_VERSION_HEADER: &str = "x-swage-secret-version";
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RotateSecretRequest {
-    /// The new value, for a `managed` secret.
+    /// The new value, for a `managed` secret and for a login that was saved in
+    /// the person's own password store. That login's value is saved there
+    /// again, in an entry of its own, and the secret is read from it.
     pub value: Option<String>,
     /// Where an `env`, `file` or `command` secret is read from now on. An
-    /// agent cannot change it.
+    /// agent cannot change it, and it is refused for a login that was saved in
+    /// the person's own password store, which stays there.
     pub external_reference: Option<String>,
     /// Replaces the notes kept with the secret; left out, they stay.
     #[ts(optional, type = "unknown | null")]
@@ -1549,7 +1578,8 @@ pub struct SecretResponse {
 #[ts(optional_fields = nullable)]
 pub struct SecretListResponse {
     pub secrets: Vec<SecretResponse>,
-    /// The active secrets among them that need the person's attention.
+    /// The active secrets among them that need the person's attention, and what
+    /// may be left in the person's own password store.
     pub problems: Vec<SecretProblem>,
     pub managed_backend: ManagedSecretEncryptionDiagnostics,
 }
@@ -1571,9 +1601,12 @@ pub enum SecretProblemKind {
     Unreadable,
     /// Its value is so short that it is left as it is wherever it appears.
     TooShortToHide,
-    /// It was kept only until a time that has come, and nothing can use it,
-    /// but its value is still in the person's own password store: the
-    /// commands that work the store have changed since it was saved there.
+    /// A value is left in the person's own password store, or may be. Either a
+    /// login's time has come and the commands that work the store have changed
+    /// since it was saved, so it was not removed. Or the login was removed,
+    /// replaced or not saved to the end, and its entry could not be seen to
+    /// go; `secret_id` is then the notice's own, and removing that clears the
+    /// notice.
     LeftInOwnStore,
 }
 

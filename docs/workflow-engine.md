@@ -11,11 +11,17 @@ saved script (see [Starting a first run](#starting-a-first-run)), follow it
 on the **Activity** page, and read what it did on its run page
 (`/workflow-runs/{id}`) or from `GET /api/workflow-runs/{id}`.
 
-Under *Running*, **Activity** lists the runs in the order they started, each
-with what it was given (its `args`, in a line) and when it started, so two runs
-of one workflow can be told apart. Its workers are listed under it, each by the
-`label` its call gave it, or by its latest message where the call gave none.
-Open a worker to read its reasoning, calls and text as it writes them.
+Under *Running*, **Activity** lists the runs whose scripts are running, in the
+order they started, each with what it was given (its `args`, in a line) and
+when it started, so two runs of one workflow can be told apart. Its workers
+are listed under it, each by the `label` its call gave it, or by its latest
+message where the call gave none. Open a worker to read its reasoning, calls
+and text as it writes them.
+
+A run that has asked a question is under *Waiting on you*, with what it asks
+and a way to its page to answer it. It stays there until somebody answers or
+the run ends. A run parked on anything else, such as a timer, is under
+*Waiting workflows*.
 
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left
@@ -23,13 +29,12 @@ off when it resumes, without repeating finished work. The live budget
 reads are the exception; see [Budget reads](#budget-reads).
 
 When your agent starts a run, its card in the conversation follows its
-progress. **Stop** ends the reply and leaves the run going. If you want to
-end that run too, choose **Cancel run** beside the notice. If the agent
-starts a run and gets back a progress update, Swage adds a message with
-a link to the result when the run ends, even if it finishes while the
-agent is still replying. The message does not start another reply.
-The run page names the model that answered each
-worker call where Swage recorded one.
+progress. **Stop** ends the reply and leaves the run going. A notice in the
+conversation then says that the run was still in progress, with **Cancel run**
+beside it to end the run too. If the agent goes on without waiting for the run
+to finish, a message with a link to the run appears when it ends, even while
+the agent is still replying. It does not start another reply. The run page
+names the model that answered each worker call where Swage recorded one.
 
 ## Run lifecycle
 
@@ -44,16 +49,16 @@ A run progresses through these states:
 | `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
 | `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page shows each open hold and takes its answer). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
-Start a run over HTTP with inline source
-(`POST /api/topics/{id}/workflow-runs`) or a saved script
-(`POST /api/workflow-scripts/{id}/runs`). Agent dispatch and a saved workflow
-configured for the turn graph's succession slot also start runs. These paths
-check the budget, are refused while four runs are already active, and
-record the run before it starts. Composed child runs and resumed runs are
-not held to that limit, and starts that arrive together can all pass the
-check, so more than four runs can be active. Nothing stops the extra runs:
-the count falls only as runs park or end, and until it is below four again
-new starts are refused.
+Start a run over HTTP with inline source (`POST
+/api/topics/{id}/workflow-runs`) or a saved script (`POST
+/api/workflow-scripts/{id}/runs`). An agent can start one, and so can a [turn
+graph](interfaces-and-tooling.md#the-turn-graph) that has a saved workflow as
+its succession slot or as a step beside another slot. These paths check the
+budget, are refused while four runs are already active, and record the run
+before it starts. Composed child runs and resumed runs are not held to that
+limit, and starts that arrive together can all pass the check, so more than
+four runs can be active. Nothing stops the extra runs: the count falls only as
+runs park or end, and until it is below four again new starts are refused.
 
 Interrupted runs replay their journal on resume. A completed run exposes
 its output; a failed run exposes its error and handover.
@@ -76,19 +81,20 @@ curl -X POST http://127.0.0.1:3000/api/topics/<topic-id>/workflow-runs \
 ```
 
 The response is the new run, with its `id`. Read `run.state`,
-`run.final_output` and `run.terminal_account` from the response to
-`GET /api/workflow-runs/<run-id>`, or open
-`/workflow-runs/<run-id>` in the web UI. To keep a script, save it with
-`POST /api/topics/<topic-id>/workflow-scripts` (`name`, `description`,
-`source`); the response carries the script's `id`. Start it with
-`POST /api/workflow-scripts/<script-id>/runs` and a body of
-`{ "args": … }`.
+`run.final_output` and `run.terminal_account` from the response to `GET
+/api/workflow-runs/<run-id>`, or open `/workflow-runs/<run-id>` in the web UI.
+To keep a script, save it with `POST /api/topics/<topic-id>/workflow-scripts`
+(`name`, `description`, `source`); the response carries the script's `id`. The
+name takes up to 64 letters, digits, `-` and `_`, and must be new to the
+topic. Start it with `POST /api/workflow-scripts/<script-id>/runs` and a body
+of `{ "args": … }`.
 
 ## Scripts
 
-Each workflow runs in its own V8 isolate. Scripts use the workflow API to
-wait on timers and obtain external values. `Math.random`
-and host-locale methods such as `toLocaleString()` throw
+Each workflow runs in its own V8 isolate. Scripts use the workflow API to wait
+on timers and obtain external values. The script has no clock: `Date`, `Intl`
+and `Temporal` are not defined, so give it the time in `args` where it needs
+one. `Math.random` and host-locale methods such as `toLocaleString()` throw
 `NondeterministicCallError`. Replay uses the journal to repeat the same
 sequence of host calls.
 
@@ -106,10 +112,13 @@ Reaching a limit stops the script and fails the run. The audit trail records
 
 A script may open with a `export const meta = { ... };` header declaring
 portable metadata: `name`, `description`, `task` (an opaque identity for
-grouping runs of the same task), and `argumentSchema` (a JSON Schema
-for validating arguments). The gateway checks the declared schema before
-starting a run, including inline runs, child calls and saved succession
-workflows. The engine runs the script body with the original arguments.
+grouping runs of the same task), and `argumentSchema` (a JSON Schema for
+validating arguments). The values are read as JSON, so write strings in double
+quotes. A `name`, `description` or `task` in single quotes is ignored, and an
+`argumentSchema` that is not strict JSON is refused. The gateway checks the
+declared schema before starting a run, including inline runs, child calls and
+workflows a turn graph runs. The engine runs the script body with the original
+arguments.
 
 When saving by name, a script's `meta.name` takes precedence over the name
 supplied with the draft, and the header's `description` over the supplied
@@ -121,7 +130,11 @@ carries a description alone sets that description.
 A script may open with `export const defaults = { ... };` to set default
 options (agent name, model, schema) merged into every `agent()` and
 `agentStart()` call. Call-site values override; unset fields fall through to
-the default.
+the default, and `null` at the call clears it. A [held worker](#held-workers)
+takes the options that make it from the header as it opens, and each `send()`
+takes only those of a turn, such as `schema` and `timeoutMs`. A call that
+[continues an earlier worker](#worker-session-continuity) is not asked to
+change what that worker started with.
 
 ### Choosing worker models
 
@@ -150,9 +163,7 @@ name models of two families to have the check cross families. Its
 `cross_family` is `true` only where both sides' work came back for each piece
 they were both given, from models of known families that differ. A piece only
 one reader answered for, or one where another family's model stood in, does
-not make it true. `grounding`
-clears a candidate to shed only where the models that answered as its finder
-and its verifier were of different families.
+not make it true.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
@@ -174,10 +185,10 @@ runs on that model instead, and an agent whose definition marks its work light
 runs on the [Light work model](interfaces-and-tooling.md#the-light-work-model)
 where one is chosen. In a run no conversation started, such a call runs on the
 topic's Default where the conversation's model would have served it: the
-installation's, unless the topic's own configuration names another. The run stays in
-the saved workflow's execution scope. Read the captured keys under
-`run.models` in the run detail response, or under `metadata.models` in the
-`workflow_run` start event.
+installation's, unless the topic's own configuration names another. A run a
+conversation starts belongs to that conversation's topic, whichever topic the
+workflow is saved in. Read the captured keys under `run.models` in the run
+detail response, or under `metadata.models` in the `workflow_run` start event.
 
 ### Saying which model did the work
 
@@ -246,9 +257,9 @@ arrives at the same counts.
 Await `agent(prompt, options)` to get the agent's output. `agentStart(prompt, options)` dispatches a call
 and returns a handle immediately. Await its `.result` promise to get the same
 result as `agent()`. On success the handle sets `.done` and updates
-`.session`, `.answeredBy` and `.workingDirectory` from the response. The latter is the
-host-resolved directory where the child ran, including a provisioned isolated
-worktree. `wait({ watches, timerMs })` races a set of handles against a
+`.session`, `.answeredBy` and `.workingDirectory` from the response.
+`.workingDirectory` is the directory the child ran in, a worktree made for it
+included. `wait({ watches, timerMs })` races a set of handles against a
 journalled timer and reports the first handle to complete or the timer
 when it fires first.
 
@@ -270,7 +281,7 @@ Every option may be left out:
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
 | `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
-| `tools` | array of tool names | the worker's grants | Narrows the worker to these tools. It never adds one the worker was not granted, and a call that continues a session keeps the list it began with |
+| `tools` | array of tool names | the worker's grants | Narrows the worker to these tools. It never adds one the worker was not granted, and a call that continues a session is refused if it gives another list |
 | `skills` | array of skill names | none | Skills loaded before the worker starts |
 | `cwd` | path | the worker's own | The worker's directory, inside the folders the run was granted |
 | `isolation` | `"worktree"` | none | Runs the worker in a fresh git worktree of the repository `cwd` names, so `cwd` is needed too |
@@ -294,7 +305,9 @@ given.
 
 Use `session()` when several stages should return to the same worker and keep
 its accumulated conversation. Creation fixes the worker's agent, tools,
-skills, model or role, effort, working directory, and isolation. The model and effort
+skills, model or role, effort, working directory, isolation, and the
+`elements`, `variables` and `assembly` its context is made of. Pass `null` for
+one the script's `defaults` set and the worker should not have. The model and effort
 are resolved when the worker opens, so a later settings change cannot move the
 conversation to another route. Per-turn controls remain separate:
 
@@ -319,10 +332,11 @@ authority is checked again for every turn even though the requested tools and
 skills stay fixed.
 
 `staleness()` returns `{stale, idleMs, thresholdMs, route}`. It measures idle
-time from the last completed turn against the worker route's configured
-threshold. A `stale` value of `null` means the route has no threshold, so the
-verdict is unknown rather than fresh. The reading is journalled and therefore
-replays identically.
+time from the last completed turn against the worker route's threshold,
+`worker_staleness_threshold_ms` on the provider's entry in `config.toml`,
+which is unset by default. A `stale` value of `null` means the route has no
+threshold, so the verdict is unknown rather than fresh. The reading is
+journalled and therefore replays identically.
 
 Call `close()` when the work is finished. Swage also closes open workers when
 the run returns, throws, or is cancelled; parking retains them so the run can
@@ -348,15 +362,17 @@ turn, budget and other call failures reject the promise.
 `agent()`, `agentStart()`, and `session()` accept `fallbackModel`, a catalogue
 model id. For a held worker it is a creation-only option, fixed with the rest
 of the worker's execution envelope. It is used only when the requested model
-is unavailable or the provider refuses or fails it before output; schema
-exhaustion and failures after output still return the established `null` result
-or throw. The completed call record's `served_model` names the model that
-actually served the call, and its `served_family` that model's family where
-it is known. Continuation calls ignore `fallbackModel` and never
-make a fallback attempt. A continued worker stays on the model it opened on,
-or on the fallback that served it, whatever its task, its agent or the
-Default names by then. If that model has since been switched off or removed,
-or its key now names another model, the turn is refused by the model's name.
+is unavailable or the provider refuses or fails it before any output or tool
+call. `session()` is refused where either model is unavailable, so a held
+worker's fallback serves only a failure on its first turn. Schema exhaustion
+and later failures still return the established `null` result or throw. The
+completed call record's `served_model` names the model that actually served
+the call, and its `served_family` that model's family where it is known.
+Continuation calls ignore `fallbackModel` and never make a fallback attempt. A
+continued worker stays on the model it opened on, or on the fallback that
+served it, whatever its task, its agent or the Default names by then. If that
+model has since been switched off or removed, or its key now names another
+model, the turn is refused by the model's name.
 
 ### Effort floor
 
@@ -364,15 +380,16 @@ or its key now names another model, the turn is refused by the model's name.
 accepts being served at, in the same vocabulary as `effort`. The gateway
 resolves the call's effort against the model it would run on before any worker
 starts, and refuses the call with an `EffortFloorError` naming the shortfall
-in three cases. The level the model would serve is below the floor: the
-level asked for is itself lower, or the model lacks it and clamps it to a
-lower one. No effort is found: the call sets none, a continued worker's
-session recorded none, and the model has no default effort, of its own or
-from its provider's listing. Or the model takes no effort setting at all. The refusal
-is journalled with the call, and no provider request is made. The
-`model_list` tool gives each catalogue model's `effort_levels`, the levels it
-serves as asked. A declared `fallbackModel` that serves the call is not
-checked against the floor.
+in four cases. The level the model would serve is below the floor: the level
+asked for is itself lower, or the model lacks it and clamps it to a lower one.
+No effort is found: the call sets none, a continued worker's session recorded
+none, and the model has no default effort, of its own or from its provider's
+listing. Or the model takes no effort setting at all, or only switches its
+reasoning on and off, which meets no floor above `off`. The refusal is
+journalled with the call, and no provider request is made. The `model_list`
+tool gives each catalogue model's `effort_levels`, the levels it serves as
+asked. A declared `fallbackModel` that serves the call is not checked against
+the floor.
 
 ### Composition
 
@@ -418,28 +435,33 @@ looks for the delivered document first.
 
 ### Utilities
 
-`parallel(thunks)` runs thunks concurrently; a thunk whose worker fails
-collapses to `null` rather than aborting the batch. `pipeline(items,
-...stages)` chains stages per item with no cross-item barrier — an item whose
-worker fails stops at its failing stage while others continue.
+`parallel(thunks)` runs thunks concurrently; a thunk that throws collapses to
+`null` rather than aborting the batch. `pipeline(items, ...stages)` chains
+stages per item with no cross-item barrier — an item whose stage throws stops
+there, as `null`, while others continue. Each stage is called as
+`stage(previous, item, index)`, where `previous` is the item itself for the
+first. A budget refusal or a mistake in the script's own code counts as
+throwing too: the reason is in the run's log.
 
 Author errors are the exception to that swallowing. An unknown agent option
 (`UnknownAgentOptionError`), an empty `agent` (`AgentRequiredError`), an
 invalid option value (`InvalidAgentOptionError`), an invalid prompt
 (`InvalidAgentPromptError`), a schema that does not compile
 (`InvalidAgentSchemaError`), an unresolvable `workflow()` reference
-(`WorkflowReferenceError`), and non-JSON `workflow()` arguments
+(`WorkflowReferenceError`), and `workflow()` arguments that are not JSON,
+break the child's `argumentSchema` or name a model the child cannot use
 (`WorkflowArgumentsError`) are all raised before the call spawns anything;
 inside `parallel` or `pipeline` they propagate out and fail the run, so a
 broken call is never reported as a failed worker slot.
 
 ## Journal and replay
 
-The gateway stores a `started` intent before a journalled host call begins.
-It settles the row as `completed` or `failed`. When cancellation
-settles an open entry, the gateway stores it as `failed` with termination
-metadata and shows it as `cut_short` in the run detail. If the gateway crashes
-before settlement, replay re-executes work whose row is still `started`.
+The gateway stores a `started` intent before a journalled host call begins. It
+settles the row as `completed` or `failed`. When the run ends, however it
+ends, the gateway settles each entry still open as `failed` with the reason it
+was cut off, and shows it as `cut_short` in the run detail. If the gateway
+crashes before settlement, replay re-executes work whose row is still
+`started`.
 
 ### Replay matching
 
@@ -462,7 +484,7 @@ moment a call failed can take a different branch on replay.
 
 An armed timer has a `started` entry in the journal. It becomes `completed`
 only if the timer wins its `wait()`; a timer that lost to a worker finishing
-stays `started`.
+stays `started` until the run ends, and is then shown as `cut_short`.
 
 ## Budget partitions
 
@@ -538,11 +560,13 @@ ledgers and a capped top-level ledger refuse further admissions with
 an `AgentCallError` whose message starts with `BudgetUsageUnavailableError:`.
 An uncapped top-level ledger can still admit calls. Replay uses the same per-attempt charges.
 
-A declared fallback is checked against its route and charged separately.
-If its ledger refuses it, the workflow receives an `AgentCallError` with
-the first provider's failure followed by the refusal. The refusal leaves
-wind-down as it was. A ledger with no closing reserve refuses exhausted
-admissions with `BudgetExceededError`.
+A declared fallback is checked against its route and charged separately. If
+its ledger refuses it, the workflow receives an `AgentCallError` with the
+first provider's failure followed by the refusal. The refusal leaves wind-down
+as it was. Where the requested model could not be tried at all, because it is
+unknown or switched off, the fallback is admitted as the call itself would be,
+so an exhausted ledger gives a budget error. A ledger with no closing reserve
+refuses exhausted admissions with `BudgetExceededError`.
 
 `budgetSnapshot()` returns balances for configured routes in its
 `per_route` map. Each entry reports `spent`, `remaining`,
@@ -589,11 +613,10 @@ Wind-down triggers when a new agent call or a journalled `budgetSnapshot()`
 finds the working partition's remaining capacity has dropped below the working
 estimate, one equal share of the working partition, and the `closing_limit`
 latches to `spent + reserved_closing_tokens`. When an agent call triggers it,
-a `wind_down` journal entry is written with a budget reading and that call is
-refused with `BudgetWindDownError`. When `budgetSnapshot()` triggers it, the
-snapshot's own `budget` entry records the reading with `winding_down: true`
-and the snapshot succeeds; the next agent call is admitted against the closing
-allowance.
+a `wind_down` journal entry is written with a budget reading. When
+`budgetSnapshot()` triggers it, the snapshot's own `budget` entry records the
+reading with `winding_down: true` and the snapshot succeeds; the next agent
+call is admitted against the closing allowance.
 
 After wind-down, new agent calls are admitted against `closing_limit` rather
 than `max_total_tokens`. When the closing partition is also exhausted, calls
@@ -699,12 +722,23 @@ The page shows the whole question, including a structured restatement or
 review. The script checks the answer itself. A supplied note must be text.
 The page shows the answer as sent until the script has read it.
 
-In Assembly triage, choose an action beside each finding you want to
-address. **Fix** requests repairs and another review. To land, accept each
-severe finding with a note. A contract question requires parking the run.
-The page shows the recorded actions and reasons beside the findings. A
-fresh round has its own choices. For other event formats, post the event
-yourself or ask an agent.
+Assembly is a shipped skill, switched off until you switch it on, whose
+workflows build a piece of work and have it reviewed. When a review has
+findings, the run asks you what to do. Choose one of these beside each
+finding:
+
+- **Fix** sends it back to be repaired and reviewed again, after which the run
+  asks you afresh.
+- **Accept with a note** leaves it as it is, with your reason on record.
+- **Contract question** says it can't be settled without a decision about what
+  was asked for.
+
+Then choose an answer for the whole. **fix** starts the repairs. **land**
+finishes the work, once each severe finding is accepted with a note. **park**
+stops the run there, and is the only answer that goes with a contract
+question. The page shows what was chosen, and why, beside each finding.
+
+For events in any other form, post the event yourself or ask an agent.
 
 ### Wake-gate evaluation
 
@@ -722,13 +756,16 @@ gate without `criteria` is refused.
 4. The model returns `{wake: bool, reasoning: string}`.
 5. On parse failure, the gate fails open (`wake: true`).
 
-The pending events ride along in the response, so a waking script can ground
-its next decision without a second read. Gate evaluations are journalled — a
-replayed gate returns its recorded verdict. The gate's model call runs
-outside the workflow's agent-call budget.
+The pending events come back with the verdict, as `events`, so a waking script
+can ground its next decision without a second read. Gate evaluations are
+journalled — a replayed gate returns its recorded verdict. The gate's model
+call runs outside the workflow's agent-call budget.
 
 After acting on a wake, `deliverEvents(upToSeq)` stamps the consumed events as
-delivered up to a sequence number, preventing them from triggering future gates.
+delivered up to a sequence number, preventing them from triggering future
+gates. Give it the `read_up_to_seq` that `gate()` returned, or `{ event_seq: n
+}` to mark one event and leave the rest pending. It returns `{ delivered: n
+}`, how many it marked.
 
 ### Waiting for an event
 
@@ -762,7 +799,12 @@ To answer one yourself, open the run's page. Under **Decisions** it shows the
 question with a button for each verdict and a place for a note, and once the
 hold is answered it shows the verdict, the note and who gave them. The card
 for the run in the conversation that started it reads *Waiting for a
-decision* while one is open.
+decision* while one is open, and **Activity** lists the run under *Waiting on
+you* with the question.
+
+Where somebody else answers first, or the run ends, the page says that what you
+were writing was not sent, or that the answer you gave did not count, and keeps
+your note there until you discard it.
 
 The same answer can be sent over HTTP, with the hold's ID and one of its
 verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
@@ -788,13 +830,14 @@ The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
 
 An answer outside the set is refused with feedback and the hold keeps waiting.
-The run resumes with `{ verdict, note }`, where `note` is what the answerer
-wrote beside the verdict and `null` where they wrote nothing; cancelling the
-run releases its holds. The
-raise and the answer are journalled, each refused answer is kept on the hold's
-record with its feedback and source, and a replayed `hold` returns its recorded
-verdict. With `awaitEvent` the script has to judge the reply itself; with a
-hold the engine checks it against the declared set.
+The run resumes with `{ hold_id, content, verdict, note, answered_by }`, where
+`note` is what the answerer wrote beside the verdict and `null` where they
+wrote nothing, and `answered_by` says who answered; cancelling the run
+releases its holds. The raise and the answer are journalled, each refused
+answer is kept on the hold's record with its feedback and source, and a
+replayed `hold` returns its recorded verdict. With `awaitEvent` the script has
+to judge the reply itself; with a hold the engine checks it against the
+declared set.
 
 ## Worker session continuity
 
@@ -808,11 +851,13 @@ await draft.result;
 return await agent("Shorten it to one paragraph.", { session: draft.session });
 ```
 
-The session must come from the same run; one from any other run is refused. The
-worker keeps its model, so a continued call that names one is refused too.
-The session can still be continued after the run has parked and resumed,
-because a replayed run gets it back from its journal. To send a worker several turns,
-use a [held worker](#held-workers).
+The session must come from the same run; one from any other run is refused.
+The worker keeps its model, so a continued call that names one is refused too.
+So is one with a `cwd` or `isolation`, or with `tools` or `skills` other than
+those the worker started with. The script's `defaults` never cause this: what
+they give a new worker is left out of a call that continues one. The session can still be continued after
+the run has parked and resumed, because a replayed run gets it back from its
+journal. To send a worker several turns, use a [held worker](#held-workers).
 
 ## Cancellation
 
@@ -847,18 +892,17 @@ as cancelled, and any other is replayed from its journal. A composed child
 whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
-To cancel a run, use **Cancel run** on its row under *Running* on the
-**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. What
-the request returns depends on the run:
+To cancel a run, use **Cancel run** on its row on the **Activity** page, under
+*Waiting on you*, *Running* or *Waiting workflows*, or on the run's own page. An interrupted run
+has the button in neither place: send `POST /api/workflow-runs/{id}/cancel`
+with no body, which works for any run. What the request returns depends on the
+run:
 
 - A parked or interrupted run comes back already `cancelled`.
 - A running run comes back as it stood when the cancellation was accepted,
-  still `running`, and settles a moment later. To confirm, open the run's
-  page (Activity links it as *Read what it did*) or fetch
-  `GET /api/workflow-runs/{id}` until its state is `completed`, `failed` or
-  `cancelled`. A run whose script had already returned or thrown when the
-  cancellation arrived keeps its own ending, `completed` or `failed`, and
-  the audit trail records the Stop as made during the drain.
+  still `running`, and settles a moment later. To confirm, open the run's page
+  (**View run** on Activity) or fetch `GET /api/workflow-runs/{id}` until its
+  state is `completed`, `failed` or `cancelled`.
 - A run that has already ended comes back as it ended, unchanged.
 
 The request returns HTTP 409 and changes nothing when a parked or
@@ -885,11 +929,12 @@ link to the failed worker's conversation. The card for the run in the
 conversation that started it reads *Failed*.
 
 A failed run has ended and is not carried on from the call it failed in:
-starting the workflow again does its work from the beginning. What its
-workers finished stays on the run page, each answer drawn as the Markdown it
-is. A run in the `interrupted` state is a different case: the gateway
-stopped under it, and where the gateway has not relaunched it by itself the
-run page offers **Resume run**.
+starting the workflow again does its work from the beginning. What its workers
+finished stays on the run page, a text answer drawn as Markdown and a
+structured one as its JSON. A run in the `interrupted` state is a different
+case: the gateway stopped under it, and where the gateway has not relaunched
+it by itself the run page offers **Resume run**, as does `POST
+/api/workflow-runs/{id}/resume` with no body.
 
 ### The handover record
 
@@ -915,10 +960,8 @@ and `failed_call.seq`, so the entry can be looked up by hand.
 
 Three limits bound concurrent work:
 
-- **Active-run cap**: `start_run` checks the count of active runs and rejects
-  a new run while four are active. Child runs and resumed runs bypass this
-  check, and starts that arrive together can all pass it; runs above four
-  run to their ending.
+- **Active runs**: a new run is refused while four are active (see [Run
+  lifecycle](#run-lifecycle) for what is not held to it).
 - **Concurrent agent calls**: a run has at most `max_concurrent_agent_calls`
   (4 unless set, and 0 counts as 1) under way at once; further calls wait
   their turn.
@@ -928,8 +971,10 @@ Three limits bound concurrent work:
 ## Run detail
 
 A run's detail view returns every journal entry with full call-level
-information. Each `agent_call` entry carries a call detail whose fields
-tell the story of one worker from dispatch to settlement.
+information. Each `agent_call` entry carries a call detail whose fields tell
+the story of one worker from dispatch to settlement. A call refused before its
+worker started has none of it: the entry is `failed` with the reason in
+`error_message`, and the run page lists it under *Dispatch refusals*.
 
 ### Dispatch record
 
@@ -967,16 +1012,10 @@ zero. If some attempts or rounds have unknown usage, `incomplete: true`
 marks the recorded total as a lower bound. Both the live entry event and
 the run detail carry the recorded spend.
 
-The final budget reading is committed with the terminal run state,
-account and any cut-short journal settlements. Where that write fails, the
-gateway tries it again with the outcome the script reached and, failing
-that, writes the same outcome the next time the run is taken up, so the
-script does not run again. Only a run whose ending was saved by neither
-route is replayed from its journal (see [Cancellation](#cancellation)).
-
-The reason `provider_reported_no_usage` means the turn completed without
-token counts from the provider. The reason `call_did_not_settle` means the
-call did not complete and has no recorded usage.
+The reason `provider_reported_no_usage` means the turn completed without token
+counts from the provider. The reason `call_did_not_settle` means the call has
+not completed: it is still running, as an `outstanding` termination says, or
+it ended with no recorded usage.
 
 ### Termination
 
@@ -989,20 +1028,20 @@ A call's termination records how the worker ended:
   cause names the circumstance: `run_cancelled`, `run_returned`, `run_failed`,
   or `run_wound_down`. An optional `detail` field carries the settling error
   written over the worker, when the terminal account has one to preserve.
-- **`unsettled`** — nothing ever recorded an outcome for this worker — the
-  run's end left no process alive to settle it.
+- **`unsettled`** — an earlier attempt of the call ran, and starting it again
+  was refused. The entry's `error_message` says why.
 
 The run detail projects the journal status as `cut_short` when the entry
 carries that termination.
 
 ### Liveness stamps
 
-Each call detail carries liveness timestamps: `started_at` is when the
-call's journal entry was created, before the worker started (a call run
-again after a restart keeps its entry's time), and `first_evidence_at` marks when the worker
+Each call detail carries liveness timestamps: `started_at` is when the call's
+journal entry was created, before the worker started (a call run again after a
+restart keeps its entry's time), and `first_evidence_at` marks when the worker
 first streamed reply text or started a tool. `first_evidence_at` is absent
-when the worker settled having done neither — refused at admission, or cut
-short before a response. The stamps are persisted at settlement and appear on the live run
+when the worker settled having done neither, as when it was cut short before a
+response. The stamps are persisted at settlement and appear on the live run
 surface during execution.
 
 ### Worktree completion
@@ -1035,7 +1074,9 @@ silence or the absence of a result:
 - **Author error** — the run failed on invalid workflow input refused before
   its worker spawned (one of the pre-spawn author errors above); the error's
   first line is kept.
-- **Cancelled** — an operator or a parent run cancelled it.
+- **Cancelled** — a person, an agent, a parent run, the deletion of its topic
+  or the end of the turn graph step it served cancelled it. The account's
+  `cancellation` says which, and when.
 - **Wound down** — the working token allowance ran out and the run ended under
   wind-down rather than on its own terms.
 - **Interrupted without resume** — the gateway died with the run in flight and
@@ -1046,13 +1087,13 @@ silence or the absence of a result:
 The account partitions every worker the run dispatched into exactly one of
 four standings: **done** (settled successfully), **failed** (the worker's own
 work failed), **cut short** (the run's ending stopped the worker while it was
-still working), and **unsettled** (nothing ever recorded an outcome — the
-run's end left no process alive to settle it). Each entry names the worker's
-journal entry and position, and where they are known its label, its agent
-and the directory it ran in. Only a worker that ran in an isolated worktree
-and settled carries its final Git state, so a failed or timed-out worker has
-none; its directory, kept on disk when the run did not return, is where to
-look for its work.
+still working), and **unsettled** (the run's end left no process alive to
+settle it, or starting it again was refused). Each entry names the worker's
+journal entry and position, and where they are known its label, its agent and
+the directory it ran in. Only a worker that ran in an isolated worktree and
+settled carries its final Git state, so a failed or timed-out worker has none;
+its directory, kept on disk when the run did not return, is where to look for
+its work.
 
 ### Partial results
 
@@ -1068,9 +1109,10 @@ Three places expose the terminal account:
 
 1. **The run detail** — the `GET /api/workflow-runs/{id}` response carries the
    account on the run record.
-2. **The run view** — the web UI route `/workflow-runs/{id}` renders the ending,
-   the worker partition, and partial results in one coherent view alongside
-   the journal.
+2. **The run view** — the web UI route `/workflow-runs/{id}` shows the ending,
+   where each worker stood, the partial results and each agent call. The rest
+   of the journal, such as logs, timers and budget readings, is only in the
+   run detail.
 3. **The `workflow_run_account` tool** — an agent tool that reads the terminal
    account for one run, scoped to the caller's topic. Useful after a run ends
    without returning, to find what survived and where.
@@ -1090,16 +1132,21 @@ standalone row in a topic. In the workflow listing, a carried workflow's
 immutable in place; an operator can shadow one by authoring a same-named
 workflow in the topic.
 
-Each shipped skill carries its own workflows: the development-process
-skills — commission, maestro, assembly, and shakedown — carry their
-pipelines and waves, and the research skill carries its sweep. The development-process skills ship switched off; a skill
-switched off carries no workflows until it is switched on in Settings →
-Skills. A
-session's workflows are those saved in its topic and those carried by every
-skill available to the session's topic and agent, whether or not the skill
-has been activated; `workflow_list` lists them, and any of them starts by
-name through `workflow_run`. Starting a carried workflow that way activates
-its skill in the conversation that started it. The research skill carries `research-sweep`.
+A skill of your own carries each `.js` file directly in a `workflows`
+directory beside its `SKILL.md`, under the file's name without `.js`. A file
+whose header is invalid is left out, and the audit trail says why. Where two
+skills carry a workflow of the same name, the skill that comes first in
+precedence order supplies it.
+
+Of the shipped skills, commission, maestro, assembly and shakedown, which are
+for developing software, carry their pipelines, and research carries its
+sweep. The development-process skills ship switched off; a skill switched off
+carries no workflows until it is switched on in Settings → Skills. A session's
+workflows are those saved in its topic and those carried by every skill
+available to the session's topic and agent, whether or not the skill has been
+activated; `workflow_list` lists them, and any of them starts by name through
+`workflow_run`. Starting a carried workflow that way activates its skill in
+the conversation that started it. The research skill carries `research-sweep`.
 
 ### Running a research sweep
 

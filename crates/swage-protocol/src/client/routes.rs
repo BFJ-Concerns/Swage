@@ -30,7 +30,7 @@ use super::{
     browser_page::{
         BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
         BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
-        OpenBrowserPageRequest,
+        CloseBrowserPageResponse, OpenBrowserPageRequest,
     },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
@@ -40,9 +40,10 @@ use super::{
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDeletionResponse,
         ConversationDetail, ConversationEffortResponse, ConversationListResponse,
-        ConversationModelResponse, ConversationResponse, ConversationThreadDetail,
-        CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsQuery,
-        RecentSessionsResponse, SetConversationEffortRequest, SetConversationModelRequest,
+        ConversationModelResponse, ConversationResponse, ConversationSearchQuery,
+        ConversationSearchResponse, ConversationThreadDetail, CreateConversationBranchRequest,
+        CreateConversationRequest, RecentSessionsQuery, RecentSessionsResponse,
+        SetConversationEffortRequest, SetConversationModelRequest, ThreadQuery,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
@@ -374,6 +375,14 @@ fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter
     });
     parameters
 }
+
+pub const SEARCH_CONVERSATIONS_SUMMARY: &str = "Find `query.text` (required, literal, \
+    case-insensitive) in messages from people and agents and in tool results across all topics \
+    and general conversations, including archived conversations and branches. Excludes copies \
+    inherited by branches and results of earlier conversation searches. Each match shows a \
+    masked excerpt, time and speaker. Identify the conversation by its opening words in \
+    `opening_message` when available. Open a match with `get_thread`. For the next page, repeat \
+    the search with `next_cursor` unchanged as `query.cursor`.";
 
 /// Every route on the client surface, in registration order.
 ///
@@ -722,6 +731,20 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "search_conversations",
+            method: Method::Get,
+            path: "/api/conversations/search",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<ConversationSearchQuery>(),
+            summary: SEARCH_CONVERSATIONS_SUMMARY,
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationSearchResponse>(),
+            },
+        },
+        Route {
             operation_id: "list_recent_sessions",
             method: Method::Get,
             path: "/api/sessions",
@@ -946,8 +969,12 @@ pub fn routes() -> Vec<Route> {
                 name: "id",
                 kind: ParameterType::Uuid,
             }],
-            query_parameters: vec![],
-            summary: "Read one thread with its messages and, for a branch, its lineage.",
+            query_parameters: query_parameters::<ThreadQuery>(),
+            summary: "Read the whole thread and its branch lineage with `thread_id` as `path.id`. \
+                      Add `message_id` as `query.around_message_id` to read just that message and \
+                      its neighbours. For a match in a tool result, also pass the match's \
+                      `call_id` as `query.around_call_id` and the original search text as \
+                      `query.text` to open the matching passage.",
             request_optional: false,
 
             request: None,
@@ -1944,6 +1971,54 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "restore_surface_module",
+            method: Method::Post,
+            path: "/api/surfaces/{surface_id}/modules/{module_id}/restore",
+            path_parameters: vec![
+                Parameter {
+                    name: "surface_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "module_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Put a removed module back where it was on its surface, with the notes that were on it. Answers with the surface as it then stands.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SurfaceResponse>(),
+            },
+        },
+        Route {
+            operation_id: "restore_surface_annotation",
+            method: Method::Post,
+            path: "/api/surfaces/{surface_id}/annotations/{annotation_id}/restore",
+            path_parameters: vec![
+                Parameter {
+                    name: "surface_id",
+                    kind: ParameterType::Uuid,
+                },
+                Parameter {
+                    name: "annotation_id",
+                    kind: ParameterType::Uuid,
+                },
+            ],
+            query_parameters: vec![],
+            summary: "Put a removed note back on its module as it was. Refused where the module is no longer on the surface.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SurfaceAnnotationView>(),
+            },
+        },
+        Route {
             operation_id: "move_surface_module",
             method: Method::Post,
             path: "/api/surfaces/{surface_id}/modules/{module_id}/position",
@@ -2041,7 +2116,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/secrets",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Store a secret, whose value the gateway keeps or reads from its environment or a file on its host.",
+            summary: "Store a secret, whose value the gateway keeps, or saves in the person's own password store where the settings name one, or reads from its environment, a file on its host or a command. With the header `x-swage-separate-login`, one that would answer an agent's waiting request for a login is refused.",
             request_optional: false,
             request: schema::<CreateSecretRequest>(),
             response: Response {
@@ -2089,7 +2164,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these.",
+            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these. With the `updated_at` it was read with in the header `x-swage-secret-version`, the change of a secret that has changed since is refused.",
             request_optional: false,
             request: schema::<ChangeSecretRequest>(),
             response: Response {
@@ -2123,7 +2198,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Replace a stored secret's value, or where an environment or file secret is read from; whatever uses the secret reads the new value from then on.",
+            summary: "Replace a stored secret's value, or where an environment, file or command secret is read from; whatever uses the secret reads the new value from then on. The new value of a login saved in the person's own password store is saved there.",
             request_optional: false,
             request: schema::<RotateSecretRequest>(),
             response: Response {
@@ -2667,8 +2742,8 @@ pub fn routes() -> Vec<Route> {
 
             request: schema::<CloseBrowserPageRequest>(),
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<CloseBrowserPageResponse>(),
             },
         },
         Route {

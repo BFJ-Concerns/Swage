@@ -55,11 +55,6 @@ impl Piece {
         }
     }
 
-    /// The item's id, or the call's.
-    pub(super) fn id(&self) -> Option<&str> {
-        self.item["id"].as_str().or(self.item["call_id"].as_str())
-    }
-
     /// Whether Codex's model called for it and Codex showed no item for it.
     pub(super) fn is_bare_call(&self) -> bool {
         self.item.get("call_id").is_some()
@@ -166,6 +161,12 @@ impl Work {
     pub(super) fn asked_about(&self, params: &Value) -> Option<Value> {
         let piece = self.under_way.get(&key(params, "/itemId")?)?;
         Some(piece.item.clone())
+    }
+
+    /// Whether [`Self::take_unfinished`] would give anything.
+    pub(super) fn has_unfinished(&self) -> bool {
+        let mut unanswered = self.unanswered.keys();
+        !self.under_way.is_empty() || unanswered.any(|key| !self.announced.contains(key))
     }
 
     /// Take what has started and not finished: the items as they were last

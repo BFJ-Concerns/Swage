@@ -209,8 +209,16 @@ async fn a_long_message_goes_on_from_the_part_that_was_refused() {
         "{words}"
     );
 
-    let again =
-        async || send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON).await;
+    let again = async || {
+        send_run_again(
+            &fixture.state,
+            id,
+            run.id,
+            Default::default(),
+            RouteCaller::PERSON,
+        )
+        .await
+    };
     again().await.unwrap_err();
     let done = again().await.unwrap();
     assert_eq!(done.state, ScheduleRunState::Completed);
@@ -230,9 +238,15 @@ async fn a_part_with_no_answer_is_uncertain_and_the_parts_before_it_are_not_sent
     let run = fixture.run(id).await;
     assert_eq!(statuses(&run), [Uncertain]);
     assert!(run.deliveries[0].partly_received);
-    send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON)
-        .await
-        .unwrap();
+    send_run_again(
+        &fixture.state,
+        id,
+        run.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         telegram.received(),
         [&one, &two, &two, &three].map(String::clone)
@@ -251,9 +265,15 @@ async fn a_message_kept_back_until_telegram_names_the_bot_is_known_not_to_have_g
     assert!(telegram.received().is_empty());
 
     *telegram.identity.lock().unwrap() = StatusCode::OK;
-    send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON)
-        .await
-        .unwrap();
+    send_run_again(
+        &fixture.state,
+        id,
+        run.id,
+        Default::default(),
+        RouteCaller::PERSON,
+    )
+    .await
+    .unwrap();
     assert_eq!(telegram.received(), parts);
 }
 
@@ -294,7 +314,8 @@ async fn a_gateway_stopped_while_sending_keeps_the_output_and_what_each_destinat
 
     // What was never sent goes first. Only asking again, with nothing else
     // left, repeats the message that may have arrived.
-    let again = async || send_run_again(&state, id, run.id, None, RouteCaller::PERSON).await;
+    let again =
+        async || send_run_again(&state, id, run.id, Default::default(), RouteCaller::PERSON).await;
     let left = again().await.unwrap_err().to_string();
     assert!(left.contains("It may have arrived"), "{left}");
     assert_eq!(slow.received().len(), 1);
@@ -323,7 +344,8 @@ async fn a_message_that_may_have_arrived_waits_while_another_destination_refuses
     let refuses = Destination::new([Status(503), Status(503)]).await;
     let id = schedule(state, "echo report", to(&[&unsure, &refuses])).await;
     let run = fixture.run(id).await;
-    let again = async || send_run_again(state, id, run.id, None, RouteCaller::PERSON).await;
+    let again =
+        async || send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON).await;
 
     again().await.unwrap_err();
     assert_eq!(statuses(&latest_run(state, id).await), [Uncertain, Failed]);
@@ -405,7 +427,7 @@ async fn stopping_the_agent_that_sends_again_begins_no_further_destination() {
     let run = fixture.run(id).await;
     let call = tokio::spawn({
         let state = state.clone();
-        async move { send_run_again(&state, id, run.id, None, an_agent()).await }
+        async move { send_run_again(&state, id, run.id, Default::default(), an_agent()).await }
     });
     first.is_holding().await;
     call.abort();
@@ -416,7 +438,7 @@ async fn stopping_the_agent_that_sends_again_begins_no_further_destination() {
     let stopped = latest_run(state, id).await;
     assert_eq!(statuses(&stopped), [Sent, Failed]);
     assert_eq!(second.received().len(), 1);
-    send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+    send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(first.received().len(), 2);
@@ -453,7 +475,7 @@ async fn an_answer_about_a_run_says_what_it_sent_and_whether_its_session_is_ther
         .delete_session(run.session_id.unwrap())
         .await
         .unwrap();
-    let sent = send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+    let sent = send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(statuses(&sent), [Sent]);
@@ -527,7 +549,7 @@ async fn deleting_a_runs_conversation_lets_the_message_under_way_finish_and_send
         let recorded = state.storage.get_schedule_run(run.id).await.unwrap();
         assert_eq!(recorded.unwrap().state, state_of_run);
         if addresses == 2 {
-            let done = send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+            let done = send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
                 .await
                 .unwrap();
             assert_eq!(done.state, ScheduleRunState::Completed);
@@ -583,7 +605,7 @@ async fn a_shutdown_begins_no_further_part_and_keeps_those_that_arrived() {
             && !words.contains("Nothing has been sent"),
         "{words}"
     );
-    let done = send_run_again(&state, id, run.id, None, RouteCaller::PERSON)
+    let done = send_run_again(&state, id, run.id, Default::default(), RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(done.state, ScheduleRunState::Completed);
@@ -599,7 +621,7 @@ async fn stopping_the_agent_that_sends_again_begins_no_further_part() {
     let run = fixture.run(id).await;
     let call = tokio::spawn({
         let state = state.clone();
-        async move { send_run_again(&state, id, run.id, None, an_agent()).await }
+        async move { send_run_again(&state, id, run.id, Default::default(), an_agent()).await }
     });
     telegram.is_holding().await;
     call.abort();
@@ -610,7 +632,7 @@ async fn stopping_the_agent_that_sends_again_begins_no_further_part() {
     let stopped = latest_run(state, id).await;
     assert_eq!(statuses(&stopped), [Waiting]);
     assert!(stopped.deliveries[0].partly_received);
-    send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+    send_run_again(state, id, run.id, Default::default(), RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(
@@ -635,7 +657,17 @@ async fn one_destination_can_be_sent_to_while_another_keeps_refusing() {
     assert_eq!(next(&run), [false, false, true]);
 
     let to_one = async |position| {
-        send_run_again(state, id, run.id, Some(position), RouteCaller::PERSON).await
+        send_run_again(
+            state,
+            id,
+            run.id,
+            wire::SendRunAgainRequest {
+                destination: Some(position),
+                ..Default::default()
+            },
+            RouteCaller::PERSON,
+        )
+        .await
     };
     for (position, why) in [(0, "lacks nothing"), (3, "no destination 3")] {
         let refused = to_one(position).await.unwrap_err().to_string();
@@ -653,4 +685,110 @@ async fn one_destination_can_be_sent_to_while_another_keeps_refusing() {
     let done = to_one(2).await.unwrap();
     assert_eq!(done.state, ScheduleRunState::Completed);
     assert_eq!(next(&done), [false, false, false]);
+}
+
+async fn retry_from_page(
+    state: &AppState,
+    run: &wire::ScheduleRun,
+    page: &serde_json::Value,
+) -> Result<crate::error::Json<wire::ScheduleRun>, crate::error::ApiError> {
+    use crate::error::{Json, Path};
+    use crate::handlers::schedules::send_schedule_run_again;
+    use axum::extract::State;
+
+    send_schedule_run_again(
+        State(state.clone()),
+        RouteCaller::PERSON,
+        Path((run.schedule_id, run.id)),
+        Some(Json(serde_json::from_value(page.clone()).unwrap())),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_from_an_open_page_cannot_move_on_to_an_uncertain_address() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let unsure = Destination::new([Status(504)]).await;
+    let refuses = Destination::new([Status(503)]).await;
+    let id = schedule(state, "echo report", to(&[&unsure, &refuses])).await;
+    let run = fixture.run(id).await;
+    let page = serde_json::json!({"expected": [{"position": 1, "at": run.deliveries[1].at}]});
+    let retry = async || retry_from_page(state, &run, &page).await;
+    // Two pages saw the same choice. The first clears the refusal.
+    assert!(retry().await.is_err());
+    assert_eq!(statuses(&latest_run(state, id).await), [Uncertain, Sent]);
+    let stale = retry().await;
+    assert_eq!(unsure.received().len(), 1);
+    assert_eq!(refuses.received().len(), 2);
+    assert!(stale.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_read_while_sending_is_told_when_it_can_retry() {
+    use swage_protocol::client::websocket::ServerEvent;
+
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    for only_second in [false, true] {
+        let refuses = Destination::new([Status(503), Status(429)]).await;
+        let slow = Destination::new([Status(503), Hold]).await;
+        let id = schedule(state, "echo report", to(&[&refuses, &slow])).await;
+        let run = fixture.run(id).await;
+        let second = serde_json::json!({"position": 1, "at": run.deliveries[1].at});
+        let page = if only_second {
+            serde_json::json!({"destination": 1, "expected": [second]})
+        } else {
+            serde_json::json!({"expected": [{"position": 0, "at": run.deliveries[0].at}, second]})
+        };
+
+        let other_page = async {
+            slow.is_holding().await;
+            // The first address still needs the message, but a second
+            // retry must wait for the answer from the other address.
+            let during = latest_run(state, id).await;
+            assert_eq!(
+                statuses(&during),
+                [Failed, wire::RunDeliveryStatus::Sending]
+            );
+            assert!(!during.deliveries.iter().any(|one| one.next_to_send));
+            let mut events = state.broadcast.subscribe();
+            slow.release.notify_one();
+
+            // Like the page, read again only when the gateway tells us to.
+            loop {
+                if matches!(events.recv().await.unwrap(), ServerEvent::SchedulesChanged) {
+                    let refreshed = latest_run(state, id).await;
+                    if refreshed.deliveries[0].next_to_send {
+                        assert_eq!(statuses(&refreshed), [Failed, Sent]);
+                        assert!(!refreshed.deliveries[1].next_to_send);
+                        break;
+                    }
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(retry_from_page(state, &run, &page), other_page)
+        })
+        .await
+        .expect("the other page learns when it can retry the refusal");
+        assert_eq!(result.is_ok(), only_second);
+        assert_eq!(refuses.received().len(), if only_second { 1 } else { 2 });
+        assert_eq!(slow.received().len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_became_uncertain_needs_another_look_even_at_the_same_address() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let address = Destination::new([Status(503), Status(504)]).await;
+    let id = schedule(state, "echo report", to(&[&address])).await;
+    let run = fixture.run(id).await;
+    let page = serde_json::json!({"destination": 0, "expected": [{"position": 0, "at": run.deliveries[0].at}]});
+    let retry = async || retry_from_page(state, &run, &page).await;
+    assert!(retry().await.is_err());
+    assert_eq!(statuses(&latest_run(state, id).await), [Uncertain]);
+    assert!(retry().await.is_err());
+    assert_eq!(address.received().len(), 2);
 }

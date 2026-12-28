@@ -406,3 +406,955 @@ async fn an_agent_sets_another_conversations_effort() {
         "{recorded:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
+    use swage_core::Role;
+    use swage_storage::{
+        NewTopic,
+        fixtures::{append_message, new_session},
+    };
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let topic = state
+        .topic_store
+        .create(NewTopic {
+            name: "Repairs".into(),
+            slug: "repairs".into(),
+        })
+        .await
+        .unwrap();
+    let store = &state.storage;
+    let session = store
+        .create_conversation_session(new_session(topic.id), None)
+        .await
+        .unwrap();
+    let root = store.list_by_session(session.id).await.unwrap()[0].id;
+    let first = store
+        .append_message(append_message(
+            root,
+            Role::User,
+            "Start here private-phrase",
+        ))
+        .await
+        .unwrap();
+    let branch = store
+        .create_branch_beside(root, first.id, false, None, None)
+        .await
+        .unwrap();
+    let thread = branch.child_thread_id;
+    for i in 0..10 {
+        let text = if i == 4 {
+            format!(
+                "{}Café [3] on Friday private-phrase{}",
+                "🔩".repeat(120),
+                "é".repeat(120)
+            )
+        } else {
+            format!("Step {i}")
+        };
+        store
+            .append_message(append_message(thread, Role::User, text))
+            .await
+            .unwrap();
+    }
+    store
+        .append_message(append_message(root, Role::Assistant, "CAFE 3"))
+        .await
+        .unwrap();
+    store
+        .archive_inactive_sessions(chrono::Utc::now() + chrono::Duration::days(1), &[caller])
+        .await
+        .unwrap();
+    store
+        .registered_secret_values()
+        .replace(vec!["private-phrase".into()]);
+
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("CAFÉ [3]"), &context).await.unwrap();
+    assert_eq!(page["matches"].as_array().unwrap().len(), 1);
+    let hit = &page["matches"][0];
+    assert_eq!(hit["thread_id"], json!(thread));
+    assert_eq!(hit["session_id"], json!(session.id));
+    assert_eq!(hit["topic_id"], json!(topic.id));
+    assert_eq!(hit["archived"], true);
+    assert!(
+        hit["opening_message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Start here")
+    );
+    assert!(!page.to_string().contains("private-phrase"));
+    let original = tool.execute(search("Start here"), &context).await.unwrap();
+    assert_eq!(original["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(original["matches"][0]["message_id"], json!(first.id));
+    assert_eq!(hit["speaker"], "user");
+    assert!(hit["timestamp"].is_string());
+    let excerpt = hit["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("Café [3] on Friday"));
+    assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+    assert!(!excerpt.contains("private-phrase"));
+    assert_eq!(
+        tool.execute(search("private-phr"), &context).await.unwrap()["matches"],
+        json!([])
+    );
+
+    let open = |id| {
+        json!({"operation":"get_thread","path":{"id":id},
+        "query":{"around_message_id":hit["message_id"]}})
+    };
+    let detail = tool.execute(open(thread), &context).await.unwrap();
+    assert_eq!(detail["branch"]["parent_thread_id"], json!(root));
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 7);
+    assert_eq!(detail["messages"][3]["id"], hit["message_id"]);
+    assert_eq!(detail["messages"][0]["content"], "Step 1");
+    assert_eq!(detail["messages"][6]["content"], "Step 7");
+    assert!(!detail.to_string().contains("private-phrase"));
+    assert!(tool.execute(open(root), &context).await.is_err());
+    let whole = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":thread}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(whole["messages"].as_array().unwrap().len(), 11);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_names_conversations_without_typed_openings_by_their_visible_preview() {
+    use swage_core::Role;
+    use swage_storage::{
+        MessageOrigin, NewSession, SessionOrigin,
+        fixtures::{append_message, new_session},
+    };
+    use uuid::Uuid;
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let cases = [
+        (
+            SessionOrigin::ScheduleRun {
+                schedule_id: Uuid::new_v4(),
+            },
+            MessageOrigin::Schedule,
+            "Morning check",
+        ),
+        (
+            SessionOrigin::WorkflowWorker {
+                run_id: Uuid::new_v4(),
+            },
+            MessageOrigin::Workflow,
+            "Stock report",
+        ),
+        (
+            SessionOrigin::Delegation {
+                parent_session_id: caller,
+            },
+            MessageOrigin::Delegation,
+            "Parts found",
+        ),
+        (
+            SessionOrigin::Direct,
+            MessageOrigin::User,
+            "Picture described",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (origin, author, label) in cases {
+        let session = store
+            .create_conversation_session(
+                NewSession {
+                    origin,
+                    ..new_session(general.id)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+        let mut opening = append_message(thread, Role::User, "Check the workshop");
+        opening.origin = author;
+        if author == MessageOrigin::User {
+            opening.content.clear();
+            opening
+                .attachments
+                .push(json!({"kind":"image_url","url":"https://example.org/workshop.png"}));
+        }
+        store.append_message(opening).await.unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                "Found the brass hinge",
+            ))
+            .await
+            .unwrap();
+        store
+            .append_message(append_message(
+                thread,
+                Role::Assistant,
+                format!("{label} {} workshop-secret", "x".repeat(70 - label.len())),
+            ))
+            .await
+            .unwrap();
+        let mut notice = append_message(thread, Role::User, "Background notice");
+        notice.origin = MessageOrigin::Platform;
+        store.append_message(notice).await.unwrap();
+        expected.push((session.id, label));
+    }
+    store
+        .registered_secret_values()
+        .replace(vec!["workshop-secret".into()]);
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("brass hinge"), &context).await.unwrap();
+    let hits = page["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), expected.len());
+    for (id, label) in expected {
+        let hit = hits
+            .iter()
+            .find(|hit| hit["session_id"] == json!(id))
+            .unwrap();
+        assert!(hit.get("opening_message").is_none());
+        let preview = hit["message_preview"].as_str().unwrap();
+        assert!(preview.starts_with(label), "{hit}");
+        assert!(!preview.contains("worksh"), "{preview}");
+    }
+    assert_eq!(
+        tool.execute(search("workshop-sec"), &context)
+            .await
+            .unwrap()["matches"],
+        json!([])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_reply_and_its_visible_tool_result_only() {
+    use swage_core::Role;
+    use swage_storage::{
+        NewToolCall, NewTurn, TurnState,
+        fixtures::{append_message, new_session},
+    };
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let line = format!(
+        "start of file {} booking {} Delivery\nMonday parcel-secret {} hidden-ending",
+        "a".repeat(4000),
+        "b".repeat(150),
+        "c".repeat(1472)
+    );
+    let lookup = NewToolCall {
+        turn_id: turn.id,
+        agent_id: session.agent_id,
+        call_id: "lookup-1".into(),
+        tool: "lookup".into(),
+        arguments: json!({"query":"argument only"}).to_string(),
+        result: Some(json!({"lines":[line]}).to_string()),
+        model_result: Some("replay only".into()),
+        execution: None,
+        status: Some("success".into()),
+        duration_ms: None,
+        truncated: false,
+        total_bytes: None,
+        provider_round: 0,
+        position: 0,
+        parent_call_id: None,
+        display_summary: None,
+    };
+    store.create_tool_call(lookup.clone()).await.unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            call_id: "lookup-2".into(),
+            position: 1,
+            result: Some(json!("unrelated delivery").to_string()),
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            provider_round: 1,
+            result: Some(json!("later round").to_string()),
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            call_id: "history".into(),
+            tool: "conversation".into(),
+            arguments: json!({"operation":"search_conversations","query":{"text":"monday"}})
+                .to_string(),
+            result: Some(json!({"matches":[{"excerpt":"Monday echo"}]}).to_string()),
+            position: 2,
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    let explain = json!({"operation":"get_thread","explain":true});
+    let explanation = tool.execute(explain.clone(), &context).await.unwrap();
+    for (position, id, name, arguments, result, status) in [
+        (3, "guide", "conversation", explain, explanation, "success"),
+        (
+            4,
+            "missing",
+            "conversation",
+            json!({"operation":"get_thread"}),
+            json!({"error":"The requested thread is unavailable"}),
+            "error",
+        ),
+        (
+            5,
+            "failed-read",
+            "tool_result_read",
+            json!({}),
+            json!("The reference was malformed"),
+            "error",
+        ),
+    ] {
+        store
+            .create_tool_call(NewToolCall {
+                call_id: id.into(),
+                tool: name.into(),
+                arguments: arguments.to_string(),
+                result: Some(result.to_string()),
+                status: Some(status.into()),
+                position,
+                ..lookup.clone()
+            })
+            .await
+            .unwrap();
+    }
+    let mut reply = append_message(thread, Role::Assistant, "Expected Monday");
+    reply.turn_id = Some(turn.id);
+    let reply = store.append_message(reply).await.unwrap();
+    store
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    store
+        .registered_secret_values()
+        .replace(vec!["parcel-secret".into()]);
+
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("monday"), &context).await.unwrap();
+    let hits = page["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["speaker"], "assistant");
+    assert_eq!(hits[1]["speaker"], "tool");
+    assert_eq!(hits[1]["tool"], "lookup");
+    assert!(
+        hits[1]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Delivery\nMonday")
+    );
+    for hit in hits {
+        assert_eq!(hit["message_id"], json!(reply.id));
+        assert!(hit.get("topic_id").is_none());
+    }
+    assert!(!page.to_string().contains("parcel-secret"));
+    assert_eq!(hits[1]["call_id"], "lookup-1");
+    let open = |call: &str, text: &str| {
+        json!({
+            "operation":"get_thread", "path":{"id":thread},
+            "query":{"around_message_id":reply.id,"around_call_id":call,"text":text}
+        })
+    };
+    // A value registered since the search now crosses the edge of the
+    // longer passage. Neither a partial quote nor a hit may reveal it.
+    store
+        .registered_secret_values()
+        .replace(vec!["parcel-secret".into(), "hidden-ending".into()]);
+    for (id, words) in [
+        ("guide", "around_message_id"),
+        ("missing", "thread is unavailable"),
+        ("failed-read", "reference was malformed"),
+    ] {
+        let page = tool.execute(search(words), &context).await.unwrap();
+        let hits = page["matches"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{page}");
+        assert_eq!(hits[0]["call_id"], id);
+        let opened = tool.execute(open(id, words), &context).await.unwrap();
+        assert!(opened.to_string().contains(words));
+    }
+    let detail = tool
+        .execute(open("lookup-1", "monday"), &context)
+        .await
+        .unwrap();
+    let parts = detail["messages"][0]["parts"].as_array().unwrap();
+    let calls: Vec<_> = parts.iter().filter_map(|part| part.get("call")).collect();
+    assert_eq!(calls.len(), 1);
+    let passage = calls[0]["result"].as_str().unwrap();
+    assert!(passage.contains("booking") && passage.contains("Delivery\nMonday"));
+    assert!(!passage.contains("start of file"));
+    assert!(!detail.to_string().contains("parcel-secret"));
+    assert!(!passage.contains("hidden"));
+    assert_eq!(calls[0]["truncated"], true);
+    let mut incomplete = open("lookup-1", "monday");
+    incomplete["query"]["text"] = json!(null);
+    for invalid in [
+        incomplete,
+        open("lookup-2", "monday"),
+        open("lookup-1", "parcel-sec"),
+        open("lookup-1", "hidden"),
+        open("history", "Monday"),
+        open("lookup-1", " "),
+    ] {
+        assert!(tool.execute(invalid, &context).await.is_err());
+    }
+    let whole = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":thread}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert!(whole.to_string().contains("start of file"));
+    assert!(whole.to_string().contains("unrelated delivery"));
+    assert!(whole.to_string().contains("later round"));
+    assert!(whole.to_string().contains("Monday echo"));
+    // Record what the reader actually received in a newer conversation.
+    // The whole reads include an earlier search answer inside the reply.
+    store
+        .update_response(turn.id, "Expected Monday")
+        .await
+        .unwrap();
+    store
+        .update_structured_output(turn.id, &json!({"day":"Monday"}))
+        .await
+        .unwrap();
+    let reader = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap()
+        .id;
+    let reader_thread = store.list_by_session(reader).await.unwrap()[0].id;
+    let reader_context = super::super::tests::context(&state, reader);
+    let reading = store
+        .create_turn(NewTurn {
+            thread_id: reader_thread,
+            agent_id: lookup.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let branch_request = json!({"operation":"create_conversation_branch","path":{"id":session.id},
+        "body":{"thread_id":thread,"from_message_id":reply.id}});
+    let branch = tool
+        .execute(branch_request.clone(), &reader_context)
+        .await
+        .unwrap();
+    let requests = [
+        search("monday"),
+        open("lookup-1", "monday"),
+        json!({"operation":"get_thread","path":{"id":thread},"query":{"around_message_id":reply.id}}),
+        json!({"operation":"get_thread","path":{"id":thread}}),
+        json!({"operation":"get_conversation","path":{"id":session.id}}),
+        json!({"operation":"list_conversations"}),
+        json!({"operation":"list_recent_sessions"}),
+        json!({"operation":"get_turn","path":{"id":turn.id}}),
+        json!({"operation":"list_topic_sessions","path":{"topic_id":general.id}}),
+        branch_request,
+        json!({"operation":"abandon_thread","path":{"id":branch["child_thread_id"]}}),
+        json!({"operation":"list_conversation_branches","path":{"id":session.id}}),
+    ];
+    let reread_position = requests.len() as i32;
+    for (position, request) in requests.into_iter().enumerate() {
+        let name = if request["operation"] == "get_turn" {
+            "conversation_turn"
+        } else {
+            "conversation"
+        };
+        let answer = resource_tool(name)
+            .execute(request.clone(), &reader_context)
+            .await
+            .unwrap();
+        assert!(answer.to_string().contains("Monday"), "{request}: {answer}");
+        store
+            .create_tool_call(NewToolCall {
+                turn_id: reading.id,
+                call_id: format!("read-{position}"),
+                tool: name.into(),
+                arguments: request.to_string(),
+                result: Some(answer.to_string()),
+                position: position as i32,
+                ..lookup.clone()
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: reading.id,
+            call_id: "reread".into(),
+            tool: "tool_result_read".into(),
+            arguments: json!({"reference":format!("tool_call:{}:read-0:result",reading.id)})
+                .to_string(),
+            result: Some(json!({"output":page.to_string(),"tool":"conversation"}).to_string()),
+            position: reread_position,
+            ..lookup.clone()
+        })
+        .await
+        .unwrap();
+    let mut account = append_message(reader_thread, Role::Assistant, "I looked it up.");
+    account.turn_id = Some(reading.id);
+    store.append_message(account).await.unwrap();
+    store
+        .update_turn_state(reading.id, TurnState::Completed)
+        .await
+        .unwrap();
+    let again = tool
+        .execute(search("monday"), &reader_context)
+        .await
+        .unwrap();
+    assert_eq!(again, page);
+    let read_back = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":reader_thread}}),
+            &reader_context,
+        )
+        .await
+        .unwrap();
+    assert!(read_back.to_string().contains("Monday echo"));
+    for hidden in ["argument only", "replay only", "parcel-sec", "Monday echo"] {
+        assert_eq!(
+            tool.execute(search(hidden), &context).await.unwrap()["matches"],
+            json!([])
+        );
+    }
+
+    // Register a value after reading the branch but before focusing its
+    // result. Both the preview and the match must reflect the change.
+    let anchor = store
+        .append_message(append_message(
+            thread,
+            Role::User,
+            format!("{}amber-ending", "x".repeat(75)),
+        ))
+        .await
+        .unwrap();
+    let child = store
+        .create_branch_beside(thread, anchor.id, false, None, None)
+        .await
+        .unwrap()
+        .child_thread_id;
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: child,
+            agent_id: lookup.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: turn.id,
+            result: Some(json!("parcel amber-ending").to_string()),
+            ..lookup
+        })
+        .await
+        .unwrap();
+    let mut reply = append_message(child, Role::Assistant, "Delivered");
+    reply.turn_id = Some(turn.id);
+    let reply = store.append_message(reply).await.unwrap();
+    for text in ["parcel", "amber"] {
+        store.registered_secret_values().replace(vec![]);
+        let request = json!({"operation":"get_thread","path":{"id":child},
+            "query":{"around_message_id":reply.id,"around_call_id":"lookup-1","text":text}});
+        let result = crate::handlers::conversations::REGISTER_DURING_READ
+            .scope("amber-ending".into(), tool.execute(request, &context))
+            .await;
+        if text == "amber" {
+            assert!(result.is_err());
+        } else {
+            let detail = result.unwrap();
+            let preview = detail["branch"]["branched_from_preview"].as_str().unwrap();
+            assert!(preview.starts_with("xxx") && !preview.contains("amber"));
+            assert!(!detail.to_string().contains("amber"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_resumes_after_newer_messages_arrive() {
+    use swage_core::Role;
+    use swage_storage::fixtures::{append_message, new_session};
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    for i in 0..15 {
+        let message = store
+            .append_message(append_message(thread, Role::User, format!("parcel {i}")))
+            .await
+            .unwrap();
+        if i == 14 {
+            let branch = store
+                .create_branch_beside(thread, message.id, true, None, None)
+                .await
+                .unwrap();
+            let repeated = store
+                .append_message(append_message(
+                    branch.child_thread_id,
+                    Role::User,
+                    "parcel 14",
+                ))
+                .await
+                .unwrap();
+            store
+                .create_branch_beside(branch.child_thread_id, repeated.id, false, None, None)
+                .await
+                .unwrap();
+        }
+    }
+    let search = json!({"operation":"search_conversations","query":{"text":"parcel"}});
+    let first = tool.execute(search.clone(), &context).await.unwrap();
+    assert!(first["next_cursor"].is_string());
+    store
+        .append_message(append_message(thread, Role::User, "parcel arriving later"))
+        .await
+        .unwrap();
+    let mut next = search;
+    next["query"]["cursor"] = first["next_cursor"].clone();
+    let second = tool.execute(next.clone(), &context).await.unwrap();
+    assert!(second.get("next_cursor").is_none());
+    let excerpts: Vec<_> = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page["matches"].as_array().unwrap())
+        .map(|hit| hit["excerpt"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        excerpts,
+        std::iter::once(14)
+            .chain((0..15).rev())
+            .map(|i| format!("parcel {i}"))
+            .collect::<Vec<_>>()
+    );
+    for invalid in [
+        json!("bad cursor"),
+        serde_json::from_str(first["next_cursor"].as_str().unwrap()).unwrap(),
+        json!({"page":2}),
+    ] {
+        next["query"]["cursor"] = invalid;
+        assert!(tool.execute(next.clone(), &context).await.is_err());
+    }
+    next["query"]["cursor"] = json!(null);
+    assert!(tool.execute(next, &context).await.is_ok());
+    assert!(
+        tool.execute(
+            json!({"operation":"search_conversations","query":{"text":"  "}}),
+            &context
+        )
+        .await
+        .is_err()
+    );
+}
+
+/// The name of a field stands in every result of a tool. It neither counts
+/// as something the tool returned nor hides what it did return.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_quotes_what_a_tool_returned_and_not_the_names_of_its_fields() {
+    use swage_core::Role;
+    use swage_storage::{
+        NewToolCall, NewTurn, TurnState,
+        fixtures::{append_message, new_session},
+    };
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    store
+        .append_message(append_message(
+            thread,
+            Role::Assistant,
+            "The migration was a success on Tuesday.",
+        ))
+        .await
+        .unwrap();
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let mut results = vec![
+        json!({"stdout":"","success":false,
+               "traceback":"Traceback (most recent call last):\n  File x\nValueError: bad row 41"}),
+        json!({"output":"The report says output fell in March"}),
+        json!({"item":"brass lamp","order":48213,"sent":null}),
+        json!({"sizes":{"src/lantern.rs":912}}),
+        json!([{"item":"tin kettle"},{"item":"oak shelf"}]),
+        json!("plain words from a kiln"),
+    ];
+    results.extend(
+        (0..12).map(|n| json!({"stdout":format!("built {n}"),"exit_code":0,"success":true})),
+    );
+    for (position, result) in results.into_iter().enumerate() {
+        store
+            .create_tool_call(NewToolCall {
+                turn_id: turn.id,
+                agent_id: session.agent_id.clone(),
+                call_id: format!("call-{position}"),
+                tool: "shell".into(),
+                arguments: "{}".into(),
+                result: Some(result.to_string()),
+                model_result: None,
+                execution: None,
+                status: Some("success".into()),
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: position as i32,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut reply = append_message(thread, Role::Assistant, "Done.");
+    reply.turn_id = Some(turn.id);
+    store.append_message(reply).await.unwrap();
+
+    for (text, quoted) in [
+        ("success", &["The migration was a success on Tuesday."][..]),
+        ("traceback", &["ValueError: bad row 41"]),
+        ("output", &["The report says output fell in March"]),
+        ("48213", &["brass lamp"]),
+        ("lantern", &["src/lantern.rs: 912"]),
+        ("kettle", &["oak shelf"]),
+        ("kiln", &["plain words from a kiln"]),
+        ("exit_code", &[]),
+        ("stdout", &[]),
+        ("true", &[]),
+        ("null", &[]),
+    ] {
+        let page = tool
+            .execute(
+                json!({"operation":"search_conversations","query":{"text":text}}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let excerpts: Vec<_> = page["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["excerpt"].as_str().unwrap())
+            .collect();
+        assert_eq!(excerpts.len(), quoted.len(), "{text}: {excerpts:?}");
+        for (excerpt, words) in excerpts.iter().zip(quoted) {
+            assert!(excerpt.contains(words), "{text}: {excerpt}");
+        }
+    }
+}
+
+/// A search that has to read a whole store of 500 MB, in made-up words: 2000
+/// short conversations and one of 1500 turns, the oldest and the longest
+/// holding a rare word each and all of them a value registered since. Timed by hand on an optimised build, with the store's
+/// directory in `SWAGE_SEARCH_STORE` so that a second run finds it built.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "builds a 500 MB store and times searches of it"]
+async fn how_long_searches_of_a_large_store_take() {
+    use rusqlite::params;
+    use std::{fmt::Write as _, sync::Arc, time::Instant};
+
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("SWAGE_SEARCH_STORE").expect("SWAGE_SEARCH_STORE names a directory"),
+    );
+    let path = directory.join("swage.db");
+    let built = path.exists();
+    let storage = Arc::new(swage_storage::SqliteStorage::open(&path).unwrap());
+    if !built {
+        let mut seed = 7_u64;
+        let mut words = |count: usize| {
+            let mut text = String::new();
+            for index in 0..count {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let word = (seed >> 33) % 4096;
+                let end = if index % 12 == 11 { '\n' } else { ' ' };
+                for place in [0, 4, 8] {
+                    let syllables = b"babekilomunapisoratuvezo";
+                    let from = ((word >> place) % 12 * 2) as usize;
+                    text.push_str(std::str::from_utf8(&syllables[from..from + 2]).unwrap());
+                }
+                write!(text, "{end}").unwrap();
+            }
+            text
+        };
+        let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+            .await
+            .unwrap()
+            .id
+            .to_string();
+        storage
+            .with_conn(|conn| {
+                let write = conn.unchecked_transaction()?;
+                for conversation in 0..2001 {
+                    let id = |kind: u128, index: u128| {
+                        uuid::Uuid::from_u128(kind << 96 | conversation << 64 | index).to_string()
+                    };
+                    let at = (chrono::DateTime::UNIX_EPOCH
+                        + chrono::Duration::hours(conversation as i64))
+                    .to_rfc3339();
+                    let (session, thread) = (id(1, 0), id(2, 0));
+                    write.execute(
+                        "INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+                         VALUES (?1, ?2, 'assistant', ?3, ?3)",
+                        params![session, topic, at],
+                    )?;
+                    write.execute(
+                        "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
+                         VALUES (?1, ?2, 'assistant', ?3, ?3)",
+                        params![thread, session, at],
+                    )?;
+                    let turns = if conversation == 1000 { 1500 } else { 3 };
+                    for index in 0..turns {
+                        let turn = id(3, index);
+                        write.execute(
+                            "INSERT INTO turns (id, thread_id, agent_id, state, created_at)
+                             VALUES (?1, ?2, 'assistant', 'completed', ?3)",
+                            params![turn, thread, at],
+                        )?;
+                        for call in 0..4 {
+                            let mut said = words(1000);
+                            if (conversation, index, call) == (0, 0, 0) {
+                                said.push_str("quillwort");
+                            }
+                            if (conversation, index, call) == (1000, 0, 0) {
+                                said.push_str("foxglove");
+                            }
+                            if (index, call) == (0, 1) {
+                                said.push_str("made-up-stored-value-3");
+                            }
+                            let result = json!({"content": said, "exit_code": 0}).to_string();
+                            write.execute(
+                                "INSERT INTO tool_calls (id, turn_id, call_id, tool, arguments,
+                                     agent_id, result, model_result, status, position, created_at)
+                                 VALUES (?1, ?2, ?1, 'shell', '{}', 'assistant', ?3, ?3,
+                                         'success', ?4, ?5)",
+                                params![id(4, index * 4 + call), turn, result, call as i64, at],
+                            )?;
+                        }
+                        for (place, role, length) in [(0, "user", 40), (1, "assistant", 300)] {
+                            write.execute(
+                                "INSERT INTO messages (id, thread_id, turn_id, role, origin,
+                                     content, position, agent_id, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 'assistant', ?7)",
+                                params![
+                                    id(5, index * 2 + place),
+                                    thread,
+                                    turn,
+                                    role,
+                                    words(length),
+                                    (index * 2 + place) as i64,
+                                    at
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                write.commit()
+            })
+            .await
+            .unwrap();
+    }
+    println!("{} MB", std::fs::metadata(&path).unwrap().len() / 1_000_000);
+
+    let general = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+        .await
+        .unwrap();
+    let caller = swage_storage::store::SessionStore::create_session(
+        storage.as_ref(),
+        swage_storage::fixtures::new_session(general.id),
+    )
+    .await
+    .unwrap();
+    let state = crate::state::AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    state.storage.registered_secret_values().replace(
+        (0..10)
+            .map(|n| format!("made-up-stored-value-{n}"))
+            .collect(),
+    );
+    let context = context(&state, caller.id);
+    let tool = resource_tool("conversation");
+    for (text, matches) in [
+        ("quillwort", 1),
+        ("QUILLWORT", 1),
+        ("foxglove", 1),
+        ("snapdragon", 0),
+        ("exit_code\": 1", 0),
+        // A field of every result, so each document is read and none holds it.
+        ("exit_code", 0),
+        ("stored-value", 0),
+        ("zq", 0),
+        ("bakilo", 12),
+    ] {
+        for _ in 0..3 {
+            let started = Instant::now();
+            let page = tool
+                .execute(
+                    json!({"operation":"search_conversations","query":{"text":text}}),
+                    &context,
+                )
+                .await
+                .unwrap();
+            println!("{text:>16}: {:?}", started.elapsed());
+            assert_eq!(page["matches"].as_array().unwrap().len(), matches);
+        }
+    }
+}

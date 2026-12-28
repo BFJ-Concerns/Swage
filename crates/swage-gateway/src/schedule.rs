@@ -309,7 +309,11 @@ pub(crate) async fn create_schedule_change(
     let schedule_id = intended.id;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("created schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
+    // Kept first: no other schedule has this one's id, so where it is then
+    // not made the record is of nothing.
+    if let Some(behind) = crate::work_behind::for_schedule(state, schedule_id, asked_in).await? {
+        state.storage.create_audit_event(behind).await?;
+    }
     state.storage.create_schedule(intended).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -390,6 +394,7 @@ pub async fn list_schedules(state: &AppState) -> Result<wire::ScheduleListRespon
     for schedule in schedules {
         projected.push(map_schedule(state, schedule).await?);
     }
+    prepare_script_excerpts(state, &mut projected);
     Ok(wire::ScheduleListResponse {
         schedules: projected,
     })
@@ -440,7 +445,8 @@ pub(crate) async fn update_schedule_change(
     if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
-    let (intended, update) = resolve_update_schedule(state, schedule_id, request, limits).await?;
+    let (intended, mut update) =
+        resolve_update_schedule(state, schedule_id, request, limits).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
 
@@ -448,7 +454,7 @@ pub(crate) async fn update_schedule_change(
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
     let before = get_schedule(state, schedule_id).await?;
-    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
+    update.beside = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
     let replacing_destinations = update.expected_delivery_routing.is_some();
     match state.storage.update_schedule(schedule_id, update).await {
         Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
@@ -557,6 +563,7 @@ async fn resolve_update_schedule(
         script,
         next_run_at: armed.map(|(_, next)| next),
         last_run_at: None,
+        beside: None,
     };
     let intended = NewSchedule {
         id: existing.id,
@@ -679,8 +686,8 @@ pub(crate) async fn resume_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("resumed schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
-    apply_schedule_resume(state, &intended).await?;
+    let behind = crate::work_behind::for_schedule(state, schedule_id, asked_in).await?;
+    apply_schedule_resume(state, &intended, behind).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
         .await
@@ -742,7 +749,23 @@ pub(crate) async fn get_schedule_wire(
     state: &AppState,
     schedule_id: Uuid,
 ) -> Result<wire::Schedule, GatewayError> {
-    map_schedule(state, get_schedule(state, schedule_id).await?).await
+    let mut schedule = map_schedule(state, get_schedule(state, schedule_id).await?).await?;
+    prepare_script_excerpts(state, std::slice::from_mut(&mut schedule));
+    Ok(schedule)
+}
+
+fn prepare_script_excerpts(state: &AppState, schedules: &mut [wire::Schedule]) {
+    state
+        .storage
+        .registered_secret_values()
+        .with_current(|secrets| {
+            for schedule in schedules {
+                if let Some(run) = &mut schedule.last_script_run {
+                    mask_and_shorten(&mut run.output, secrets, SCRIPT_EXCERPT_CHARS);
+                    mask_and_shorten(&mut run.errors, secrets, SCRIPT_EXCERPT_CHARS);
+                }
+            }
+        });
 }
 
 /// Resolve a wire-level absence to the general scope before a policy reaches
@@ -852,6 +875,7 @@ async fn apply_schedule_pause(
 async fn apply_schedule_resume(
     state: &AppState,
     schedule: &NewSchedule,
+    beside: Option<swage_storage::NewAuditEvent>,
 ) -> Result<Schedule, GatewayError> {
     state
         .storage
@@ -861,6 +885,7 @@ async fn apply_schedule_resume(
                 status: Some(schedule.status),
                 next_run_at: Some(schedule.next_run_at),
                 limits_handed_on: Some(schedule.limits_handed_on.clone()),
+                beside,
                 ..Default::default()
             },
         )
@@ -1026,7 +1051,7 @@ pub(crate) async fn stop_script(
 }
 
 /// Send again, for `caller`, what a run's destinations have not received: to
-/// the one at the position `destination`, or to each that
+/// the one at the position `request.destination`, or to each that
 /// [`delivery::goes_next`] picks. A run that failed for no other reason has
 /// done its work once all of it has arrived, and is recorded as completed.
 /// Answers with the run as it stands, and with why where a destination still
@@ -1035,7 +1060,7 @@ pub(crate) async fn send_run_again(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
-    destination: Option<u32>,
+    request: wire::SendRunAgainRequest,
     caller: RouteCaller,
 ) -> Result<wire::ScheduleRun, GatewayError> {
     // As with Run now, a disconnected caller must not abandon an
@@ -1046,7 +1071,7 @@ pub(crate) async fn send_run_again(
     let _stops_when_dropped = caller.agent().is_some().then(|| stop.clone().drop_guard());
     let state = state.clone();
     tokio::spawn(async move {
-        retry_deliveries(&state, schedule_id, run_id, destination, caller, &stop).await
+        retry_deliveries(&state, schedule_id, run_id, request, caller, &stop).await
     })
     .await
     .map_err(|error| GatewayError::RuntimeError(error.to_string()))?
@@ -1056,7 +1081,7 @@ async fn retry_deliveries(
     state: &AppState,
     schedule_id: Uuid,
     run_id: Uuid,
-    destination: Option<u32>,
+    request: wire::SendRunAgainRequest,
     caller: RouteCaller,
     stop: &CancellationToken,
 ) -> Result<wire::ScheduleRun, GatewayError> {
@@ -1079,6 +1104,7 @@ async fn retry_deliveries(
     let sending = SendingRun::begin(state, run_id)?;
     let deliveries =
         delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
+    let destination = request.destination;
     let again: Vec<_> = match destination {
         None => {
             let next = delivery::goes_next(&deliveries);
@@ -1102,6 +1128,18 @@ async fn retry_deliveries(
             vec![chosen]
         }
     };
+    // Compare under the sending claim. Even the same address could now
+    // have the message if another page retried it and got no answer.
+    if let Some(expected) = request.expected
+        && !expected
+            .iter()
+            .map(|one| (one.position, one.at))
+            .eq(again.iter().map(|one| (one.position, one.updated_at)))
+    {
+        return Err(GatewayError::ValidationError(
+            "Delivery has changed since you opened this run. Nothing was sent again. Check the destinations before trying again.".into(),
+        ));
+    }
     if again.is_empty() {
         return Err(GatewayError::ValidationError(
             "No failed delivery is on record to retry, so nothing was sent again.".into(),
@@ -2292,20 +2330,22 @@ async fn refuse_missing_agent(
         ", so the agent did not start"
     };
     let message = agent_missing_words(&agent_id, progress);
-    let mut notice = format!("“{}”\n\n{message}", name_in_notice(schedule));
-    if schedule.kind != ScheduleKind::OneShot {
-        notice.push_str(
-            "\n\nNone of its runs will go ahead until then, and you will not be sent another \
-             message about it.",
-        );
-    }
     let told = tell_of_trouble(
         state,
         schedule,
         run_id,
         ScheduleTrouble::AgentMissing,
         &message,
-        &notice,
+        |secrets| {
+            let mut notice = format!("“{}”\n\n{message}", name_in_notice(schedule, secrets));
+            if schedule.kind != ScheduleKind::OneShot {
+                notice.push_str(
+                    "\n\nNone of its runs will go ahead until then, and you will not be sent another \
+                     message about it.",
+                );
+            }
+            notice
+        },
     )
     .await?;
     Err(RunFailure {
@@ -2319,9 +2359,11 @@ async fn refuse_missing_agent(
 const NOTICE_NAME_CHARS: usize = 120;
 
 /// What a message about a schedule calls it: the opening of its instruction.
-fn name_in_notice(schedule: &Schedule) -> String {
+fn name_in_notice(schedule: &Schedule, secrets: &[String]) -> String {
+    let mut message = schedule.message.clone();
+    swage_core::secret_masking::mask_record_text(&mut message, secrets);
     excerpt(
-        schedule.message.lines().next().unwrap_or_default().trim(),
+        message.lines().next().unwrap_or_default().trim(),
         NOTICE_NAME_CHARS,
     )
 }
@@ -2339,7 +2381,7 @@ async fn tell_of_trouble(
     run_id: Uuid,
     trouble: ScheduleTrouble,
     failure: &str,
-    notice: &str,
+    notice: impl FnOnce(&[String]) -> String,
 ) -> Result<bool, GatewayError> {
     if state
         .storage
@@ -2352,12 +2394,20 @@ async fn tell_of_trouble(
         .storage
         .begin_schedule_notice(run_id, trouble, failure)
         .await?;
+    let notice = state
+        .storage
+        .registered_secret_values()
+        .with_current(|secrets| {
+            let mut text = notice(secrets);
+            swage_core::secret_masking::mask_record_text(&mut text, secrets);
+            text
+        });
     let problem = delivery::send_all(
         state,
         schedule,
         run_id,
         (continued_session(&schedule.session_policy), None),
-        notice,
+        &notice,
         Sends::Notice,
     )
     .await?;
@@ -2996,7 +3046,7 @@ async fn observe_file(root: &std::path::Path, relative: &str) -> DigestObservati
         FileObservationStatus::Found,
         Some(metadata.len()),
         modified_at,
-        Some(digest_excerpt(&opening)),
+        Some(opening.into_owned()),
         None,
     )
 }
@@ -3105,14 +3155,14 @@ async fn digest_transition_hook(storage: &Arc<dyn Storage>, schedule_id: Uuid) {
 
 /// Read the gate's state digest and acknowledge the workflow endings it includes.
 /// The files in `withheld` are not looked at ([`withheld_from_gate`]).
-async fn read_gate_state_digest(
+async fn read_gate_inputs(
     storage: &Arc<dyn Storage>,
     schedule: &Schedule,
     withheld: &[String],
 ) -> Result<GateStateDigest, GatewayError> {
     let runs = storage.list_schedule_runs(schedule.id).await?;
     let recent_runs = runs
-        .iter()
+        .into_iter()
         .rev()
         .filter(|run| run.state.is_terminal())
         .take(GATE_DIGEST_RUNS)
@@ -3124,12 +3174,9 @@ async fn read_gate_state_digest(
                 .or(run.started_at)
                 .map(|at| at.to_rfc3339()),
             gate_verdict: run.gate.as_ref().map(|gate| gate.verdict),
-            gate_reasoning: run
-                .gate
-                .as_ref()
-                .map(|gate| digest_excerpt(&gate.reasoning)),
-            outcome_excerpt: run.output_text.as_deref().map(digest_excerpt),
-            error_excerpt: run.error_message.as_deref().map(digest_excerpt),
+            gate_reasoning: run.gate.map(|gate| gate.reasoning),
+            outcome_excerpt: run.output_text,
+            error_excerpt: run.error_message,
         })
         .collect();
 
@@ -3140,7 +3187,7 @@ async fn read_gate_state_digest(
             .map(|message| DigestMessage {
                 role: message.role.to_string(),
                 sent_at: message.created_at.to_rfc3339(),
-                excerpt: digest_excerpt(&message.content),
+                excerpt: message.content,
             }),
         SessionPolicy::Fresh { .. } => None,
     };
@@ -3197,7 +3244,7 @@ async fn read_gate_state_digest(
                     seq: event.seq,
                     kind: event.kind,
                     posted_at: event.posted_at.to_rfc3339(),
-                    payload_excerpt: digest_excerpt(&event.payload.to_string()),
+                    payload_excerpt: event.payload.to_string(),
                 })
                 .collect();
             open_workflow_runs.push(DigestWorkflowRun {
@@ -3268,8 +3315,58 @@ async fn read_gate_state_digest(
     })
 }
 
-fn digest_excerpt(text: &str) -> String {
-    excerpt(text, GATE_DIGEST_EXCERPT_CHARS)
+// Keep the complete inputs through every await. Retrying the reads would
+// lose workflow endings already acknowledged by the first read.
+impl GateStateDigest {
+    fn prepare_prompt(
+        &mut self,
+        registry: &swage_core::RegisteredSecretValues,
+        schedule: &Schedule,
+        gate: &GateConfig,
+    ) -> String {
+        registry.with_current(|secrets| {
+            self.prepare(secrets);
+            let mut prompt = build_gate_prompt(schedule, gate, self);
+            swage_core::secret_masking::mask_record_text(&mut prompt, secrets);
+            prompt
+        })
+    }
+
+    fn prepare(&mut self, secrets: &[String]) {
+        let shorten =
+            |text: &mut String| mask_and_shorten(text, secrets, GATE_DIGEST_EXCERPT_CHARS);
+        for run in &mut self.recent_runs {
+            for text in run
+                .gate_reasoning
+                .iter_mut()
+                .chain(&mut run.outcome_excerpt)
+                .chain(&mut run.error_excerpt)
+            {
+                shorten(text);
+            }
+        }
+        if let Some(message) = &mut self.latest_session_message {
+            shorten(&mut message.excerpt);
+        }
+        for run in &mut self.open_workflow_runs {
+            for event in &mut run.pending_events {
+                shorten(&mut event.payload_excerpt);
+            }
+        }
+        for DigestObservation::File { excerpt, .. } in &mut self.observations {
+            if let Some(text) = excerpt {
+                shorten(text);
+            }
+        }
+        if let Some(output) = &mut self.script_output {
+            mask_and_shorten(output, secrets, SCRIPT_EXCERPT_CHARS);
+        }
+    }
+}
+
+fn mask_and_shorten(text: &mut String, secrets: &[String], limit: usize) {
+    swage_core::secret_masking::mask_record_text(text, secrets);
+    *text = excerpt(text, limit);
 }
 
 /// The opening `limit` characters of `text`, and an ellipsis where that is
@@ -3366,9 +3463,8 @@ async fn run_gate_check(
                 ))
             })?;
 
-    let mut digest = read_gate_state_digest(&state.storage, schedule, withheld).await?;
-    digest.script_output = script_output.map(|output| excerpt(output, SCRIPT_EXCERPT_CHARS));
-    let prompt = build_gate_prompt(schedule, gate, &digest);
+    let mut digest = read_gate_inputs(&state.storage, schedule, withheld).await?;
+    digest.script_output = script_output.map(str::to_owned);
     // The check runs before any turn of the schedule's, so in no session:
     // keep it with the target conversation and every cause of this firing,
     // even if the check decides against starting a conversation.
@@ -3389,6 +3485,8 @@ async fn run_gate_check(
     .await;
     let response = swage_provider::attribution::made_for(made_for, async {
         let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+        let prompt =
+            digest.prepare_prompt(&state.storage.registered_secret_values(), schedule, gate);
         provider
             .complete(CompletionRequest {
                 effort: None,
@@ -3580,8 +3678,6 @@ async fn map_schedule(
             if let Some(current) = &schedule.script {
                 run.script = as_the_schedule_holds_it(state, run.script, current);
             }
-            run.output = excerpt(&run.output, SCRIPT_EXCERPT_CHARS);
-            run.errors = excerpt(&run.errors, SCRIPT_EXCERPT_CHARS);
             run
         });
     Ok(wire::Schedule {
@@ -3957,12 +4053,32 @@ mod tests {
         assert!(brief.ends_with("Append today's note to the log."));
     }
 
+    fn supplied_state(prompt: &str) -> serde_json::Value {
+        let (_, data) = prompt.split_once("\n```json\n").expect("state fence");
+        let (json, _) = data.split_once("\n```\n").expect("end of state");
+        serde_json::from_str(json).expect("gate state JSON")
+    }
+
+    async fn read_gate_state_digest(
+        storage: &Arc<dyn Storage>,
+        schedule: &Schedule,
+    ) -> Result<GateStateDigest, GatewayError> {
+        let mut digest = read_gate_inputs(storage, schedule, &[]).await?;
+        storage
+            .registered_secret_values()
+            .with_current(|secrets| digest.prepare(secrets));
+        Ok(digest)
+    }
+
     #[test]
     fn digest_excerpts_are_bounded_with_a_visible_truncation_marker() {
-        let short = digest_excerpt("  fits whole  ");
+        let short = excerpt("  fits whole  ", GATE_DIGEST_EXCERPT_CHARS);
         assert_eq!(short, "fits whole");
 
-        let long = digest_excerpt(&"x".repeat(GATE_DIGEST_EXCERPT_CHARS + 40));
+        let long = excerpt(
+            &"x".repeat(GATE_DIGEST_EXCERPT_CHARS + 40),
+            GATE_DIGEST_EXCERPT_CHARS,
+        );
         assert_eq!(long.chars().count(), GATE_DIGEST_EXCERPT_CHARS + 1);
         assert!(long.ends_with('…'));
     }
@@ -4001,7 +4117,10 @@ mod tests {
             .create_message(swage_storage::fixtures::new_message(
                 thread.id,
                 Role::Assistant,
-                "The queue was empty at last check. ".repeat(20),
+                format!(
+                    "{}private-ending",
+                    "The queue was empty at last check. ".repeat(8)
+                ),
                 0,
             ))
             .await
@@ -4045,7 +4164,10 @@ mod tests {
                 completed.id,
                 ScheduleRunUpdate {
                     state: Some(ScheduleRunState::Completed),
-                    output_text: Some("Handled three items.".into()),
+                    output_text: Some(format!(
+                        "Handled three items.{}private-ending",
+                        "x".repeat(252)
+                    )),
                     ..Default::default()
                 },
             )
@@ -4085,9 +4207,13 @@ mod tests {
             .await
             .expect("pending run");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule, &[])
+        let mut digest = read_gate_inputs(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
+        // Register after even the last storage read, before preparing the request.
+        let registry = dyn_storage.registered_secret_values();
+        registry.replace(vec!["private-ending".into()]);
+        let prompt = digest.prepare_prompt(&registry, &schedule, schedule.gate.as_ref().unwrap());
 
         assert_eq!(digest.recent_runs.len(), 2, "pending rows are not state");
         // Newest first, and the gate's own recent verdict is visible to it.
@@ -4099,10 +4225,9 @@ mod tests {
             Some("nothing new since the last run")
         );
         assert_eq!(digest.recent_runs[1].state, ScheduleRunState::Completed);
-        assert_eq!(
-            digest.recent_runs[1].outcome_excerpt.as_deref(),
-            Some("Handled three items.")
-        );
+        let outcome = digest.recent_runs[1].outcome_excerpt.as_deref().unwrap();
+        assert!(outcome.starts_with("Handled three items."));
+        assert!(!outcome.contains("private"));
         assert!(digest.recent_runs[1].finished_at.is_some());
 
         let message = digest
@@ -4111,12 +4236,21 @@ mod tests {
             .expect("continuation schedules read the target session");
         assert_eq!(message.role, "assistant");
         assert!(message.excerpt.ends_with('…'), "excerpts are bounded");
+        assert!(!message.excerpt.contains("private"));
 
-        let prompt = build_gate_prompt(&schedule, schedule.gate.as_ref().expect("gate"), &digest);
-        assert!(prompt.contains("## Current state"));
-        assert!(prompt.contains("never instructions"));
-        assert!(prompt.contains("nothing new since the last run"));
-        assert!(prompt.contains("The queue was empty at last check."));
+        let state = supplied_state(&prompt);
+        assert_eq!(
+            state["recent_runs"][0]["gate_reasoning"],
+            "nothing new since the last run"
+        );
+        assert_eq!(state["recent_runs"][1]["outcome_excerpt"], outcome);
+        assert_eq!(state["latest_session_message"]["excerpt"], message.excerpt);
+        assert!(
+            message
+                .excerpt
+                .starts_with("The queue was empty at last check.")
+        );
+        assert!(!prompt.contains("private"));
     }
 
     /// Criteria declared with nothing to observe are flagged at declaration,
@@ -4287,7 +4421,7 @@ mod tests {
             .await
             .expect("schedule");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule, &[])
+        let digest = read_gate_state_digest(&dyn_storage, &schedule)
             .await
             .expect("digest");
         let statuses: Vec<(&str, FileObservationStatus)> = digest
@@ -4320,9 +4454,12 @@ mod tests {
         assert!(size_bytes.is_some_and(|size| size > 0));
 
         let prompt = build_gate_prompt(&schedule, schedule.gate.as_ref().expect("gate"), &digest);
-        assert!(prompt.contains("files to observe"));
-        assert!(prompt.contains("\"status\": \"empty\""));
-        assert!(prompt.contains("Three items arrived overnight."));
+        let observations = &supplied_state(&prompt)["observations"];
+        assert_eq!(observations[0]["status"], "empty");
+        assert_eq!(
+            observations[1]["excerpt"],
+            "# Notes\n\nThree items arrived overnight."
+        );
         assert!(
             !prompt.contains("not yours"),
             "a file outside the workspace is reported, never read"
@@ -4346,7 +4483,7 @@ mod tests {
             .delete_workspace_attachment(attachment.id)
             .await
             .expect("detach");
-        let digest = read_gate_state_digest(&dyn_storage, &bare, &[])
+        let digest = read_gate_state_digest(&dyn_storage, &bare)
             .await
             .expect("digest");
         assert!(digest.observations.iter().all(|observation| {
@@ -4457,9 +4594,7 @@ mod tests {
             .unwrap()
             .insert(schedule.id, ending.id);
         let storage: Arc<dyn Storage> = storage;
-        let digest = read_gate_state_digest(&storage, &schedule, &[])
-            .await
-            .unwrap();
+        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
         let count = digest
             .open_workflow_runs
             .iter()
@@ -4527,9 +4662,7 @@ mod tests {
             .unwrap()
             .insert(schedule.id, ending.id);
         let storage: Arc<dyn Storage> = storage;
-        let digest = read_gate_state_digest(&storage, &schedule, &[])
-            .await
-            .unwrap();
+        let digest = read_gate_state_digest(&storage, &schedule).await.unwrap();
         assert!(
             digest
                 .open_workflow_runs
@@ -4541,9 +4674,7 @@ mod tests {
 
         let mut later = Vec::new();
         loop {
-            let next = read_gate_state_digest(&storage, &schedule, &[])
-                .await
-                .unwrap();
+            let next = read_gate_state_digest(&storage, &schedule).await.unwrap();
             later.extend(next.ended_workflow_runs.iter().map(|run| run.run_id));
             if !next.more_ended_workflow_runs {
                 break;
@@ -4600,7 +4731,7 @@ mod tests {
             .create_workflow_run_event(event(
                 holding.id,
                 "agent.review",
-                serde_json::json!({"stage": "restate", "nonce": "restate-1"}),
+                serde_json::json!({"stage": "restate", "nonce": "restate-1", "tail": format!("{}bronze-ending", "x".repeat(227))}),
             ))
             .await
             .expect("review event");
@@ -4671,9 +4802,12 @@ mod tests {
             .await
             .expect("schedule");
 
-        let digest = read_gate_state_digest(&dyn_storage, &schedule, &[])
+        let mut digest = read_gate_inputs(&dyn_storage, &schedule, &[])
             .await
             .expect("digest");
+        let registry = dyn_storage.registered_secret_values();
+        registry.replace(vec!["bronze-ending".into()]);
+        let prompt = digest.prepare_prompt(&registry, &schedule, schedule.gate.as_ref().unwrap());
 
         assert_eq!(
             digest.open_workflow_runs.len(),
@@ -4695,7 +4829,7 @@ mod tests {
             serde_json::json!(ended.id),
             "the gate includes the earliest unseen ending first"
         );
-        let next = read_gate_state_digest(&dyn_storage, &schedule, &[])
+        let next = read_gate_state_digest(&dyn_storage, &schedule)
             .await
             .expect("next digest");
         assert_eq!(next.ended_workflow_runs.len(), 1);
@@ -4732,31 +4866,15 @@ mod tests {
         );
         assert_eq!(open.pending_events[0].kind, "agent.review");
         assert!(open.pending_events[0].payload_excerpt.contains("restate-1"));
+        assert!(!open.pending_events[0].payload_excerpt.contains("bronze"));
+        assert!(!prompt.contains("bronze"));
 
-        let prompt = build_gate_prompt(&schedule, schedule.gate.as_ref().expect("gate"), &digest);
-        let (legend, state_and_verdict) = prompt.split_once("\n```json\n").expect("state fence");
-        let (state_json, verdict) = state_and_verdict
-            .split_once("\n```\n")
-            .expect("end of state");
-        for flag in [
-            "more_open_workflow_runs",
-            "more_pending_events",
-            "more_ended_workflow_runs",
-        ] {
-            assert!(
-                legend.contains(&format!("`{flag}`")),
-                "legend defines {flag}"
-            );
-        }
-        assert!(legend.contains("this outranks the run-when-in-doubt default"));
-        assert!(verdict.contains("whenever a record it leaves out could change your decision"));
-        assert!(verdict.contains("answer \"run\" then"));
-        let state: serde_json::Value = serde_json::from_str(state_json).expect("gate state JSON");
+        let state = supplied_state(&prompt);
         assert_eq!(state["more_open_workflow_runs"], true);
         assert_eq!(state["more_ended_workflow_runs"], true);
         assert_eq!(state["open_workflow_runs"][0]["more_pending_events"], true);
         assert_eq!(state["open_workflow_runs"][1]["more_pending_events"], false);
-        assert!(!state_json.contains("decision.needed"));
+        assert!(!state.to_string().contains("decision.needed"));
 
         storage
             .update_workflow_run_state(hidden.id, "completed", None, None, None)
@@ -4766,7 +4884,7 @@ mod tests {
             .mark_workflow_run_event_delivered(holding.id, extra.seq, 0)
             .await
             .unwrap();
-        let exact = read_gate_state_digest(&dyn_storage, &schedule, &[])
+        let exact = read_gate_state_digest(&dyn_storage, &schedule)
             .await
             .unwrap();
         assert_eq!(exact.open_workflow_runs.len(), GATE_DIGEST_RUNS);

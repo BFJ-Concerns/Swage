@@ -66,6 +66,20 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
     }
 }
 
+pub(crate) fn mask_conversation_search(
+    response: &mut swage_protocol::client::conversation::ConversationSearchResponse,
+    secrets: &[String],
+) {
+    for hit in &mut response.matches {
+        mask_record_text(&mut hit.excerpt, secrets);
+        mask_record_text(&mut hit.agent_id, secrets);
+        mask_optional_text(&mut hit.tool, secrets);
+        mask_optional_text(&mut hit.opening_message, secrets);
+        mask_optional_text(&mut hit.message_preview, secrets);
+        mask_optional_text(&mut hit.call_id, secrets);
+    }
+}
+
 pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
     mask_messages(&mut response.messages, secrets);
     for message in &mut response.queued {
@@ -100,7 +114,7 @@ fn mask_messages(messages: &mut [MessageView], secrets: &[String]) {
     }
 }
 
-fn mask_message(message: &mut MessageView, secrets: &[String]) {
+pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
@@ -129,6 +143,8 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 }
             }
             MessagePart::ToolCall { call } => {
+                mask_record_text(&mut call.call_id, secrets);
+                mask_optional_text(&mut call.parent_call_id, secrets);
                 mask_record_text(&mut call.tool, secrets);
                 mask_optional_text(&mut call.summary, secrets);
                 mask_payload(&mut call.arguments, secrets);
@@ -230,7 +246,7 @@ pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, se
 pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secrets: &[String]) {
     for entry in &mut response.entries {
         let source_session = match &mut entry.source {
-            RecentSessionsSource::Conversation { session } => Some(session),
+            RecentSessionsSource::Conversation { session } => Some(&mut **session),
             RecentSessionsSource::Schedule { message, .. } => {
                 mask_record_text(message, secrets);
                 None
@@ -244,6 +260,12 @@ pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secret
         };
         for session in source_session.into_iter().chain(&mut entry.automated) {
             mask_record_text(&mut session.topic_name, secrets);
+            mask_record_text(&mut session.agent_display_name, secrets);
+            if let Some(worker) = &mut session.workflow_worker {
+                mask_record_text(&mut worker.run_name, secrets);
+                mask_optional_text(&mut worker.run_given, secrets);
+                mask_optional_text(&mut worker.label, secrets);
+            }
             for text in session
                 .message_preview
                 .iter_mut()
@@ -305,8 +327,8 @@ mod tests {
         let call = ToolCallView {
             admitted_as: None,
             execution: None,
-            call_id: "call-1".into(),
-            parent_call_id: None,
+            call_id: "call-top-secret-value".into(),
+            parent_call_id: Some("parent-top-secret-value".into()),
             tool: "file_list".into(),
             summary: None,
             arguments: serde_json::json!({}),
@@ -343,6 +365,8 @@ mod tests {
             ],
             failure_message: Some("Failed top-secret-value".into()),
             provider_failure: Some(swage_protocol::client::conversation::ProviderFailure {
+                key_failure: true,
+                stopped_by_plugin: false,
                 provider_id: Some("id-top-secret-value".into()),
                 model: "model-top-secret-value".into(),
                 cause: "Cannot use top-secret-value".into(),

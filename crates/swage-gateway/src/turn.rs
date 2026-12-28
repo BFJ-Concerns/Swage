@@ -45,12 +45,14 @@ use crate::heap_future;
 use crate::record_durability;
 use crate::skill::SkillManager;
 use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
+use swage_provider::live_work::LiveWork;
 
 use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent};
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
 pub(crate) mod access;
+pub(crate) mod changes;
 mod configuration;
 mod context;
 mod context_selection;
@@ -69,7 +71,7 @@ mod missing_workspaces;
 mod opening;
 mod operator_guidance;
 pub(crate) mod ownership;
-mod projection;
+pub(crate) mod projection;
 pub(crate) use projection::{TurnFailureWording, is_provider_failure};
 mod provider_record;
 mod runtime_launch;
@@ -249,33 +251,39 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let turn_end_held = input.held_turn_end.is_some();
     let mut turn_end_hooks = TurnEnd::Unresolved(None);
     let mut admission = None;
-    let result = Box::pin(coordinate_turn(
-        state,
-        session_id,
-        target_thread_id,
-        input,
-        reader,
-        output_schema_override,
-        max_output_retries_override,
-        effort_override,
-        authority,
-        &mut held,
-        drained,
-        attendance,
-        composition,
-        agent_call_scope,
-        compaction_focus,
-        requested_model,
-        admitted_workflow_model,
-        workflow_observer,
-        workflow_run_id,
-        reuse_persisted_input,
-        &mut prepared_turn_id,
-        &mut unrecorded_input,
-        &mut turn_end_hooks,
-        &mut admission,
-    ))
-    .await;
+    let work = LiveWork::current().unwrap_or_default();
+    if let Some(held) = &input.held_turn_end {
+        held.held().work = work.clone();
+    }
+    let result = work
+        .clone()
+        .within(Box::pin(coordinate_turn(
+            state,
+            session_id,
+            target_thread_id,
+            input,
+            reader,
+            output_schema_override,
+            max_output_retries_override,
+            effort_override,
+            authority,
+            &mut held,
+            drained,
+            attendance,
+            composition,
+            agent_call_scope,
+            compaction_focus,
+            requested_model,
+            admitted_workflow_model,
+            workflow_observer,
+            workflow_run_id,
+            reuse_persisted_input,
+            &mut prepared_turn_id,
+            &mut unrecorded_input,
+            &mut turn_end_hooks,
+            &mut admission,
+        )))
+        .await;
     let stopped_by = admission.take().and_then(|work| work.stopped_by());
     if let Some(turn_id) = prepared_turn_id {
         if let Err(error) = &result {
@@ -310,6 +318,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let end = prepared_turn_id
         .filter(|_| !turn_end_held && !matches!(result, Err(GatewayError::TurnInProgress { .. })))
         .map(|turn_id| EarlyTurnEnd {
+            work,
             turn_id,
             hooks: turn_end_hooks,
             workflow_run_id,
@@ -348,6 +357,7 @@ pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<HeldEnding>>);
 
 #[derive(Default)]
 struct HeldEnding {
+    work: LiveWork,
     hooks: Option<PendingHooks>,
     /// Keeps the turn's cost open for what the pass does around the turn.
     costs: Option<TurnCosts>,
@@ -364,9 +374,12 @@ impl HeldTurnEnd {
     /// The end of a turn whose pass can be charged for more than the turn
     /// itself asks, from before the turn begins until its end is told.
     pub(crate) fn charging(state: &AppState, turn_id: Uuid) -> Self {
+        let costs = TurnCosts::watch(state, turn_id);
+        crate::completion_record::turn_cost::expect_more_after_reply(turn_id);
         Self(Arc::new(std::sync::Mutex::new(HeldEnding {
+            work: LiveWork::current().unwrap_or_default(),
             hooks: None,
-            costs: Some(TurnCosts::watch(state, turn_id)),
+            costs: Some(costs),
         })))
     }
 
@@ -394,27 +407,31 @@ impl HeldTurnEnd {
         model_from: ModelFrom,
     ) {
         let HeldEnding {
+            work,
             hooks: kept,
             costs: _costs,
         } = std::mem::take(&mut *self.held());
-        match kept {
-            Some(hooks) => {
-                if let Some(final_state) = recorded_ending(state, turn_id).await {
-                    observe_turn_end(&hooks.slots, session_id, turn_id, final_state).await;
+        work.within(async {
+            match kept {
+                Some(hooks) => {
+                    if let Some(final_state) = recorded_ending(state, turn_id).await {
+                        observe_turn_end(&hooks.slots, session_id, turn_id, final_state).await;
+                    }
+                }
+                None => {
+                    resolve_and_tell_turn_end(
+                        state,
+                        session_id,
+                        turn_id,
+                        Some(graph),
+                        None,
+                        model_from,
+                    )
+                    .await;
                 }
             }
-            None => {
-                resolve_and_tell_turn_end(
-                    state,
-                    session_id,
-                    turn_id,
-                    Some(graph),
-                    None,
-                    model_from,
-                )
-                .await;
-            }
-        }
+        })
+        .await;
     }
 }
 
@@ -446,6 +463,7 @@ enum TurnEnd {
 
 /// The hooks a turn that returned before its runtime finished still owes.
 struct EarlyTurnEnd {
+    work: LiveWork,
     turn_id: Uuid,
     hooks: TurnEnd,
     workflow_run_id: Option<Uuid>,
@@ -453,21 +471,27 @@ struct EarlyTurnEnd {
 
 impl EarlyTurnEnd {
     async fn tell(self, state: &AppState, session_id: Uuid, recorded: Option<TurnState>) {
-        match self.hooks {
-            TurnEnd::Pending(hooks) => {
-                let final_state = match recorded {
-                    Some(ending) => Some(ending),
-                    None => recorded_ending(state, self.turn_id).await,
-                };
-                if let Some(final_state) = final_state {
-                    observe_turn_end(&hooks.slots, session_id, self.turn_id, final_state).await;
+        self.work
+            .within(async {
+                match self.hooks {
+                    TurnEnd::Pending(hooks) => {
+                        let final_state = match recorded {
+                            Some(ending) => Some(ending),
+                            None => recorded_ending(state, self.turn_id).await,
+                        };
+                        if let Some(final_state) = final_state {
+                            observe_turn_end(&hooks.slots, session_id, self.turn_id, final_state)
+                                .await;
+                        }
+                    }
+                    TurnEnd::Unresolved(_costs) => {
+                        tell_turn_end(state, session_id, self.turn_id, None, self.workflow_run_id)
+                            .await;
+                    }
+                    TurnEnd::Told => {}
                 }
-            }
-            TurnEnd::Unresolved(_costs) => {
-                tell_turn_end(state, session_id, self.turn_id, None, self.workflow_run_id).await;
-            }
-            TurnEnd::Told => {}
-        }
+            })
+            .await;
     }
 }
 
@@ -538,6 +562,9 @@ async fn resolve_and_tell_turn_end(
     .await
     {
         Ok(Some((hooks, final_state))) => {
+            // A turn refused before it ran has no account of its own, and
+            // is charged for what its hooks do all the same.
+            let _costs = (!hooks.is_empty()).then(|| TurnCosts::watch(state, turn_id));
             observe_turn_end(&hooks, session_id, turn_id, final_state).await;
         }
         Ok(None) => {}
@@ -766,7 +793,6 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
-        delivery_targets,
         resume_from,
         client_id,
         retry_of,
@@ -1124,13 +1150,13 @@ async fn coordinate_turn(
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
                         client_id,
-                        delivery_targets,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
                         limits_handed_on,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1430,7 +1456,7 @@ async fn coordinate_turn(
     // leaves them to the pass.
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
     if !turn_end_hooks.is_empty() {
-        crate::completion_record::turn_cost::wait_for_hooks(prepared_turn_id);
+        crate::completion_record::turn_cost::expect_more_after_reply(prepared_turn_id);
     }
     let turn_end_hooks = PendingHooks {
         slots: turn_end_hooks,
@@ -1501,6 +1527,7 @@ async fn coordinate_turn(
     let mut admitted = Vec::with_capacity(awaiting_admission.len());
     let mut refused = Vec::new();
     let mut modified_by_hooks = Vec::new();
+    let mut plugin_rewrites = Vec::new();
     let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
         let schedule_run = accounts
@@ -1528,6 +1555,7 @@ async fn coordinate_turn(
                     );
                 }
                 modified_by_hooks.extend(result.modified_by_hooks);
+                plugin_rewrites.extend(result.plugin_rewrites);
                 admitted.push((message.id, result.canonical_content));
             }
             Err(refusal) => refused.push((message, refusal)),
@@ -1559,6 +1587,7 @@ async fn coordinate_turn(
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 modified_by_hooks,
+                plugin_rewrites,
             },
             admitted,
         )),
@@ -1652,6 +1681,16 @@ async fn coordinate_turn(
     } else {
         None
     };
+    if !before_inbound.plugin_rewrites.is_empty() {
+        let rewrites = before_inbound
+            .plugin_rewrites
+            .iter()
+            .cloned()
+            .map(|rewrite| rewrite.into_audit_event(session_id, prepared_turn_id))
+            .collect();
+        inbound_hooks::admission_write(&cancel_token, state.storage.create_audit_events(rewrites))
+            .await?;
+    }
     if retry_of.is_some() || !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
             submitted_inputs
@@ -1925,6 +1964,8 @@ async fn coordinate_turn(
     let remembered_answers = crate::question::SessionAnswers::load_at(state, &place)
         .await
         .within(handed_on.as_ref());
+    let withdrawable_paths =
+        configuration::withdrawable_paths(&tool_root, &allowed_paths, &remembered_answers);
     append_remembered_write_locations(
         &mut allowed_paths,
         &remembered_answers,
@@ -1937,6 +1978,7 @@ async fn coordinate_turn(
         &tool_root,
         allowed_paths,
     );
+    agent_config.withdrawable_paths = withdrawable_paths;
     let output_directory = configuration::session_tool_output_directory(
         &state.config_root,
         &scope,
@@ -2273,6 +2315,7 @@ async fn coordinate_turn(
         context_program: context_program.account,
         succession: succession_record,
         hooks: turn_hooks,
+        steps: active_graph.graph.added_steps(),
         branches: active_graph
             .graph
             .branches
@@ -2312,13 +2355,7 @@ async fn coordinate_turn(
     }
     // What the turn's tools may do, as its dispatcher decides their calls,
     // in both the stored report and the one the live event carries.
-    let mut effective_tool_permissions = effective_tool_permissions_record(
-        dispatcher.permissions(),
-        &dispatcher.enforced_approvals(),
-        &dispatcher.offered(),
-        &config.tools_without_effect,
-        dispatcher.registry(),
-    );
+    let mut effective_tool_permissions = dispatcher_build.rule_sources.record(&dispatcher);
     assembly_report.tool_definitions =
         tool_definition_sizes(&dispatcher.tool_definitions(), &tokeniser);
     effective_tool_permissions.sent = Some(sent_names(&assembly_report.tool_definitions));
@@ -2340,10 +2377,7 @@ async fn coordinate_turn(
         &config,
     )?;
     let model_name = config.default_model_id().to_string();
-    let failure_wording = projection::TurnFailureWording::new(
-        &model_name,
-        crate::startup::selected_provider_route(&config).as_deref(),
-    );
+    let failure_wording = projection::TurnFailureWording::for_config(&config);
     let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
         state,
         &active_graph,
@@ -2975,14 +3009,6 @@ fn after_reason(earlier: Option<String>, reason: String) -> String {
     }
 }
 
-/// Two reasons a slot is not served as chosen, as one; none when neither.
-fn join_reasons(first: Option<String>, second: Option<String>) -> Option<String> {
-    match second {
-        Some(second) => Some(after_reason(first, second)),
-        None => first,
-    }
-}
-
 /// What fills the succession slot under the turn's revision, drawn through
 /// the slot's variants: a named plugin — or an installed variant of the slot
 /// drawn in its place — and the kernel's own when that plugin is not serving
@@ -3009,15 +3035,13 @@ async fn summariser_for(
                 topic_id,
             )
             .await;
-            let (summariser, reason) = summariser_named(
-                state,
-                &StepFiller::Plugin { name: draw.name },
-                context,
-                topic_id,
-                session_id,
-                turn_id,
-            );
-            (summariser, join_reasons(draw.refusal, reason))
+            match crate::plugin::slot::slot_for_draw(state, &draw, context, topic_id) {
+                Ok(slot) => (succession::Summariser::Plugin(slot), draw.refusal),
+                Err(reason) => (
+                    succession::Summariser::Builtin,
+                    Some(after_reason(draw.refusal, reason)),
+                ),
+            }
         }
         other => summariser_named(state, other, context, topic_id, session_id, turn_id),
     }

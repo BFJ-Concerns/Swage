@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use swage_config::{CapabilitySource, Sourced};
+use swage_config::{CapabilitySource, InstructionLayout, Sourced};
 use swage_core::{Effort, EffortCapability, ReasoningReplay, ToolError};
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
@@ -44,6 +44,8 @@ enum Request {
         model: String,
         #[serde(default)]
         default_effort: Given<Effort>,
+        #[serde(default)]
+        instruction_layout: Given<InstructionLayout>,
         #[serde(default)]
         reasoning_replay: Given<ReasoningReplay>,
         #[serde(default)]
@@ -114,6 +116,8 @@ struct InForce {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     effort_switches_reasoning: bool,
     effort_levels: Vec<Effort>,
+    instruction_layout: Option<InstructionLayout>,
+    instruction_layout_source: Option<CapabilitySource>,
     reasoning_replay: ReasoningReplay,
     reasoning_replay_source: CapabilitySource,
     accepts_supplied_reasoning: bool,
@@ -194,6 +198,10 @@ impl InForce {
         let (default_effort, default_effort_source) =
             served_default_effort(entry.default_effort_in_force(&protocol), &served_effort);
         let choices = served_effort.choices();
+        let instruction_layout = entry
+            .served_over(&protocol)
+            .uses_chat_completions()
+            .then_some(entry.capabilities.instruction_layout);
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
         let drops = entry.drops_earlier_reasoning(&protocol);
@@ -211,6 +219,11 @@ impl InForce {
             default_effort_source,
             effort_switches_reasoning: choices.switch_on.is_some(),
             effort_levels: choices.levels,
+            instruction_layout,
+            instruction_layout_source: instruction_layout.map(|layout| match layout {
+                InstructionLayout::Auto => CapabilitySource::ProtocolDefault,
+                _ => CapabilitySource::Model,
+            }),
             reasoning_replay: replay.value,
             reasoning_replay_source: replay.source,
             accepts_supplied_reasoning: accepts.answer,
@@ -344,6 +357,7 @@ impl super::Tool for ModelProviderTool {
                 provider,
                 model,
                 default_effort,
+                instruction_layout,
                 reasoning_replay,
                 accepts_supplied_reasoning,
                 drops_earlier_reasoning,
@@ -358,6 +372,7 @@ impl super::Tool for ModelProviderTool {
                 if !make_default
                     && make_light_work.is_none()
                     && default_effort == Given::Absent
+                    && instruction_layout == Given::Absent
                     && reasoning_replay == Given::Absent
                     && accepts_supplied_reasoning == Given::Absent
                     && drops_earlier_reasoning == Given::Absent
@@ -421,6 +436,17 @@ impl super::Tool for ModelProviderTool {
                                 None => format!("Default effort of model {model} cleared"),
                             });
                             actions.push("set_model_default_effort");
+                        }
+                        if instruction_layout != Given::Absent {
+                            let layout = instruction_layout.into_option().unwrap_or_default();
+                            entry.capabilities.instruction_layout = layout;
+                            let label = match layout {
+                                InstructionLayout::Auto => "Automatic",
+                                InstructionLayout::SingleSystem => "One system message",
+                                InstructionLayout::InUserMessage => "In a user message",
+                            };
+                            summary.push(format!("Instruction layout for {model}: {label}"));
+                            actions.push("set_model_instruction_layout");
                         }
                         if reasoning_replay != Given::Absent {
                             let replay = reasoning_replay.into_option();
@@ -1241,6 +1267,52 @@ mod tests {
             );
         }
         assert!(provider_changes(&state).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instruction_layout_is_set_listed_and_cleared_by_the_granted_tool() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let update = |value: Value| {
+            let args = json!({
+                "action": "update", "provider": "local", "model": "local:fast",
+                "instruction_layout": value
+            });
+            let schema = ModelProviderTool.parameters();
+            let validation = swage_tool::validation::validate_tool_schema(NAME, &schema, &args);
+            assert_eq!(validation.is_ok(), args["instruction_layout"] != "unknown");
+            ModelProviderTool.execute(args, &context)
+        };
+        for layout in ["single_system", "in_user_message"] {
+            let changed = update(json!(layout)).await.unwrap();
+            assert_eq!(changed["capabilities"]["instruction_layout"], layout);
+            assert_eq!(changed["instruction_layout"], layout);
+            assert_eq!(changed["instruction_layout_source"], "model");
+            let listing = ModelProviderTool
+                .execute(json!({"action":"list"}), &context)
+                .await
+                .unwrap();
+            let models = &listing["providers"]["local"]["models"];
+            assert_eq!(
+                models["local:fast"]["capabilities"]["instruction_layout"],
+                layout
+            );
+            assert!(models["local:plain"]["capabilities"]["instruction_layout"].is_null());
+        }
+        assert!(update(json!("unknown")).await.is_err());
+        let reset = update(Value::Null).await.unwrap();
+        assert!(reset["capabilities"]["instruction_layout"].is_null());
+        assert_eq!(reset["instruction_layout"], "auto");
+        assert_eq!(reset["instruction_layout_source"], "protocol_default");
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes[0].metadata["action"],
+            "set_model_instruction_layout"
+        );
+        assert_eq!(
+            changes[0].metadata["changes"][0]["label"],
+            "Models › local:fast › Instruction layout"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

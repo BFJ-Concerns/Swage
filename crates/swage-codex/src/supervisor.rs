@@ -11,12 +11,15 @@ use tokio_util::sync::CancellationToken;
 use crate::{AppServerClient, client::ClientError};
 
 /// How often a process that is no longer the one to use is looked at, to
-/// stop it once the last turn on it has ended.
+/// stop it once the last turn or sign-in on it has ended.
 const RETIRED_CHECK: Duration = Duration::from_secs(30);
 
 /// The longest a program has to say its version, which only the record of its
 /// start needs.
 const VERSION_ANSWER: Duration = Duration::from_secs(10);
+
+/// Why a process stopped that nobody had stopped.
+const EXITED: &str = "process exited unexpectedly";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerConfig {
@@ -54,6 +57,11 @@ pub enum RuntimeEvent {
 pub enum SupervisorError {
     #[error("failed to start Codex App Server: {0}")]
     Spawn(String),
+    #[error("its folder {} could not be made: {error}", folder.display())]
+    Folder {
+        folder: PathBuf,
+        error: std::io::Error,
+    },
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error("Codex App Server restart is temporarily throttled; retry in {retry_after_ms}ms")]
@@ -131,7 +139,8 @@ impl AppServerSupervisor {
     }
 
     /// Start the process as `config` says from the next use on. One already
-    /// running is left to the turns that are on it, and stopped after them.
+    /// running is left to the turns that are on it and to a sign-in begun with
+    /// it, and stopped after them.
     pub async fn reconfigure(&self, config: AppServerConfig) {
         if !self.differs_from(&config).await {
             return;
@@ -155,23 +164,23 @@ impl AppServerSupervisor {
         let (events, stopping) = (self.events.clone(), self.stopping.clone());
         tokio::spawn(async move {
             // The first wait is also for a turn that was about to listen.
-            loop {
+            let reason = loop {
                 tokio::select! {
-                    () = stopping.cancelled() => break,
-                    () = server.client.closed() => break,
+                    () = stopping.cancelled() => break "gateway shutdown",
+                    () = server.client.closed() => break EXITED,
                     () = tokio::time::sleep(RETIRED_CHECK) => {}
                 }
-                if !server.client.is_listened_to() {
-                    break;
+                if !server.client.is_in_use() {
+                    break "its command or folder was changed";
                 }
-            }
+            };
             if let Some(process) = server.process.as_mut()
                 && let Err(error) = process.graceful_shutdown(Duration::from_secs(2)).await
             {
                 tracing::warn!(%error, "failed to stop the former Codex App Server cleanly");
             }
             let _ = events.send(RuntimeEvent::Stopped {
-                reason: "its command or folder was changed".to_string(),
+                reason: reason.to_string(),
             });
         })
     }
@@ -236,7 +245,7 @@ impl AppServerSupervisor {
             let delay = restart_delay(state.consecutive_failures);
             state.next_spawn_at = Some(tokio::time::Instant::now() + delay);
             let _ = self.events.send(RuntimeEvent::Stopped {
-                reason: "process exited unexpectedly".to_string(),
+                reason: EXITED.to_string(),
             });
         }
         if let Some(next_spawn_at) = state.next_spawn_at
@@ -252,8 +261,10 @@ impl AppServerSupervisor {
         }
 
         let config = self.config();
-        std::fs::create_dir_all(&config.state_dir)
-            .map_err(|error| SupervisorError::Spawn(error.to_string()))?;
+        std::fs::create_dir_all(&config.state_dir).map_err(|error| SupervisorError::Folder {
+            folder: config.state_dir.clone(),
+            error,
+        })?;
         let cli_version = version_of(&config).await;
         let mut command = tokio::process::Command::new(&config.command);
         command
@@ -285,9 +296,16 @@ impl AppServerSupervisor {
             // A long-lived child must have every pipe drained; otherwise a
             // verbose CLI can fill the kernel buffer and stall unrelated RPCs.
             let secrets = self.secrets.clone();
+            let auth_store = config.state_dir.join("auth.json");
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(mut line)) = lines.next_line().await {
+                    if !tracing::enabled!(tracing::Level::DEBUG) {
+                        continue;
+                    }
+                    // A new token can be printed before the answer to the
+                    // request that renewed it reaches the gateway.
+                    crate::auth::conceal_tokens(&auth_store, &secrets).await;
                     secrets.mask(&mut line);
                     tracing::debug!(message = %line, "Codex App Server stderr");
                 }

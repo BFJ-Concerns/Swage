@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionChoice;
-use swage_protocol::client::question::{QuestionKind, QuestionPlace};
+use swage_protocol::client::question::QuestionPlace;
 use swage_protocol::client::resource::{LackedResource, RefusedBecause, Resource, Standing};
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
 use swage_tool::call_stop::CallStop;
@@ -23,11 +23,11 @@ use super::configuration::resolve_turn_tool_root;
 use super::workspace::worker_placement_within;
 use super::{
     AgentConfig, AppState, Arc, BuildAuditOwner, BuildAuditSubject, CancellationToken,
-    GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, ResolvedToolRoot,
-    TrustedWorkspacePolicy, Uuid, build_agent_config_for_topic_workspace,
-    build_gateway_dispatcher_for_unattended_execution, load_active_skills_for_agent,
-    load_agent_config, mpsc, reauthorise_worker_placement_for_turn, resolve_swage_root,
-    resolve_turn_config_within, shutdown_sandbox_guard, worker_placement_metadata_present,
+    GatewayDispatcherRequest, GatewayError, HandedOn, HandedWork, TrustedWorkspacePolicy, Uuid,
+    build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
+    load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
+    resolve_swage_root, resolve_turn_config_within, shutdown_sandbox_guard,
+    worker_placement_metadata_present,
 };
 use crate::question::SessionAnswers;
 use crate::tool_executor::GatewayToolContext;
@@ -138,7 +138,7 @@ pub(crate) async fn run_unattended_command(
         session_id
             .into_iter()
             .chain(command.work.behind.requested().iter().copied()),
-        build_gateway_dispatcher_for_unattended_execution(
+        Box::pin(build_gateway_dispatcher_for_unattended_execution(
             state,
             GatewayDispatcherRequest {
                 place: Some(&place),
@@ -163,7 +163,7 @@ pub(crate) async fn run_unattended_command(
             },
             command.called,
             command.audited_to(session_id),
-        ),
+        )),
     ))
     .await?;
 
@@ -198,7 +198,7 @@ pub(crate) async fn run_unattended_command(
                 agent_id: agent_config.agent_id.clone(),
                 session_id: folder.to_string(),
                 working_directory: agent_config.working_directory.clone(),
-                allowed_paths: agent_config.allowed_paths.clone(),
+                allowed_paths: agent_config.standing_paths(),
                 tool_output_directory: agent_config
                     .tool_output_directory
                     .clone()
@@ -375,7 +375,7 @@ async fn resolve(
             session,
             placement,
         );
-        agent_config = in_placement(agent_config, root);
+        agent_config = super::configuration::place_worker(agent_config, &root);
     }
     Ok(Resolved {
         topic,
@@ -409,17 +409,6 @@ async fn topic(
         .ok_or(GatewayError::TopicNotFound { id: topic_id })
 }
 
-/// A placed worker's directory is its whole filesystem authority, as it is
-/// for the worker's turns.
-fn in_placement(agent_config: AgentConfig, root: ResolvedToolRoot) -> AgentConfig {
-    let mut agent_config =
-        agent_config.with_tool_root(&root.path, vec![root.path.clone()], root.source);
-    agent_config
-        .remembered_answers
-        .retain(|subject| subject.kind() != QuestionKind::Location);
-    agent_config
-}
-
 /// Why a script did not run that waits for a yes to `act`, which is asked for
 /// by `name`.
 fn needs_a_yes(act: &str, name: &str) -> String {
@@ -435,7 +424,6 @@ fn has_to_ask_to_run() -> String {
 }
 
 const NOT_ALLOWED: &str = "Its agent is not allowed to run commands.";
-
 /// Why a command did not run, for the person whose command it was.
 fn refusal_words(error: &ToolError) -> String {
     match error {

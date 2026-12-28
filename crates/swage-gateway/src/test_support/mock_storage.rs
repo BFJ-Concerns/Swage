@@ -17,9 +17,9 @@ use swage_storage::model::{
     NewDeviceRegistration, NewMaterial, NewMessage, NewPluginRevision, NewSchedule, NewScheduleRun,
     NewSession, NewThread, NewToolCall, NewTopic, NewTurn, NewWorkspaceAttachment,
     PluginEnablementRecord, PluginRevisionRecord, PluginSettingsRecord, Schedule, ScheduleRun,
-    ScheduleRunState, ScheduleRunUpdate, ScheduleStatus, Session, SurfaceAnnotation, Thread,
-    ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnOpeningRecord, TurnState,
-    UpdateSchedule, WorkspaceAttachment,
+    ScheduleRunState, ScheduleRunUpdate, ScheduleStatus, Session, Thread, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnOpeningRecord, TurnState, UpdateSchedule,
+    WorkspaceAttachment,
 };
 use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
@@ -38,6 +38,7 @@ pub(crate) struct MockStorage {
     remove_completed_turn_on_read: AtomicBool,
     fail_next_turn_read: AtomicBool,
     fail_next_response_write: AtomicBool,
+    pub(crate) fail_next_ending: AtomicBool,
     fail_turn_state_writes: AtomicBool,
     fail_failure_message_writes: AtomicBool,
     turn_state_write_calls: AtomicUsize,
@@ -338,6 +339,15 @@ impl swage_storage::WorkflowStore for MockStorage {
     }
     async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
         Ok(None)
+    }
+    async fn open_workflow_questions(
+        &self,
+        _: Uuid,
+    ) -> Result<Vec<swage_storage::OpenWorkflowQuestion>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn workflow_call_labels(&self, _: Uuid) -> Result<Vec<(Uuid, String)>, StorageError> {
+        Ok(Vec::new())
     }
     async fn get_workflow_run(
         &self,
@@ -1098,6 +1108,7 @@ impl MockStorage {
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_next_turn_read: AtomicBool::new(false),
             fail_next_response_write: AtomicBool::new(false),
+            fail_next_ending: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
             fail_failure_message_writes: AtomicBool::new(false),
             turn_state_write_calls: AtomicUsize::new(0),
@@ -2318,7 +2329,12 @@ impl ScheduleStore for MockStorage {
             schedule.limits_handed_on = limits;
         }
         schedule.updated_at = chrono::Utc::now();
-        Ok(schedule.clone())
+        let updated = schedule.clone();
+        drop(db);
+        if let Some(event) = update.beside {
+            swage_storage::AuditStore::create_audit_event(self, event).await?;
+        }
+        Ok(updated)
     }
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
@@ -3312,7 +3328,16 @@ impl swage_storage::SurfaceStore for MockStorage {
     async fn remove_surface_module(
         &self,
         _: Uuid,
+        _: swage_storage::store::SurfaceModuleRemovalRecord,
     ) -> Result<Option<swage_storage::RemovedSurfaceModule>, StorageError> {
+        unimplemented!()
+    }
+    async fn restore_surface_module(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: NewAuditEvent,
+    ) -> Result<Option<swage_storage::SurfaceModule>, StorageError> {
         unimplemented!()
     }
     async fn move_surface_module(
@@ -3417,9 +3442,17 @@ impl swage_storage::SurfaceAnnotationStore for MockStorage {
     }
     async fn delete_surface_annotation_with_audit(
         &self,
-        _: SurfaceAnnotation,
+        _: Uuid,
         _: NewAuditEvent,
     ) -> Result<bool, StorageError> {
+        unimplemented!()
+    }
+    async fn restore_surface_annotation(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: NewAuditEvent,
+    ) -> Result<Option<swage_storage::SurfaceAnnotation>, StorageError> {
         unimplemented!()
     }
 }
@@ -3677,6 +3710,11 @@ impl TurnStore for MockStorage {
         calls: Vec<swage_storage::model::ToolCallSettlement>,
         ending: swage_storage::model::TurnEnding,
     ) -> Result<TurnState, StorageError> {
+        if self.fail_next_ending.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected ending write failure".into(),
+            ));
+        }
         let recorded = self
             .get_turn(turn_id)
             .await?
@@ -5069,7 +5107,7 @@ impl ApprovalStore for MockStorage {
             session_id,
             entity_kind: "turn".into(),
             entity_id: turn_id.to_string(),
-            event_kind: "stop_requested".into(),
+            event_kind: swage_storage::TURN_STOP_REQUESTED.into(),
             summary: reason.to_owned(),
             metadata: serde_json::json!({}),
             created_at: chrono::Utc::now(),
@@ -5233,6 +5271,12 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         })
     }
 
+    async fn channel_delivery_summaries(
+        &self,
+    ) -> Result<Vec<swage_storage::store::ChannelDeliverySummary>, StorageError> {
+        Ok(Vec::new())
+    }
+
     async fn list_delivery_records(
         &self,
     ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
@@ -5364,6 +5408,19 @@ impl swage_storage::store::ChannelQueueStore for MockStorage {
             .collect())
     }
 
+    async fn channel_messages(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<swage_storage::ChannelInboundMessage>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .channel_messages
+            .iter()
+            .filter(|row| ids.contains(&row.id))
+            .cloned()
+            .collect())
+    }
+
     async fn present_channel_messages_on(
         &self,
         turn_id: Uuid,
@@ -5487,6 +5544,11 @@ impl swage_storage::store::AuditStore for MockStorage {
             })
             .filter(|event| {
                 filter
+                    .turn_id
+                    .is_none_or(|id| event.metadata["turn_id"] == id.to_string())
+            })
+            .filter(|event| {
+                filter
                     .entity_kind
                     .as_deref()
                     .is_none_or(|kind| event.entity_kind == kind)
@@ -5508,6 +5570,8 @@ impl swage_storage::store::AuditStore for MockStorage {
                     .event_kind
                     .as_deref()
                     .is_none_or(|kind| event.event_kind == kind)
+                    && (filter.event_kinds.is_empty()
+                        || filter.event_kinds.contains(&event.event_kind.as_str()))
             })
             .filter(|event| {
                 filter.before.as_ref().is_none_or(|before| {
@@ -5526,10 +5590,16 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         completion: swage_storage::NewAuditEvent,
         call: swage_storage::NewModelCall,
+        prompt_cache: Option<swage_storage::PromptCacheObservation>,
         beside: Vec<swage_storage::NewAuditEvent>,
     ) -> Result<(), StorageError> {
         let events = std::iter::once(completion).chain(beside).collect();
         let recorded = self.create_audit_events(events).await?;
+        self.db
+            .lock()
+            .await
+            .prompt_cache_observations
+            .extend(prompt_cache);
         let completion = &recorded[0];
         self.db
             .lock()
@@ -5922,13 +5992,18 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         let db = self.db.lock().await;
         let asked = |kind: &str, id: Uuid, stops: &[&str]| {
             db.audit_events.iter().any(|event| {
-                event.entity_kind == kind
+                let earlier = db
+                    .turns
+                    .get(&id)
+                    .is_some_and(|turn| event.created_at < turn.created_at);
+                !earlier
+                    && event.entity_kind == kind
                     && event.entity_id == id.to_string()
                     && stops.contains(&event.event_kind.as_str())
             })
         };
         let turns = options.resume_turns.iter().any(|id| {
-            asked("turn", *id, &["stop_requested"])
+            asked("turn", *id, &[swage_storage::TURN_STOP_REQUESTED])
                 || db
                     .turns
                     .get(id)
@@ -6540,16 +6615,19 @@ impl swage_storage::store::SecretStore for MockStorage {
         &self,
         id: Uuid,
         _maker: swage_storage::model::SecretChangeMaker<'_>,
+        event: swage_storage::NewAuditEvent,
     ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        db.managed_secret_values.remove(&id);
-        db.secrets
-            .remove(&id)
-            .map(|_| ())
-            .ok_or_else(|| StorageError::NotFound {
+        if !self.db.lock().await.secrets.contains_key(&id) {
+            return Err(StorageError::NotFound {
                 entity: "secret".into(),
                 id: id.to_string(),
-            })
+            });
+        }
+        swage_storage::store::AuditStore::create_audit_event(self, event).await?;
+        let mut db = self.db.lock().await;
+        db.managed_secret_values.remove(&id);
+        db.secrets.remove(&id);
+        Ok(())
     }
 
     async fn ended_secrets(
@@ -6618,13 +6696,16 @@ impl swage_storage::store::SecretStore for MockStorage {
             });
             db.login_request_schedules.remove(&previous);
         }
-        if let Some(waiting) = db.login_requests.iter().find(|waiting| {
+        if let Some(waiting) = db.login_requests.iter_mut().find(|waiting| {
             waiting.state == swage_storage::LoginRequestState::Waiting
                 && waiting.session_id == request.session_id
                 && waiting.agent_id == request.agent_id
                 && waiting.asks_for(&request.name)
         }) {
-            return Ok((waiting.clone(), false));
+            waiting.turn_id = request.turn_id;
+            let waiting = waiting.clone();
+            db.login_request_schedules.insert(waiting.id, schedule_ids);
+            return Ok((waiting, false));
         }
         db.login_request_schedules.insert(request.id, schedule_ids);
         db.login_requests.push(request.clone());

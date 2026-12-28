@@ -134,7 +134,8 @@ return { reply };
   string copied into the run record, by which runs of the same job can be
   grouped.
 - **`export const defaults`** — an optional object of `agent()` options that
-  every call inherits; a call's own value replaces a default unless it is
+  every call inherits, except that a worker already open keeps what it was
+  opened with; a call's own value replaces a default unless it is
   `undefined`. It follows `meta`, or opens the file when there is no `meta`.
   These two are the only top-level `export`s a script may have.
 - **`return <value>`** — the script's return value is the run's result. It is
@@ -276,8 +277,8 @@ await close(builder);
 
 - **`session(options)`** fixes the worker at creation and dispatches nothing
   until the first `send()`. Its options are `agent`, `task`, `tools`,
-  `skills`, `model` or `role`, `fallbackModel`, `effort`, `cwd`, `isolation`
-  and `label`. From a `defaults` header it takes only those. The worker
+  `skills`, `model` or `role`, `fallbackModel`, `effort`, `cwd`, `isolation`,
+  `elements`, `variables`, `assembly` and `label`. From a `defaults` header it takes only those. The worker
   shows `label`, `turns`, `busy`, `closed` and `answeredBy` for its latest
   turn. Each `send()` clears `answeredBy` until that turn answers.
 - **`send(worker, prompt, options)`** runs the worker's next turn and returns

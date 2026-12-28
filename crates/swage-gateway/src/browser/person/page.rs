@@ -2,6 +2,7 @@
 //! on it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,13 +26,14 @@ use chromiumoxide::cdp::browser_protocol::page::{
 };
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
+use chromiumoxide::keys::KeyDefinition;
 use futures::StreamExt;
 use reqwest::Url;
 use swage_protocol::client::browser_page::{
     BrowserPageInput, BrowserPageInputResponse, BrowserPagePicture, BrowserPageSummary,
     BrowserPageView, BrowserPointerPhase,
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
@@ -42,8 +44,8 @@ use super::super::render::{RefEntry, ax_value_string};
 use super::super::session_pages::PageUse;
 use super::super::{BrowserProcess, OwnPort, PageSession, SiteGate, destination_of};
 use super::PersonPageError;
-use super::reading::{self, Act, CursorField, FieldKind, Next, Reading};
-use super::typing::{self, Modifiers, Stroke, Typed, holds_one_of};
+use super::reading::{self, Act, CursorField, FieldKind, FieldPart, Next, Reading};
+use super::typing::{self, Modifiers, Stroke, Typed, holds_one_of, may_hold_one_of};
 
 /// How long a view waits for the page to change before it is answered with
 /// the page as it was.
@@ -58,6 +60,8 @@ const CLOSE_WATCH: Duration = Duration::from_secs(3);
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
 /// How long a page has to draw itself, and to take one input.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
+/// How long after a page did not take its setting-up it is tried again.
+const SET_UP_AGAIN: Duration = Duration::from_secs(2);
 /// How long a page has to be made the agent's again.
 const HAND_BACK_WAIT: Duration = Duration::from_secs(20);
 /// The most messages answered for the person as their page closes.
@@ -104,6 +108,7 @@ impl Size {
 /// the page.
 pub(crate) struct PersonPage {
     pub(super) id: Uuid,
+    pub(super) page_id: Uuid,
     pub(super) session_id: Option<Uuid>,
     opened_at: chrono::DateTime<chrono::Utc>,
     opened: Instant,
@@ -117,10 +122,10 @@ pub(crate) struct PersonPage {
     gate: Arc<std::sync::Mutex<SiteGate>>,
     /// What the agent's calls use of the page, until it is handed back.
     session: Mutex<Option<PageSession>>,
-    /// An answer the agent started in a box before handing the page over.
-    reply: Option<(u32, String)>,
+    /// Answers the agent started before handing the page over.
+    replies: std::collections::HashMap<u32, String>,
     /// Held while inputs are carried out, so that two requests' never mix.
-    acting: Mutex<()>,
+    acting: Arc<Mutex<()>>,
     /// Held while the browser draws a page, sets its size or takes a pointer
     /// to it. The browser gives a page another scale while it draws it, and
     /// then puts back the size the page had. A pointer that came meanwhile
@@ -135,19 +140,114 @@ pub(crate) struct PersonPage {
 struct Now {
     size: Size,
     /// The windows the page has opened, newest last, which is on top.
-    popups: Vec<Page>,
+    popups: Vec<Window>,
     /// The windows that were closed here and that the browser still lists.
     closed: Vec<TargetId>,
+    /// The page's own setting-up, for as long as that takes.
+    setting_up: Option<AbortOnDropHandle<()>>,
     /// The address being opened.
     opening: Option<AbortOnDropHandle<()>>,
     typed: Typed,
+    /// Where the person was typing, for as long as they do nothing else that
+    /// could move the cursor.
+    typing_in: Option<TypingIn>,
     /// Where the pointer's button is down.
     pressed: Option<Pressed>,
+    /// A key that went down as the page showed a message, and comes up once
+    /// that is answered.
+    key_down: Option<KeyDown>,
     title: String,
     site: Option<String>,
     problem: Option<String>,
     last_input: Instant,
     last_view: Instant,
+}
+
+/// A window the page has opened.
+struct Window {
+    page: Page,
+    /// Goes on until it has been set up, whoever asked for it to be.
+    _setting_up: AbortOnDropHandle<()>,
+}
+
+/// The field that typing goes to.
+#[derive(Clone)]
+struct TypingIn {
+    window: TargetId,
+    field: FieldPart,
+    /// The fields that one code goes on in, once this one is full.
+    then: Vec<FieldPart>,
+    /// Whether something was taken out of the field since. A page may then
+    /// put the cursor back in an earlier box of the same code.
+    rubbed_out: bool,
+}
+
+impl TypingIn {
+    /// `named`, or the field with the cursor, which `cursor` tells of.
+    fn new(page: &Page, cursor: &CursorField, named: Option<&str>) -> Option<Self> {
+        let (field, then) = match (cursor.parts.split_first(), named) {
+            (Some((field, then)), None) => (field.clone(), then.to_vec()),
+            (Some((field, then)), Some(named)) if field.reference == named => {
+                (field.clone(), then.to_vec())
+            }
+            (_, Some(named)) => (
+                FieldPart {
+                    reference: named.to_owned(),
+                    room: None,
+                },
+                Vec::new(),
+            ),
+            (None, None) => return None,
+        };
+        Some(Self {
+            window: page.target_id().clone(),
+            field,
+            then,
+            rubbed_out: false,
+        })
+    }
+
+    /// Whether `field` is this one or one the same code goes on in.
+    fn goes_on_in(&self, field: &FieldPart) -> bool {
+        std::iter::once(&self.field)
+            .chain(&self.then)
+            .any(|part| part.reference == field.reference)
+    }
+
+    /// The field that comes next, where this one has no room left.
+    fn next(&self) -> Option<&FieldPart> {
+        self.then.first().filter(|_| self.field.room == Some(0))
+    }
+
+    fn go_on(&mut self) {
+        if !self.then.is_empty() {
+            self.field = self.then.remove(0);
+        }
+    }
+
+    /// `length` more characters are in the field.
+    fn took(&mut self, length: usize) {
+        if let Some(room) = &mut self.field.room {
+            *room = room.saturating_sub(length);
+        }
+    }
+}
+
+/// Text on its way to a page.
+#[derive(Clone, Copy)]
+struct Text<'a> {
+    text: &'a str,
+    /// The field it is for, where that was named. Any other goes where the
+    /// cursor is.
+    into: Option<&'a str>,
+    /// Whether it replaces what is in the fields it goes in.
+    replacing: bool,
+}
+
+/// A key on its way down and up again on a page.
+struct KeyDown {
+    page: Page,
+    pressing: tokio::task::JoinHandle<Result<(), CdpError>>,
 }
 
 /// The button held down on a page, which has to be let go there.
@@ -160,10 +260,12 @@ struct Pressed {
 
 /// A page the person used, now that they no longer have it.
 pub(crate) struct ClosedPage {
+    pub(crate) page_id: Uuid,
     pub(crate) id: Uuid,
     pub(crate) session_id: Option<Uuid>,
     pub(crate) site: Option<String>,
     pub(crate) ending: Ending,
+    pub(crate) agent_pictures_withheld: bool,
     pub(crate) open_for: Duration,
 }
 
@@ -191,20 +293,40 @@ pub(super) enum Leaving {
     Unused,
 }
 
+/// Held while nothing may be done on a page.
+pub(super) struct Still(#[expect(dead_code, reason = "held, not read")] OwnedMutexGuard<()>);
+
 /// Why an input was not carried out, and how much of a text went before.
 struct Stopped {
     typed: usize,
+    /// The field the rest of the text goes in, where that was named.
+    resume: Option<String>,
     why: PersonPageError,
 }
 
 impl From<PersonPageError> for Stopped {
     fn from(why: PersonPageError) -> Self {
-        Self { typed: 0, why }
+        Self {
+            typed: 0,
+            resume: None,
+            why,
+        }
     }
+}
+
+fn says_cursor_moved(why: &PersonPageError) -> bool {
+    matches!(why, PersonPageError::Refused(why) if why == CURSOR_MOVED)
 }
 
 fn refused(message: &str) -> PersonPageError {
     PersonPageError::Refused(message.to_owned())
+}
+
+impl Now {
+    /// The windows the page has opened.
+    fn windows(&self) -> Vec<Page> {
+        self.popups.iter().map(|popup| popup.page.clone()).collect()
+    }
 }
 
 impl PersonPage {
@@ -219,8 +341,10 @@ impl PersonPage {
     ) -> Arc<Self> {
         session.release_unfinished_navigation().await;
         let now = Instant::now();
+        let typed = Typed::continuing(session.no_pictures);
         let person = Arc::new(Self {
             id: Uuid::new_v4(),
+            page_id: session.id,
             session_id,
             opened_at: chrono::Utc::now(),
             opened: now,
@@ -230,26 +354,33 @@ impl PersonPage {
             page: session.page.clone(),
             boxes: Arc::clone(&session.boxes),
             gate: Arc::clone(&session.sites),
-            reply: session.told_box.as_ref().map(|told| {
-                let mut reply = told.reply.clone();
-                let secrets = super::super::combined_secrets(&session.sites, &process_secrets);
-                // Never offer a stored secret, or substitute the site's
-                // original suggestion for the answer the agent entered.
-                if swage_core::secret_masking::mask_record_text(&mut reply, &secrets) {
-                    reply.clear();
-                }
-                (told.number, reply)
-            }),
+            replies: session
+                .told_boxes
+                .values()
+                .map(|told| {
+                    let mut reply = told.reply.clone();
+                    let secrets = super::super::combined_secrets(&session.sites, &process_secrets);
+                    // Never offer a stored secret, or substitute the site's
+                    // original suggestion for the answer the agent entered.
+                    if swage_core::secret_masking::mask_record_text(&mut reply, &secrets) {
+                        reply.clear();
+                    }
+                    (told.number, reply)
+                })
+                .collect(),
             session: Mutex::new(Some(session)),
-            acting: Mutex::new(()),
+            acting: Arc::default(),
             drawing: Arc::default(),
             now: std::sync::Mutex::new(Now {
                 size: AGENTS_SIZE,
                 popups: Vec::new(),
                 closed: Vec::new(),
+                setting_up: None,
                 opening: None,
-                typed: Typed::default(),
+                typed,
+                typing_in: None,
                 pressed: None,
+                key_down: None,
                 title: String::new(),
                 site: None,
                 problem: None,
@@ -262,7 +393,9 @@ impl PersonPage {
         person.gate().with_person = true;
         person.slot.free_with_browser(person.closed.clone());
         // A page that takes no commands is told as such by the first view.
-        person.take_up(&person.page).await;
+        let (setting_up, set_up) = person.set_up(&person.page);
+        person.now().setting_up = Some(setting_up);
+        person.until_set_up(set_up).await;
         if let Some(open) = person.boxes.now() {
             person.now().site = open.url.as_deref().and_then(site_of);
         } else if let Ok(Some(address)) = person.page.url().await {
@@ -296,26 +429,56 @@ impl PersonPage {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Set up `page`, or a window it opened, for the person.
-    async fn take_up(&self, page: &Page) {
-        // The page is in no window, and so in none that has the focus. Without
-        // focus it draws no cursor and may ignore what is typed. A page that
-        // is showing a box takes both of these once that is answered, so
-        // neither waits for the other to be sent.
+    /// Set up `page`, or a window it opened, for the person. That goes on until
+    /// the page has taken it: a message can put it off, and whoever is waiting
+    /// for it can go away.
+    fn set_up(self: &Arc<Self>, page: &Page) -> (AbortOnDropHandle<()>, oneshot::Receiver<()>) {
+        let (done, set_up) = oneshot::channel();
+        let person = Arc::downgrade(self);
+        let page = page.clone();
+        let setting_up = tokio::spawn(async move {
+            while let Some(person) = person.upgrade() {
+                // The page is in no window, and so in none that has the focus.
+                // Without focus it draws no cursor and may ignore what is
+                // typed. A page that is showing a box takes both of these once
+                // that is answered, so neither waits for the other to be sent.
+                let taken = person
+                    .answer(async {
+                        let (laid_out, focused) = tokio::join!(
+                            person.lay_out(&page),
+                            page.execute(SetFocusEmulationEnabledParams::new(true))
+                        );
+                        laid_out?;
+                        focused.map(drop)
+                    })
+                    .await;
+                if taken.is_some() || person.has_closed(page.target_id()).await {
+                    break;
+                }
+                let boxes = Arc::clone(&person.boxes);
+                drop(person);
+                boxes.all_answered().await;
+                tokio::time::sleep(SET_UP_AGAIN).await;
+            }
+            // Nobody may be waiting any more.
+            let _ = done.send(());
+        });
+        (AbortOnDropHandle::new(setting_up), set_up)
+    }
+
+    /// Wait for a page to be set up, for as long as it may be able to be.
+    async fn until_set_up(&self, set_up: oneshot::Receiver<()>) {
         self.answer(async {
-            let (laid_out, focused) = tokio::join!(
-                self.lay_out(page),
-                page.execute(SetFocusEmulationEnabledParams::new(true))
-            );
-            laid_out?;
-            focused.map(drop)
+            set_up
+                .await
+                .map_err(|error| CdpError::msg(error.to_string()))
         })
         .await;
     }
 
     /// The page the person sees: the newest window the page has opened, as a
     /// site's sign-in through another often does, or the page itself.
-    async fn on_top(&self) -> Result<Page, CdpError> {
+    async fn on_top(self: &Arc<Self>) -> Result<Page, CdpError> {
         let mut open = self.process.browser.read().await.pages().await?;
         let mut opened = Vec::new();
         {
@@ -325,28 +488,51 @@ impl PersonPage {
             open.retain(|page| !now.closed.contains(page.target_id()));
             now.popups.retain(|popup| {
                 open.iter()
-                    .any(|page| page.target_id() == popup.target_id())
+                    .any(|page| page.target_id() == popup.page.target_id())
             });
             for page in &open {
-                let ours = page.opener_id().as_ref().is_some_and(|opener| {
-                    opener == self.page.target_id()
-                        || now.popups.iter().any(|popup| popup.target_id() == opener)
-                });
-                let known = page.target_id() == self.page.target_id()
-                    || now
-                        .popups
+                let is_popup = |target: &TargetId| {
+                    now.popups
                         .iter()
-                        .any(|popup| popup.target_id() == page.target_id());
+                        .any(|popup| popup.page.target_id() == target)
+                };
+                let ours = page
+                    .opener_id()
+                    .as_ref()
+                    .is_some_and(|opener| opener == self.page.target_id() || is_popup(opener));
+                let known = page.target_id() == self.page.target_id() || is_popup(page.target_id());
                 if ours && !known {
-                    now.popups.push(page.clone());
-                    opened.push(page.clone());
+                    let (setting_up, set_up) = self.set_up(page);
+                    now.popups.push(Window {
+                        page: page.clone(),
+                        _setting_up: setting_up,
+                    });
+                    opened.push(set_up);
                 }
             }
         }
-        for page in opened {
-            self.take_up(&page).await;
+        for set_up in opened {
+            self.until_set_up(set_up).await;
         }
-        Ok(self.now().popups.last().unwrap_or(&self.page).clone())
+        Ok(self
+            .now()
+            .popups
+            .last()
+            .map_or(&self.page, |popup| &popup.page)
+            .clone())
+    }
+
+    /// The page or the window that `target` names, where it is still open.
+    fn window(&self, target: &str) -> Option<Page> {
+        if self.page.target_id().as_ref() == target {
+            return Some(self.page.clone());
+        }
+        self.now()
+            .popups
+            .iter()
+            .map(|popup| &popup.page)
+            .find(|page| page.target_id().as_ref() == target)
+            .cloned()
     }
 
     /// Wait for the page to answer `command`, for as long as it may be able to.
@@ -377,7 +563,7 @@ impl PersonPage {
         tokio::select! {
             answered = self.answer(command) => {
                 if answered.is_some() || self.boxes.now().is_some()
-                    || (popup && self.has_closed(page).await)
+                    || (popup && self.has_closed(page.target_id()).await)
                 {
                     Ok(())
                 } else {
@@ -434,7 +620,7 @@ impl PersonPage {
         .await
     }
 
-    async fn look(&self) -> Result<BrowserPageView, PersonPageError> {
+    async fn look(self: &Arc<Self>) -> Result<BrowserPageView, PersonPageError> {
         let (page, address) = loop {
             let page = self.on_top().await.map_err(not_answering)?;
             match tokio::time::timeout(ADDRESS_WAIT, page.url()).await {
@@ -447,7 +633,7 @@ impl PersonPage {
                 // A window that has closed since it was listed.
                 Ok(Err(_))
                     if page.target_id() != self.page.target_id()
-                        && self.has_closed(&page).await => {}
+                        && self.has_closed(page.target_id()).await => {}
                 Ok(Err(error)) => return Err(not_answering(error)),
             }
         };
@@ -460,15 +646,38 @@ impl PersonPage {
                 self.answer(reading::read(&page))
             ),
         };
+        // A page that was still loading may have got to its own address before
+        // the message that ended the wait.
+        let address = match address {
+            Some(before) if self.boxes.now().is_some() => {
+                match tokio::time::timeout(ADDRESS_WAIT, page.url()).await {
+                    Ok(Ok(Some(now))) => Some(now),
+                    _ => Some(before),
+                }
+            }
+            address => address,
+        };
+        // Chromium puts a page of its own where one did not open, which still
+        // names the address that was asked for.
+        let failed = match &address {
+            Some(address) if address.starts_with(ERROR_PAGE) => {
+                Some(self.answer(failed_address(&page)).await.flatten())
+            }
+            _ => None,
+        };
         let open = self.boxes.now();
-        let address = open
-            .as_ref()
-            .map(|open| open.url.clone().unwrap_or_default())
-            .or(address);
+        let asked_from = open.as_ref().map(|open| open.url.clone());
+        let address = match failed.clone() {
+            Some(failed) => Some(failed.unwrap_or_default()),
+            None => address.or_else(|| {
+                // A window that asks as it loads can tell of itself only
+                // through that.
+                open.as_ref()?.page_address(page.target_id())
+            }),
+        };
         let dialog = open.map(|open| {
             let mut shown = open.shown.clone();
-            if let Some((number, reply)) = &self.reply
-                && *number == shown.id
+            if let Some(reply) = self.replies.get(&shown.id)
                 && shown.kind == swage_protocol::client::browser_page::BrowserPageDialogKind::Prompt
             {
                 shown.suggestion = Some(reply.clone());
@@ -477,8 +686,15 @@ impl PersonPage {
         });
         let (title, problem) = {
             let mut now = self.now();
-            if let Some(address) = &address {
-                now.site = site_of(address);
+            if let Some(address) = asked_from
+                .as_ref()
+                .or(address.is_some().then_some(&address))
+            {
+                // One that did not open is no page of that website's.
+                now.site = address
+                    .as_deref()
+                    .filter(|_| failed.is_none())
+                    .and_then(site_of);
             }
             if let Some(read) = &read {
                 now.title.clone_from(&read.title);
@@ -486,7 +702,13 @@ impl PersonPage {
             if dialog.is_some() {
                 (String::new(), None)
             } else {
-                (now.title.clone(), now.problem.clone())
+                let problem = now.problem.clone().or_else(|| {
+                    // Gone back to, or reached by a link, it was not asked for
+                    // here.
+                    let url = Url::parse(failed.as_ref()?.as_deref()?).ok()?;
+                    Some(did_not_open(&url, None))
+                });
+                (now.title.clone(), problem)
             }
         };
         let Reading {
@@ -498,6 +720,9 @@ impl PersonPage {
             stamp: String::new(),
             address: address.unwrap_or_default(),
             title,
+            window: page.target_id().as_ref().to_owned(),
+            agent_pictures_withheld: self.session_id.is_some()
+                && self.now().typed.pictures_withheld(),
             popup: page.target_id() != self.page.target_id(),
             picture,
             parts,
@@ -554,27 +779,33 @@ impl PersonPage {
         .map(drop)
     }
 
-    /// Carry out `inputs` in order, as far as the first that cannot be done.
+    /// Carry out `inputs` in order, as far as the first that cannot be done,
+    /// on the window `on` names: the one that the person saw as they did them.
     pub(crate) async fn act(
         self: &Arc<Self>,
         inputs: Vec<BrowserPageInput>,
+        on: Option<String>,
     ) -> Result<BrowserPageInputResponse, PersonPageError> {
         let _acting = self.acting.lock().await;
         self.while_open(async {
+            let on_top = self.on_top().await.map_err(not_answering)?;
+            let on = on.unwrap_or_else(|| on_top.target_id().as_ref().to_owned());
             let mut done = 0;
             for input in inputs {
-                let carried_out = self.act_on_one(input).await;
+                let carried_out = self.act_on_one(input, &on).await;
                 self.now().last_input = Instant::now();
                 self.changed.notify_waiters();
                 match carried_out {
                     Ok(()) => done += 1,
                     Err(Stopped {
                         typed,
+                        resume,
                         why: PersonPageError::Refused(why),
                     }) => {
                         return Ok(BrowserPageInputResponse {
                             done,
                             typed: typed.try_into().unwrap_or(u32::MAX),
+                            resume,
                             stopped: Some(why),
                         });
                     }
@@ -584,14 +815,54 @@ impl PersonPage {
             Ok(BrowserPageInputResponse {
                 done,
                 typed: 0,
+                resume: None,
                 stopped: None,
             })
         })
         .await
     }
 
-    async fn act_on_one(self: &Arc<Self>, input: BrowserPageInput) -> Result<(), Stopped> {
-        let page = self.on_top().await.map_err(not_answering)?;
+    async fn act_on_one(
+        self: &Arc<Self>,
+        input: BrowserPageInput,
+        on: &str,
+    ) -> Result<(), Stopped> {
+        // A window opened since is set up before anything is done in it.
+        self.on_top().await.map_err(not_answering)?;
+        let page = match (self.window(on), &input) {
+            (Some(page), _) => page,
+            // These are for the page as a whole.
+            (
+                None,
+                BrowserPageInput::Open { .. }
+                | BrowserPageInput::Resize { .. }
+                | BrowserPageInput::AnswerDialog { .. },
+            ) => self.page.clone(),
+            // The window was to close, or did as the button went down.
+            (
+                None,
+                BrowserPageInput::ClosePopup
+                | BrowserPageInput::Scroll { .. }
+                | BrowserPageInput::Pointer {
+                    phase: BrowserPointerPhase::Move | BrowserPointerPhase::Up,
+                    ..
+                },
+            ) => {
+                // The button may be down on the page beneath.
+                if matches!(
+                    input,
+                    BrowserPageInput::Pointer {
+                        phase: BrowserPointerPhase::Up,
+                        ..
+                    }
+                ) {
+                    self.let_go().await?;
+                }
+                return Ok(());
+            }
+            (None, _) => return Err(refused(WINDOW_GONE).into()),
+        };
+        self.let_key_up().await;
         if self.boxes.now().is_some() {
             match input {
                 BrowserPageInput::AnswerDialog { .. }
@@ -625,6 +896,22 @@ impl PersonPage {
         ) {
             self.leave_off_typing(&page).await;
         }
+        // The person goes on typing after a message where they were, and a key
+        // is for the field they typed in.
+        if !matches!(
+            input,
+            BrowserPageInput::Text { into: None, .. }
+                | BrowserPageInput::Key { .. }
+                | BrowserPageInput::AnswerDialog { .. }
+                | BrowserPageInput::Scroll { .. }
+                | BrowserPageInput::Resize { .. }
+                | BrowserPageInput::Pointer {
+                    phase: BrowserPointerPhase::Move | BrowserPointerPhase::Up,
+                    ..
+                }
+        ) {
+            self.now().typing_in = None;
+        }
         match input {
             BrowserPageInput::Pointer { phase, x, y } => self.point(&page, phase, x, y).await?,
             BrowserPageInput::Scroll { x, y, across, down } => {
@@ -648,7 +935,12 @@ impl PersonPage {
                 if let Some(field) = &into {
                     self.give_cursor(&page, field).await?;
                 }
-                self.type_text(&page, &text, into.as_deref()).await?;
+                let text = Text {
+                    text: &text,
+                    into: into.as_deref(),
+                    replacing: false,
+                };
+                self.type_text(&page, text).await?;
             }
             BrowserPageInput::Press { reference } => {
                 self.use_part(&page, &reference, Act::Press).await?;
@@ -656,6 +948,16 @@ impl PersonPage {
             BrowserPageInput::Fill { reference, text } => {
                 self.use_part(&page, &reference, Act::Fill(&text)).await?;
                 self.leave_off_typing(&page).await;
+                // A key that follows is for the field, however it was filled.
+                self.now().typing_in.get_or_insert_with(|| TypingIn {
+                    window: page.target_id().clone(),
+                    field: FieldPart {
+                        reference,
+                        room: None,
+                    },
+                    then: Vec::new(),
+                    rubbed_out: false,
+                });
             }
             BrowserPageInput::Choose {
                 reference,
@@ -674,8 +976,10 @@ impl PersonPage {
                     .await?;
             }
             BrowserPageInput::ClosePopup => {
-                if page.target_id() != self.page.target_id() {
-                    self.close_target(&page).await;
+                if page.target_id() != self.page.target_id()
+                    && !self.close_target(page.target_id()).await
+                {
+                    return Err(refused(WINDOW_STAYS).into());
                 }
             }
             BrowserPageInput::AnswerDialog { id, accept, text } => {
@@ -691,7 +995,7 @@ impl PersonPage {
                 let popups = {
                     let mut now = self.now();
                     now.size = size;
-                    now.popups.clone()
+                    now.windows()
                 };
                 for page in std::iter::once(&self.page).chain(&popups) {
                     self.answer(self.lay_out(page)).await;
@@ -708,7 +1012,7 @@ impl PersonPage {
         x: f64,
         y: f64,
     ) -> Result<(), PersonPageError> {
-        use DispatchMouseEventType::{MouseMoved, MousePressed, MouseReleased};
+        use DispatchMouseEventType::{MouseMoved, MousePressed};
         match phase {
             BrowserPointerPhase::Down => {
                 // It cannot go down twice: the client's word that it was let
@@ -717,13 +1021,21 @@ impl PersonPage {
                 // A page expects a pointer to arrive before it presses.
                 self.point_at(page, pointer(MouseMoved, x, y, false))
                     .await?;
+                if self.boxes.now().is_some() {
+                    return Err(refused(MESSAGE_BEFORE));
+                }
                 self.now().pressed = Some(Pressed {
                     page: page.clone(),
                     x,
                     y,
                 });
-                self.point_at(page, pointer(MousePressed, x, y, true))
-                    .await?;
+                if !self
+                    .point_at(page, pointer(MousePressed, x, y, true))
+                    .await?
+                {
+                    self.now().pressed = None;
+                    return Err(refused(MESSAGE_BEFORE));
+                }
             }
             BrowserPointerPhase::Move => {
                 let held = {
@@ -741,10 +1053,15 @@ impl PersonPage {
             }
             BrowserPointerPhase::Up => {
                 // Pressing may have opened a window over the page it was on.
-                let held = self.now().pressed.take();
-                let page = held.as_ref().map_or(page, |held| &held.page);
-                self.point_at(page, pointer(MouseReleased, x, y, false))
-                    .await?;
+                let held = self.now().pressed.take().map_or_else(
+                    || Pressed {
+                        page: page.clone(),
+                        x,
+                        y,
+                    },
+                    |held| Pressed { x, y, ..held },
+                );
+                self.release(held).await?;
             }
         }
         Ok(())
@@ -757,39 +1074,121 @@ impl PersonPage {
             return Ok(());
         }
         let held = self.now().pressed.take();
-        if let Some(Pressed { page, x, y }) = held {
-            let release = pointer(DispatchMouseEventType::MouseReleased, x, y, false);
-            self.point_at(&page, release).await?;
+        if let Some(held) = held {
+            self.release(held).await?;
         }
         Ok(())
     }
 
+    /// Let the button come up. A message that opens before the page has been
+    /// told leaves it down until that is answered.
+    async fn release(&self, held: Pressed) -> Result<(), PersonPageError> {
+        let release = pointer(DispatchMouseEventType::MouseReleased, held.x, held.y, false);
+        let sent = self.point_at(&held.page, release).await;
+        if !matches!(sent, Ok(true)) {
+            self.now().pressed = Some(held);
+        }
+        sent.map(drop)
+    }
+
+    /// Send the pointer to the page. Gives whether it went: a message may open
+    /// before its turn comes.
     async fn point_at(
         &self,
         page: &Page,
         event: DispatchMouseEventParams,
-    ) -> Result<(), PersonPageError> {
+    ) -> Result<bool, PersonPageError> {
+        let sent = AtomicBool::new(false);
         self.send_input(page, async {
             let _still = self.drawing.lock().await;
+            sent.store(true, Ordering::Relaxed);
             page.execute(event).await
         })
-        .await
+        .await?;
+        Ok(sent.into_inner())
+    }
+
+    /// Press `key` and let it go, whatever the page does in between: a message
+    /// holds up its coming up until that is answered.
+    async fn press(
+        &self,
+        page: &Page,
+        key: &'static KeyDefinition,
+        modifiers: Modifiers,
+    ) -> Result<(), PersonPageError> {
+        let mut pressing = tokio::spawn({
+            let page = page.clone();
+            async move { typing::press(&page, key, modifiers).await }
+        });
+        let sent = self
+            .send_input(page, async {
+                (&mut pressing)
+                    .await
+                    .map_err(|error| CdpError::msg(error.to_string()))?
+            })
+            .await;
+        self.keep_down(page, pressing);
+        sent
+    }
+
+    /// Remember a key that has not come up yet.
+    fn keep_down(&self, page: &Page, pressing: tokio::task::JoinHandle<Result<(), CdpError>>) {
+        if !pressing.is_finished() {
+            self.now().key_down = Some(KeyDown {
+                page: page.clone(),
+                pressing,
+            });
+        }
+    }
+
+    /// Wait for the last key to come up, so that nothing is done with it down.
+    async fn let_key_up(&self) {
+        if self.boxes.now().is_some() {
+            return;
+        }
+        let held = self.now().key_down.take();
+        if let Some(KeyDown { page, mut pressing }) = held {
+            tokio::select! {
+                _ = &mut pressing => {}
+                _ = self.boxes.opens(None) => self.keep_down(&page, pressing),
+                () = self.closes(&page) => {}
+                () = tokio::time::sleep(ANSWER_WAIT) => {}
+            }
+        }
     }
 
     async fn key(&self, page: &Page, name: &str, modifiers: Modifiers) -> Result<(), Stopped> {
         if name.chars().count() == 1 && !modifiers.command() {
-            return self.type_text(page, name, None).await;
+            let text = Text {
+                text: name,
+                into: None,
+                replacing: false,
+            };
+            return self.type_text(page, text).await;
         }
         let key =
             typing::key(name).ok_or_else(|| refused("That key can't be sent to the page."))?;
+        let mut place = match self.where_typing_went(page).await {
+            Err(why) if says_cursor_moved(&why) => return Err(refused(KEY_NOT_PRESSED).into()),
+            Err(_) if self.boxes.now().is_some() => return Err(refused(MESSAGE_BEFORE).into()),
+            place => place?,
+        };
+        let edits = matches!(name, "Backspace" | "Delete");
+        if edits && place.is_none() {
+            place = TypingIn::new(page, &self.cursor_field(page).await?, None);
+        }
         let rubs_out = name == "Backspace" && !modifiers.command();
         if rubs_out {
             self.now().typed.rub_out();
         } else {
             self.leave_off_typing(page).await;
         }
-        self.send_input(page, typing::press(page, key, modifiers))
-            .await?;
+        // Any other key may be there to move the cursor.
+        self.now().typing_in = place.filter(|_| edits).map(|place| TypingIn {
+            rubbed_out: true,
+            ..place
+        });
+        self.press(page, key, modifiers).await?;
         if name == "Delete" || modifiers.command() {
             self.now().typed.may_have_changed();
         }
@@ -802,152 +1201,231 @@ impl PersonPage {
         match self.ask_part(page, reference, Act::Ask).await? {
             Next::Type => return Ok(()),
             Next::Elsewhere => self.leave_off_typing(page).await,
-            Next::Done => return Err(refused(ANSWER_FIRST)),
+            Next::Message => return Err(refused(ANSWER_FIRST)),
             _ => return Err(refused(FIELD_GONE)),
         }
         match self.ask_part(page, reference, Act::Enter).await? {
             Next::Type => Ok(()),
-            Next::Done => Err(refused(ANSWER_FIRST)),
+            Next::Message => Err(refused(ANSWER_FIRST)),
             _ => Err(refused(FIELD_GONE)),
         }
     }
 
-    /// Type `text` where the page's cursor is.
-    async fn type_text(&self, page: &Page, text: &str, into: Option<&str>) -> Result<(), Stopped> {
-        let before = self.cursor_field(page, text).await;
-        let ended = self.type_on(page, text, &before, into).await;
-        // The page may have moved the cursor on part-way.
-        if before.kind == FieldKind::Open {
-            let after = self.cursor_field(page, "").await;
-            if after.kind == FieldKind::Kept {
-                let typed = ended
-                    .as_ref()
-                    .err()
-                    .map_or(usize::MAX, |stopped| stopped.typed);
-                let typed: String = text.chars().take(typed).collect();
-                self.now().typed.add(&typed, &after);
-            }
+    /// Type `text`, as far as the page takes it.
+    async fn type_text(&self, page: &Page, text: Text<'_>) -> Result<(), Stopped> {
+        // Text that follows on from the last goes on where that went.
+        if text.into.is_none() {
+            self.where_typing_went(page).await?;
         }
+        let before = self.cursor_field(page).await?;
+        let mut place = TypingIn::new(page, &before, text.into);
+        let ended = self.type_on(page, text, &before, &mut place).await;
+        // The page may have made it another kind of field part-way.
+        if before.kind == FieldKind::Open
+            && let Ok(after) = self.cursor_field(page).await
+            && after.kind == FieldKind::Kept
+        {
+            let typed = ended
+                .as_ref()
+                .err()
+                .map_or(usize::MAX, |stopped| stopped.typed);
+            let typed: String = text.text.chars().take(typed).collect();
+            self.now().typed.add(&typed, &after);
+        }
+        // Told that the cursor has moved, the person goes on where it is.
+        let moved = ended
+            .as_ref()
+            .is_err_and(|stopped| says_cursor_moved(&stopped.why));
+        self.now().typing_in = place.filter(|_| !moved);
         ended
     }
 
+    /// Where the person was typing, once it is known that the cursor is still
+    /// there. None where they were typing nowhere, or in another window: they
+    /// have seen that they are in this one.
+    async fn where_typing_went(&self, page: &Page) -> Result<Option<TypingIn>, PersonPageError> {
+        let went = self.now().typing_in.take();
+        let Some(mut place) = went.filter(|place| place.window == *page.target_id()) else {
+            return Ok(None);
+        };
+        match self.still_in(page, &mut place, false).await {
+            Ok(()) => Ok(Some(place)),
+            Err(why) => {
+                // Told that the cursor has moved, the person goes on where it
+                // is.
+                if !says_cursor_moved(&why) {
+                    self.now().typing_in = Some(place);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Whether the cursor is where the text is going: in the field `place`
+    /// names, or in the next field of the same code once that one is full.
+    async fn still_in(
+        &self,
+        page: &Page,
+        place: &mut TypingIn,
+        replacing: bool,
+    ) -> Result<(), PersonPageError> {
+        if place.rubbed_out {
+            let cursor = self.cursor_field(page).await?;
+            if let Some(now) =
+                TypingIn::new(page, &cursor, None).filter(|now| now.goes_on_in(&place.field))
+            {
+                *place = now;
+                return Ok(());
+            }
+        }
+        let mut found = self
+            .ask_part(page, &place.field.reference, Act::Ask)
+            .await?;
+        if found == Next::Elsewhere
+            && let Some(next) = place.next()
+        {
+            // What it held was typed before, and is typed again.
+            let ask = if replacing {
+                Act::AskToReplace
+            } else {
+                Act::Ask
+            };
+            found = self.ask_part(page, &next.reference, ask).await?;
+            if found == Next::Type {
+                place.go_on();
+            }
+        }
+        match found {
+            Next::Type => Ok(()),
+            Next::Message => Err(refused(MESSAGE_FIRST)),
+            _ if self.has_closed(page.target_id()).await => Err(refused(WINDOW_CLOSED)),
+            _ => Err(refused(CURSOR_MOVED)),
+        }
+    }
+
     /// Type `text` in `field`, which has the cursor, as far as the page takes
-    /// it.
+    /// it, following `place` along.
     async fn type_on(
         &self,
         page: &Page,
-        text: &str,
+        Text {
+            text,
+            into,
+            replacing,
+        }: Text<'_>,
         field: &CursorField,
-        into: Option<&str>,
+        place: &mut Option<TypingIn>,
     ) -> Result<(), Stopped> {
         let strokes = Stroke::all_of(text);
         let last = strokes.len().saturating_sub(1);
         // What the boxes of a code will hold is worked out from all of it.
         self.now().typed.add(text, field);
         let mut typed = 0;
-        // A code can move one box per stroke. Keep the original row's
-        // references so a jump or replacement cannot redirect the draft.
-        let row = field
-            .boxes
-            .as_ref()
-            .map(|boxes| boxes.row.as_slice())
-            .filter(|row| row.first().map(String::as_str) == into)
-            .unwrap_or_default();
-        let mut following = row.iter().skip(1);
-        let mut target = into;
+        let stopped = |typed: usize, sent: usize, place: &Option<TypingIn>, why| {
+            // What was sent may have arrived, and is as secret as the rest.
+            for _ in sent..text.chars().count() {
+                self.now().typed.rub_out();
+            }
+            let goes_on = |place: &TypingIn| place.next().unwrap_or(&place.field).reference.clone();
+            Stopped {
+                typed,
+                resume: into.and(place.as_ref()).filter(|_| typed > 0).map(goes_on),
+                why,
+            }
+        };
         for (at, stroke) in strokes.into_iter().enumerate() {
-            if let Some(reference) = target {
-                let cursor = self.ask_part(page, reference, Act::Ask).await;
-                if matches!(cursor, Ok(Next::Elsewhere))
-                    && at > 0
-                    && let Some(next) = following.next()
-                    && matches!(self.ask_part(page, next, Act::Ask).await, Ok(Next::Type))
-                {
-                    target = Some(next);
-                } else if !matches!(cursor, Ok(Next::Type)) {
-                    let why = if self.boxes.now().is_some() {
-                        MESSAGE_FIRST
-                    } else if self.has_closed(page).await {
-                        WINDOW_CLOSED
-                    } else {
-                        CURSOR_MOVED
-                    };
-                    return Err(self.stopped_typing(text, typed, why));
+            if at > 0 && place.is_none() {
+                // The page may take the first key as a call for a field.
+                let cursor = self.cursor_field(page).await;
+                match cursor {
+                    Ok(cursor) => *place = TypingIn::new(page, &cursor, None),
+                    Err(why) => return Err(stopped(typed, typed, place, why)),
                 }
+            }
+            if let Some(place) = place
+                && let Err(why) = self.still_in(page, place, replacing).await
+            {
+                return Err(stopped(typed, typed, &Some(place.clone()), why));
             }
             let length = stroke.text().chars().count();
             // Pressed and let go whatever comes between: a key left down by a
             // message is one the page takes for held.
-            let sent = tokio::spawn({
+            let mut sending = tokio::spawn({
                 let page = page.clone();
                 async move { stroke.send(&page).await }
             });
             let ended = tokio::select! {
                 biased;
-                sent = sent => match sent {
+                sent = &mut sending => match sent {
                     Ok(Ok(())) => None,
                     error => {
                         debug!(?error, "a page did not take what was typed");
-                        Some(if self.has_closed(page).await { WINDOW_CLOSED } else { NOT_TAKEN })
+                        Some(if self.has_closed(page.target_id()).await { WINDOW_CLOSED } else { NOT_TAKEN })
                     }
                 },
                 // The page took it, and answered with a message.
-                _ = self.boxes.opens(None) => Some(MESSAGE_FIRST),
+                _ = self.boxes.opens(None) => {
+                    self.keep_down(page, sending);
+                    Some(MESSAGE_FIRST)
+                }
                 // A window it closed may never answer.
                 () = self.closes(page) => Some(WINDOW_CLOSED),
-                () = tokio::time::sleep(ANSWER_WAIT) => Some(NOT_TAKEN_IN_TIME),
+                () = tokio::time::sleep(ANSWER_WAIT) => {
+                    self.keep_down(page, sending);
+                    Some(NOT_TAKEN_IN_TIME)
+                }
             };
-            let taken = ended != Some(NOT_TAKEN);
+            let sent = typed + length;
+            // Whether it arrived is not known of one the page was slow to take.
+            let taken = !matches!(ended, Some(NOT_TAKEN | NOT_TAKEN_IN_TIME));
             if taken {
-                typed += length;
+                typed = sent;
+                if let Some(place) = place {
+                    place.took(length);
+                }
             }
             // The last may close a window or bring up a message, and is typed.
-            // A page that is not answering is told of even then.
-            let Some(why) = ended.filter(|why| at < last || !taken || *why == NOT_TAKEN_IN_TIME)
-            else {
+            let Some(why) = ended.filter(|_| at < last || !taken) else {
                 continue;
             };
-            return Err(self.stopped_typing(text, typed, why));
+            let sent = if why == NOT_TAKEN { typed } else { sent };
+            return Err(stopped(typed, sent, place, refused(why)));
         }
         Ok(())
-    }
-
-    fn stopped_typing(&self, text: &str, typed: usize, why: &str) -> Stopped {
-        let mut now = self.now();
-        for _ in typed..text.chars().count() {
-            now.typed.rub_out();
-        }
-        Stopped {
-            typed,
-            why: refused(why),
-        }
     }
 
     /// Resolves once `page` is no longer among those the browser has open.
     async fn closes(&self, page: &Page) {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if self.has_closed(page).await {
+            if self.has_closed(page.target_id()).await {
                 return;
             }
         }
     }
 
     /// Whether `page` is no longer among those the browser has open.
-    async fn has_closed(&self, page: &Page) -> bool {
+    async fn has_closed(&self, page: &TargetId) -> bool {
         self.process
             .browser
             .read()
             .await
             .pages()
             .await
-            .is_ok_and(|open| open.iter().all(|one| one.target_id() != page.target_id()))
+            .is_ok_and(|open| open.iter().all(|one| one.target_id() != page))
     }
 
-    async fn cursor_field(&self, page: &Page, text: &str) -> CursorField {
-        self.answer(reading::cursor_field(page, text))
-            .await
-            .unwrap_or(CursorField::UNTOLD)
+    /// The field that has the cursor of `page`, or why the page cannot tell.
+    async fn cursor_field(&self, page: &Page) -> Result<CursorField, PersonPageError> {
+        tokio::select! {
+            biased;
+            field = reading::cursor_field(page) => Ok(field.unwrap_or_else(|error| {
+                debug!(%error, "the field with the cursor could not be told");
+                CursorField::UNTOLD
+            })),
+            _ = self.boxes.opens(None) => Err(refused(ANSWER_FIRST)),
+            () = tokio::time::sleep(ANSWER_WAIT) => Err(refused(NOT_ANSWERING)),
+        }
     }
 
     /// The person is about to do something other than type on. What the keys
@@ -958,7 +1436,7 @@ impl PersonPage {
         // A page showing a message tells nothing until that is answered.
         let read = self.boxes.now().is_none() && self.now().typed.take_changed();
         let field = if read {
-            Some(self.cursor_field(page, "").await)
+            Some(self.cursor_field(page).await.unwrap_or(CursorField::UNTOLD))
         } else {
             None
         };
@@ -982,40 +1460,46 @@ impl PersonPage {
                 debug!(%error, "a control on a page the person is using could not be reached");
                 Next::Gone
             })),
-            // The control took it, and the page answered with a message.
-            _ = self.boxes.opens(None) => Ok(Next::Done),
+            _ = self.boxes.opens(None) => Ok(Next::Message),
             () = tokio::time::sleep(ANSWER_WAIT) => Err(refused(NOT_ANSWERING)),
         }
     }
 
     async fn use_part(&self, page: &Page, reference: &str, act: Act<'_>) -> Result<(), Stopped> {
-        let text = match act {
-            Act::Fill(text) => text,
-            Act::Press | Act::Choose(_) | Act::Ask | Act::Enter => "",
+        // The page may show a message as the control takes the cursor, with
+        // nothing done to it yet.
+        let whole = match self.ask_part(page, reference, Act::Ready).await? {
+            Next::Use { whole } => whole,
+            Next::Message => return Err(refused(MESSAGE_BEFORE).into()),
+            _ => return Err(refused(PART_CHANGED).into()),
         };
-        let filling = matches!(act, Act::Fill(_));
-        let key = match self.ask_part(page, reference, act).await? {
-            // The field may show a message as it takes the cursor, with none
-            // of the text in it yet.
-            Next::Done if filling && self.boxes.now().is_some() => {
-                return Err(refused(MESSAGE_FIRST).into());
-            }
-            Next::Done => return Ok(()),
-            Next::Gone | Next::Elsewhere => return Err(refused(PART_CHANGED).into()),
-            Next::Type if !text.is_empty() => {
+        let text = match act {
+            Act::Fill(text) if !whole => Some(text),
+            _ => None,
+        };
+        let key = match (self.ask_part(page, reference, act).await?, text) {
+            // The control took it, and the page answered with a message.
+            (Next::Done, _) | (Next::Message, None) => return Ok(()),
+            (Next::Message, Some(_)) => return Err(refused(MESSAGE_BEFORE).into()),
+            (Next::Type, Some(text)) if !text.is_empty() => {
                 // Sent again, it takes the place of all that got there.
+                let text = Text {
+                    text,
+                    into: Some(reference),
+                    replacing: true,
+                };
                 return self
-                    .type_text(page, text, Some(reference))
+                    .type_text(page, text)
                     .await
                     .map_err(|stopped| stopped.why.into());
             }
             // Nothing replaces what is selected.
-            Next::Type => "Delete",
-            Next::Key(key) => key,
+            (Next::Type, _) => "Delete",
+            (Next::Key(key), _) => key,
+            _ => return Err(refused(PART_CHANGED).into()),
         };
         let key = typing::key(key).expect("the keyboard has its named keys");
-        self.send_input(page, typing::press(page, key, Modifiers::default()))
-            .await?;
+        self.press(page, key, Modifiers::default()).await?;
         Ok(())
     }
 
@@ -1031,15 +1515,12 @@ impl PersonPage {
     /// Set the page off to `url`, in place of any address still opening. The
     /// person watches it load, so nothing waits for it.
     pub(super) async fn open(self: &Arc<Self>, url: Url) {
-        let popups = {
+        {
             let mut now = self.now();
             now.problem = None;
             now.opening = None;
-            now.popups.clone()
-        };
-        for popup in popups {
-            self.close_target(&popup).await;
         }
+        self.close_windows().await;
         if let Some(session) = self.session.lock().await.as_ref() {
             session.release_unfinished_navigation().await;
         }
@@ -1059,7 +1540,7 @@ impl PersonPage {
                 let Err(CdpError::ChromeMessage(reason)) = went else {
                     return;
                 };
-                person.now().problem = Some(did_not_open(&url, &reason));
+                person.now().problem = Some(did_not_open(&url, Some(&reason)));
                 person.changed.notify_waiters();
             }
             let Ok(mut navigations) = navigations else {
@@ -1069,7 +1550,7 @@ impl PersonPage {
                 let frame = &event.frame;
                 if frame.parent_id.is_none()
                     && frame.unreachable_url.is_none()
-                    && !frame.url.starts_with("chrome-error:")
+                    && !frame.url.starts_with(ERROR_PAGE)
                 {
                     if let Some(person) = owner.upgrade() {
                         person.now().problem = None;
@@ -1111,14 +1592,19 @@ impl PersonPage {
         accept: bool,
         text: Option<String>,
     ) -> Result<(), PersonPageError> {
-        if let Some(text) = &text {
+        // Only a text that is given with a yes reaches the page.
+        let given = text.clone().filter(|_| accept);
+        let answer = self.boxes.answer(id, accept, text);
+        let answered = tokio::time::timeout(ANSWER_WAIT, answer).await;
+        if let Some(text) = given
+            && !matches!(answered, Ok(Ok(false)))
+        {
             let mut now = self.now();
             // A message does not say what it wants the text for.
-            now.typed.add(text, &CursorField::UNTOLD);
+            now.typed.add(&text, &CursorField::UNTOLD);
             now.typed.end_run();
         }
-        let answer = self.boxes.answer(id, accept, text);
-        match tokio::time::timeout(ANSWER_WAIT, answer).await {
+        match answered {
             Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => Err(refused(MESSAGE_CLOSED)),
             Ok(Err(error)) => {
@@ -1129,26 +1615,56 @@ impl PersonPage {
         }
     }
 
-    /// Close `page` whatever it would say to being left.
-    async fn close_target(&self, page: &Page) {
-        let target = page.target_id().clone();
-        let close = self.process.close_page(target.clone());
-        match tokio::time::timeout(ANSWER_WAIT, close).await {
-            // Chromium answers a moment before the page is gone.
-            Ok(Ok(())) => self.now().closed.push(target.clone()),
-            Ok(Err(error)) => debug!(%error, "a page the person used could not be closed"),
-            Err(_) => debug!("a page the person used did not close in time"),
+    /// A page can be discarded or replaced before the person has seen it.
+    /// Include windows inherited from the agent and those still starting up,
+    /// as well as any the view found through their opener.
+    async fn close_windows(&self) {
+        let mut targets = self.process.listened_pages.targets(&self.boxes);
+        {
+            let now = self.now();
+            for popup in &now.popups {
+                let id = popup.page.target_id();
+                if !targets.contains(id) {
+                    targets.push(id.clone());
+                }
+            }
+            targets.retain(|id| id != self.page.target_id() && !now.closed.contains(id));
         }
-        self.now()
-            .popups
-            .retain(|popup| *popup.target_id() != target);
+        for target in targets {
+            self.close_target(&target).await;
+        }
+    }
+
+    /// Close `page` whatever it would say to being left. Gives whether it
+    /// closed: one that has not is still the person's to see and to close.
+    async fn close_target(&self, target: &TargetId) -> bool {
+        // Goes on though it takes longer than anyone waits.
+        let closing = tokio::spawn({
+            let (process, target) = (Arc::clone(&self.process), target.clone());
+            async move { process.close_page(target).await }
+        });
+        match tokio::time::timeout(ANSWER_WAIT, closing).await {
+            // Chromium answers a moment before the page is gone.
+            Ok(Ok(Ok(()))) => {}
+            failed => {
+                debug!(?failed, "a page the person used did not close");
+                if !self.has_closed(target).await {
+                    return false;
+                }
+            }
+        }
+        let mut now = self.now();
+        now.closed.push(target.clone());
+        now.popups.retain(|popup| popup.page.target_id() != target);
+        true
     }
 
     /// Whether the page can go back to its agent as it stands: what it is
     /// showing over itself would be lost, or be the agent's to deal with.
-    pub(super) async fn may_be_handed_back(&self) -> Result<(), PersonPageError> {
+    /// Nothing more is done on it for as long as the answer is held.
+    pub(super) async fn may_be_handed_back(self: &Arc<Self>) -> Result<Still, PersonPageError> {
         // The last input can itself open a window or leave a message.
-        let _acting = self.acting.lock().await;
+        let still = Still(Arc::clone(&self.acting).lock_owned().await);
         let top = self
             .while_open(async { self.on_top().await.map_err(not_answering) })
             .await?;
@@ -1158,24 +1674,29 @@ impl PersonPage {
         if top.target_id() != self.page.target_id() {
             return Err(refused(WINDOW_BEFORE_HANDING_BACK));
         }
-        Ok(())
+        Ok(still)
     }
 
     /// End the person's use of the page. One they finished with goes back to
     /// the conversation it came from, without the passwords and codes they
     /// typed; any other closes.
-    /// `give` is told the host a page goes back on, before any call of the
-    /// agent's can reach it.
+    /// `still` is held from when the page was found fit to go back, where it
+    /// was asked. `give` is told the host a page goes back on, before any call
+    /// of the agent's can reach it.
     pub(super) async fn close(
-        &self,
+        self: &Arc<Self>,
         leaving: Leaving,
+        still: Option<Still>,
         idle: Duration,
         give: impl FnOnce(Uuid, String),
     ) -> ClosedPage {
         if leaving != Leaving::Finished {
             self.closed.cancel();
         }
-        let _acting = self.acting.lock().await;
+        let _still = match still {
+            Some(still) => still,
+            None => Still(Arc::clone(&self.acting).lock_owned().await),
+        };
         self.closed.cancel();
         // A box holds up what is asked of the page as it closes.
         // A page may put up another as soon as one is answered, and go on.
@@ -1192,14 +1713,12 @@ impl PersonPage {
         if finished && let Ok(page) = self.on_top().await {
             self.leave_off_typing(&page).await;
         }
-        let popups = {
+        {
             let mut now = self.now();
             now.opening = None;
-            now.popups.clone()
-        };
-        for popup in popups {
-            self.close_target(&popup).await;
+            now.setting_up = None;
         }
+        self.close_windows().await;
         let session = self.session.lock().await.take();
         let handed_back = match session {
             Some(mut session) if finished && self.session_id.is_some() => {
@@ -1228,7 +1747,7 @@ impl PersonPage {
                 Some(session)
             }
             None => {
-                self.close_target(&self.page).await;
+                self.close_target(self.page.target_id()).await;
                 None
             }
         };
@@ -1239,13 +1758,18 @@ impl PersonPage {
             Leaving::NotFinished => Ending::NotFinished,
             Leaving::Unused => Ending::LeftUnused,
         };
+        // The final field can settle the picture policy during hand-back,
+        // after the person has already seen the last view of this page.
+        let agent_pictures_withheld = session.as_ref().is_some_and(|page| page.no_pictures);
         self.slot.return_from_person(session, idle).await;
         let site = self.now().site.clone();
         ClosedPage {
+            page_id: self.page_id,
             id: self.id,
             session_id: self.session_id,
             site,
             ending,
+            agent_pictures_withheld,
             open_for: self.opened.elapsed(),
         }
     }
@@ -1268,7 +1792,7 @@ impl PersonPage {
             .await?;
         let address = session.page.url().await?.unwrap_or_default();
         session.refs.clear();
-        session.told_box = None;
+        session.told_boxes.clear();
         let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
         gate.stopped.clear();
         gate.with_person = false;
@@ -1301,12 +1825,9 @@ async fn hide(session: &mut PageSession, typed: Typed) -> Result<(), CdpError> {
         .nodes;
     let mut hidden = typed.finish();
     for (field, value) in filled_fields(&nodes) {
-        if reading::field_told(&session.page, &main.id, field)
-            .await
-            .kind
-            == FieldKind::Kept
-        {
-            hidden.found_in_field(&value);
+        let told = reading::field_told(&session.page, &main.id, field).await;
+        if told.kind == FieldKind::Kept {
+            hidden.found_in_field(&value, &told);
             keep_field(session, field).await;
         }
     }
@@ -1352,13 +1873,11 @@ pub(in super::super) async fn keep_fields_drawn_again(
     hidden.on_original = main.loader_id == hidden.document;
     let mut again = Vec::new();
     for (field, value) in filled_fields(nodes) {
-        if session.masked_backend_nodes.contains(&field)
-            || !holds_one_of(&hidden.values, &value, Some(1))
-        {
+        if session.kept_fields.contains(&field) || !may_hold_one_of(&hidden.values, &value) {
             continue;
         }
         let told = reading::field_told(&session.page, &main.id, field).await;
-        if told.kind == FieldKind::Kept && holds_one_of(&hidden.values, &value, told.room) {
+        if told.kind == FieldKind::Kept && holds_one_of(&hidden.values, &value, &told) {
             again.push(field);
         }
     }
@@ -1369,8 +1888,8 @@ pub(in super::super) async fn keep_fields_drawn_again(
 }
 
 async fn keep_field(session: &mut PageSession, field: BackendNodeId) {
-    session.mask_ref_target(&filled_field(field)).await;
     session.kept_fields.insert(field);
+    session.mask_ref_target(&filled_field(field)).await;
 }
 
 async fn main_document(page: &Page) -> Result<Frame, CdpError> {
@@ -1393,6 +1912,11 @@ fn filled_fields(nodes: &[AxNode]) -> impl Iterator<Item = (BackendNodeId, Strin
     })
 }
 
+/// The address that `page`, an error page of Chromium's, stands in for.
+async fn failed_address(page: &Page) -> Result<Option<String>, CdpError> {
+    Ok(main_document(page).await?.unreachable_url)
+}
+
 fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
     RefEntry {
         reference: String::new(),
@@ -1403,9 +1927,15 @@ fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
     }
 }
 
+/// How the address of the page Chromium shows for one that did not open
+/// starts.
+const ERROR_PAGE: &str = "chrome-error:";
+
 const ANSWER_FIRST: &str = "The page is showing a message. Answer that first.";
 const CURSOR_MOVED: &str =
     "Typing stopped because the field lost the cursor. Check the page before you send the rest.";
+const KEY_NOT_PRESSED: &str = "The page moved the cursor out of the field you typed in, so the key \
+     was not pressed. Check the page before you press it again.";
 const FIELD_GONE: &str =
     "The page no longer has the field this was typed for. Check the page and type it again.";
 const PART_CHANGED: &str = "That part of the page has just changed. Check the page and try again.";
@@ -1413,11 +1943,16 @@ const NOT_ANSWERING: &str =
     "The page has not answered yet. Check what it shows before you try again.";
 const NOT_TAKEN: &str =
     "The page did not take all of what you typed. Check the page, then type what is missing.";
-const NOT_TAKEN_IN_TIME: &str =
-    "The page is slow to take what you typed. Check the page, then type what is missing.";
+const NOT_TAKEN_IN_TIME: &str = "The page is slow to answer, so the end of what you typed may or \
+     may not have reached it. Check the page, then type what is missing.";
 const MESSAGE_FIRST: &str = "The page showed a message before it had taken all of what you typed. \
      Answer it, then check the page and type what is missing.";
 const WINDOW_CLOSED: &str = "The window closed before it had taken all of what you typed.";
+const WINDOW_GONE: &str =
+    "The window this was meant for has closed. Check the page before you go on.";
+const WINDOW_STAYS: &str = "The window has not closed yet. Try again in a moment.";
+const MESSAGE_BEFORE: &str =
+    "The page showed a message before this was done. Answer it, then try again.";
 const MESSAGE_CLOSED: &str = "That message had closed already. Check the page before you go on.";
 const NO_ANSWER_TAKEN: &str =
     "The page did not confirm your answer. Check the page before you try again.";
@@ -1466,15 +2001,18 @@ pub(super) fn web_address(typed: &str) -> Result<Url, PersonPageError> {
         })
 }
 
-fn did_not_open(url: &Url, reason: &str) -> String {
+fn did_not_open(url: &Url, reason: Option<&str>) -> String {
     let host = url.host_str().unwrap_or("The page");
     match reason {
-        "net::ERR_NAME_NOT_RESOLVED" => {
+        None => format!("{host} did not open. Check the address, or try again later."),
+        Some("net::ERR_NAME_NOT_RESOLVED") => {
             format!("There is no website at {host}. Check the address.")
         }
         // The page went elsewhere before this one opened, or sent a file.
-        "net::ERR_ABORTED" => format!("{host} did not open a page."),
-        _ => format!("{host} did not open. Check the address, or try again later. ({reason})"),
+        Some("net::ERR_ABORTED") => format!("{host} did not open a page."),
+        Some(reason) => {
+            format!("{host} did not open. Check the address, or try again later. ({reason})")
+        }
     }
 }
 
@@ -1489,7 +2027,9 @@ fn stamp(view: &BrowserPageView) -> String {
     let told = (
         &view.address,
         &view.title,
+        &view.window,
         view.popup,
+        view.agent_pictures_withheld,
         &view.parts,
         view.parts_missing,
         &view.dialog,
@@ -1529,7 +2069,9 @@ mod tests {
             stamp: String::new(),
             address: "https://example.org/".into(),
             title: "Example".into(),
+            window: "page".into(),
             popup: false,
+            agent_pictures_withheld: false,
             picture: Some(BrowserPagePicture {
                 jpeg_base64: "AAAA".into(),
                 width: 400,

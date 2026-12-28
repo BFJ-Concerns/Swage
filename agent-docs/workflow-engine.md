@@ -19,16 +19,21 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
 | `GET /api/workflow-runs/{id}/standing` | None | `WorkflowRunStanding` with `state` and `open_decisions` only. |
 | `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
+| `GET /api/topics/{id}/workflow-runs` | None; optional `?task=` | `{runs}`, each with its `terminal_account` |
+| `POST /api/workflow-runs/{id}/cancel` | None | `WorkflowRun`; see [Cancellation](#cancellation) |
+| `POST /api/workflow-runs/{id}/resume` | None | `WorkflowRun`. 409 for a run that is not `interrupted`; one owed an ending is given it instead of being replayed |
+| `GET`, `POST /api/topics/{id}/workflow-scripts` | `POST`: `{name, description, source}` | The topic's saved scripts, or the new one. A name is 1 to 64 ASCII letters, digits, `-` and `_`, unique in the topic |
+| `GET`, `PUT /api/workflow-scripts/{id}` | `PUT`: the fields to change | The script with its `source` |
 | `POST /api/workflow-runs/{id}/holds` | `{hold_id, verdict, note?}`: an open hold of this run and one of its `verdicts`. | `AnswerWorkflowRunHoldResponse`. A verdict outside the set is refused with 422 and kept in the hold's `rejections`; a hold of another run is 404. |
 | `POST /api/workflow-runs/{id}/events` | `{kind, payload}`: a namespaced kind and JSON. | `PostWorkflowRunEventResponse`. |
 
-For an argument-free script send `"args": {}`. The `workflow_run` tool
-starts a workflow by name. A saved workflow can also fill the turn graph's
-succession slot. New top-level starts check a soft cap of four active
-runs. Composition and resumption bypass that check, and concurrent starts
-can all pass it (the count is read under a lock released before the run
-registers, `workflow/start.rs`), so the active count can exceed four; no
-mechanism reduces it but runs parking or ending.
+For an argument-free script send `"args": {}`. The `workflow_run` tool starts
+a workflow by name. A saved workflow can also fill the turn graph's succession
+slot, or be an added step at any slot but `judge`. New top-level starts check
+a soft cap of four active runs. Composition and resumption bypass that check,
+and concurrent starts can all pass it (the count is read under a lock released
+before the run registers, `workflow/start.rs`), so the active count can exceed
+four; no mechanism reduces it but runs parking or ending.
 
 A returned script produces `completed` with `final_output`. Failure
 produces `failed` with an error and handover. A parked or interrupted run
@@ -36,10 +41,11 @@ can replay its journal when it resumes.
 
 ## Scripts
 
-The isolate has no ambient access to I/O, timers, or clocks. `Math.random`
-and host-locale methods such as `toLocaleString()` throw
-`NondeterministicCallError`. Workflows obtain external values through the
-host API so replay can reproduce them.
+The isolate has no ambient access to I/O, timers, or clocks: `Date`, `Intl`,
+`Temporal`, `WebAssembly`, `SharedArrayBuffer`, `Atomics`, `WeakRef` and
+`FinalizationRegistry` are not defined. `Math.random` and host-locale methods
+such as `toLocaleString()` throw `NondeterministicCallError`. Workflows obtain
+external values through the host API so replay can reproduce them.
 
 The heap and the combined backing stores of live buffers each have a 64 MiB
 ceiling. Programs can use fixed-length buffers and typed arrays. Resizable
@@ -57,22 +63,24 @@ opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
 governing the workflow's arguments). Every start validates its arguments
 against the schema with `check_workflow_arguments` before its call is
 journalled: named starts of saved or carried workflows, inline starts (the
-inline source's own `argumentSchema`, `workflow/start.rs`), children
-started by `workflow(name, args)` (`workflow/child_run.rs`) and the
-succession slot. On an update (`update_workflow_script`) the header is read
-only when the update carries `source`; its `description` then overrides
-the supplied one. The header is parsed at save time and never exposed to
-the caged runtime.
+inline source's own `argumentSchema`, `workflow/start.rs`), children started
+by `workflow(name, args)` (`workflow/child_run.rs`) and turn-graph steps. On
+an update (`update_workflow_script`) the header is read only when the update
+carries `source`; its `description` then overrides the supplied one. The
+header is parsed at save time and never exposed to the caged runtime. Its
+values are JSON: a `name`, `description` or `task` not in double quotes is
+dropped without an error, and an `argumentSchema` or `modelRoles` that is not
+strict JSON refuses the save or start (`invalid workflow meta <key>: …`).
 
 ### Worker model roles
 
-`meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
-fields refused), every field optional: `defaultModel` (Settings catalogue
-key or unique alias), `lightWork` (the role takes the Light work model),
-`overrideFrom` (RFC 6901 JSON Pointer into the original arguments) and `when`
-(JSON Schema matched against the original arguments; omitted means every
-run). Shipped workflows give no `defaultModel`, since no name is in every
-catalogue; `workflow/scripts/shipped_start_tests.rs` starts each of them.
+`meta.modelRoles` maps a role name to a `ModelRole`
+(`swage-workflow/src/model_role.rs`, unknown fields refused), every field
+optional: `defaultModel` (Settings catalogue key or unique alias), `lightWork`
+(the role takes the Light work model), `overrideFrom` (RFC 6901 JSON Pointer
+into the original arguments) and `when` (JSON Schema matched against the
+original arguments; omitted means every run). Shipped workflows give no
+`defaultModel`, since no name is in every catalogue.
 
 Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
 role whose `when` does not match, takes the value at `overrideFrom` when
@@ -206,17 +214,34 @@ the roles are not set up on two families.
 
 ### Defaults header
 
-A script may open with `export const defaults = { ... };` before its body. These
-are merged into every `agent()` / `agentStart()` call — call-site values
-override, but `undefined` at the call site falls back to the default.
+A script may open with `export const defaults = { ... };` before its body.
+These are merged into every `agent()` / `agentStart()` call — call-site values
+override, but `undefined` at the call site falls back to the default; `null`
+clears it.
+
+What the header gives a worker is settled as the worker opens:
+
+- `session()` takes the header's creation options, `null` leaving one out, and
+  every `send()` is sent what the worker was opened with, whatever the header
+  sets. From the header a `send()` takes only `schema`, `maxAttempts`,
+  `timeoutMs`, `phase`, `identity` and `minEffort`. The last three reach a held
+  worker's turns from the header alone: as an option of `send()` itself each is
+  refused with `HeldWorkerError`.
+- A call that continues an earlier one (`session`) keeps the `agent`, `task`,
+  `tools`, `skills`, `model` and placement its worker started with. The
+  header's values for those are not asked of it. Its `effort`, `minEffort`,
+  `fallbackModel`, `elements`, `variables` and `assembly` are chosen call by
+  call, so the header gives them as it does to any call. Under a header `role`
+  the call counts as the work of the role its worker was opened for, and of
+  none where the worker was opened on a model of its own.
 
 ### Global API
 
 | Function | Returns | Notes |
 |---|---|---|
 | `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
-| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. On success it sets `.done` and updates the continuation token, the host-resolved working directory and who answered (*Role work*) from the response. Accepts the same options as `agent()`. |
-| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
+| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. `.done` turns true when the call ends, answered or failed. An answer also updates the continuation token, the host-resolved working directory and who answered (*Role work*). Accepts the same options as `agent()`. |
+| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `elements`, `variables`, `assembly`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
@@ -225,14 +250,14 @@ override, but `undefined` at the call site falls back to the default.
 | `familiesDiffer(a, b)` | `boolean` | Whether two sides' answers came from known, separate model families. Synchronous. See *Role work*. |
 | `isModelFamily(word)` | `boolean` | Whether a string names a model family. |
 | `workflow(name, args?)` | `Promise<Value>` | Child workflow call. Present in every run but a child run. |
-| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present where the script has a `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`). `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
+| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present where the script has a `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`). `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`, `target` being the kind, `webhook` or `surface`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
-| `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once the hold is answered; see [Decision holds](#decision-holds). |
+| `hold({ content, verdicts })` | `Promise<{ hold_id, content, verdict, note, answered_by }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once the hold is answered; see [Decision holds](#decision-holds). |
 | `gate(options?)` | `Promise<Value>` | Wake-gate evaluation. Options: `criteria` (string, required), `model` (optional override). A gate with no `criteria`, or blank ones, throws `RunEventError` and journals nothing; one already in a run's journal replays. |
-| `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
-| `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
-| `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
+| `deliverEvents(upToSeq)` | `Promise<{ delivered }>` | Stamps pending events as delivered up to a sequence number. `{ up_to_seq: n }` is the same; `{ event_seq: n }` stamps that one alone. |
+| `parallel(thunks)` | `Promise<Array>` | `Promise.all` in which a thunk that throws, a budget refusal or the script's own error included, collapses its slot to `null` and logs why. A pre-spawn author error propagates and fails the run. |
+| `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain, each called as `stage(previous, item, index)` (`previous` is the item for the first); a stage that throws collapses that item to `null` there and logs why. A pre-spawn author error propagates and fails the run. |
 | `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. See [Budget reads](#budget-reads). Await it before reading a field: `(await budgetSnapshot()).remaining`; a field read off the unawaited promise is `undefined`. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present where the script has `captured_sources_grant` (see [Composition bounds](#composition-bounds)). |
@@ -263,14 +288,14 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
 | `timeoutMs` | number | none | Deadline of each attempt: a `fallbackModel` attempt starts it afresh. |
-| `cwd` | path string | none (no placement; the worker resolves its own working directory) | Worker directory; must lie within the dispatching context's granted roots. |
+| `cwd` | path string | the run's own placement where it was given one, else none (the worker resolves its own working directory) | Worker directory; must lie within the dispatching context's granted roots. |
 | `isolation` | `"worktree"` | none | Run the worker in a fresh git worktree of the repository `cwd` names; without `cwd` the call fails with `WorkerPlacementError`. See *Worktree completion*. |
 | `schema` | JSON Schema object | none | The worker's answer must validate; see *Structured output extraction*. |
 | `maxAttempts` | number | `3` | Total schema-validation attempts, the first included. |
 | `label` | string | none | Name shown in the run detail and carried by identity envelopes. |
 | `phase` | string | none | Groups the call in the journal and run detail. |
 | `identity` | boolean | `false` | Resolve to the identity envelope (*Identified fan-in*). |
-| `session` | the `session` value from an earlier call's handle (`{ session_id, thread_id }`) | none | Land this turn in that worker's session, continuing its conversation. |
+| `session` | the `session` value from an earlier call's handle (`{ session_id, thread_id }`) | none | Land this turn in that worker's session, continuing its conversation. See [Worker session continuity](#worker-session-continuity) for what such a call may not carry. |
 | `worker` | held-worker id | none | Set by `send()`; must name a worker this run opened and has not closed. |
 | `elements` | array of context element names | every discovered element | Load only these named elements (`elements/<name>.md` in the configuration hierarchy); a name not found is skipped with a warning. |
 | `variables` | object of string to string | none | Template variables for this call, overriding session variables of the same name. |
@@ -279,34 +304,41 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 ### Agent model fallback
 
 `agent()`, `agentStart()`, and `session()` accept `fallbackModel`, a catalogue
-model id. For a held worker it is a creation-only option, fixed with the rest of
-the worker's execution envelope. The host uses it only when the requested model
-is unavailable or the provider refuses or fails it before any output; schema
-exhaustion and failures after output do not fall back. A completed `agent_call`
-result records `served_model`, the catalogue model that actually served the
-call, and `served_family`, that model's family where it is known. Continuation calls ignore `fallbackModel` and never make a fallback
-attempt. A continuation runs on the model the worker's session records: the
-one it opened on, or the fallback that served it.
+model id. For a held worker it is a creation-only option, fixed with the rest
+of the worker's execution envelope. The host uses it only when the requested
+model is unavailable or the provider refuses or fails it before any output or
+dispatched tool call; schema exhaustion and later failures do not fall back.
+`session()` rejects with `HeldWorkerError` where either model is unavailable,
+so a held worker's fallback serves only a provider failure on its first turn.
+A completed `agent_call` result records `served_model`, the catalogue model
+that actually served the call, and `served_family`, that model's family where
+it is known. Continuation calls ignore `fallbackModel` and never make a
+fallback attempt.
 
-A fallback attempt is admitted against the ledger for the fallback model's
-own route before it runs. A refusal there fails the call with the requested
-model's failure and not with a budget error (*Attempt attribution*).
+A fallback after the provider failed the requested model is admitted against
+the ledger for the fallback model's own route before it runs. A refusal there
+fails the call with the requested model's failure and not with a budget error.
+A fallback taken because the requested model could not be resolved is admitted
+as the call itself, so its ledger can throw `BudgetWindDownError` or
+`BudgetExceededError` (see [Attempt attribution](#attempt-attribution)).
 
 ### Effort floor
 
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
-accepts being served at, in the `effort` vocabulary. `session()` and `send()`
-do not take it. Before the call's worker exists, `check_agent_effort_floor`
+accepts being served at, in the `effort` vocabulary. It is no option of
+`session()` or `send()`; a floor in the `defaults` header does hold for a held
+worker's turns. Before the call's worker exists, `check_agent_effort_floor`
 (`crates/swage-gateway/src/workflow/agent_call.rs`) takes the call's effort
 (`requested_effort`: the call's `effort`, else a continued session's recorded
 effort, else the model's `default_effort_in_force`, its own `default_effort`
 or else its listing's), resolves it against the model it would run on, and
-fails the call with `EffortFloorError`, naming the shortfall, in three cases:
-the level the model would serve (the requested level, or what it clamps to)
-is below the floor, whether or not it was clamped; no effort is found; or the
-model is served no effort control. The refusal is
-journalled with the call and no provider request is made. A call served by
-its declared `fallbackModel` is not checked against the floor.
+fails the call with `EffortFloorError`, naming the shortfall, in four cases:
+the level the model would serve (the requested level, or what it clamps to) is
+below the floor, whether or not it was clamped; no effort is found; the model
+is served no effort control; or its control is a switch and the floor is above
+`off`. The refusal is journalled with the call and no provider request is
+made. A call served by its declared `fallbackModel` is not checked against the
+floor.
 
 The clamp is `resolve_effort`'s (`crates/swage-core/src/effort.rs`): a level
 the model lacks becomes the nearest supported level below it, or the lowest
@@ -320,14 +352,15 @@ A script's author reads the catalogue with the `model_list` tool
 agent's own catalogue. It returns each model's `id`, provider `model` name,
 `aliases` where it has any and vendor `family` (`claude`, `gpt` or `gemini`)
 where the name matches one, with `effort_levels`, the levels the model serves
-as asked, lowest first and
-including `off` where the model can switch reasoning off. Its
-`conversation_model`, left out where that model is no longer offered, is the
-model the calling conversation is on: the id a call that opens a new worker and
-gives no `model`, `agent` or `task`, in itself or in the `defaults` header, runs
-on in a run that conversation starts. A call that continues a worker with
-`session` keeps that worker's model. The ids it lists are the ones `model` and
-`fallbackModel` accept.
+as asked, lowest first and including `off` where the model can switch
+reasoning off; empty where it takes no effort setting, and with
+`effort_switches_reasoning: true` for a switch. Its `conversation_model`
+(`{id, model, family?}`), left out where that model is no longer offered, is
+the model the calling conversation is on: its `id` is what a call that opens a
+new worker and gives no `model`, `agent` or `task`, in itself or in the
+`defaults` header, runs on in a run that conversation starts. A call that
+continues a worker with `session` keeps that worker's model. The ids it lists
+are the ones `model` and `fallbackModel` accept.
 
 ### Structured output extraction
 
@@ -363,7 +396,7 @@ await close(reviewer);
 ```
 
 `session()` fixes `agent`, `tools`, `skills`, `model` or `role`, `effort`,
-`cwd`, and `isolation` at creation. The host resolves an omitted model and
+`cwd`, `isolation`, `elements`, `variables` and `assembly` at creation. The host resolves an omitted model and
 effort at that point, so later configuration changes do not move the worker to
 a different route. Script defaults contribute only creation fields when
 opening a worker; per-turn defaults such as `maxAttempts` do not make
@@ -432,10 +465,11 @@ Certain call options are validated before dispatch. An unknown agent option
 invalid option value (`InvalidAgentOptionError`), an invalid prompt
 (`InvalidAgentPromptError`), a schema that does not compile
 (`InvalidAgentSchemaError`), an unresolvable `workflow()` reference
-(`WorkflowReferenceError`), and non-JSON `workflow()` arguments
+(`WorkflowReferenceError`), and `workflow()` arguments that are not JSON,
+break the child's `argumentSchema` or give a model role the child refuses
 (`WorkflowArgumentsError`) are all raised before the call spawns anything.
-Inside `parallel()` or `pipeline()` a pre-spawn author error propagates
-out and fails the run — it is never swallowed as a `null` worker slot.
+Inside `parallel()` or `pipeline()` a pre-spawn author error propagates out
+and fails the run — it is never swallowed as a `null` worker slot.
 
 ### Composition bounds
 
@@ -495,7 +529,9 @@ an occupied sequence without checking its kind or hash.
 | `started` | Work remains unsettled, for example after a crash between intent and settlement. Re-execute the work and settle the existing entry. |
 
 The wire projection shows `cut_short` for entries with `CutShort` termination
-metadata. Cancellation writes that metadata on a row stored as `failed`.
+metadata, which a run's ending writes on each row still `started`, stored as
+`failed`, with cause `run_returned`, `run_failed`, `run_wound_down` or
+`run_cancelled`. `interrupted_without_resume` writes none.
 
 ### Completion-order preservation
 
@@ -511,11 +547,11 @@ the release order.
 
 | Kind | Source | Notes |
 |---|---|---|
-| `agent_call` | `agent()` / `agentStart()` | Spawned on semaphore. Interruption can leave the entry `started` for replay. Explicit cancellation finalisation attempts to settle every still-started entry as failed with `run_cancelled` termination, projected as `cut_short`. |
+| `agent_call` | `agent()` / `agentStart()` | Spawned on semaphore. Interruption can leave the entry `started` for replay. The run's ending settles one still `started`, such as an `agentStart()` never awaited, as failed, projected as `cut_short`. |
 | `effect` | `deliver()` | Carries `idempotency_key` and `effect_kind`. Recovery uses `recover_started_effect`. |
 | `log` / `phase` | `log()` / `phase()` | Fire-and-forget. Immediately completed with `null`. |
 | `workflow_call` | `workflow()` | Child runs found by `(parent_run_id, parent_seq)` to avoid duplicates. |
-| `timer` | `wait()` | Three-state lifecycle: started → completed (timer won via `confirm_timer`) or stays started (timer lost via `abandon_timer`). |
+| `timer` | `wait()` | Three-state lifecycle: started → completed (timer won via `confirm_timer`) or stays started (timer lost via `abandon_timer`) until the run's ending projects it as `cut_short`. |
 | `event` | `postEvent()` / `deliverEvents()` | Event posts and delivery stamps. |
 | `await_event` | `awaitEvent()` | Records the matching event returned to the script. |
 | `hold` | `hold()` | Records a decision hold and its resolved verdict. |
@@ -699,15 +735,15 @@ reaches the recorded wind-down transition. The `replayed_working_credit`
 field accumulates this spend and is folded into `closing_limit` when
 wind-down latches.
 
-Replay constructs the top-level ledger's `closing_limit` from
-`fallback_agent_usage_before(replay, transition_seq) +
-reserved_closing_tokens + replayed_working_credit` (`workflow/budget.rs`),
-not from the live `accounting.spent` counter. `working_usage` scans the
-journal's `agent_call` entries for the ledger's working spend: each settled
-attempt's recorded charges (`completed` entries from their `result`,
-`failed` entries from their `terminal_metadata`), and for an entry with
-none, before the transition, its recorded usage (a `completed` call's
-`usage`, a `failed` call's recorded spend). A route's own wind-down
+On a relaunch `terminal_budget_accounting_from_journal` seeds the ledgers
+before the script runs. Where a top-level wind-down is recorded,
+`closing_limit` is the journal's working usage plus `reserved_closing_tokens`
+(`workflow/budget.rs`), not the live `accounting.spent` counter.
+`working_usage` scans the journal's `agent_call` entries for the ledger's
+working spend: each settled attempt's recorded charges (`completed` entries
+from their `result`, `failed` entries from their `terminal_metadata`), and for
+an entry with none, before the transition, its recorded usage (a `completed`
+call's `usage`, a `failed` call's recorded spend). A route's own wind-down
 rebuilds its `closing_limit` the same way from that route's spend.
 
 ### Attempt attribution
@@ -757,15 +793,18 @@ is counted on each. A request that was never sent spent nothing and is a
 known zero.
 
 A declared fallback that its ledger refuses does not turn the call's failure
-into a budget error. The refusal can be an exhausted ledger or one whose
-usage is unavailable. The call fails with `AgentCallError`, and the message
-gives the requested model's provider failure first and the refusal after it,
-as it does when the fallback model is unavailable or itself fails. No
+into a budget error. The refusal can be an exhausted ledger or one whose usage
+is unavailable. The call fails with `AgentCallError`, and the message gives
+the requested model's provider failure first and the refusal after it, as it
+does when the fallback model is unavailable or itself fails. No
 `BudgetExceededError` or `BudgetWindDownError` reaches the script from a
 fallback's admission. The refusal latches no wind-down and writes no
 `wind_down` entry, and the first attempt's spend stays charged to the ledger
 that admitted it. A provider's failure is the worker's own and is never
-rewritten as budget exhaustion.
+rewritten as budget exhaustion. A fallback that serves because the requested
+model could not be resolved at admission is instead admitted as the call
+itself: its route's ledger can throw `BudgetWindDownError` or
+`BudgetExceededError`.
 
 ### Token accounting
 
@@ -827,9 +866,9 @@ each is ended if it is owed an ending, or set to `running` and continued by
 replaying its journal. A run whose engine cannot be prepared returns to
 `interrupted` for the next pass and gets no account.
 
-Only a run that cannot be resumed at all (its source is gone or no longer
-matches) gets an `interrupted_without_resume` account; a pass that fails
-on a read or a write tries again on the next.
+Only a run that cannot be resumed at all (its source or script version is
+gone) gets an `interrupted_without_resume` account; a pass that fails on a
+read or a write tries again on the next.
 
 ### Timer replay on wake
 
@@ -847,52 +886,93 @@ the parked ones stay parked, and the first resumption pass runs at once.
 
 ### Event posting
 
-`postEvent(kind, payload)` appends to the run's durable pending-event
-queue and resolves to the stored event `{ seq, kind, payload, source }`.
-`kind` is any namespaced name: two or more non-empty segments joined by
-`.`, `:` or `/`, each segment made of ASCII letters, digits, `_` and `-` —
-`worker.report`, `decision.needed`, `device.reply`. A bare word
-(`escalation`, `completion`) is refused with `RunEventError`, as is
-`worker-report`, which is one segment, and an empty or malformed name. Events are journalled (exactly-once under
-replay) and assigned a monotonic `seq`. Each event record links to its
-journal entry via `journal_entry_id`. The same validation applies to an
-event posted from an agent worker through `run_event_post`. Pass
-`{action: "post", run_id, kind, payload}` with the target run UUID. The tool
-reaches only runs in the calling session's topic: `post_external_run_event`
-takes that topic as its scope and answers a run outside it as not found.
-`workflow_question` posts to a run in any topic through
-`POST /api/workflow-runs/{id}/events`, in the person's place
+`postEvent(kind, payload)` appends to the run's durable pending-event queue
+and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is
+any namespaced name: two or more non-empty segments joined by `.`, `:` or `/`,
+each segment made of ASCII letters, digits, `_` and `-` — `worker.report`,
+`decision.needed`, `device.reply`. A bare word (`escalation`, `completion`) is
+refused with `RunEventError`, as is `worker-report`, which is one segment, and
+an empty or malformed name. Events are journalled (exactly-once under replay)
+and assigned a monotonic `seq`. `journal_entry_id` names the journal entry of
+an event the script posted; one posted from outside carries a UUID that
+matches none. The same validation applies to an event posted from an agent
+worker through `run_event_post`. Pass `{action: "post", run_id, kind,
+payload}` with the target run UUID. The tool reaches only runs in the calling
+session's topic: `post_external_run_event` takes that topic as its scope and
+answers a run outside it as not found. `workflow_question` posts to a run in
+any topic through `POST /api/workflow-runs/{id}/events`, in the person's place
 (`stand_in::refuse_own_run`).
 
-The run page reads one event convention (`workflow-decisions.ts`): a
-`decision.needed` event the script itself posted, whose payload is
-`{ stage, nonce, content, options }`, is shown under *Decisions* beside the
-run's holds, and choosing an option posts `decision.answer` with
-`WorkflowDecisionEventPayload`'s `{ nonce, verdict, note?, dispositions? }`.
-The page shows structured content and, for Assembly triage, records each
-selected action with its zero-based finding index and any note. It displays
-the dispositions from the answer beside the original findings. The page
-counts the question answered once a subsequent `await_event` entry records
-a `decision.answer` with that nonce, an offered verdict and, if present,
-a string note. An optional field given as null is one left out, here and in
-the shipped pipelines. `ANSWERED_QUESTION` in the store's `workflow.rs` holds
-the same rule for the standing endpoint and `workflow_run_status`, whose
-`latest_decision_seq` names only an unanswered question. The question's event
-stays readable until the script retires it, with `answered` beside it. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
-(`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
-open holds and unanswered script decisions without loading worker bodies.
-A run started by `workflow_run` records its starting turn. The thread's
-detached result delivery reports a run left going on cancellation.
-A run that ends after the tool returned a progress update gets an ending
-notice even if the starting turn was still in progress. A matching terminal
-result recorded on that turn suppresses the duplicate unless the turn was
-cancelled or interrupted. A run given an `interrupted_without_resume` account
-has ended for this purpose, though its stored state stays `interrupted`. Each
-notice carries `workflow_run_id` and serves as its own delivery receipt. A
-notice that arrives while a turn holds the thread waits for it, and is
-delivered as the turn is handed on (`deliver_as_turn_lets_go`) whether or not
-the turn ever opened. One that could not be written is tried again by the
-wake loop.
+### Decision questions
+
+A script can put a question to the person, or to an agent answering for them,
+as a pair of events. The run's page shows it under *Decisions* beside the
+[holds](#decision-holds), and choosing an option there posts the answer. The
+script posts `decision.needed`:
+
+```js
+await postEvent("decision.needed", {
+  stage: "triage",            // optional: where in the work it arose
+  nonce: "triage-1",          // a new one for every question
+  content: { summary: "…" },  // text or structured data
+  options: ["land", "fix", "park"],
+});
+```
+
+It then waits for `decision.answer`, whose payload echoes the nonce:
+
+```json
+{
+  "nonce": "triage-1",
+  "verdict": "land",
+  "note": "optional text",
+  "dispositions": [
+    { "finding": 0, "disposition": "accept-with-note", "note": "Known and small." }
+  ]
+}
+```
+
+Only a `decision.needed` the script itself posted, with a nonce and at least
+one option, counts as a question. It is answered once a later `await_event`
+entry records a `decision.answer` with its nonce, an offered verdict and, if
+there is a note, text. An optional field given as null is one left out.
+`workflow_run_status` gives the newest unanswered question as
+`latest_decision_seq`, and shows `answered` on the event, which stays readable
+until the script retires it.
+
+`dispositions` is for the build and documentation workflows of the Assembly
+skill, which ask what to do about each finding of a review. `finding` is the
+finding's zero-based index and `disposition` is `fix`, `accept-with-note` or
+`contract-question`. Such a workflow refuses an answer, writes the reason to
+the run's log alone and asks again under a new nonce where:
+
+- an index repeats or is out of range, or the disposition is none of the
+  three;
+- an `accept-with-note` has no note;
+- a `contract-question` comes with a verdict other than `park`;
+- the verdict is `fix` and no finding is to be fixed, or the fix rounds are
+  used up;
+- the verdict is `land` and a severe finding has no disposition.
+
+A `land` that asks for fixes has them made and reviewed, and then asks again.
+
+### Run-ending notices
+
+A run that `workflow_run` started adds a message with a link to the run, its
+`workflow_run_id`, to the conversation that started it. The message names the
+run by its workflow and what it was given (`workflow/run_naming.rs`); the
+agent there also reads the run's id beneath it. It is added:
+
+- when the reply is stopped and the run goes on;
+- when the run ends after the tool had returned a progress update, even while
+  the starting turn is still at work;
+- when the gateway restarts and cannot resume the run, whose stored state
+  stays `interrupted`.
+
+An ending the tool's own result already gave is not told again, unless that
+turn was cancelled or interrupted. A notice that arrives while a turn holds
+the thread is delivered as the turn ends. One that could not be written is
+tried again.
 
 ### Awaiting events
 
@@ -908,31 +988,30 @@ run must wait on is a hold (below), which validates the answer.
 
 ### Decision holds
 
-`hold({ content, verdicts })` waits on a decision, parking the run when
-the park guard admits it. The script names
-the question and the verdicts it accepts — at least two distinct strings; a
-hold with fewer is refused at raise and never reaches a decider. The hold is
-registered on the run: the run page shows it under *Decisions* with a control
-for each verdict and a field for a note, and shows the answer once it is
-given (`WorkflowRunView.svelte`, reading `workflow-decisions.ts`); an
-agent granted the `workflow_hold` tool lists the open holds in its topic
-(`action: "list"`) and answers one (`action: "answer"` with the `hold_id` and a `verdict` from
-the set, optionally with a text `note`), the answering session recorded; the script names no decider.
-`POST /api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`)
-answers one in any topic, for the person's client and for an agent granted
+`hold({ content, verdicts })` waits on a decision, parking the run when the
+park guard admits it. The script names the question and the verdicts it
+accepts — at least two distinct strings; a hold with fewer is refused at raise
+and never reaches a decider. The hold is registered on the run: the run page
+shows it under *Decisions* with a control for each verdict and a field for a
+note, and shows the answer once it is given (`WorkflowRunView.svelte`, reading
+`workflow-decisions.ts`); an agent granted the `workflow_hold` tool lists the
+open holds in its topic (`action: "list"`) and answers one (`action: "answer"`
+with the `hold_id` and a `verdict` from the set, optionally with a text
+`note`), the answering session recorded; the script names no decider. `POST
+/api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`) answers one
+in any topic, for the person's client and for an agent granted
 `workflow_question`, and takes an optional `note`, kept in
-`workflow_run_holds.answer_note`. An
-answer outside the set is refused with feedback and the hold keeps waiting.
-The run resumes with `{ verdict, note }`, `note` being `null` where none was
-given; cancelling the run releases its holds.
-The raise and the answer are journalled (the `hold` entry, settled by the
-waiting run); each refused answer is stored in
-`workflow_run_hold_rejections` and shown in the hold projection's
-`rejections`; a replayed `hold` returns its recorded verdict. A hold differs from
-`awaitEvent` in who validates the reply: the engine checks the answer
-against the declared set, so a script never loops over events to find an
-acceptable one. Reach for `hold` whenever the run needs an approve/postpone,
-yes/no or pick-one answer.
+`workflow_run_holds.answer_note`. An answer outside the set is refused with
+feedback and the hold keeps waiting. The run resumes with `{hold_id, content,
+verdict, note, answered_by: {surface, agent_id, session_id, turn_id}}`, `note`
+being `null` where none was given; cancelling the run releases its holds. The
+raise and the answer are journalled (the `hold` entry, settled by the waiting
+run); each refused answer is stored in `workflow_run_hold_rejections` and
+shown in the hold projection's `rejections`; a replayed `hold` returns its
+recorded verdict. A hold differs from `awaitEvent` in who validates the reply:
+the engine checks the answer against the declared set, so a script never loops
+over events to find an acceptable one. Reach for `hold` whenever the run needs
+an approve/postpone, yes/no or pick-one answer.
 
 ### Wake-gate evaluation
 
@@ -959,8 +1038,8 @@ model calls run outside workflow agent-call accounting.
 
 ### Event delivery
 
-`deliverEvents(upToSeq)` stamps pending events up to a sequence number
-as delivered. Journalled, idempotent.
+`deliverEvents` stamps pending events as delivered. Journalled, idempotent. A
+sequence that is not a non-negative safe integer throws `RunEventError`.
 
 ## Worker session continuity
 
@@ -970,8 +1049,11 @@ continuation token.
 Pass a finished `agentStart()` handle's `.session` as the `session` option of
 the next `agent()` or `agentStart()` call; that call continues the worker's
 session and thread. The session must have been created by this run; any other
-is refused with `AgentCallError`, as is a continued call that names a `model`.
-It holds through parking and replay.
+is refused with `AgentCallError`, as is a continued call that names a `model`
+or `role`, or `tools` or `skills` other than the worker's. One with `cwd` or
+`isolation` is refused with `WorkerPlacementError`. What `defaults` gives a new
+worker is not asked of one already open (*Defaults header*). It holds through
+parking and replay.
 
 ## Cancellation
 
@@ -1004,16 +1086,17 @@ so a dropped connection cannot leave a cancellation half-written.
   state the run was read in, writes the terminal account, settles open
   entries, records the request and sets `cancelled`. Losing the claim to a
   wake or a resume answers HTTP 409 and writes nothing.
-- **An ending whose write fails.** The supervisor keeps the outcome the
-  engine settled and writes it again (`write_ending_until_written`, backing
-  off from 100 ms to 5 s), telling open views with `WorkflowRunUpdated`;
-  the run stays `running` and nothing of its ending is visible until the
-  whole of it is written. A Stop whose own record could not be written
-  rides on the generation (`ActiveWorkflowRun::request_stop`) and is
-  written with the ending. After the first failure the outcome is also
-  recorded as an `ending_reached` audit event (`reached_ending`), tried
-  again with each retry until written. Only the gateway stopping ends the
-  retries: the next start marks the run `interrupted`.
+- **An ending whose write fails.** The supervisor keeps the outcome the engine
+  settled and writes it again (`write_ending_until_written`, backing off from
+  100 ms to 5 s), telling open views with `WorkflowRunUpdated`; the run stays
+  `running` and nothing of its ending is visible until the whole of it is
+  written. A parent's or a turn-graph step's Stop whose own record could not
+  be written rides on the generation (`ActiveWorkflowRun::request_stop`) and
+  is written with the ending; a Stop from the route or an agent is refused
+  with a server error instead. After the first failure the outcome is also
+  recorded as an `ending_reached` audit event (`reached_ending`), tried again
+  with each retry until written. Only the gateway stopping ends the retries:
+  the next start marks the run `interrupted`.
 - **A run owed an ending.** `resumption::owed_ending` names the runs owed
   an ending instead of a resume: one carrying `ending_reached` is owed that
   ending; one carrying `cancellation_requested` is owed a cancellation; and
@@ -1103,9 +1186,12 @@ can still be looked up even though the gateway could not read it back.
 
 ## Run detail
 
-The run detail (`WorkflowRunDetailResponse`) carries the run record, the
-full journal, and wake metrics. Each `agent_call` journal entry carries a
-`WorkflowAgentCallDetail` with the fields below.
+The run detail (`WorkflowRunDetailResponse`) carries the run record, the full
+journal, and wake metrics. Each `agent_call` journal entry carries a
+`WorkflowAgentCallDetail` with the fields below, as `agent_call`. It is null
+for a call refused at admission that no earlier attempt ran: `status`
+`failed`, `request.admission_refused` true, the reason in `error_message`, and
+no place in the worker partition.
 
 ### Dispatch record
 
@@ -1137,7 +1223,7 @@ rounds this call's turn ran, oldest first. Each `WorkflowProviderRound`:
 | `attempt` | `u32` | Which attempt of the call ran this round, counting from 1. |
 | `round` | `u32` | The round within this attempt. |
 | `started_at` | `DateTime<Utc>` | When the request went to the provider. |
-| `completed_at` | `Option<DateTime<Utc>>` | When the response arrived, or when interruption became final. `None` for outstanding rounds. |
+| `completed_at` | `Option<DateTime<Utc>>` | When the round was settled: response, failure or interruption. `None` for outstanding rounds. |
 | `outcome` | `WorkflowProviderRoundOutcome` | What came back. |
 
 `WorkflowProviderRoundOutcome` variants:
@@ -1185,7 +1271,8 @@ no one ledger is charged the whole of `tokens`.
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
 turn completed without token counts from the provider) and
-`call_did_not_settle` (the call did not complete and has no recorded usage).
+`call_did_not_settle` (the call has not completed and has no recorded usage;
+an `outstanding` termination says it is still running).
 
 ### Termination
 
@@ -1197,7 +1284,7 @@ turn completed without token counts from the provider) and
 | `settled` | The worker completed successfully. |
 | `failed { message }` | The worker's own work failed. |
 | `cut_short { cause, detail }` | The run ended while this worker was still working. `detail` (optional) carries the settling error written over the worker when the terminal account has one to preserve. |
-| `unsettled` | Nothing ever recorded an outcome — the run's end left no process alive to settle this worker. |
+| `unsettled` | An earlier attempt ran and its re-dispatch was refused, the reason in `error_message`. An unfinished call of a run that could not resume still reads `outstanding` here, and `unsettled` in the terminal account. |
 
 `WorkflowCutShortCause` values: `run_cancelled`, `run_returned`,
 `run_failed`, `run_wound_down`.
@@ -1209,7 +1296,7 @@ turn completed without token counts from the provider) and
 | Field | Type | Notes |
 |---|---|---|
 | `started_at` | `DateTime<Utc>` | The call's journal entry's `started_at`, set when `create_workflow_journal_intent` created the entry, before the worker runs; a re-executed unfinished entry keeps its existing time. |
-| `first_evidence_at` | `Option<DateTime<Utc>>` | When the worker's first `token` or `tool_start` event arrived (`record_workflow_worker_evidence`, `workflow/agent_call.rs`); no other provider event sets it. `None` if the worker settled with neither (e.g. refused at admission or cut short before a response). |
+| `first_evidence_at` | `Option<DateTime<Utc>>` | When the worker's first `token` or `tool_start` event arrived (`record_workflow_worker_evidence`, `workflow/agent_call.rs`); no other provider event sets it. `None` if the worker settled with neither (e.g. cut short before a response). |
 
 Liveness stamps are persisted at settlement and appear on the live run
 surface during execution.
@@ -1232,13 +1319,15 @@ it in the journal result.
 
 ## Terminal account
 
-When a run ends, the gateway assembles a `WorkflowRunTerminalAccount` —
-a single record of what ended it, where every worker stood, and what
-work survived. `ending::finalise_workflow_run` writes the account, the
-terminal state, the last budget reading and the ending's audit events
+When a run ends, the gateway assembles a `WorkflowRunTerminalAccount` — a
+single record of what ended it, where every worker stood, and what work
+survived. `ending::finalise_workflow_run` writes the account, the terminal
+state, the last budget reading and the ending's audit events
 (`WorkflowRunFinalisation::audit_events`) in one transaction. Only
 `record_terminal_account`, for an `interrupted_without_resume` ending, writes
-an account beside a non-terminal state.
+an account beside a non-terminal state. Its fields: `ending`, `workers`,
+`partial_results?`, `settled_at` and `cancellation?` (`{source, session_id,
+actor, requested_at}`).
 
 Primary source: `crates/swage-protocol/src/client/workflow.rs`
 (`WorkflowRunTerminalAccount` and its children);
@@ -1255,7 +1344,7 @@ no reader infers a run's end from silence or the absence of a result:
 | `returned` | The script returned its result. |
 | `threw { error }` | The script threw, or the engine failed the run. |
 | `author_error { error }` | The run failed on a pre-spawn author error (`UnknownAgentOptionError`, `AgentRequiredError`, `InvalidAgentOptionError`, `InvalidAgentPromptError`, `InvalidAgentSchemaError`, `WorkflowReferenceError`, `WorkflowArgumentsError`); `error` is that error's first line (`ending::author_error_sentence`). |
-| `cancelled` | An operator or a parent run cancelled it. |
+| `cancelled` | Stopped from outside; the account's `cancellation.source` is `API request`, `agent request` (with `actor`), `topic deletion`, `turn graph step ended` or `parent run cancelled`. |
 | `wound_down { error }` | The working token allowance ran out and the run ended under wind-down. |
 | `interrupted_without_resume { reason }` | The gateway died with the run in flight and the run could not be resumed. `reason` says why the resume was refused. |
 
@@ -1269,7 +1358,7 @@ exactly one list:
 | `done` | The worker settled successfully. |
 | `failed` | The worker's own work failed. |
 | `cut_short` | The run's ending stopped the worker while it was still working. |
-| `unsettled` | Nothing ever recorded an outcome — the run's end left no process alive to settle it. |
+| `unsettled` | The run's end left no process alive to settle it, or its re-dispatch was refused. |
 
 Each `WorkflowWorkerAccount` entry carries:
 
@@ -1311,14 +1400,14 @@ Each `WorkflowPartialResult` carries:
 
 Three surfaces expose the terminal account:
 
-1. **Run detail response** — `WorkflowRunDetailResponse` carries the
-   `WorkflowRun`, which includes `terminal_account`. Returned by
-   `GET /api/workflow-runs/{id}` (`WORKFLOW_RUN_PATH` in
-   `swage-protocol/src/client/routes.rs`).
+1. **Every `WorkflowRun`** — `terminal_account`, in `GET
+   /api/workflow-runs/{id}`, a topic's list of runs and the answer to a
+   cancellation.
 2. **Run view** — the frontend route `/workflow-runs/{id}` renders
-   `WorkflowRunView.svelte`, which reads `run.terminal_account` and
-   displays the ending, worker partition, and partial results in one
-   coherent view alongside the journal.
+   `WorkflowRunView.svelte`, which reads `run.terminal_account` and displays
+   the ending, worker partition and partial results, and
+   `WorkflowRunDetail.svelte`, which lists the journal's agent calls and
+   refusals. No page shows the other journal entries.
 3. **`workflow_run_account` tool** — a gateway tool
    (`crates/swage-gateway/src/tool/workflow_run_account.rs`) that reads
    the terminal account for one run. Scoped to the caller's session
@@ -1357,23 +1446,26 @@ when it is not a standalone authored row. A carried workflow is
 immutable in place; an operator can shadow it by authoring a same-named
 workflow in the topic.
 
-Each shipped skill carries its own workflows: the development-process
-skills — commission, maestro, assembly, and shakedown — carry their
-pipelines and waves, and the research skill carries its sweep. A
-session's effective workflows (`workflow::list_scripts_for_session`) are
-the topic's saved scripts plus the workflows carried by every skill
+A skill carries every `<skill>/workflows/*.js` beside its `SKILL.md`, named by
+file stem (`carried_workflows`, `workflow/resolution.rs`). Invalid metadata
+leaves a file out, with an `excluded` audit event on `workflow_script`
+(`topic_id`, `skill`, `workflow`, `error`). The first carrier in skill
+precedence order shadows later ones of the same name. Of the shipped skills,
+commission, maestro, assembly, shakedown and research carry some. A session's
+effective workflows (`workflow::list_scripts_for_session`) are the topic's
+saved scripts plus the workflows carried by every skill
 `discover_available_for_session` returns for it — available, not only
 activated. Discovery leaves out a skill switched off
-(`skill::switches::SkillSwitches::is_on`), so its workflows are not listed
-and do not start; the development-process skills ship off
-(`ShippedSkill::on_by_default`). `workflow_list` projects that list, and
-`workflow_run` starts any entry by `name`. Starting a carried workflow with
-`workflow_run` activates its skill in the calling session. `activated_skill`
-in the result names the skill when this start activated it, and is null when
-it was already active or could not be activated; a failed activation is
-logged and the run goes on. The research skill (`shipped/skills/research/`)
-carries
-`research-sweep`.
+(`skill::switches::SkillSwitches::is_on`), so its workflows are not listed and
+do not start. `assembly`, `commission`, `maestro`, `project-docs` and
+`shakedown` ship off (`ShippedSkill::on_by_default`): switch one on in
+Settings → Skills or with the `skill` tool's `switch_skill`. `workflow_list`
+projects that list, and `workflow_run` starts any entry by `name`. Starting a
+carried workflow with `workflow_run` activates its skill in the calling
+session. `activated_skill` in the result names the skill when this start
+activated it, and is null when it was already active or could not be
+activated; a failed activation is logged and the run goes on. The research
+skill (`shipped/skills/research/`) carries `research-sweep`.
 
 ### Running a research sweep
 

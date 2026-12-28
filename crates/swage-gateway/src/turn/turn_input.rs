@@ -40,8 +40,6 @@ pub struct TurnInput {
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
     pub origin: MessageOrigin,
-    /// Where a direct turn's reply goes, kept before the first tool call.
-    pub(crate) delivery_targets: Vec<serde_json::Value>,
     /// The asking turn whose Stop still counts until admission.
     pub(crate) resume_from: Option<Uuid>,
     /// What a plugin's reply control asked of the reply it started, for
@@ -85,7 +83,6 @@ impl TurnInput {
             text: text.into(),
             attachments,
             origin: MessageOrigin::User,
-            delivery_targets: Vec::new(),
             resume_from: None,
             reply_request: None,
             step_failure_plan: None,
@@ -247,18 +244,15 @@ pub(crate) fn check_attachment_support(
         }
     }
     for MessageAttachment::ImageUrl { url } in attachments {
-        let reason = if !capabilities.vision() {
-            Some("the selected model does not read images")
-        } else if !capabilities.accepts_image_reference(url) {
-            Some(
-                "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL",
-            )
-        } else {
-            None
-        };
+        let reason = capabilities.images_refused().or_else(|| {
+            (!capabilities.accepts_image_reference(url)).then(|| {
+                "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL"
+                    .to_owned()
+            })
+        });
         if let Some(reason) = reason {
             return Err(AttachmentRefusal {
-                reason: reason.into(),
+                reason,
                 refused_scheme: None,
             });
         }

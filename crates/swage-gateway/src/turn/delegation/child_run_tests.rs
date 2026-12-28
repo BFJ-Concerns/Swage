@@ -428,10 +428,27 @@ async fn delegation_admits_only_a_visible_selectable_target_before_reading_its_f
 async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
+    storage
+        .upsert_task_definition(swage_storage::NewTaskDefinition {
+            id: "outer-task".into(),
+            instructions: "Inspect.".into(),
+            model_id: None,
+            tool_permissions: Some(serde_json::json!({
+                "allow":["*"], "deny":["former-task-group"], "bundles":{}, "require_approval":[]
+            })),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
     let session = storage
         .create_session_with_dispatch_bounds(
             new_session(topic.id),
-            swage_storage::SessionDispatchBounds::default().for_child("upstream"),
+            swage_storage::SessionDispatchBounds {
+                agent_ids: vec!["upstream".into()],
+                task_definition_ids: vec!["outer-task".into()],
+                ..Default::default()
+            },
         )
         .await
         .expect("create session");
@@ -473,7 +490,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
             instructions: String::new(),
             model_id: None,
             tool_permissions: Some(serde_json::json!({
-                "allow": ["delegate"], "deny": [], "bundles": {}, "require_approval": []
+                "allow": ["delegate"], "deny": ["former-upstream-group"], "bundles": {}, "require_approval": []
             })),
             skills: vec![],
             output_schema: None,
@@ -827,7 +844,8 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         serde_json::json!({
             "sent": [],
             "allow": [],
-            "deny": [],
+            "deny": ["former-upstream-group", "former-task-group"],
+            "unmatched_denials": ["former-task-group", "former-upstream-group"],
             "require_approval": [],
         }),
         "the upstream bound must keep shell out even though both immediate sender and child grant it"
@@ -945,6 +963,11 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("control context snapshot should be persisted");
     let control_snapshot: serde_json::Value =
         serde_json::from_str(&control_snapshot).expect("control snapshot should be JSON");
+    assert_eq!(
+        control_snapshot["effective_tool_permissions"]["unmatched_denials"],
+        serde_json::json!(["former-task-group", "former-upstream-group"]),
+        "a continuation must still explain the inherited restrictions"
+    );
     let diagnostic_kinds = |snapshot: &serde_json::Value| {
         serde_json::json!({
             "request": snapshot["provider_visible"]["requests"][0]["request"]["provider"],
@@ -1206,7 +1229,7 @@ async fn delegated_child_snapshot_records_exact_non_empty_effective_tool_grant()
             instructions: String::new(),
             model_id: None,
             tool_permissions: Some(serde_json::json!({
-                "allow": ["delegate", "file_read"], "deny": ["file_read"], "bundles": {},
+                "allow": ["delegate", "file_read"], "deny": ["file_read", "former-parent-group"], "bundles": {},
                 "require_approval": []
             })),
             skills: vec![],
@@ -1329,7 +1352,8 @@ async fn delegated_child_snapshot_records_exact_non_empty_effective_tool_grant()
         serde_json::json!({
             "sent": [],
             "allow": [],
-            "deny": ["file_read"],
+            "deny": ["file_read", "former-parent-group"],
+            "unmatched_denials": ["former-parent-group"],
             "require_approval": [],
         }),
         "the audit record must carry the exact permissions used to build the dispatcher"
@@ -1755,6 +1779,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         swage_protocol::client::context::EffectiveToolPermissions {
             sent: None,
             without_effect: vec![],
+            unmatched_denials: vec![],
             allow: vec![],
             deny: vec![],
             require_approval: vec![],

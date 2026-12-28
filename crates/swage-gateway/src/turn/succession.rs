@@ -157,12 +157,20 @@ pub(crate) enum Summariser {
 }
 
 impl Summariser {
-    /// What serves the slot, as the turn's record names it.
+    /// What serves the slot, as the audit trail names it.
     pub(crate) fn describe(&self) -> String {
         match self {
             Summariser::Builtin => "builtin".to_owned(),
             Summariser::Plugin(slot) => format!("plugin {}", slot.plugin),
             Summariser::Workflow { name, .. } => format!("workflow {name}"),
+        }
+    }
+
+    /// What serves the slot, as the turn's report tells the person.
+    pub(crate) fn served_as(&self) -> String {
+        match self {
+            Summariser::Plugin(slot) => slot.served_as(),
+            _ => self.describe(),
         }
     }
 }
@@ -1948,7 +1956,7 @@ mod tests {
     /// One pass over eight plain messages, with or without a wall, under a
     /// message-count threshold of `max_messages`.
     async fn pass_over_eight_messages(
-        provider: &RecordingProvider,
+        provider: &dyn LlmProvider,
         instructions: &ScriptedInstructions,
         degradation: bool,
         max_messages: u32,
@@ -1988,7 +1996,11 @@ mod tests {
                     walls: vec!["tool_call:a".into()],
                     previous: None,
                 }),
-                diagnosis_models: Ok(DiagnosisModels::default()),
+                diagnosis_models: Ok(DiagnosisModels {
+                    reader: Some("reader".into()),
+                    synthesis: Some("writer".into()),
+                    ..Default::default()
+                }),
                 summary_instructions: instructions,
                 summariser: Summariser::Builtin,
                 graph_visit: None,
@@ -1999,6 +2011,36 @@ mod tests {
             &mut assemble,
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_turn_key_names_the_preparation_request_after_a_rewrite() {
+        for (degradation, index, expected) in [
+            (false, 0, "sent-recording"),
+            (true, 0, "sent-reader"),
+            (true, READER_COUNT, "sent-writer"),
+            (true, READER_COUNT + 1, "sent-recording"),
+        ] {
+            let storage: std::sync::Arc<dyn swage_storage::Storage> =
+                std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+            let provider = crate::completion_record::RecordingProvider::new(
+                std::sync::Arc::new(RecordingProvider {
+                    key_refused_at: Some(index),
+                    rewrite_model: true,
+                    ..Default::default()
+                }),
+                storage.clone(),
+                crate::secret::SecretManager::new(storage),
+            );
+            let result =
+                pass_over_eight_messages(&provider, &AUTHORED_INSTRUCTIONS, degradation, 3).await;
+            let failure = result
+                .expect_err("preparation failed")
+                .key_failure("turn-default", None)
+                .unwrap();
+            assert_eq!(failure.model, expected);
+            assert_eq!(failure.provider_id.as_deref(), Some("office: backup"));
+        }
     }
 
     #[tokio::test]
@@ -2151,6 +2193,7 @@ mod tests {
     struct RecordingProvider {
         requests: std::sync::Mutex<Vec<CompletionRequest>>,
         key_refused_at: Option<usize>,
+        rewrite_model: bool,
         failing_reader: Option<usize>,
         blank_reader: Option<usize>,
         /// The reader at this index is refused by its provider.
@@ -2170,6 +2213,21 @@ mod tests {
             "recording"
         }
 
+        async fn complete_reporting(
+            &self,
+            request: CompletionRequest,
+            report: &swage_provider::CallReport<'_>,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            if self.rewrite_model {
+                let model = request.model.as_deref().unwrap_or(self.model_id());
+                report(swage_provider::CallObservation::RequestSent {
+                    model: model.to_owned(),
+                    request: json!({"body":{"model": format!("sent-{model}")}}),
+                });
+            }
+            self.complete(request).await
+        }
+
         async fn complete(
             &self,
             request: CompletionRequest,
@@ -2183,6 +2241,7 @@ mod tests {
             };
             if self.key_refused_at == Some(index) {
                 return Err(swage_core::ProviderError::Auth {
+                    model: None,
                     provider: "office: backup".into(),
                 });
             }

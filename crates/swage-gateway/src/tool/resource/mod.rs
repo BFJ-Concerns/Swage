@@ -76,6 +76,7 @@ mod channel;
 mod conversation;
 mod conversation_turn;
 mod definition;
+mod own_work;
 mod pending_question;
 #[cfg(test)]
 mod recorded_acts_tests;
@@ -107,6 +108,8 @@ use swage_tool::{
     tool::{AboutOtherTools, Tool, ToolDisplayHints},
 };
 
+pub(crate) use own_work::refuse_own_work;
+
 use crate::config_change::AgentCaller;
 
 /// One resource as its tool presents it: the kind it is granted by, its own
@@ -130,8 +133,9 @@ pub(crate) struct ResourceRoutes {
     /// ([`CallEffect::Admit`]).
     pub(crate) admits: &'static [&'static str],
     /// Whether the call, of the operation named, changes what holds agents:
-    /// it then waits for the person's yes in every session, by itself each
-    /// time (`Tool::changes_limits`).
+    /// it then waits for the person's yes, by itself each time, except under
+    /// No limits, where they are told of the change afterwards
+    /// (`Tool::changes_limits`).
     pub(crate) limits: fn(&str, &Value) -> bool,
 }
 
@@ -294,6 +298,16 @@ impl Tool for ResourceTool {
 
     fn approval_action_argument(&self) -> Option<&str> {
         Some(OPERATION)
+    }
+
+    async fn approval_note(&self, params: &Value, context: &dyn ToolContext) -> Option<String> {
+        if self.kind != workflow_question::WORKFLOW_QUESTION.resource.kind() {
+            return None;
+        }
+        let state =
+            super::require_gateway_state(context, self.kind, "This tool needs a gateway session.")
+                .ok()?;
+        workflow_question::what_is_answered(state, params).await
     }
 
     async fn execute(&self, params: Value, context: &dyn ToolContext) -> Result<Value, ToolError> {

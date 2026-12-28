@@ -100,7 +100,7 @@ impl Tool for TaskDefinitionTool {
          delegating context grants, never widen it."
     }
     fn parameters(&self) -> Value {
-        let string_array = || json!({"type":"array","items":{"type":"string"}});
+        let string_array = |description: &str| json!({"type":"array","items":{"type":"string"},"description":description});
         json!({
             "type":"object",
             "properties":{
@@ -123,12 +123,13 @@ impl Tool for TaskDefinitionTool {
                 },
                 "tool_permissions":{
                     "type":["object","null"],
-                    "description":"The allow list narrows the tools the child turn starts with to those also granted by the delegating context. A denied tool stays unavailable throughout the turn. Omit or null to leave the grants unchanged.",
+                    "description":"The allow list narrows the tools the child turn starts with to those also granted by the delegating context. A denied tool stays unavailable throughout the turn. Omitting `tool_permissions` or passing null on upsert clears the task's stored tool limits and leaves those grants unchanged.",
                     "properties":{
-                        "allow":string_array(),
-                        "deny":string_array(),
+                        "allow":string_array("The tools the child keeps. Give exact tool names or bundle names. Only bundles in this definition's `bundles` apply here. The only wildcard is `*` on its own. It covers all granted tools."),
+                        "deny":string_array("Withhold tools even when allowed. Give exact tool names, glob patterns matching tool names (`*`, `?`, `[...]`), or exact bundle names. A bundle name selects the local bundle in `bundles` if present, otherwise the bundle of that name in the configuration active when the task runs."),
                         "bundles":{
                             "type":"object",
+                            "description":"Map each local bundle name to a list of literal tool names. Patterns and nested bundles do not expand here. A name shared by a tool and a bundle reaches both when listed in `allow` or `deny`. Use `{}` for no local bundles.",
                             "additionalProperties":{"type":"array","items":{"type":"string"}}
                         },
                         "require_approval":{

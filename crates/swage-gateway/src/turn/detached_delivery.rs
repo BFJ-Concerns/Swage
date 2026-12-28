@@ -199,14 +199,18 @@ async fn deliver_workflow_notices(
         .await?
     {
         let id = notice.run_id;
+        let run = match state.storage.get_workflow_run(id).await? {
+            Some(run) => format!("“{}”", crate::workflow::RunName::of(state, &run)),
+            None => "it started".into(),
+        };
         let content = match notice.state.as_str() {
             _ if notice.not_resumable => {
-                format!("Workflow run {id} was interrupted and could not be resumed.")
+                format!("The workflow run {run} was interrupted and could not be resumed.")
             }
-            "completed" => format!("Workflow run {id} finished."),
-            "failed" => format!("Workflow run {id} failed."),
-            "cancelled" => format!("Workflow run {id} was cancelled."),
-            _ => format!("The reply was stopped. Workflow run {id} was still in progress."),
+            "completed" => format!("The workflow run {run} finished."),
+            "failed" => format!("The workflow run {run} failed."),
+            "cancelled" => format!("The workflow run {run} was cancelled."),
+            _ => format!("The reply was stopped. The workflow run {run} was still in progress."),
         };
         crate::service::record_platform_message(
             state,

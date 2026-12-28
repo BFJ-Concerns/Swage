@@ -680,11 +680,15 @@ pub struct AuditEventFilter {
     /// conversation itself or something of its own, or done elsewhere by an
     /// agent calling from it.
     pub involving_session: Option<Uuid>,
+    /// Events whose metadata names this turn as theirs (`turn_id`).
+    pub turn_id: Option<Uuid>,
     pub entity_kind: Option<String>,
     pub entity_id: Option<String>,
     /// Literal, case-sensitive prefix, for every location in a namespace.
     pub entity_id_prefix: Option<String>,
     pub event_kind: Option<String>,
+    /// Restrict the page to these kinds, in their joint order. Empty matches all.
+    pub event_kinds: Vec<&'static str>,
     pub before: Option<AuditCursor>,
     pub limit: usize,
 }
@@ -694,10 +698,12 @@ impl Default for AuditEventFilter {
         Self {
             session_id: None,
             involving_session: None,
+            turn_id: None,
             entity_kind: None,
             entity_id: None,
             entity_id_prefix: None,
             event_kind: None,
+            event_kinds: Vec::new(),
             before: None,
             limit: 100,
         }
@@ -1448,6 +1454,8 @@ pub struct PromptCacheObservation {
     pub call_id: Uuid,
     pub observed_at: DateTime<Utc>,
     pub provider_id: String,
+    /// Empty where an installed program told of the call and not of its
+    /// model.
     pub model: String,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
@@ -1457,6 +1465,9 @@ pub struct PromptCacheObservation {
     pub cache_read_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
     pub cache_write_long_tokens: Option<u32>,
+    /// What the model wrote, which with the counts above prices a call that
+    /// has no other record. `None` where the provider did not say.
+    pub output_tokens: Option<u32>,
     pub verdict: swage_protocol::hosting::PromptCacheVerdict,
     /// The part where the call's opening first differed, for `changed`.
     pub changed_at: Option<String>,
@@ -1913,11 +1924,17 @@ pub enum ModuleSourceReplacement {
     Stale(SurfaceModule),
 }
 
-/// A module removed from its surface, with the notes that hung on it.
-#[derive(Debug, Clone)]
+/// A module removed from its surface, with the notes that hung on it. The
+/// record of the removal holds it whole, which is what the module is put
+/// back from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemovedSurfaceModule {
+    #[serde(flatten)]
     pub module: SurfaceModule,
     pub annotations: Vec<SurfaceAnnotation>,
+    /// The modules that came after it, in order. It goes back before the
+    /// first of them still there, wherever that has moved since.
+    pub followed_by: Vec<Uuid>,
 }
 
 /// A note hung on one of a surface's modules — the shared reference a user and
@@ -2011,6 +2028,9 @@ pub struct NewLibraryEntry {
 /// is. The entry's modules are no part of this: what was saved stays saved.
 #[derive(Debug, Clone, Default)]
 pub struct LibraryEntryChange {
+    /// Applied to the current tags within the update transaction, removals first.
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -3299,6 +3319,8 @@ pub struct UpdateSchedule {
     pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
+    /// An event written with the update, and only where it is made.
+    pub beside: Option<NewAuditEvent>,
 }
 
 /// Input for recording a schedule run.
@@ -3685,6 +3707,10 @@ pub struct WorkflowRunWorkerPlacement {
 /// with the turn-graph step a run serves.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkflowRunModels {
+    /// While replaying the release journal, use the role options and
+    /// answer fields available when the run began.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub predates_role_work: bool,
     /// The model each of the script's applicable roles was given, by
     /// catalogue key, or `None` for a role that names none: its work runs
     /// where the run's other unnamed work does.
@@ -3743,6 +3769,9 @@ pub struct WorkflowNotice {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
+    /// Last journal position at which the script header applied to every turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_worker_options_through: Option<u64>,
     pub id: Uuid,
     pub topic_id: Uuid,
     /// Set on a child run started by a parent's `workflow()` call: the parent
@@ -3908,6 +3937,19 @@ pub struct WorkflowRunHoldRecord {
     pub answer_note: Option<String>,
     pub raised_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
+}
+
+/// A question of a run's that nobody has answered yet, whichever way its
+/// script asked it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenWorkflowQuestion {
+    /// The hold to answer, where the question is one.
+    pub hold_id: Option<Uuid>,
+    /// The nonce an answer repeats, where the question was posted as an event.
+    pub nonce: Option<String>,
+    /// The script's own name for where in its work the question arose.
+    pub stage: Option<String>,
+    pub content: serde_json::Value,
 }
 
 #[derive(Clone, Debug)]

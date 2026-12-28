@@ -83,6 +83,9 @@ pub(crate) struct TurnAccess {
     pub(super) topic_id: Option<Uuid>,
     pub(super) active_workspace_attachment_id: Option<Uuid>,
     pub(super) session_id: Option<Uuid>,
+    /// A delegated sandbox is provisioned before its session exists. Its
+    /// placement is checked against that session as soon as it is bound.
+    pub(super) delegated_session: std::sync::OnceLock<super::sandbox_policy::DelegatedTurn>,
     /// Whose answers the work has where its session does not say: a
     /// helper's, which has none yet, and a schedule's script's.
     pub(super) place: Option<QuestionPlace>,
@@ -218,6 +221,7 @@ impl TurnAccess {
             session_id: Some(session_id),
             place: None,
             handed_on: None,
+            delegated_session: Default::default(),
             taken: Default::default(),
             logins: Default::default(),
         }
@@ -245,6 +249,7 @@ impl TurnAccess {
             session_id: None,
             place: None,
             handed_on: None,
+            delegated_session: Default::default(),
             taken: Default::default(),
             logins: Default::default(),
         }
@@ -375,7 +380,7 @@ impl TurnAccess {
     /// a yes the person gave the call itself is among them.
     pub(crate) fn opened_since<'a>(&self, places: &'a [PathBuf]) -> &'a [PathBuf] {
         places
-            .strip_prefix(self.agent_config.allowed_paths.as_slice())
+            .strip_prefix(self.agent_config.standing_paths().as_slice())
             .unwrap_or_default()
     }
 
@@ -448,29 +453,32 @@ impl TurnAccess {
     }
 
     /// Settle the places a call may work in, which are open for writing but
-    /// for what [`Self::check_writes`] holds back, and
-    /// give the further ones open to it: what the turn took or was allowed,
-    /// what the person allowed before it that is not among them, and what the
-    /// run that handed on its work had. Those from the one at
-    /// `known` on were attached to the conversation since the turn began, and
-    /// stay where the limits the turn was handed leave them open.
+    /// for what [`Self::check_writes`] holds back, and give the further ones
+    /// open to it: what the turn took or was allowed, what the person allowed
+    /// before it that is not among them, and what the run that handed on its
+    /// work had. `places` are those its call carries, and `attached` the
+    /// folders the conversation has now, which stay where the limits the turn
+    /// was handed leave them open.
     pub(crate) async fn settle_places(
         &self,
         places: &mut Vec<PathBuf>,
-        known: usize,
+        attached: &mut Vec<PathBuf>,
     ) -> Vec<(PathBuf, LocationAccess)> {
         let (policy, answers) = self.given().await;
         let access = self.account(&policy, &answers);
         let limited = self.holds_its_own_folders();
         if limited {
-            // The conversation's own folders, then those a yes to this call
-            // opened, then those attached since the turn began.
-            let own = self.agent_config.allowed_paths.len();
+            // The turn's own, and then those a yes to this call opened.
+            let own = places.len() - self.opened_since(places).len();
             let mut at = 0..;
-            places.retain(|path| match at.next() {
-                Some(at) if at < own => readable(&access, path),
-                Some(at) if at < known => true,
-                _ => writable(&access, path),
+            places.retain(|path| at.next() >= Some(own) || readable(&access, path));
+            let from_the_start = &self.agent_config.withdrawable_paths;
+            attached.retain(|path| {
+                if from_the_start.contains(path) {
+                    readable(&access, path)
+                } else {
+                    writable(&access, path)
+                }
             });
         }
         let mut further = self.taken_folders();
@@ -481,6 +489,7 @@ impl TurnAccess {
                 .filter(|(path, granted)| {
                     *granted == LocationAccess::Write
                         && !places.contains(path)
+                        && !attached.contains(path)
                         && (!limited || writable(&access, path))
                 }),
         );
@@ -649,7 +658,7 @@ impl TurnAccess {
         needs: &[Resource],
         call: NamingCall<'_>,
     ) -> Result<LoginsOfOneCall<'_>, ToolError> {
-        let mut of_this_call = LoginsOfOneCall::none(self);
+        let mut of_this_call = LoginsOfOneCall::begin(self);
         if needs.is_empty() {
             return Ok(of_this_call);
         }
@@ -725,7 +734,7 @@ impl TurnAccess {
                         (Decision::Allowed(AnswerScope::Once), marks)
                     } else {
                         let subject = QuestionSubject::for_resource(&resource);
-                        let prompt = prompt(&subject, call.ctx, &access);
+                        let prompt = prompt(&resource, call.ctx, &access);
                         self.ask(subject, prompt, call).await
                     }
                 }
@@ -1284,11 +1293,13 @@ impl TurnAccess {
             attachments.unwrap_or_default(),
             self.active_workspace_attachment_id,
         );
-        apply_worker_placement_permission(
-            &mut policy,
-            &self.agent_config,
-            self.session_metadata.as_ref(),
-        );
+        if super::worker_placement_metadata_present(self.session_metadata.as_ref()) {
+            apply_worker_placement_permission(
+                &mut policy,
+                &self.agent_config,
+                self.placement_access().await,
+            );
+        }
         // The attachments were looked at as they were read; a placed worker's
         // directory is the one its session recorded.
         policy.active_workspace.take_if(|grant| {
@@ -1312,6 +1323,56 @@ impl TurnAccess {
             attachments_known,
         );
         (policy, answers)
+    }
+
+    /// A worktree can be outside the folder that authorised it. Its path
+    /// alone cannot tell whether the source still allows writes.
+    async fn placement_access(&self) -> Option<LocationAccess> {
+        let access = |write| {
+            if write {
+                LocationAccess::Write
+            } else {
+                LocationAccess::Read
+            }
+        };
+        // Work that may not have the directory the session was placed in is
+        // done in the folder Swage keeps for the session, which no attachment
+        // gives (`worker_placement_within`).
+        if self.agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch)
+        {
+            return Some(LocationAccess::Write);
+        }
+        let Some(session_id) = self
+            .session_id
+            .or_else(|| self.delegated_session.get().map(|child| child.session_id))
+        else {
+            // Provisioning only. bind_placement checks the child session
+            // before the worker can make its first call.
+            let write = self
+                .session_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            return Some(access(write));
+        };
+        let session = match self.state.storage.get_session(session_id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "cannot read the session a worker's placement is recorded in");
+                return None;
+            }
+        };
+        match super::reauthorise_session_worker_placement(&self.state, &session).await {
+            Ok(placement) => placement
+                .filter(|place| place.path == self.agent_config.working_directory)
+                .map(|place| access(place.can_write)),
+            Err(error) => {
+                tracing::info!(%session_id, %error, "the worker no longer has the folder it was placed in");
+                None
+            }
+        }
     }
 
     fn account(
@@ -1793,23 +1854,22 @@ fn words_of_opening(resource: &Resource, access: &RunAccess) -> String {
 }
 
 /// What the person reads with the question.
-fn prompt(subject: &QuestionSubject, ctx: &dyn ToolContext, access: &RunAccess) -> String {
-    match subject {
-        QuestionSubject::ToolCall { tool, action: None } if !access.lists(&tool_named(tool)) => {
-            format!(
-                "Allow access to “{tool}”?\n\nAllowing this once lets the agent use “{tool}” until it finishes this turn."
-            )
-        }
-        QuestionSubject::Location { path, access } => {
-            crate::tool::workspace::location_question(ctx, Path::new(path), *access)
-        }
-        _ => format!(
-            "Approval required to use {}",
-            subject.resource().map_or_else(
-                || subject.kind().to_string(),
-                |resource| resource.to_string()
-            )
+fn prompt(resource: &Resource, ctx: &dyn ToolContext, access: &RunAccess) -> String {
+    match &resource.item {
+        ResourceItem::Tool { name } if !access.lists(resource) => format!(
+            "Allow access to “{name}”?\n\nAllowing this once lets the agent use “{name}” until it finishes this turn."
         ),
+        ResourceItem::Folder { path, access } => {
+            let question = crate::tool::workspace::location_question(ctx, Path::new(path), *access);
+            format!(
+                "{question}\n\nAllow once opens this location until the agent finishes this turn, \
+                 even if this command never runs."
+            )
+        }
+        ResourceItem::Login { name, .. } => format!(
+            "Approval required to use the login “{name}”.\n\nAllow once gives this login to this command only."
+        ),
+        _ => format!("Approval required to use {resource}"),
     }
 }
 

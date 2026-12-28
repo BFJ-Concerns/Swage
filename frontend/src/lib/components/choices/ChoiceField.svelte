@@ -43,6 +43,7 @@
       {id}
       {label}
       {choices}
+      {known}
       selectedValue={value}
       text={chosen ? choiceLabel(chosen) : value}
       {allowOther}

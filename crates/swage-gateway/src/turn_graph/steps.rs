@@ -33,17 +33,29 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{ActiveGraph, execution::StepInvocation};
-use crate::plugin::slot::{ServingTurn, slot_for_plugin, slot_variant};
+use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
+
+/// Which visit this was to a site entered repeatedly in one turn.
+/// Tool records carry the round as well as the tool the model named.
+#[derive(Clone, Copy)]
+pub(crate) enum StepSource {
+    Round(usize),
+    ToolCall(Uuid),
+}
 
 /// What one step's record says beside its invocation.
 pub(crate) struct StepRecord<'a> {
+    pub source: Option<StepSource>,
     pub session_id: Uuid,
     pub turn_id: Uuid,
     /// The kernel site the step ran at, as its slot names it.
     pub site: &'a str,
     pub implementation: Option<&'a str>,
     pub fallback: Option<&'a str>,
+    /// The location an added step was drawn at, where a trial can put one
+    /// plugin in another's place there.
+    pub location: Option<&'a str>,
     /// The value the step was given, where the record keeps it beside what
     /// the step returned.
     pub input: Option<&'a Value>,
@@ -180,6 +192,7 @@ pub(crate) async fn record_step(
         "step": call.step,
         "implementation": record.implementation,
         "fallback": record.fallback,
+        "location": record.location,
         "outcome": outcome,
         "failure": failure.as_ref().map(ToString::to_string),
         "failure_action": action,
@@ -188,6 +201,11 @@ pub(crate) async fn record_step(
         "notice": notice,
         "result": result,
     });
+    match record.source {
+        Some(StepSource::Round(round)) => metadata["round"] = json!(round),
+        Some(StepSource::ToolCall(id)) => metadata["tool_call_record_id"] = json!(id),
+        None => {}
+    }
     match secrets {
         Ok(values) => {
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
@@ -578,10 +596,11 @@ impl StepRunner {
     pub(crate) async fn transform<T>(
         &self,
         call: StepInvocation<'_>,
+        source: Option<StepSource>,
         input: Value,
         decode: impl FnOnce(Value) -> Result<T, String>,
     ) -> Result<T, StepFailure> {
-        self.transform_with_record(call, input, async move |value, recorded| {
+        self.transform_with_record(call, source, input, async move |value, recorded| {
             decode(value).map(|decoded| (decoded, recorded))
         })
         .await
@@ -593,11 +612,13 @@ impl StepRunner {
     pub(crate) async fn transform_with_record<T>(
         &self,
         call: StepInvocation<'_>,
+        source: Option<StepSource>,
         input: Value,
         decode: impl AsyncFnOnce(Value, Value) -> Result<(T, Value), String>,
     ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
+        let mut location = None;
         let secrets = StepSecrets::mask(&self.state, input);
         let given = secrets.masked().clone();
         let input = given.clone();
@@ -613,10 +634,11 @@ impl StepRunner {
                     Some(self.topic_id),
                 )
                 .await;
-                fallback = draw.refusal;
-                match slot_for_plugin(&self.state, &draw.name, &self.context, Some(self.topic_id)) {
+                fallback.clone_from(&draw.refusal);
+                match slot_for_draw(&self.state, &draw, &self.context, Some(self.topic_id)) {
                     Ok(mut slot) => {
                         implementation = Some(format!("plugin {}", slot.plugin));
+                        location = slot.stands_at().map(str::to_owned);
                         slot.use_provider(&self.state, &self.provider);
                         slot.serve_turn(&self.serving);
                         slot.transform(call.step.function_name(), &input)
@@ -674,6 +696,7 @@ impl StepRunner {
         // leave things behind (an image saved among the call's output); a
         // turn stopped before the record is written still writes it.
         let mut pending = PendingStepRecord(Some(OwnedStepRecord {
+            source,
             state: self.state.clone(),
             graph_revision: call.graph_revision,
             step: call.step.clone(),
@@ -682,6 +705,7 @@ impl StepRunner {
             site: self.site,
             implementation,
             fallback,
+            location,
             input: given,
             failures: self.failures.clone(),
             cancellation: self.serving.cancellation().cloned(),
@@ -738,6 +762,7 @@ impl StepRunner {
 struct PendingStepRecord(Option<OwnedStepRecord>);
 
 struct OwnedStepRecord {
+    source: Option<StepSource>,
     state: AppState,
     graph_revision: u32,
     step: swage_protocol::client::turn_graph::TurnStep,
@@ -746,6 +771,7 @@ struct OwnedStepRecord {
     site: &'static str,
     implementation: Option<String>,
     fallback: Option<String>,
+    location: Option<String>,
     input: Value,
     failures: Option<Arc<StepFailurePolicy>>,
     cancellation: Option<CancellationToken>,
@@ -777,11 +803,13 @@ impl OwnedStepRecord {
                 step: &self.step,
             },
             StepRecord {
+                source: self.source,
                 session_id: self.session_id,
                 turn_id: self.turn_id,
                 site: self.site,
                 implementation: self.implementation.as_deref(),
                 fallback: self.fallback.as_deref(),
+                location: self.location.as_deref(),
                 input: Some(&self.input),
                 failures: self.failures.as_deref(),
                 cancellation: self.cancellation.as_ref(),
@@ -827,11 +855,13 @@ mod tests {
                 },
             },
             StepRecord {
+                source: None,
                 session_id: Uuid::new_v4(),
                 turn_id,
                 site: "tool_dispatch",
                 implementation: None,
                 fallback: None,
+                location: None,
                 input: None,
                 failures: None,
                 cancellation: None,
@@ -887,11 +917,13 @@ mod tests {
                     step: &step,
                 },
                 StepRecord {
+                    source: None,
                     session_id: Uuid::new_v4(),
                     turn_id: Uuid::new_v4(),
                     site: "model_call",
                     implementation: None,
                     fallback: None,
+                    location: None,
                     input: None,
                     failures: Some(&policy),
                     cancellation: Some(&cancellation),
@@ -985,6 +1017,7 @@ mod tests {
                 graph_revision: 1,
                 step: &step,
             },
+            None,
             json!({ "call_id": "call-1", "content": "found", "is_error": false }),
             async |_, _| -> Result<((), Value), String> {
                 let _ = taking.send(());
@@ -1132,6 +1165,7 @@ mod tests {
                 graph_revision: 1,
                 step: &step,
             },
+            None,
             json!({ "call_id": "call-1", "content": "found", "is_error": false }),
             Ok::<_, String>,
         );

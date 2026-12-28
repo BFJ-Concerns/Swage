@@ -75,7 +75,11 @@ summary?: string | null,
  * through a call counts its time from when it began. Absent on the
  * frame sent as the call begins, which a view reads as it happens.
  */
-began_ms_ago?: number | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
+began_ms_ago?: number | null, } | { "type": "tool_progress", call_id: string, message: string,
+/**
+ * call_id of the enclosing tool if this is a sub-tool invocation.
+ */
+parent_call_id?: string | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
 /**
  * "success" or "error".
  */

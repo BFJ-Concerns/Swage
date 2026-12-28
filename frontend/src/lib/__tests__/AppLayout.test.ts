@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { createClassComponent } from "svelte/legacy";
 import AppLayout from "../components/AppLayout.svelte";
+import { ApiError } from "../api/error";
 import { parseRoute } from "../router";
 import type { ConversationStore } from "../stores/conversations";
 import type { ConnectionStore } from "../stores/connection";
@@ -20,6 +21,7 @@ import {
   makeConversationSummary,
 } from "./fixtures/conversations";
 
+import * as generated from "../protocol/client";
 import * as operatorApi from "../api/operator";
 import * as sessionsApi from "../api/sessions";
 
@@ -27,6 +29,9 @@ import * as sessionsApi from "../api/sessions";
 // the reads their subject makes, so it answers from here.
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../protocol/client")>()),
+  listBrowserPages: vi.fn(),
+  viewBrowserPage: vi.fn(),
+  closeBrowserPage: vi.fn(),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
 }));
 
@@ -162,12 +167,14 @@ function mockSurfacesStore(): SurfacesStore {
     refreshLibrary: async () => {},
     writeModule: async () => ({ outcome: "written", module: surface.modules[0]! }),
     deleteModule: async () => {},
+    restoreModule: async () => {},
     moveModule: async () => {},
     annotate: async () => {},
     updateAnnotation: async () => {},
     renameSurface: async () => {},
     resolveAnnotation: async () => {},
     removeAnnotation: async () => {},
+    restoreAnnotation: async () => {},
     stopListening: () => {},
   };
 }
@@ -306,6 +313,7 @@ function recentSession(overrides: Partial<RecentSession> = {}): RecentSession {
     topic_id: "default",
     topic_name: "default",
     agent_id: "gateway",
+    agent_display_name: "Swage default",
     origin: { kind: "direct" },
     created_at: "2026-08-29T10:00:00Z",
     last_activity: "2026-08-29T10:00:00Z",
@@ -483,6 +491,119 @@ describe("AppLayout shell navigation", () => {
     document.body.replaceChildren();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  function browserLayout() {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.mocked(generated.viewBrowserPage).mockImplementation(() => new Promise(() => {}));
+    const onNavigate = vi.fn();
+    const layout = createClassComponent({
+      component: AppLayout,
+      target: document.body,
+      props: {
+        conversationStore: mockConversationStoreWithMessages([]),
+        connectionStore: mockConnectionStore(),
+        streamingStore: mockStreamingStore(),
+        topicStore: mockTopicStore(),
+        route: parseRoute("/conversations/conv-1"),
+        onNavigate,
+        onRetry: () => {},
+      },
+    });
+    function conversation(session = 1) {
+      layout.$set({
+        route: parseRoute(`/conversations/conv-${session}`),
+        conversationStore: mockConversationStoreWithSessions(["First", "Second"], session - 1),
+      });
+      flushSync();
+    }
+    async function open(id: string, session: number | null = 1) {
+      vi.mocked(generated.viewBrowserPage).mockClear();
+      vi.mocked(generated.listBrowserPages).mockResolvedValueOnce({
+        pages: session === null ? [] : [{ id, session_id: `conv-${session}`, site: "https://example.org", opened_at: "2026-12-24T10:00:00Z" }],
+      });
+      layout.$set({ route: parseRoute(`/browser/${id}`) });
+      flushSync();
+      await vi.waitFor(() => expect(generated.viewBrowserPage).toHaveBeenCalledWith(id, null));
+    }
+    async function close(button: string, withheld: boolean, session = 1) {
+      onNavigate.mockClear();
+      vi.mocked(generated.closeBrowserPage).mockResolvedValueOnce({ agent_pictures_withheld: withheld });
+      buttonNamed(button).click();
+      await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/conversations/conv-${session}`));
+      conversation(session);
+    }
+    return { open, close, conversation, destroy: () => layout.$destroy() };
+  }
+
+  describe("pictures withheld after hand-back", () => {
+    const notice = "no pictures until that page closes";
+    let browser: ReturnType<typeof browserLayout>;
+    beforeEach(async () => {
+      browser = browserLayout();
+      await browser.open("first");
+      await browser.close("Hand back to agent", true);
+      expect(document.body.textContent).toContain(notice);
+    });
+    afterEach(() => browser.destroy());
+
+    it("reports a restriction learnt only at hand-back again after dismissal", async () => {
+      flushSync(() => buttonNamed("Dismiss").click());
+      expect(document.body.textContent).not.toContain(notice);
+      await browser.open("again");
+      await browser.close("Hand back to agent", true);
+      expect(document.body.textContent).toContain(notice);
+    });
+
+    it.each(["Close without finishing", "Hand back to agent"])("removes the earlier notice after %s with no restriction", async (button) => {
+      await browser.open("fresh");
+      await browser.close(button, false);
+      expect(document.body.textContent).not.toContain(notice);
+    });
+
+    it("clears the notice when the person leaves the page open", async () => {
+      await browser.open("left-open");
+      browser.conversation();
+      expect(document.body.textContent).not.toContain(notice);
+    });
+
+    it("clears the notice even when the page has ended", async () => {
+      vi.mocked(generated.viewBrowserPage).mockRejectedValueOnce(new ApiError(404, "not_found", "This page has ended."));
+      await browser.open("ended");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("This page has ended."));
+      browser.conversation();
+      expect(document.body.textContent).not.toContain(notice);
+    });
+
+    it("retires only the notice for a handed-back page missing from the open list", async () => {
+      await browser.open("other", 2);
+      await browser.close("Hand back to agent", true, 2);
+      vi.mocked(generated.viewBrowserPage).mockRejectedValueOnce(new ApiError(404, "not_found", "This page has ended."));
+      await browser.open("first", null);
+      await vi.waitFor(() => expect(document.body.textContent).toContain("This page has ended."));
+      browser.conversation(1);
+      expect(document.body.textContent).not.toContain(notice);
+      browser.conversation(2);
+      expect(document.body.textContent).toContain(notice);
+    });
+
+    it("retires the notice on leaving the conversation for another session", () => {
+      browser.conversation(2);
+      expect(document.body.textContent).not.toContain(notice);
+      browser.conversation();
+      expect(document.body.textContent).not.toContain(notice);
+    });
+
+    it("keeps the two conversations' notices independent", async () => {
+      await browser.open("other", 2);
+      await browser.close("Hand back to agent", true, 2);
+      expect(document.body.textContent).toContain(notice);
+      await browser.open("other-again", 2);
+      await browser.close("Close without finishing", false, 2);
+      expect(document.body.textContent).not.toContain(notice);
+      browser.conversation();
+      expect(document.body.textContent).toContain(notice);
+    });
   });
 
   it("shows every place on the rail while settings are open without a session", () => {

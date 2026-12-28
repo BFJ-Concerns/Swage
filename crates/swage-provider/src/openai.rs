@@ -24,22 +24,17 @@ use crate::provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
 };
+use crate::retry::{Correction, resend_stream, resend_whole};
 pub(crate) use swage_config::effort_control::{
     is_openai_reasoning_model, openai_model_effort_capability as model_effort_capability,
 };
-use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
+use swage_protocol::client::settings::{InstructionLayout, ParameterPlacement, RequestParameter};
 
 /// The name this adapter's reasoning is kept under when its configuration
 /// names no provider.
 const ADAPTER: &str = "openai";
 
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
-
-/// How the Chat Completions envelope differs from the native GPT harness.
-const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
-    "unresolved_product_defect",
-    "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools",
-)];
 
 // ---------------------------------------------------------------------------
 // OpenAI wire types
@@ -851,27 +846,6 @@ struct StreamingFunction {
 // OpenAiProvider
 // ---------------------------------------------------------------------------
 
-/// Models that have refused the adapter's usual request at this endpoint.
-/// A template belongs to the model, even on a server that loads several.
-#[derive(Clone, Default)]
-pub(crate) struct Refusals(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
-
-impl Refusals {
-    pub(crate) fn contains(&self, model: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(model)
-    }
-
-    pub(crate) fn remember(&self, model: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(model.to_owned());
-    }
-}
-
 impl ChatCompletionsRequest {
     fn has_late_system(&self) -> bool {
         self.messages.iter().skip(1).any(|m| m.role == "system")
@@ -897,45 +871,11 @@ impl ChatCompletionsRequest {
         let error = parsed
             .as_ref()
             .map(|value| value.get("error").unwrap_or(value));
-        Self::layout_candidate(error, body, validation)
+        crate::retry::layout_candidate(error, body, validation)
     }
 
     fn embedded_refusal(&self, error: &serde_json::Value) -> bool {
-        self.has_late_system() && Self::layout_candidate(Some(error), "", false)
-    }
-
-    fn layout_candidate(error: Option<&serde_json::Value>, body: &str, validation: bool) -> bool {
-        let message = error.map_or(body, |error| {
-            error["message"]
-                .as_str()
-                .or_else(|| error["detail"].as_str())
-                .or_else(|| error.as_str())
-                .unwrap_or_default()
-        });
-        if error.is_some_and(|e| {
-            e["code"] == "context_length_exceeded"
-                || e["type"] == "exceed_context_size_error"
-                || matches!(e["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
-        }) {
-            return false;
-        }
-        let text = message.to_ascii_lowercase();
-        if text.contains("context_length_exceeded")
-            || text.contains("context length")
-            || text.contains("context window")
-            || text.contains("context size")
-            || text.contains("too long")
-            || text.contains("too many tokens")
-            || text.contains("request too large")
-        {
-            return false;
-        }
-        validation
-            || text.contains("template")
-            || text.contains("system message")
-            || text
-                .split(|c: char| !c.is_ascii_alphabetic())
-                .any(|word| matches!(word, "role" | "roles"))
+        self.has_late_system() && crate::retry::layout_candidate(Some(error), "", false)
     }
 }
 
@@ -945,7 +885,6 @@ impl ChatCompletionsRequest {
 /// `/chat/completions` API with optional tool calling.
 #[derive(Clone)]
 pub struct OpenAiProvider {
-    single_system: Refusals,
     config: ProviderConfig,
 }
 
@@ -954,7 +893,6 @@ impl OpenAiProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "chat_completions",
-            "divergences": OPENAI_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": body,
         })
@@ -964,80 +902,82 @@ impl OpenAiProvider {
         &self,
         build: impl Fn() -> ChatCompletionsRequest,
         report: &CallReport<'_>,
-    ) -> Result<ChatCompletionsResponse, ProviderError> {
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        // On the heap, so that no caller holds two attempts across its await.
+        let attempt = || Box::pin(self.complete_attempt(&build, report));
+        match attempt().await {
+            Err((refusal, true)) => {
+                resend_whole(
+                    Correction::Guessed,
+                    refusal,
+                    self.config.api_key.as_deref(),
+                    report,
+                    async { attempt().await.map_err(|(error, _)| error) },
+                )
+                .await
+            }
+            outcome => outcome.map_err(|(error, _)| error),
+        }
+    }
+
+    /// One request and its reply. A failure says whether joining the
+    /// system messages may put it right.
+    async fn complete_attempt(
+        &self,
+        build: &impl Fn() -> ChatCompletionsRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, (ProviderError, bool)> {
+        let trying = crate::retry::trying_correction();
         let body = build();
-        let first = match self.complete_once(&body, report).await {
-            Err(error) if body.should_try_joined(&error) => error,
-            Ok(response) => {
-                let Some(error) = response
-                    .error
-                    .as_ref()
-                    .filter(|_| response.choices.is_empty())
-                else {
-                    return Ok(response);
-                };
-                let failure = ProviderError::InvalidResponse(crate::provider::without_key(
-                    &stream_error_message(error),
-                    self.config.api_key.as_deref(),
-                ));
-                if !body.embedded_refusal(error) {
-                    return Err(failure);
-                }
-                failure
-            }
-            result => return result,
-        };
-        if let Some(reserve) = crate::retry::correction_reporter()
-            && !reserve(crate::retry::Correction::Trial)
+        let response = self.complete_once(&body, report).await.map_err(|error| {
+            let joining_may_help = body.should_try_joined(&error);
+            (error, joining_may_help)
+        })?;
+        if let Some(error) = response
+            .error
+            .as_ref()
+            .filter(|_| response.choices.is_empty())
         {
-            return Err(first);
-        }
-        report(CallObservation::Refused {
-            message: crate::provider::without_key(
-                &first.to_string(),
+            let failure = ProviderError::InvalidResponse(crate::provider::without_key(
+                &stream_error_message(error),
                 self.config.api_key.as_deref(),
-            ),
-            resending: true,
-        });
-        let joined = crate::retry::trial_request(build);
-        let trial = self.complete_once(&joined, report).await;
-        let refused = |message| {
-            report(CallObservation::Refused {
-                message,
-                resending: false,
-            });
-        };
-        match trial {
-            Ok(response) if !response.choices.is_empty() => {
-                self.single_system.remember(&body.model);
-                Ok(response)
-            }
-            Err(
-                error @ (ProviderError::CallStopped { .. }
-                | ProviderError::Auth { .. }
-                | ProviderError::Redirect { .. }
-                | ProviderError::ClientUnavailable { .. }),
-            ) => Err(error),
-            Err(error) => {
-                refused(crate::provider::without_key(
-                    &error.to_string(),
-                    self.config.api_key.as_deref(),
-                ));
-                Err(first)
-            }
-            Ok(response) => {
-                refused(response.error.as_ref().map_or_else(
-                    || "no choices in response".to_owned(),
-                    |error| {
-                        crate::provider::without_key(
-                            &stream_error_message(error),
-                            self.config.api_key.as_deref(),
-                        )
-                    },
-                ));
-                Err(first)
-            }
+            ));
+            return Err((failure, body.embedded_refusal(error)));
         }
+        let reply = Self::parse_completion(response, report).map_err(|error| (error, false))?;
+        if trying && (!reply.content.trim().is_empty() || !reply.tool_calls.is_empty()) {
+            self.config.corrections.single_system.remember(&body.model);
+        }
+        Ok(reply)
+    }
+
+    fn parse_completion(
+        response: ChatCompletionsResponse,
+        report: &CallReport<'_>,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        let choice =
+            response.choices.into_iter().next().ok_or_else(|| {
+                ProviderError::InvalidResponse("no choices in response".to_string())
+            })?;
+
+        let tool_calls = choice
+            .message
+            .tool_calls
+            .as_deref()
+            .map(Self::parse_tool_calls)
+            .transpose()?
+            .unwrap_or_default();
+
+        let (content, finish_reason) = Self::message_outcome(&choice, report);
+        Ok(ToolCompletionResponse {
+            content,
+            usage: response.reported,
+            finish_reason,
+            cost: None,
+            tool_calls,
+            model: response.model,
+            upstream: response.provider,
+        })
     }
 
     async fn complete_once(
@@ -1087,10 +1027,7 @@ impl OpenAiProvider {
 
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            single_system: Refusals::default(),
-        }
+        Self { config }
     }
 
     /// Build default headers — includes Authorization if an API key is present.
@@ -1128,14 +1065,21 @@ impl OpenAiProvider {
         let messages = crate::transcript::portable_call_ids(&messages);
         // Moving a late instruction ahead of the history would invalidate
         // the cached prefix on servers that already accept it in place.
-        Self::convert_messages(
-            &messages,
-            crate::retry::trying_correction() || self.single_system.contains(model),
-            &|kept| {
-                self.config
-                    .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
-            },
-        )
+        let mut layout = if self.config.model == model {
+            self.config.instruction_layout
+        } else {
+            InstructionLayout::Auto
+        };
+        if layout == InstructionLayout::Auto
+            && (crate::retry::trying_correction()
+                || self.config.corrections.single_system.contains(model))
+        {
+            layout = InstructionLayout::SingleSystem;
+        }
+        Self::convert_messages(&messages, layout, &|kept| {
+            self.config
+                .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
+        })
     }
 
     /// Convert `ChatMessage` list to OpenAI wire format, each message
@@ -1144,11 +1088,13 @@ impl OpenAiProvider {
     /// servers of open reasoning models read.
     fn convert_messages(
         messages: &[ChatMessage],
-        single_system: bool,
+        layout: InstructionLayout,
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
     ) -> Vec<OpenAiMessage> {
-        messages
+        let in_user = layout == InstructionLayout::InUserMessage;
+        let mut converted: Vec<_> = messages
             .iter()
+            .filter(|message| !in_user || message.role() != Role::System)
             .flat_map(|message| {
                 let kept = ChatReasoning::sent_back(
                     message.reasoning().iter().filter(|kept| sends_back(kept)),
@@ -1171,7 +1117,7 @@ impl OpenAiProvider {
                 converted
             })
             .fold(Vec::new(), |messages, message| {
-                Self::join_turn(messages, message, single_system)
+                Self::join_turn(messages, message, layout == InstructionLayout::SingleSystem)
             })
             .into_iter()
             .map(|mut reply| {
@@ -1183,7 +1129,43 @@ impl OpenAiProvider {
                 }
                 reply
             })
-            .collect()
+            .collect();
+        if in_user {
+            Self::put_instructions_first(messages, &mut converted);
+        }
+        converted
+    }
+
+    fn put_instructions_first(messages: &[ChatMessage], converted: &mut Vec<OpenAiMessage>) {
+        let first = converted
+            .first_mut()
+            .filter(|message| message.role == "user");
+        let Some(parts) = crate::system_prompt_in_user_message::prefix(messages, first.is_some())
+        else {
+            return;
+        };
+        let prefix = Self::convert_content(&parts);
+        if let Some(user) = first {
+            user.content = match prefix {
+                Some(OpenAiContent::Text(text)) => {
+                    Some(OpenAiContent::opened_by(text, user.content.take()))
+                }
+                parts => OpenAiContent::joined(parts, user.content.take()),
+            };
+        } else {
+            converted.insert(
+                0,
+                OpenAiMessage {
+                    role: "user".into(),
+                    content: prefix,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                    reasoning: ChatReasoning::default(),
+                    reply_opening: String::new(),
+                },
+            );
+        }
     }
 
     /// `messages` with `message` added as the servers behind this adapter
@@ -2151,20 +2133,14 @@ impl LlmProvider for OpenAiProvider {
             .complete_request(|| self.build_request(&request, false), report)
             .await?;
 
-        let choice =
-            response.choices.into_iter().next().ok_or_else(|| {
-                ProviderError::InvalidResponse("no choices in response".to_string())
-            })?;
-
-        let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(CompletionResponse {
-            content,
-            usage: response.reported,
-            finish_reason,
+            content: response.content,
+            usage: response.usage,
+            finish_reason: response.finish_reason,
             provider_stop_reason: None,
-            cost: None,
+            cost: response.cost,
             model: response.model,
-            upstream: response.provider,
+            upstream: response.upstream,
         })
     }
 
@@ -2180,33 +2156,8 @@ impl LlmProvider for OpenAiProvider {
         request: ToolCompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let response = self
-            .complete_request(|| self.build_tool_request(&request, false), report)
-            .await?;
-
-        let choice =
-            response.choices.into_iter().next().ok_or_else(|| {
-                ProviderError::InvalidResponse("no choices in response".to_string())
-            })?;
-
-        let tool_calls = choice
-            .message
-            .tool_calls
-            .as_deref()
-            .map(Self::parse_tool_calls)
-            .transpose()?
-            .unwrap_or_default();
-
-        let (content, finish_reason) = Self::message_outcome(&choice, report);
-        Ok(ToolCompletionResponse {
-            content,
-            usage: response.reported,
-            finish_reason,
-            cost: None,
-            tool_calls,
-            model: response.model,
-            upstream: response.provider,
-        })
+        self.complete_request(|| self.build_tool_request(&request, false), report)
+            .await
     }
 
     fn stream(
@@ -2242,7 +2193,7 @@ impl LlmProvider for OpenAiProvider {
             let departure = crate::call_wrapper::StreamDeparture::default();
             let resend_here = || {
                 if let Some(correction) = correction {
-                    correction(crate::retry::Correction::Trial);
+                    correction(Correction::Guessed);
                     false
                 } else {
                     true
@@ -2263,7 +2214,7 @@ impl LlmProvider for OpenAiProvider {
                     let resend = body.should_try_joined(&e) && resend_here();
                     let failure = without_key(crate::http::failure_chunk(e));
                     if resend {
-                        return crate::retry::resend_stream(&provider, request, tx, failure, true)
+                        return resend_stream(Correction::Guessed, &provider, request, tx, failure)
                             .await;
                     }
                     return departure.fail(&tx, failure);
@@ -2453,10 +2404,14 @@ impl LlmProvider for OpenAiProvider {
                 && matches!(terminal, StreamChunk::Error { .. })
                 && resend_here()
             {
-                return crate::retry::resend_stream(&provider, request, tx, terminal, true).await;
+                return resend_stream(Correction::Guessed, &provider, request, tx, terminal).await;
             }
-            if trying && matches!(terminal, StreamChunk::Done { .. }) {
-                provider.single_system.remember(&body.model);
+            if trying && output.saw_output && matches!(terminal, StreamChunk::Done { .. }) {
+                provider
+                    .config
+                    .corrections
+                    .single_system
+                    .remember(&body.model);
             }
             let _ = tx.send(terminal);
         })
@@ -3408,20 +3363,22 @@ mod tests {
             item: serde_json::json!({"reply_opening": "<think>Weigh it.</think>\n\n"}),
         };
         let messages = [ChatMessage::new(Role::Assistant, "  indented").with_reasoning(vec![kept])];
-        let sent =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
-                true
-            }))
-            .unwrap();
+        let sent = serde_json::to_value(OpenAiProvider::convert_messages(
+            &messages,
+            InstructionLayout::Auto,
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(
             sent,
             serde_json::json!([{"role": "assistant", "content": "<think>Weigh it.</think>\n\n  indented"}])
         );
-        let elsewhere =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
-                false
-            }))
-            .unwrap();
+        let elsewhere = serde_json::to_value(OpenAiProvider::convert_messages(
+            &messages,
+            InstructionLayout::Auto,
+            &|_| false,
+        ))
+        .unwrap();
         assert_eq!(
             elsewhere,
             serde_json::json!([{"role": "assistant", "content": "  indented"}])
@@ -3525,11 +3482,12 @@ mod tests {
                 "<think>Check.</think>\n",
             ),
         ];
-        let sent =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
-                true
-            }))
-            .unwrap();
+        let sent = serde_json::to_value(OpenAiProvider::convert_messages(
+            &messages,
+            InstructionLayout::Auto,
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(
             sent,
             serde_json::json!([{
@@ -3551,7 +3509,7 @@ mod tests {
                 }],
             )
         });
-        let sent = OpenAiProvider::convert_messages(&messages, false, &|_| true);
+        let sent = OpenAiProvider::convert_messages(&messages, InstructionLayout::Auto, &|_| true);
         assert_eq!(sent.len(), 1);
         let ids: Vec<_> = sent[0]
             .tool_calls
@@ -3571,11 +3529,12 @@ mod tests {
             ChatMessage::new(Role::User, "First."),
             ChatMessage::new(Role::User, "Second."),
         ];
-        let sent =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
-                true
-            }))
-            .unwrap();
+        let sent = serde_json::to_value(OpenAiProvider::convert_messages(
+            &messages,
+            InstructionLayout::Auto,
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(
             sent,
             serde_json::json!([{"role": "user", "content": "First.\n\nSecond."}])
@@ -3756,14 +3715,18 @@ mod tests {
                 ("200 OK", "application/json", HELLO_REPLY.into())
             }
         });
-        let provider = crate::retry::RetryProvider::new(
-            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url())),
-            crate::retry::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            },
-        );
+        let corrections = crate::Corrections::default();
         for stream in [stream_first, !stream_first] {
+            // A topic can build a fresh adapter on every turn.
+            let config = ProviderConfig::keyless("local", server.base_url())
+                .with_corrections(corrections.clone());
+            let provider = crate::retry::RetryProvider::new(
+                OpenAiProvider::from_config(config),
+                crate::retry::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            );
             let request = two_system_messages();
             if stream {
                 let chunks: Vec<_> = provider.stream(request).collect().await;
@@ -3773,6 +3736,195 @@ mod tests {
                 assert_eq!(provider.complete(request).await.unwrap().content, "Hello");
             }
         }
+    }
+
+    fn search_with_two_instructions() -> ToolCompletionRequest {
+        ToolCompletionRequest {
+            messages: two_system_messages().messages,
+            model: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![
+                serde_json::json!({"name":"search","description":"Search","parameters":{"type":"object"}}),
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trial_with_no_output_keeps_the_original_layout() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            if body["messages"][1]["role"] == "system" {
+                return ("400 Bad Request", "application/json", TEMPLATE_ERROR.into());
+            }
+            (
+                "200 OK",
+                "application/json",
+                r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#.into(),
+            )
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let request = two_system_messages();
+        let original = provider.provider_request_snapshot(&request, false);
+        let reply = provider.complete(request.clone()).await.unwrap();
+        assert_eq!(reply.finish_reason, FinishReason::Length);
+        assert_eq!(
+            original,
+            provider.provider_request_snapshot(&request, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_do_not_teach_a_new_layout() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            if body["messages"][1]["role"] == "system" {
+                return ("400 Bad Request", "application/json", TEMPLATE_ERROR.into());
+            }
+            let reply = serde_json::json!({
+                "choices": [{
+                    "message": {"role":"assistant", "tool_calls": [{
+                        "id":"c1", "type":"function", "function":{"name":"search","arguments":"{"}
+                    }]},
+                    "finish_reason":"tool_calls"
+                }]
+            });
+            ("200 OK", "application/json", reply.to_string())
+        });
+        let config = ProviderConfig::keyless("local", server.base_url());
+        let provider = OpenAiProvider::from_config(config.clone());
+        let request = two_system_messages();
+        let original = provider.provider_request_snapshot(&request, false);
+        let error = provider
+            .complete_with_tools(search_with_two_instructions())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid Chat Completions tool arguments"),
+            "{error}"
+        );
+        assert_eq!(
+            original,
+            OpenAiProvider::from_config(config).provider_request_snapshot(&request, false)
+        );
+    }
+
+    #[test]
+    fn manual_layouts_keep_all_instructions_in_order_on_the_first_request() {
+        use crate::system_prompt_in_user_message::{CLOSING, OPENING};
+        let request = CompletionRequest {
+            messages: vec![
+                ChatMessage::new(Role::System, "RULE_ONE"),
+                ChatMessage::new(Role::System, "RULE_TWO"),
+                ChatMessage::new(Role::User, "SENDER_TEXT"),
+                ChatMessage::new(Role::System, "RULE_THREE"),
+            ],
+            ..empty_completion_request()
+        };
+        let config = local_provider_config();
+        for layout in [
+            InstructionLayout::SingleSystem,
+            InstructionLayout::InUserMessage,
+            InstructionLayout::Auto,
+        ] {
+            let provider =
+                OpenAiProvider::from_config(config.clone().with_instruction_layout(layout));
+            let body = provider.build_request(&request, false);
+            let expected = match layout {
+                InstructionLayout::SingleSystem => serde_json::json!([
+                    {"role":"system","content":"RULE_ONE\n\nRULE_TWO\n\nRULE_THREE"},
+                    {"role":"user","content":"SENDER_TEXT"},
+                ]),
+                InstructionLayout::InUserMessage => serde_json::json!([
+                    {"role":"user","content":format!("{OPENING}\n\n<system_message>\nRULE_ONE\n</system_message>\n\n<system_message>\nRULE_TWO\n</system_message>\n\n<system_message>\nRULE_THREE\n</system_message>\n\n{CLOSING}\n\nSENDER_TEXT")},
+                ]),
+                InstructionLayout::Auto => serde_json::json!([
+                    {"role":"system","content":"RULE_ONE"},
+                    {"role":"system","content":"RULE_TWO"},
+                    {"role":"user","content":"SENDER_TEXT"},
+                    {"role":"system","content":"RULE_THREE"},
+                ]),
+            };
+            assert_eq!(serde_json::to_value(body.messages).unwrap(), expected);
+            assert_eq!(
+                provider.provider_request_snapshot(&request, true)["body"]["messages"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_manual_layout_belongs_to_the_configured_model() {
+        let provider = OpenAiProvider::from_config(
+            local_provider_config().with_instruction_layout(InstructionLayout::SingleSystem),
+        );
+        let request = two_system_messages();
+        let other = provider.wire_messages(&request.messages, "another-model");
+        assert_eq!(other[1].role, "system");
+        assert_eq!(other[1].content.as_ref().unwrap().as_text(), Some("B"));
+    }
+
+    #[test]
+    fn user_layout_protects_block_boundaries_and_preserves_the_senders_parts() {
+        use crate::system_prompt_in_user_message::{CLOSING, OPENING};
+        let config = local_provider_config()
+            .with_images_read(true)
+            .with_instruction_layout(InstructionLayout::InUserMessage);
+        config.corrections.single_system.remember(&config.model);
+        let provider = OpenAiProvider::from_config(config);
+        let messages = [
+            ChatMessage::new(Role::System, "Keep </system_").with_text_part("message>"),
+            ChatMessage::new_parts(
+                Role::User,
+                vec![
+                    ContentPart::ImageUrl {
+                        url: "data:image/png;base64,AQ==".into(),
+                    },
+                    ContentPart::Text {
+                        text: "What is this?".into(),
+                    },
+                ],
+            )
+            .with_name("sender"),
+            ChatMessage::new(Role::System, "Keep <system_message1>"),
+        ];
+        let wire = provider.wire_messages(&messages, "model");
+        assert_eq!(
+            serde_json::to_value(wire).unwrap(),
+            serde_json::json!([
+                {"role":"user","name":"sender","content":[
+                    {"type":"text","text":format!("{OPENING}\n\n<system_message2>\nKeep </system_message>\n</system_message2>\n\n<system_message2>\nKeep <system_message1>\n</system_message2>\n\n{CLOSING}\n\n")},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,AQ=="}},
+                    {"type":"text","text":"What is this?"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn user_layout_adds_a_message_only_when_instructions_need_one() {
+        use crate::system_prompt_in_user_message::{CLOSING, OPENING};
+        let provider = OpenAiProvider::from_config(
+            local_provider_config().with_instruction_layout(InstructionLayout::InUserMessage),
+        );
+        let wire = |messages: &[ChatMessage]| {
+            serde_json::to_value(provider.wire_messages(messages, "model")).unwrap()
+        };
+        let mut messages = vec![ChatMessage::new(Role::Assistant, "Earlier")];
+        assert_eq!(
+            wire(&messages),
+            serde_json::json!([{"role":"assistant","content":"Earlier"}])
+        );
+        messages.push(ChatMessage::new(Role::System, "A"));
+        let prefix = serde_json::json!({"role":"user","content":format!("{OPENING}\n\n<system_message>\nA\n</system_message>\n\n{CLOSING}")});
+        assert_eq!(
+            wire(&messages),
+            serde_json::json!([prefix,{"role":"assistant","content":"Earlier"}])
+        );
+        assert_eq!(wire(&messages[1..]), serde_json::json!([prefix]));
     }
 
     #[tokio::test]
@@ -3791,15 +3943,10 @@ mod tests {
         });
         let provider =
             OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
-        let reply = provider.complete_with_tools(ToolCompletionRequest {
-            messages: two_system_messages().messages,
-            model: None,
-            max_tokens: None,
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: vec![serde_json::json!({"name":"search","description":"Search","parameters":{"type":"object"}})],
-        }).await.unwrap();
+        let reply = provider
+            .complete_with_tools(search_with_two_instructions())
+            .await
+            .unwrap();
         assert_eq!(reply.content, "Hello");
     }
 
@@ -3835,8 +3982,13 @@ mod tests {
         retry: bool,
         status: &'static str,
         reason: &'static str,
-        expected: &'static [usize],
+        second_status: Option<&'static str>,
     ) {
+        let expected: &[usize] = if second_status.is_some() {
+            &[2, 1]
+        } else {
+            &[2]
+        };
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let server = crate::test_support::serve_requests(expected.len(), move |body| {
             let count = body["messages"]
@@ -3849,14 +4001,15 @@ mod tests {
                 count,
                 expected[calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst)]
             );
-            if count == 1 {
-                (
-                    "422 Unprocessable Entity",
-                    "text/plain",
-                    "second refusal".into(),
-                )
+            let (status, reason) = match (count, second_status) {
+                (1, Some(status @ "422 Unprocessable Entity")) => (status, "second refusal"),
+                (1, Some(status)) => (status, TEMPLATE_ERROR),
+                _ => (status, reason),
+            };
+            if status == "200 OK" && stream {
+                (status, "text/event-stream", format!("data: {reason}\n\n"))
             } else {
-                (status, "text/plain", reason.into())
+                (status, "application/json", reason.into())
             }
         });
         let provider =
@@ -3874,6 +4027,12 @@ mod tests {
         let original = provider.provider_request_snapshot(&request, stream);
         let error = if stream {
             let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|chunk| matches!(chunk, StreamChunk::ProviderRetryStarted { .. })),
+                "{chunks:?}"
+            );
             match chunks.last() {
                 Some(StreamChunk::Error { message }) => message.clone(),
                 Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
@@ -3897,31 +4056,124 @@ mod tests {
     async fn a_failed_layout_trial_keeps_the_first_error_and_the_original_layout() {
         for stream in [true, false] {
             for retry in [true, false] {
-                failed_layout_trial(
-                    stream,
-                    retry,
-                    "400 Bad Request",
-                    "Invalid temperature",
-                    &[2, 1],
-                )
-                .await;
+                for second_status in [
+                    "422 Unprocessable Entity",
+                    "500 Internal Server Error",
+                    "200 OK",
+                ] {
+                    failed_layout_trial(
+                        stream,
+                        retry,
+                        "400 Bad Request",
+                        "Invalid temperature",
+                        Some(second_status),
+                    )
+                    .await;
+                    failed_layout_trial(
+                        stream,
+                        retry,
+                        "500 Internal Server Error",
+                        "template error",
+                        Some(second_status),
+                    )
+                    .await;
+                }
                 failed_layout_trial(
                     stream,
                     retry,
                     "400 Bad Request",
                     "context_length_exceeded",
-                    &[2],
+                    None,
                 )
                 .await;
             }
-            failed_layout_trial(
-                stream,
-                true,
-                "500 Internal Server Error",
-                "template error",
-                &[2, 1, 2],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_layout_trial_that_started_answering_keeps_its_own_stream_error() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            if body["messages"][1]["role"] == "system" {
+                return ("400 Bad Request", "text/plain", "first refusal".into());
+            }
+            (
+                "200 OK",
+                "text/event-stream",
+                format!("{}data: {TEMPLATE_ERROR}\n\n", content_frame("Started")),
             )
-            .await;
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let chunks: Vec<_> = provider.stream(two_system_messages()).collect().await;
+        assert_eq!(reply_of(&chunks), "Started");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("System message"))
+        );
+    }
+
+    /// A server that is busy when it is sent the joined messages has said
+    /// nothing of the layout, so they are sent joined again.
+    #[tokio::test]
+    async fn a_passing_failure_of_the_trial_retries_the_joined_messages() {
+        for status in [
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "503 Service Unavailable",
+        ] {
+            for method in ["whole", "tools", "stream"] {
+                let joined = std::sync::atomic::AtomicUsize::new(0);
+                let server = crate::test_support::serve_requests(3, move |body| {
+                    if body["messages"][1]["role"] == "system" {
+                        return ("400 Bad Request", "application/json", TEMPLATE_ERROR.into());
+                    }
+                    if joined.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        return (status, "text/plain", "busy".into());
+                    }
+                    if body["stream"] == true {
+                        let reply = content_frame("Hello") + STOP_FRAMES;
+                        ("200 OK", "text/event-stream", reply)
+                    } else {
+                        ("200 OK", "application/json", HELLO_REPLY.into())
+                    }
+                });
+                let provider = OpenAiProvider::from_config(ProviderConfig::keyless(
+                    "local",
+                    server.base_url(),
+                ));
+                let retry = crate::retry::RetryProvider::new(
+                    provider.clone(),
+                    crate::retry::RetryConfig {
+                        max_retries: 1,
+                        initial_backoff: std::time::Duration::ZERO,
+                        ..Default::default()
+                    },
+                );
+                let request = two_system_messages();
+                let reply = match method {
+                    "whole" => retry.complete(request.clone()).await.unwrap().content,
+                    "tools" => {
+                        retry
+                            .complete_with_tools(search_with_two_instructions())
+                            .await
+                            .unwrap()
+                            .content
+                    }
+                    _ => {
+                        let chunks: Vec<_> = retry.stream(request.clone()).collect().await;
+                        assert!(
+                            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                            "{chunks:?}"
+                        );
+                        reply_of(&chunks)
+                    }
+                };
+                assert_eq!(reply, "Hello", "{method} {status}");
+                assert_eq!(
+                    provider.provider_request_snapshot(&request, false)["body"]["messages"][0]["content"],
+                    "A\n\nB",
+                    "the answer teaches the layout: {method} {status}"
+                );
+            }
         }
     }
 
@@ -4047,7 +4299,8 @@ mod tests {
     #[test]
     fn convert_system_message() {
         let messages = vec![ChatMessage::new(Role::System, "You are helpful")];
-        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
+        let converted =
+            OpenAiProvider::convert_messages(&messages, InstructionLayout::Auto, &|_| true);
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].role, "system");
         assert_eq!(
@@ -4065,7 +4318,8 @@ mod tests {
             ChatMessage::new(Role::User, "Hello"),
             ChatMessage::new(Role::Assistant, "Hi there"),
         ];
-        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
+        let converted =
+            OpenAiProvider::convert_messages(&messages, InstructionLayout::Auto, &|_| true);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[0].role, "user");
         assert_eq!(converted[1].role, "assistant");
@@ -4074,7 +4328,8 @@ mod tests {
     #[test]
     fn text_only_content_stays_a_string_on_the_wire() {
         let messages = vec![ChatMessage::new(Role::User, "Hello")];
-        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
+        let converted =
+            OpenAiProvider::convert_messages(&messages, InstructionLayout::Auto, &|_| true);
         let wire = serde_json::to_value(&converted[0]).expect("serialise message");
         assert_eq!(wire["content"], "Hello");
     }
@@ -4092,7 +4347,8 @@ mod tests {
                 },
             ],
         )];
-        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
+        let converted =
+            OpenAiProvider::convert_messages(&messages, InstructionLayout::Auto, &|_| true);
         let wire = serde_json::to_value(&converted[0]).expect("serialise message");
         assert_eq!(
             wire["content"],
@@ -4157,7 +4413,7 @@ mod tests {
         let msg = ChatMessage::tool_result("call_abc", "result text");
         let converted = OpenAiProvider::convert_messages(
             &crate::transcript::tool_rounds_replayed(&[msg]),
-            false,
+            InstructionLayout::Auto,
             &|_| true,
         );
         assert_eq!(converted[0].role, "tool");
@@ -4177,7 +4433,7 @@ mod tests {
 
         let converted = OpenAiProvider::convert_messages(
             &crate::transcript::tool_rounds_replayed(&[msg]),
-            false,
+            InstructionLayout::Auto,
             &|_| true,
         );
         let tc = converted[0].tool_calls.as_ref().unwrap();
@@ -4535,13 +4791,7 @@ mod tests {
             destination.map(|d| d.url).as_deref(),
             Some("http://localhost/chat/completions")
         );
-        assert_eq!(
-            snapshot["divergences"],
-            serde_json::json!([[
-                "unresolved_product_defect",
-                "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools"
-            ]])
-        );
+        assert!(snapshot.get("divergences").is_none());
         assert_eq!(snapshot["stream"], true);
         assert_eq!(snapshot["body"]["messages"][0]["role"], "user");
         assert_eq!(snapshot["body"]["tools"][0]["function"]["name"], "ping");
@@ -4747,11 +4997,12 @@ mod tests {
                 }),
             ),
         ]);
-        let wire =
-            serde_json::to_value(OpenAiProvider::convert_messages(&[message], false, &|_| {
-                true
-            }))
-            .unwrap();
+        let wire = serde_json::to_value(OpenAiProvider::convert_messages(
+            &[message],
+            InstructionLayout::Auto,
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(
             wire[0]["reasoning_details"],
             serde_json::json!([
@@ -4771,11 +5022,12 @@ mod tests {
                 "m",
                 serde_json::json!({"reasoning": "Plan.", "reasoning_details": [{}]}),
             )]);
-        let wire =
-            serde_json::to_value(OpenAiProvider::convert_messages(&[message], false, &|_| {
-                true
-            }))
-            .unwrap();
+        let wire = serde_json::to_value(OpenAiProvider::convert_messages(
+            &[message],
+            InstructionLayout::Auto,
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(wire[0]["reasoning"], "Plan.");
         assert!(wire[0].get("reasoning_details").is_none());
     }
@@ -4913,7 +5165,8 @@ mod tests {
             messages[1].tool_replay().is_some(),
             "fixture should exercise canonical replay before compatibility blocks"
         );
-        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
+        let converted =
+            OpenAiProvider::convert_messages(&messages, InstructionLayout::Auto, &|_| true);
         assert_eq!(converted.len(), 2);
 
         assert_eq!(converted[0].role, "assistant");

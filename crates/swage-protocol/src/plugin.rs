@@ -291,7 +291,8 @@ pub enum PluginProcessMessage {
     },
     /// A host call made while serving `invocation`: `name` and `payload`
     /// as the plugin isolate's door takes them (`callTool` with
-    /// `{ "name", "arguments" }`, `log` with a string). The gateway
+    /// `{ "name", "arguments" }`, `log` with a string, `progress` with a
+    /// string saying what the call has done so far). The gateway
     /// answers with a `reply` carrying the same `id`.
     Call {
         id: String,

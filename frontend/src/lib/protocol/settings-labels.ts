@@ -30,6 +30,7 @@ export const settingsLabels = {
   "models.*.capabilities.drops_earlier_reasoning": "Reasoning before the last message",
   "models.*.capabilities.effort_change_costs_cache": "Prompt cache after an effort change",
   "models.*.capabilities.effort_parameters": "Effort request fields",
+  "models.*.capabilities.instruction_layout": "Instruction layout",
   "models.*.capabilities.reads_images": "Reads images",
   "models.*.capabilities.reasoning_replay": "Earlier reasoning",
   "models.*.capabilities.supports_tools": "Takes tools",

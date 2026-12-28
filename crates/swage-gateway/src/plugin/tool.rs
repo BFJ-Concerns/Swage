@@ -202,6 +202,7 @@ impl Tool for PluginTool {
             nested,
             state: state.clone(),
             lifetime: Arc::clone(&lifetime),
+            progress: ctx.call_progress().cloned(),
             completion_config: gateway_ctx.plugin_completion_config().cloned(),
             caller: CompletionCaller {
                 causes: Vec::new(),
@@ -286,12 +287,18 @@ impl Tool for PluginTool {
     }
 }
 
+/// The most of one progress message that is kept: a line or two against the
+/// call, not a second result.
+const MAX_PROGRESS_CHARS: usize = 300;
+
 /// The host for one plugin call: the session's tools through the turn's
 /// dispatcher, and the gateway's log.
 struct GatewayPluginHost {
     nested: Option<NestedToolRuntime>,
     state: crate::state::AppState,
     lifetime: Arc<InvocationLifetime>,
+    /// Where the call says what it has done so far, as any tool's call does.
+    progress: Option<swage_tool::context::CallProgress>,
     completion_config: Option<Arc<swage_config::ResolvedConfig>>,
     caller: CompletionCaller,
 }
@@ -365,6 +372,27 @@ impl PluginHost for GatewayPluginHost {
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
         super::secrets::read_secret(&self.state.storage, &self.lifetime, name).await
+    }
+
+    fn progress(&self, message: &str) -> Result<(), HostCallFailure> {
+        let Some(progress) = &self.progress else {
+            return Ok(());
+        };
+        // Masked and scanned whole, before it is cut: whatever reads the
+        // report masks it again, and could not know the front of a secret
+        // the cut had split.
+        let mut message = message.trim().to_owned();
+        self.state
+            .storage
+            .registered_secret_values()
+            .mask(&mut message);
+        if let Some(nested) = &self.nested {
+            message = nested.scan_output_text(&message);
+        }
+        if !message.is_empty() {
+            progress.report(message.chars().take(MAX_PROGRESS_CHARS).collect::<String>());
+        }
+        Ok(())
     }
 
     fn log(&self, message: &str) {
@@ -521,6 +549,7 @@ mod tests {
             nested: Some(nested),
             state: state.clone(),
             lifetime: Arc::clone(&lifetime),
+            progress: None,
             completion_config: None,
             caller: CompletionCaller {
                 causes: Vec::new(),
@@ -571,6 +600,51 @@ mod tests {
             parent.cut_short_account().as_deref(),
             Some("browser_act clicked link \"Review destination\"")
         );
+    }
+
+    /// A stored secret where the message is cut leaves none of itself in
+    /// what is shown, whether a script or a process plugin sent the message:
+    /// both reach this host.
+    #[tokio::test]
+    async fn a_secret_the_cut_would_split_is_masked_out_of_a_progress_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let secret = "QWERTY-UIOP-ASDF-GHJK";
+        state
+            .storage
+            .registered_secret_values()
+            .replace(vec![secret.into()]);
+        let progress = swage_tool::context::CallProgress::default();
+        let host = GatewayPluginHost {
+            nested: None,
+            lifetime: Arc::new(state.plugin_invocations.begin("probe", 1, None).unwrap()),
+            state,
+            progress: Some(progress.clone()),
+            completion_config: None,
+            caller: CompletionCaller {
+                causes: Vec::new(),
+                kind: "tool",
+                name: "probe".into(),
+                turn_id: None,
+                parent_call_id: None,
+            },
+        };
+        for before in (MAX_PROGRESS_CHARS - secret.len())..=MAX_PROGRESS_CHARS {
+            host.progress(&format!("{}{secret} and on", ".".repeat(before)))
+                .unwrap();
+            let shown = progress.account().expect("the message is kept");
+            assert!(shown.chars().count() <= MAX_PROGRESS_CHARS);
+            assert!(!shown.contains(&secret[..1]), "{before}: {shown}");
+        }
     }
 
     /// The effect boundary end to end: a plugin's `callTool` runs through
@@ -664,6 +738,8 @@ mod tests {
         let runtime = swage_plugin::PluginRuntime::start(
             manifest.clone(),
             r#"swage.provide.tool("probe", async () => {
+                swage.progress("  Asking the shell  ");
+                swage.progress("");
                 const ran = await swage.callTool("probe_shell", {});
                 let denied = null;
                 try { await swage.callTool("probe_denied", {}); } catch (error) { denied = error.name + ": " + error.message; }
@@ -746,17 +822,24 @@ mod tests {
         ctx.turn_id = Some(turn_id);
 
         let answers = Arc::new(Answers::default());
+        let progress = swage_tool::context::CallProgress::default();
         let ctx = crate::tool_executor::GatewayToolContext::new(
             &ctx,
             tokio::sync::mpsc::unbounded_channel().0,
             Arc::clone(&storage) as Arc<dyn Storage>,
         )
-        .with_questions(Some(Arc::clone(&answers) as Arc<dyn AskQuestion>));
+        .with_questions(Some(Arc::clone(&answers) as Arc<dyn AskQuestion>))
+        .with_call_progress(progress.clone());
 
         let result = turn_strategy
             .execute(&probe, "probe", &serde_json::json!({}), &ctx)
             .await
             .expect("the plugin's call is served");
+        assert_eq!(
+            progress.cut_short_account().as_deref(),
+            Some("Asking the shell"),
+            "what the handler said stands as the call's progress"
+        );
         assert_eq!(result["ran"], serde_json::json!({ "ran": "probe_shell" }));
         assert_eq!(
             *answers.subjects.lock().unwrap(),

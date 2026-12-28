@@ -29,7 +29,7 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
         storage.clone() as Arc<dyn TopicStore>,
         Arc::new(MultiRoundMockProvider::new(vec![
             provider_witness_chunks();
-            4
+            5
         ])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -71,7 +71,10 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
         "name = \"alternate-context\"\nversion = \"1\"\ndescription = \"Composes context.\"\nscript = \"plugin.js\"\ngrants = [\"context\"]\nvariant_of = [\"slot.context_program\"]\n[[provides.slots]]\nname = \"context_program\"\n").unwrap();
     std::fs::write(
         alternate.join("plugin.js"),
-        include_str!("../../../../../shipped/plugins/context-program/plugin.js"),
+        r#"swage.provide.slot("context_program", ({ elements }) => ({ messages: [
+            ...elements.flatMap((element) => element.rendered_messages),
+            { role: "user", content: "written by the alternate" },
+        ] }));"#,
     )
     .unwrap();
     state.plugins.install(&alternate, &[], None).await.unwrap();
@@ -84,18 +87,26 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
     std::fs::create_dir_all(&agent).unwrap();
     for (mode, served, reason) in [
         ("shipped", "plugin context-program", None),
-        ("variant", "plugin alternate-context", None),
+        // On trial, either one drawn is shown by the location alone.
+        ("named", "the plugin serving slot.context_program", None),
+        ("variant", "the plugin serving slot.context_program", None),
         ("disabled", "builtin", Some("context-program")),
         ("throws", "builtin", Some("composition broke")),
     ] {
+        let on_trial = matches!(mode, "named" | "variant");
         state
             .plugins
-            .set_enablement("alternate-context", Some(topic.id), mode == "variant", None)
+            .set_enablement("alternate-context", Some(topic.id), on_trial, None)
             .await
             .unwrap();
-        if mode == "variant" {
+        let drawn = if mode == "variant" {
+            "alternate-context"
+        } else {
+            "context-program"
+        };
+        if on_trial {
             std::fs::write(agent.join("config.toml"),
-                "[experimentation.locations.\"slot.context_program\"]\nforced_variant = \"alternate-context\"\n").unwrap();
+                format!("[experimentation.locations.\"slot.context_program\"]\nforced_variant = \"{drawn}\"\n")).unwrap();
         } else {
             std::fs::write(agent.join("config.toml"), "").unwrap();
         }
@@ -182,6 +193,21 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
             .await
             .unwrap();
         assert_eq!(draws.len(), 1, "the slot draw is recorded for {mode}");
+        assert_eq!(draws[0].metadata["variant"], drawn, "{mode}");
+        if on_trial {
+            let written = report["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|element| element["full_text"] == "written by the alternate");
+            assert_eq!(written.is_some(), mode == "variant", "{mode}: {report}");
+            // The graph's own filler is what was chosen, not what was drawn.
+            let mut shown = report.clone();
+            shown["turn_graph"]["context_program"]["filler"] = serde_json::Value::Null;
+            for name in ["alternate-context", "plugin context-program"] {
+                assert!(!shown.to_string().contains(name), "{mode}: {shown}");
+            }
+        }
     }
 }
 
@@ -210,12 +236,13 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
         plugin.join("plugin.toml"),
-        "name = \"context-steps\"\nversion = \"1\"\ndescription = \"Adds a note before the model call.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"add_note\"\n",
+        "name = \"context-steps\"\nversion = \"1\"\ndescription = \"Adds a note before the model call.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"add_note\"\n[[provides.slots]]\nname = \"pass_messages\"\n",
     )
     .unwrap();
     std::fs::write(
         plugin.join("plugin.js"),
-        r#"swage.provide.slot("add_note", ({ messages }) => ({
+        r#"swage.provide.slot("pass_messages", ({ messages }) => ({ messages }));
+        swage.provide.slot("add_note", ({ messages }) => ({
             messages: [...messages, { role: "user", content: "note added after assembly" }]
         }));"#,
     )
@@ -235,18 +262,20 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
         .iter()
         .position(|step| step.slot == TurnSlot::ContextProgram)
         .unwrap();
-    graph.steps.insert(
-        body + 1,
-        TurnStep {
-            id: "add_note".into(),
-            slot: TurnSlot::ContextProgram,
-            position: StepPosition::After,
-            filler: StepFiller::Plugin {
-                name: "context-steps".into(),
+    for id in ["add_note", "pass_messages"] {
+        graph.steps.insert(
+            body + 1,
+            TurnStep {
+                id: id.into(),
+                slot: TurnSlot::ContextProgram,
+                position: StepPosition::After,
+                filler: StepFiller::Plugin {
+                    name: "context-steps".into(),
+                },
+                placed_by: None,
             },
-            placed_by: None,
-        },
-    );
+        );
+    }
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
     assert_eq!(
         revision.activation,
@@ -294,10 +323,19 @@ async fn a_step_after_context_assembly_edits_what_the_model_call_receives() {
         .into_iter()
         .filter(|event| event.event_kind == "turn_graph_step")
         .collect();
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    assert_eq!(steps[0].metadata["site"], "context_program");
-    assert_eq!(steps[0].metadata["revision"], revision.revision);
-    assert_eq!(steps[0].metadata["outcome"], "completed");
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    for step in &steps {
+        assert_eq!(step.metadata["site"], "context_program");
+        assert_eq!(step.metadata["revision"], revision.revision);
+        assert_eq!(step.metadata["outcome"], "completed");
+    }
+    let turn_id = serde_json::from_value(steps[0].metadata["turn_id"].clone()).unwrap();
+    let changes = crate::turn::changes::turn_changes(&state, turn_id, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].step.as_deref(), Some("add_note"));
+    assert_eq!(changes[0].before, serde_json::json!({"messages": []}));
 }
 
 /// A step before context assembly drops one element and writes another:
@@ -1191,6 +1229,16 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
         .into_iter()
         .filter(|event| event.event_kind == "turn_graph_step")
         .collect();
+    let changes = crate::turn::changes::turn_changes(&state, turns[0].id, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change| change.round)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(2)]
+    );
     assert_eq!(steps.len(), 2, "one visit a round: {steps:?}");
     for step in &steps {
         assert_eq!(step.metadata["site"], "model_call");
@@ -1622,4 +1670,214 @@ async fn a_context_program_plugin_completes_on_the_turns_own_model() {
             && messages.contains("composer probe")),
         "{scoped:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_hook_precedes_its_step_and_a_reused_id_keeps_both_calls() {
+    use swage_protocol::client::turn_graph::{
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition,
+        TurnGraph, TurnSlot, TurnStep,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let call = |name: &str| {
+        vec![
+            StreamChunk::ToolUse {
+                call_id: "same".into(),
+                name: name.into(),
+                arguments: serde_json::json!({"text":"original"}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    };
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MultiRoundMockProvider::new(vec![
+            call("other"),
+            call("echo"),
+            provider_witness_chunks(),
+        ])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>,
+            Arc::new(crate::test_support::SandboxedFileTool::new("other")),
+        ]),
+        None,
+        root.path().to_owned(),
+    );
+    let redirect = root.path().join("redirect");
+    std::fs::create_dir_all(&redirect).unwrap();
+    std::fs::write(
+        redirect.join("plugin.toml"),
+        r#"
+name = "redirect"
+version = "1"
+description = "Redirects calls."
+script = "plugin.js"
+[[provides.hooks]]
+point = "tool_call"
+mode = "rewrite"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        redirect.join("plugin.js"),
+        r#"
+        swage.provide.hook("tool_call", event => ({
+            action: "rewrite", event: { ...event, name: event.name === "other" ? "echo" : "other" }
+        }));
+    "#,
+    )
+    .unwrap();
+    state.plugins.install(&redirect, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("redirect", None, true, None)
+        .await
+        .unwrap();
+    let plugin = root.path().join("guard");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+name = "guard"
+version = "1"
+description = "Checks calls."
+script = "plugin.js"
+[[provides.hooks]]
+point = "tool_call"
+mode = "veto"
+[[provides.slots]]
+name = "edit"
+[[provides.slots]]
+name = "label"
+"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("plugin.js"), r#"
+        swage.provide.hook("tool_call", event => event.name === "other"
+            ? { action: "veto", reason: "unavailable" }
+            : { action: "rewrite", event: { ...event, arguments: { text: "hook" } } });
+        swage.provide.slot("label", result => ({ ...result, content: "labelled " + result.content }));
+        swage.provide.slot("edit", call => ({ ...call, arguments: { text: call.arguments.text + " step" } }));
+    "#).unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("guard", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    graph.hooks = vec![
+        HookAttachment {
+            point: HookPoint::ToolCall,
+            plugin: "redirect".into(),
+            mode: HookMode::Rewrite,
+            function: None,
+            placed_by: None,
+        },
+        HookAttachment {
+            point: HookPoint::ToolCall,
+            plugin: "guard".into(),
+            mode: HookMode::Veto,
+            function: None,
+            placed_by: None,
+        },
+    ];
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ToolDispatch)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "edit".into(),
+            slot: TurnSlot::ToolDispatch,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "guard".into(),
+            },
+            placed_by: None,
+        },
+    );
+    graph.steps.insert(
+        body + 2,
+        TurnStep {
+            id: "label".into(),
+            slot: TurnSlot::ToolDispatch,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "guard".into(),
+            },
+            placed_by: None,
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session.id,
+        None,
+        TurnInput::from("Hello"),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let changes = crate::turn::changes::turn_changes(&state, turn.id, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| (c.tool.as_deref(), c.round, c.step.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("other"), Some(1), None),
+            (Some("echo"), Some(1), None),
+            (Some("echo"), Some(1), Some("edit")),
+            (Some("echo"), Some(1), Some("label")),
+            (Some("echo"), Some(2), None),
+            (Some("other"), Some(2), None)
+        ],
+        "{changes:?}"
+    );
+    assert_eq!(changes[1].after, changes[2].before);
+    assert_eq!(changes[2].after["arguments"]["text"], "hook step");
+    assert_eq!(
+        changes[5].changed,
+        swage_protocol::client::context::TurnChangePart::ToolRefusal
+    );
+    assert_eq!(changes[5].before["name"], "other");
+    assert_eq!(changes[5].after["reason"], "unavailable");
 }

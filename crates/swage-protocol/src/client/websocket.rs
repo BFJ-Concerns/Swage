@@ -420,6 +420,15 @@ pub enum ServerEvent {
         #[ts(optional, type = "number | null")]
         began_ms_ago: Option<u64>,
     },
+    /// What a running call says it has done so far, in words for the person,
+    /// in place of what it said before. A call that says nothing has none.
+    ToolProgress {
+        call_id: String,
+        message: String,
+        /// call_id of the enclosing tool if this is a sub-tool invocation.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
+    },
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {
         #[serde(skip_serializing_if = "Option::is_none")]

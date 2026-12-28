@@ -37,7 +37,7 @@ function call(overrides: Partial<ModelCallView> = {}): ModelCallView {
 function page(overrides: Partial<ModelCallListResponse> = {}): ModelCallListResponse {
   return {
     calls: [call()],
-    sessions: [{ id: SESSION, agent_id: "assistant", origin: { kind: "direct" } }],
+    sessions: [{ id: SESSION, agent_id: "assistant", agent_display_name: "Assistant", origin: { kind: "direct" } }],
     totals: { calls: 1, input_tokens: 2000, output_tokens: 40, cache_read_tokens: 1800, cache_write_tokens: 150 },
     program_turns: [],
     next_cursor: null,
@@ -67,8 +67,8 @@ describe("ModelCalls", () => {
         call(),
       ],
       sessions: [
-        { id: SESSION, agent_id: "assistant", origin: { kind: "direct" } },
-        { id: DELEGATED, agent_id: "researcher", origin: { kind: "delegation", parent_session_id: SESSION } },
+        { id: SESSION, agent_id: "assistant", agent_display_name: "Assistant", origin: { kind: "direct" } },
+        { id: DELEGATED, agent_id: "researcher", agent_display_name: "Researcher", origin: { kind: "delegation", parent_session_id: SESSION } },
       ],
       totals: { calls: 3, input_tokens: 4000, output_tokens: 80, cache_read_tokens: 1800, cache_write_tokens: 150 },
     }));
@@ -77,7 +77,7 @@ describe("ModelCalls", () => {
 
     expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION, limit: 100 });
     const [delegated, unnamed, own] = rows().map(cells);
-    expect(delegated[1]).toBe("Delegated · researcher");
+    expect(delegated[1]).toBe("Delegated · Researcher");
     expect(rows()[0].querySelector("a")?.getAttribute("href")).toBe(`/conversations/${DELEGATED}`);
     expect(delegated[2]).toBe("Summary of earlier conversation");
     expect(delegated[5]).toBe("Not reported");
@@ -168,14 +168,14 @@ describe("ModelCalls", () => {
       .mockResolvedValueOnce(page({ next_cursor: cursor }))
       .mockResolvedValueOnce(page({
         calls: [call({ id: "call-0", session_id: DELEGATED })],
-        sessions: [asked, { id: DELEGATED, agent_id: "researcher", origin: { kind: "direct" } }],
+        sessions: [asked, { id: DELEGATED, agent_id: "researcher", agent_display_name: "Researcher", origin: { kind: "direct" } }],
       }));
     component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
 
     buttonNamed("Show older calls")!.click();
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
-    expect(cells(rows()[1])[1]).toContain("researcher");
+    expect(cells(rows()[1])[1]).toContain("Researcher");
   });
 
   it("says a call was not sent rather than that it was free", async () => {
@@ -186,6 +186,13 @@ describe("ModelCalls", () => {
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
     expect(cells(rows()[0])[4]).toBe("None used");
     expect(cells(rows()[0])[6]).toBe("Not sent");
+  });
+
+  it.each(["interrupted", "failed"])("says a call that was %s cost at least what was reported", async (outcome) => {
+    vi.mocked(fetchModelCalls).mockResolvedValue(page({ calls: [call({ outcome, cost_microcents: 1_239_999 })] }));
+    component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(cells(rows()[0])[6]).toBe("at least $0.0123");
   });
 
   it("reads a page of older calls once, however often it is asked for meanwhile", async () => {

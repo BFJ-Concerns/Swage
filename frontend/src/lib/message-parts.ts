@@ -22,6 +22,7 @@ export type DrawnPart =
   | { type: "tool_calls"; entries: RunEntry[] };
 
 type ToolStart = Extract<ServerEvent, { type: "tool_start" }>;
+type ToolProgress = Extract<ServerEvent, { type: "tool_progress" }>;
 type ToolEnd = Extract<ServerEvent, { type: "tool_end" }>;
 
 /** Skills can be in context before the agent produces any output. */
@@ -92,6 +93,12 @@ export function startCall(parts: readonly MessagePart[], start: ToolStart, now: 
     ({ ...parent, sub_calls: [...(parent.sub_calls ?? []), call] }));
 }
 
+/** A running call said what it has done so far: its latest word stands. */
+export function reportCall(parts: readonly MessagePart[], report: ToolProgress): MessagePart[] {
+  return inLatestCall(parts, report.call_id, (call) =>
+    call.status === null ? { ...call, progress: report.message } : call);
+}
+
 /** A call has ended: the latest call of its id still running is settled. */
 export function endCall(parts: readonly MessagePart[], end: ToolEnd): MessagePart[] {
   if (end.parent_call_id) {
@@ -152,6 +159,7 @@ function settled(calls: ToolCallView[], end: ToolEnd): ToolCallView[] {
     truncated: end.truncated,
     total_bytes: end.total_bytes ?? null,
     parent_call_id: end.parent_call_id ?? null,
+    progress: undefined,
   };
   // A call id can recur within a turn: the end settles the latest call of
   // its id still running.

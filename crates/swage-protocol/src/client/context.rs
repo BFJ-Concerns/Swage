@@ -125,6 +125,10 @@ pub struct EffectiveToolPermissions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub without_effect: Vec<ToolWithoutEffect>,
+    /// Deny entries that match no tool here, even through a bundle or pattern.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub unmatched_denials: Vec<String>,
     /// Starting grants by name or `*` for all tools, subject to `deny`.
     /// A run can obtain other tools by name unless denied.
     pub allow: Vec<String>,
@@ -154,8 +158,8 @@ pub enum ToolWithoutEffectReason {
     /// tool: by an allow list, which stands in place of the installation's
     /// and leaves the tool out, or by a deny list.
     WithheldByFile,
-    /// The name is a tool bundle of the installation's. A definition reads
-    /// only the bundles it defines itself.
+    /// The name is a tool bundle of the installation's. An allow list
+    /// reads only the bundles its own definition sets out.
     InstallationBundle,
 }
 
@@ -390,6 +394,75 @@ pub struct TurnContextResponse {
     /// More may yet be charged to the turn, so its cost is still to come. A
     /// turn that has ended can still be waiting for the calls of its hooks.
     pub cost_pending: bool,
+    /// What plugins and saved workflows changed in the turn, in the order
+    /// they changed it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub changes: Vec<TurnChange>,
+}
+
+/// One change made to what a turn sent, received or ran.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct TurnChange {
+    pub by: TurnChangeMaker,
+    pub changed: TurnChangePart,
+    /// The turn graph step that made the change, where a step did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// The round in which the change was made, where recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<usize>,
+    /// The identifier of the affected tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// The tool the hook or step received, or the tool that produced the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The parts that differ, as they were and as they were made, with
+    /// registered secret values masked.
+    #[ts(type = "unknown")]
+    pub before: serde_json::Value,
+    #[ts(type = "unknown")]
+    pub after: serde_json::Value,
+}
+
+/// What made a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnChangeMaker {
+    Plugin {
+        name: String,
+    },
+    /// A saved workflow.
+    Workflow {
+        name: String,
+    },
+    /// Whatever serves a location where variants can stand in for one
+    /// another. The audit trail says which did.
+    Location {
+        location: String,
+    },
+}
+
+/// The part of a turn a change was made to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnChangePart {
+    /// A message the turn was started with.
+    Message,
+    /// The context the turn was assembled from.
+    Context,
+    /// What was asked of the model summarising earlier messages.
+    SummaryRequest,
+    Summary,
+    /// What was sent to the model.
+    Request,
+    /// What the model answered.
+    Reply,
+    ToolCall,
+    ToolRefusal,
+    ToolResult,
 }
 
 /// One actual stream attempt, including the initial request and any retries.

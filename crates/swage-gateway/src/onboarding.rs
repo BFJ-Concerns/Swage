@@ -678,6 +678,7 @@ pub async fn import_gateway_recovery_bundle(
     bundle: GatewayRecoveryBundle,
 ) -> Result<(), GatewayError> {
     ensure_fresh_import_target(state).await?;
+    ensure_login_names_are_free(state, &bundle.secrets).await?;
 
     let mut topic_map = HashMap::new();
     for topic in bundle.topics {
@@ -751,39 +752,55 @@ pub async fn import_gateway_recovery_bundle(
     // for it. So one kept until a schedule ends is told so once the schedule
     // is stored. Until then it ends an hour from now, so that an import that
     // stops part-way leaves none with no end. The secrets are stored first,
-    // for a schedule already due.
+    // for a schedule already due. One whose end has come since the export was
+    // made is left out, as it would be gone from here by now.
     let mut kept_for_a_schedule = Vec::new();
     for secret in bundle.secrets {
         let details = with_imported_end(secret.details, &session_map, &schedule_map);
         let mut stored_details = details.clone();
-        if matches!(details.kept_until, Some(KeptUntil::Schedule { .. })) {
-            stored_details.kept_until = Some(KeptUntil::Date {
-                at: chrono::Utc::now() + chrono::Duration::hours(1),
-            });
-            kept_for_a_schedule.push((secret.id, secret.name.clone(), details));
+        match details.kept_until {
+            Some(KeptUntil::Schedule { schedule_id })
+                if schedule_map
+                    .values()
+                    .any(|imported| *imported == schedule_id) =>
+            {
+                stored_details.kept_until = Some(KeptUntil::Date {
+                    at: chrono::Utc::now() + chrono::Duration::hours(1),
+                });
+                kept_for_a_schedule.push((schedule_id, secret.id, secret.name.clone(), details));
+            }
+            Some(end)
+                if state
+                    .storage
+                    .is_over(end.clone(), chrono::Utc::now())
+                    .await? =>
+            {
+                tracing::info!(secret = %secret.id, "a login had reached its end since the recovery export was made, so it was left out of the import");
+                continue;
+            }
+            _ => {}
         }
-        state
-            .secret_manager
-            .store_secret(swage_storage::NewSecretRecord {
-                id: secret.id,
-                name: secret.name,
-                material_kind: secret.material_kind,
-                // A bundle is a file the person brings, so its word that a
-                // secret is an agent's is not the gateway's own.
-                owner_kind: if secret.owner_kind == crate::secret::AGENT_OWNER {
-                    crate::secret::PERSON_OWNER.into()
-                } else {
-                    secret.owner_kind
-                },
-                backend_kind: secret.backend_kind,
-                scope_kind: secret.scope_kind,
-                scope_id: secret.scope_id,
-                external_reference: secret.external_reference,
-                metadata: secret.metadata,
-                value: secret.managed_value,
-                details: stored_details,
-            })
-            .await?;
+        let imported = swage_storage::NewSecretRecord {
+            id: secret.id,
+            name: secret.name,
+            material_kind: secret.material_kind,
+            // A bundle is a file the person brings, so its word that a
+            // secret is an agent's is not the gateway's own.
+            owner_kind: if secret.owner_kind == crate::secret::AGENT_OWNER {
+                crate::secret::PERSON_OWNER.into()
+            } else {
+                secret.owner_kind
+            },
+            backend_kind: secret.backend_kind,
+            scope_kind: secret.scope_kind,
+            scope_id: secret.scope_id,
+            external_reference: secret.external_reference,
+            metadata: secret.metadata,
+            value: secret.managed_value,
+            details: stored_details,
+        };
+        state.secret_manager.note_imported_entry(&imported).await?;
+        state.secret_manager.store_secret(imported).await?;
         if secret.status == "revoked" {
             state.storage.revoke_secret(secret.id).await?;
         }
@@ -878,6 +895,19 @@ pub async fn import_gateway_recovery_bundle(
         // re-resolve and re-arm it, changing what was exported. The record
         // still reads the stored state back like every other mutation.
         state.storage.create_schedule(imported).await?;
+        for (_, id, name, details) in
+            kept_for_a_schedule.extract_if(.., |(kept_for, ..)| *kept_for == schedule_id)
+        {
+            state
+                .storage
+                .set_secret_details(
+                    id,
+                    name,
+                    details,
+                    crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+                )
+                .await?;
+        }
         let new_state = crate::schedule::schedule_snapshot(state, schedule_id).await?;
         // An import is a configuration change like any other: recorded, or
         // the whole import fails rather than leaving silent rows.
@@ -896,18 +926,6 @@ pub async fn import_gateway_recovery_bundle(
         )
         .await?;
     }
-    for (id, name, details) in kept_for_a_schedule {
-        state
-            .storage
-            .set_secret_details(
-                id,
-                name,
-                details,
-                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
-            )
-            .await?;
-    }
-
     Ok(())
 }
 
@@ -947,6 +965,33 @@ async fn ensure_fresh_import_target(state: &AppState) -> Result<(), GatewayError
         ));
     }
     Ok(())
+}
+
+/// A program asks for a login by its name, so one that is here already keeps
+/// its name to itself.
+async fn ensure_login_names_are_free(
+    state: &AppState,
+    brought: &[RecoverySecretRecord],
+) -> Result<(), GatewayError> {
+    let here = state.storage.list_secrets().await?;
+    let taken = brought
+        .iter()
+        .filter(|secret| crate::secret::presented_by_swage(&secret.material_kind).is_none())
+        .find(|secret| {
+            here.iter().any(|login| {
+                crate::secret::is_login(login)
+                    && crate::secret::same_login_name(&login.name, &secret.name)
+            })
+        });
+    match taken {
+        Some(secret) => Err(GatewayError::ValidationError(format!(
+            "A login called \"{}\" is already stored here, and the export brings one of that \
+             name. Give the one here another name in Settings, under Logins, or remove it, and \
+             import again. Nothing was imported.",
+            secret.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn import_topic(state: &AppState, topic: RecoveryTopicRecord) -> Result<Topic, GatewayError> {
@@ -1216,5 +1261,207 @@ mod tests {
         assert_eq!(listed.0.len(), 1);
         assert_eq!(listed.0[0].link_code, issued.link_code);
         assert_eq!(listed.0[0].integration, "telegram");
+    }
+
+    /// A gateway with nothing in it, to import into.
+    fn fresh() -> (AppState, Arc<SqliteStorage>) {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            Default::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        (state, storage)
+    }
+
+    fn exported_login(name: &str, kept_until: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": name,
+            "material_kind": "password",
+            "owner_kind": "operator",
+            "backend_kind": "managed",
+            "scope_kind": "global",
+            "scope_id": null,
+            "external_reference": null,
+            "metadata": {},
+            "status": "active",
+            "managed_value": "the-password",
+            "details": { "kept_until": kept_until },
+        })
+    }
+
+    fn exported_schedule(id: Uuid, message: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "message": message,
+            "status": "active",
+            "kind": "interval",
+            "expression": "every 5 minutes",
+            "session_policy": { "policy": "fresh", "topic_id": null, "agent_id": "gateway" },
+            "creator": { "kind": "user" },
+            "delivery_routing": {},
+            "gate": null,
+            "next_run_at": null,
+            "last_run_at": null,
+        })
+    }
+
+    fn bundle_of(
+        secrets: Vec<serde_json::Value>,
+        schedules: Vec<serde_json::Value>,
+    ) -> GatewayRecoveryBundle {
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "topics": [], "sessions": [], "secrets": secrets,
+            "channel_links": [], "devices": [], "schedules": schedules,
+        }))
+        .unwrap()
+    }
+
+    async fn names_of(state: &AppState) -> Vec<String> {
+        let mut names: Vec<_> = state
+            .storage
+            .list_secrets()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|secret| secret.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A backup is brought back long after it was made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_that_ended_since_the_export_is_left_out_and_the_rest_imported() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, _) = fresh();
+        let past = serde_json::json!({ "kind": "date", "at": "2026-01-01T00:00:00Z" });
+        let gone = serde_json::json!({ "kind": "conversation", "session_id": Uuid::new_v4() });
+        let bundle = bundle_of(
+            vec![
+                exported_login("ended", past),
+                exported_login("its conversation is gone", gone),
+                exported_login("mail", serde_json::Value::Null),
+            ],
+            vec![exported_schedule(Uuid::new_v4(), "send the report")],
+        );
+        import_gateway_recovery_bundle(&state, bundle)
+            .await
+            .unwrap();
+        assert_eq!(names_of(&state).await, ["mail"]);
+        assert_eq!(state.storage.list_schedules().await.unwrap().len(), 1);
+    }
+
+    /// A schedule that was imported runs, so what it signs in with stays,
+    /// though the import went no further.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_imported_before_an_interruption_keeps_its_login() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, storage) = fresh();
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let kept_for = |id| serde_json::json!({ "kind": "schedule", "schedule_id": id });
+        let bundle = bundle_of(
+            vec![
+                exported_login("of the first", kept_for(first)),
+                exported_login("of the second", kept_for(second)),
+            ],
+            vec![
+                exported_schedule(first, "first"),
+                exported_schedule(second, "second"),
+            ],
+        );
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER interrupted BEFORE INSERT ON schedules
+                     WHEN NEW.message = 'second' BEGIN SELECT RAISE(ABORT, 'no'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        import_gateway_recovery_bundle(&state, bundle)
+            .await
+            .unwrap_err();
+        let schedule = state.storage.list_schedules().await.unwrap()[0].id;
+        for login in state.storage.list_secrets().await.unwrap() {
+            match (login.name.as_str(), login.details.kept_until) {
+                ("of the first", Some(KeptUntil::Schedule { schedule_id })) => {
+                    assert_eq!(schedule_id, schedule);
+                }
+                ("of the second", Some(KeptUntil::Date { .. })) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The person is told where a value was left behind, as they are of a
+    /// login stored on this gateway.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_imported_login_that_cannot_be_removed_from_its_store_is_told_of() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let file = format!("'{}/'$SWAGE_LOGIN_ID", root.path().display());
+        let store = swage_protocol::client::runtime_settings::LoginsConfig {
+            save_command: format!("cat > {file}"),
+            read_command: format!("cat {file}"),
+            remove_command: format!("[ -e '{}/open' ] && rm {file}", root.path().display()),
+        };
+        let (from, _) = fresh();
+        let mail = crate::secret::SecretManager::new(from.storage.clone())
+            .storing_in(&store)
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "mail".into(),
+                material_kind: "password".into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some("the-password".into()),
+                external_reference: None,
+                details: Default::default(),
+            })
+            .await
+            .unwrap();
+        let bundle = gateway_recovery_bundle(&from).await.unwrap();
+
+        let (state, _) = fresh();
+        import_gateway_recovery_bundle(&state, bundle)
+            .await
+            .unwrap();
+        let secrets = crate::secret::SecretManager::new(state.storage.clone()).storing_in(&store);
+        assert!(secrets.list_secrets().await.unwrap().problems.is_empty());
+        secrets.remove_secret(mail.id).await.unwrap();
+        let problems = secrets.list_secrets().await.unwrap().problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].detail.contains(&mail.id.to_string()));
+    }
+
+    /// A program asks for a login by its name, so a name goes on finding one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_import_brings_no_second_login_of_a_name() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, _) = fresh();
+        let here = bundle_of(
+            vec![exported_login("Mail", serde_json::Value::Null)],
+            vec![],
+        );
+        import_gateway_recovery_bundle(&state, here).await.unwrap();
+        let bundle = bundle_of(
+            vec![
+                exported_login("bank", serde_json::Value::Null),
+                exported_login("mail", serde_json::Value::Null),
+            ],
+            vec![],
+        );
+        let refused = import_gateway_recovery_bundle(&state, bundle)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("\"mail\""), "{refused}");
+        assert_eq!(names_of(&state).await, ["Mail"], "nothing was imported");
     }
 }

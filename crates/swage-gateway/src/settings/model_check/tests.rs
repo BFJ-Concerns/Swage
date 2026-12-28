@@ -40,6 +40,7 @@ struct Endpoint {
     fails: Option<u16>,
     /// Accept the greeting, then reject the key on a later question.
     refuse_key_at: Option<usize>,
+    refuse_tools_key: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +65,8 @@ enum Images {
     Reads,
     Ignores,
     Refuses,
+    /// Takes pictures, and refuses this one in these words.
+    FindsFault(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,6 +94,7 @@ const CARRIES: Endpoint = Endpoint {
     stream_provider: None,
     fails: None,
     refuse_key_at: None,
+    refuse_tools_key: false,
 };
 
 struct Running {
@@ -98,6 +102,8 @@ struct Running {
     /// The path and body of each request.
     asked: Arc<Mutex<Vec<(String, Value)>>>,
     behaves: Arc<Mutex<Endpoint>>,
+    /// Whether each request sent the fixture's first key.
+    sent_first_key: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Running {
@@ -116,11 +122,22 @@ impl Running {
 }
 
 async fn running(endpoint: Endpoint) -> Running {
+    running_with_routes(endpoint, axum::Router::new()).await
+}
+
+async fn running_with_routes(endpoint: Endpoint, routes: axum::Router) -> Running {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let behaves = Arc::new(Mutex::new(endpoint));
-    let router = axum::Router::new().fallback({
+    let sent_first_key = Arc::new(Mutex::new(Vec::new()));
+    let router = routes.fallback({
         let (asked, behaves) = (Arc::clone(&asked), Arc::clone(&behaves));
-        move |uri: Uri, axum::Json(body): axum::Json<Value>| {
+        let sent_first_key = Arc::clone(&sent_first_key);
+        move |uri: Uri, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+            sent_first_key.lock().unwrap().push(
+                headers
+                    .get("authorization")
+                    .is_some_and(|auth| auth == "Bearer first"),
+            );
             let endpoint = behaves.lock().unwrap().clone();
             let before = {
                 let mut asked = asked.lock().unwrap();
@@ -144,6 +161,7 @@ async fn running(endpoint: Endpoint) -> Running {
         base_url,
         asked,
         behaves,
+        sent_first_key,
     }
 }
 
@@ -194,9 +212,17 @@ impl Endpoint {
         if shown_image && self.reads_images == Images::Refuses {
             return refused("this model takes text only");
         }
+        if let Images::FindsFault(words) = self.reads_images
+            && shown_image
+        {
+            return refused(words);
+        }
         let has_tools = body["tools"]
             .as_array()
             .is_some_and(|tools| !tools.is_empty());
+        if has_tools && said.contains("Paris") && self.refuse_tools_key {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         if has_tools && self.tools == Tools::Refuses {
             return refused("this model takes no tools");
         }
@@ -509,6 +535,20 @@ impl Gateway {
         settings.models[KEY].clone()
     }
 
+    /// Why a message with a picture is refused, where it is.
+    fn refuses_a_picture(&self) -> Option<String> {
+        let config = self.state.active_config();
+        crate::turn::check_attachment_support(
+            &crate::capabilities::WorkflowCapabilities::for_config(&config),
+            &config.runtime.attachments,
+            &[swage_protocol::client::turn::MessageAttachment::ImageUrl {
+                url: "data:image/png;base64,cG5n".into(),
+            }],
+        )
+        .err()
+        .map(|refusal| swage_core::GatewayError::from(refusal).to_string())
+    }
+
     /// The purposes of the recorded model calls.
     async fn recorded(&self) -> Vec<Option<String>> {
         self.storage
@@ -670,6 +710,106 @@ async fn a_check_an_agent_asks_for_is_listed_with_the_work_that_set_it_going() {
         assert_eq!(page.calls.len(), expected);
         assert!(page.calls.iter().all(|call| call.session_id == Some(asked)));
         assert!(!listed || page.sessions.iter().any(|named| named.id == asked));
+    }
+}
+
+/// A model an agent's settings change switches on is checked by the gateway
+/// a while later, as the work of the conversation the agent acted for and of
+/// whoever's message set that turn going, and not of one that only opened it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_after_an_agents_settings_change_is_listed_with_the_work_that_made_it() {
+    use swage_storage::{SessionStore, ThreadStore, TurnStore};
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.state.model_checks.start();
+    let topic = gateway.storage.general_scope().await.unwrap().id;
+    let open = async |metadata| {
+        gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                metadata,
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let opener = open(None).await;
+    let sender = open(None).await;
+    let work = crate::work_behind::of_session(&gateway.state, opener)
+        .await
+        .unwrap();
+    let asked = open(Some(json!({ crate::work_behind::METADATA_KEY: work }))).await;
+    let thread = ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::NewThread {
+            session_id: asked,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let work = crate::work_behind::of_session(&gateway.state, sender)
+        .await
+        .unwrap();
+    crate::work_behind::keep(
+        &gateway.state,
+        Some(asked),
+        crate::work_behind::TURN,
+        turn,
+        &work,
+    )
+    .await
+    .unwrap();
+
+    let caller: crate::config_change::RouteCaller = crate::config_change::AgentCaller {
+        tool: "settings",
+        session_id: asked,
+        agent_id: "gateway".into(),
+        turn_id: Some(turn),
+        access: None,
+        reply_control: None,
+    }
+    .into();
+    let change = json!({ "models": { "local:new": {
+        "provider_id": "local", "model_id": "new", "aliases": [],
+    }}});
+    crate::settings::apply_settings_change(
+        &gateway.state,
+        caller.config_change(),
+        crate::settings::ChangeMadeBy::Agent,
+        change.as_object().unwrap().clone(),
+    )
+    .await
+    .unwrap();
+    gateway.state.model_checks.drained().await;
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
+
+    assert!(endpoint.asked() > 0, "the new model is checked");
+    for (session, listed) in [(asked, true), (sender, true), (opener, false)] {
+        let page = gateway
+            .storage
+            .list_model_calls(swage_storage::ModelCallFilter {
+                sessions: Some(vec![session]),
+                before: None,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        let expected = if listed { endpoint.asked() } else { 0 };
+        assert_eq!(page.calls.len(), expected);
     }
 }
 
@@ -898,6 +1038,74 @@ async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_of_the_picture_does_not_make_its_model_blind() {
+    for words in [
+        "Could not process image",
+        "Provided image is not valid.",
+        "Image could not be processed",
+        "The request was refused",
+    ] {
+        for api in [OpenAiApi::ChatCompletions, OpenAiApi::Responses] {
+            let endpoint = running(Endpoint {
+                only: Some(api),
+                reads_images: Images::FindsFault(words),
+                ..CARRIES
+            })
+            .await;
+            let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+            let checked = gateway.check_again().await;
+            assert_eq!(checked.failed, None);
+            assert!(
+                checked
+                    .failures
+                    .iter()
+                    .any(|failure| failure.contains("HTTP 400") && failure.contains(words)),
+                "{checked:?}"
+            );
+            let answer = gateway.row().await.answers.unwrap().reads_images;
+            assert_eq!(answer.source, CapabilitySource::NotKnown, "{words}");
+            assert_eq!(gateway.refuses_a_picture(), None, "{words}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_refused_for_a_checks_finding_says_so_and_a_person_can_overrule_it() {
+    let endpoint = running(Endpoint {
+        reads_images: Images::Refuses,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.check_again().await;
+    let refusal = gateway.refuses_a_picture().unwrap();
+    for part in [KEY, "checking", "Settings → Providers", "Check again"] {
+        assert!(refusal.contains(part), "{refusal}");
+    }
+
+    for (own, refused) in [(true, false), (false, true)] {
+        crate::settings::change_settings(
+            &gateway.state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                let model = document.models.get_mut(KEY).unwrap();
+                model.capabilities.reads_images = Some(own);
+                Ok(crate::settings::SettingsEdit {
+                    action: "save_settings",
+                    summary: "a person's own answer".to_owned(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let refusal = gateway.refuses_a_picture();
+        assert_eq!(refusal.is_some(), refused);
+        assert!(refusal.is_none_or(|words| !words.contains("checking")));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn output_counts_alone_cannot_show_that_an_image_or_reasoning_was_left_out() {
     for protocol in ["openai-responses", "google"] {
@@ -1011,8 +1219,7 @@ async fn a_use_that_could_not_ask_is_not_repeated_at_once() {
     let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
     gateway.state.model_checks.start();
     let config = gateway.state.active_config();
-    let target = super::when::tests::target(&config, KEY);
-    let ask = || super::when::tests::api_for_use(&gateway.state, &config, &target);
+    let ask = || before_use(&gateway.state, &config, KEY, None);
     for _ in 0..2 {
         assert!(matches!(
             ask().await,
@@ -1054,6 +1261,10 @@ async fn a_failed_greeting_is_shared_by_callers_until_the_key_changes() {
     })
     .await;
     let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const KEY_ENV: &str = "SWAGE_TEST_MODEL_CHECK_FAILED_GREETING";
+    env.set_var(KEY_ENV, "first");
+    gateway.set_provider("api_key_env", KEY_ENV).await;
     let state = &gateway.state;
     state.model_checks.start();
     let config = state.active_config();
@@ -1088,6 +1299,16 @@ async fn a_failed_greeting_is_shared_by_callers_until_the_key_changes() {
     assert_eq!(endpoint.asked(), 1);
     endpoint.now(CARRIES);
     state.note_provider_keys_changed();
+    assert!(matches!(
+        before_use(state, &config, KEY, None).await,
+        Err(ProviderError::Auth { .. })
+    ));
+    assert_eq!(
+        endpoint.asked(),
+        1,
+        "another provider's change cannot clear this refusal"
+    );
+    env.set_var(KEY_ENV, "second");
     assert!(gateway.use_model().await.is_some());
     state.model_checks.drained().await;
     assert!(endpoint.asked() > 1);
@@ -1614,4 +1835,485 @@ async fn switching_back_to_a_checked_api_sends_no_new_requests() {
             }
         }
     }
+}
+
+impl Gateway {
+    async fn set_provider(&self, field: &str, value: &str) {
+        let mut document = serde_json::to_value(crate::settings::saved_document(
+            &crate::settings::load_settings(&self.state).await.unwrap(),
+        ))
+        .unwrap();
+        document["providers"]["local"][field] = json!(value);
+        self.save(document).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_refusal_keeps_the_answers_on_the_api_and_upstream_that_gave_them() {
+    let endpoint = running(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        upstreams: vec!["Relay"],
+        refuse_tools_key: true,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let result = gateway.check_again().await;
+    assert!(
+        result
+            .failed
+            .as_ref()
+            .is_some_and(|failure| failure.contains("refused the key"))
+    );
+    assert_eq!(result.through.as_deref(), Some("Relay"));
+    let listings = gateway.state.active_config().models.listings;
+    let findings = &listings.checks["local"].models["chat"].findings;
+    assert_eq!(findings.len(), 1);
+    let responses = &findings[&swage_config::CheckApi::Responses];
+    assert!(responses.found.is_empty());
+    let kept = &responses.upstreams["Relay"];
+    assert_eq!(found(kept.reads_images), Some(true));
+    assert!(kept.supports_tools.unwrap().failed);
+    assert!(kept.several_tool_calls.unwrap().failed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_use_reads_the_findings_for_the_api_that_answered() {
+    let endpoint = running(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.set_provider("api", "responses").await;
+    assert_eq!(gateway.check_again().await.failed, None);
+    let mut saved = crate::settings::saved_document(
+        &crate::settings::load_settings(&gateway.state)
+            .await
+            .unwrap(),
+    );
+    saved.providers.get_mut("local").unwrap().api = None;
+    crate::settings::save_settings(&gateway.state, saved)
+        .await
+        .unwrap();
+    let before = endpoint.asked();
+    gateway.state.model_checks.start();
+    let served = gateway.use_model().await.unwrap();
+    gateway.state.model_checks.drained().await;
+    assert_eq!(
+        found(served.models.entries[KEY].checked.reads_images),
+        Some(true)
+    );
+    assert_eq!(endpoint.asked(), before + 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_of_api_during_a_check_queues_the_new_connection() {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        only: None,
+        wait: Some(wait.clone()),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.set_provider("api", "chat_completions").await;
+    gateway.state.model_checks.start();
+    gateway.use_model().await;
+    crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+        .await
+        .expect("greeting");
+    gateway.set_provider("api", "responses").await;
+    gateway.use_model().await;
+    wait.notify_one();
+    gateway.state.model_checks.drained().await;
+    assert!(endpoint.paths().iter().any(|path| path == "/v1/responses"));
+    let listings = gateway.state.active_config().models.listings;
+    let findings = &listings.checks["local"].models["chat"].findings;
+    assert!(!findings.contains_key(&swage_config::CheckApi::ChatCompletions));
+    assert_eq!(found(gateway.row().await.checked.reads_images), Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_key_cannot_publish_a_greeting_or_cancel_the_next_check() {
+    for refused in [false, true] {
+        let wait = Arc::new(tokio::sync::Notify::new());
+        let endpoint = running(Endpoint {
+            only: None,
+            wait: Some(wait.clone()),
+            refuse_key_at: refused.then_some(0),
+            ..CARRIES
+        })
+        .await;
+        let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        const KEY_ENV: &str = "SWAGE_TEST_MODEL_CHECK_ROTATING";
+        env.set_var(KEY_ENV, "first");
+        gateway.set_provider("api_key_env", KEY_ENV).await;
+        gateway.state.model_checks.start();
+        gateway.use_model().await;
+        crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+            .await
+            .expect("greeting");
+        env.set_var(KEY_ENV, "second");
+        endpoint.now(Endpoint {
+            only: None,
+            upstreams: vec!["Second"],
+            ..CARRIES
+        });
+        gateway.use_model().await;
+        wait.notify_one();
+        gateway.state.model_checks.drained().await;
+        let checked = gateway.row().await.checked;
+        assert_eq!(checked.through, ["Second"], "refused={refused}");
+        assert_eq!(found(checked.reads_images), Some(true));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_cannot_publish_after_the_key_changes_under_the_same_name() {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        wait: Some(wait.clone()),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const KEY_ENV: &str = "SWAGE_TEST_MODEL_CHECK_PUBLICATION";
+    env.set_var(KEY_ENV, "first");
+    gateway.set_provider("api_key_env", KEY_ENV).await;
+    let rotate = async {
+        crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+            .await
+            .expect("greeting");
+        env.set_var(KEY_ENV, "second");
+        wait.notify_one();
+    };
+    let (response, ()) = tokio::join!(gateway.check_again(), rotate);
+    assert!(
+        endpoint
+            .sent_first_key
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|sent| *sent),
+        "every question must carry the greeting's key"
+    );
+    assert!(response.failed.unwrap().contains("provider changed"));
+    assert!(gateway.row().await.checked.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_key_discovers_its_own_api_even_with_a_previous_turns_catalogue() {
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const KEY_ENV: &str = "SWAGE_TEST_MODEL_CHECK_DISCOVERY";
+    env.set_var(KEY_ENV, "first");
+    gateway.set_provider("api_key_env", KEY_ENV).await;
+    gateway.state.model_checks.start();
+    gateway.use_model().await.unwrap();
+    gateway.state.model_checks.drained().await;
+    let previous = gateway.state.active_config();
+    assert_eq!(
+        found(previous.models.entries[KEY].checked.reads_images),
+        Some(true)
+    );
+
+    env.set_var(KEY_ENV, "second");
+    endpoint.now(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        reads_images: Images::Ignores,
+        ..CARRIES
+    });
+    let next = before_use(&gateway.state, &previous, KEY, None)
+        .await
+        .unwrap();
+    gateway.state.model_checks.drained().await;
+    let next = next.expect("the replacement key needed its own greeting");
+    let model = &next.models.entries[KEY];
+    assert_eq!(
+        model.served_over(&Protocol::OpenAi),
+        Protocol::OpenAiResponses
+    );
+    assert_eq!(model.checked.reads_images, None);
+    assert_eq!(found(gateway.row().await.checked.reads_images), Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topics_first_completion_uses_its_own_discovered_api() {
+    const TOPIC_KEY: &str = "SWAGE_TEST_TOPIC_MODEL_KEY";
+    for change_address in [true, false] {
+        let local = running(CARRIES).await;
+        let gateway = Gateway::on(&local, "openai", json!({})).await;
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        env.set_var(TOPIC_KEY, "topic");
+        assert_eq!(gateway.check_again().await.failed, None);
+        gateway.state.model_checks.start();
+        let responses_only = Endpoint {
+            only: Some(OpenAiApi::Responses),
+            ..CARRIES
+        };
+        let (server, key) = if change_address {
+            (running(responses_only).await, String::new())
+        } else {
+            local.now(responses_only);
+            (local, format!("api_key_env = '{TOPIC_KEY}'\n"))
+        };
+        let topic = gateway.state.config_root.join("topics/orchard/config.toml");
+        std::fs::create_dir_all(topic.parent().unwrap()).unwrap();
+        std::fs::write(
+            topic,
+            format!(
+                "[providers.entries.local]\nprotocol = 'openai'\nbase_url = '{}'\n{key}",
+                server.base_url
+            ),
+        )
+        .unwrap();
+        let [layer] = &crate::settings::scope_files::scope_layers(&gateway.state.config_root)[..]
+        else {
+            panic!("one topic has settings of its own");
+        };
+        let mut config = swage_config::overlay_scope_configuration(
+            gateway.state.active_config(),
+            &gateway.state.config_root,
+            &layer.scope,
+            None,
+        )
+        .unwrap();
+        super::prepare_selected_model(&gateway.state, &mut config, None)
+            .await
+            .unwrap();
+        let provider = crate::startup::selected_model_provider(&gateway.state, &config).await;
+        let reply = provider
+            .complete(swage_core::CompletionRequest {
+                messages: vec![swage_core::ChatMessage::new(
+                    swage_core::Role::User,
+                    "hello",
+                )],
+                model: None,
+                effort: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await;
+        assert_eq!(server.paths().last().unwrap(), "/v1/responses", "{reply:?}");
+        assert_eq!(reply.unwrap().content, "OK");
+        gateway.state.model_checks.drained().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_a_listing_to_a_check_already_asking() {
+    for (scheduled, forbidden, other_key) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let wait = Arc::new(tokio::sync::Notify::new());
+        let routes = axum::Router::new().route(
+            "/v1/v1beta/models",
+            axum::routing::get(move || async move {
+                if forbidden {
+                    StatusCode::FORBIDDEN.into_response()
+                } else {
+                    axum::Json(json!({"error":{"details":[{"reason":"API_KEY_INVALID"}]}}))
+                        .into_response()
+                }
+            }),
+        );
+        let endpoint = running_with_routes(
+            Endpoint {
+                wait: Some(wait.clone()),
+                ..CARRIES
+            },
+            routes,
+        )
+        .await;
+        let gateway = Gateway::on(&endpoint, "google", json!({})).await;
+        let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+        const SOURCE: &str = "SWAGE_TEST_LISTING_CHECK_KEY";
+        env.set_var(SOURCE, "first");
+        gateway.set_provider("api_key_env", SOURCE).await;
+        let state = &gateway.state;
+        state.model_checks.start();
+        let refuse = async {
+            crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+                .await
+                .expect("the greeting reached the server");
+            if scheduled {
+                crate::settings::listing_refresh::refresh_every_listing(
+                    state,
+                    &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+            } else {
+                let draft = other_key.then(|| {
+                    serde_json::from_value(json!({
+                        "protocol":"google", "base_url":endpoint.base_url, "api_key":"second"
+                    }))
+                    .unwrap()
+                });
+                assert!(
+                    crate::settings::discover_models(state, "local".into(), None, draft)
+                        .await
+                        .is_err()
+                );
+            }
+            wait.notify_one();
+        };
+        let (result, ()) = tokio::join!(gateway.check_again(), refuse);
+        if forbidden || other_key {
+            assert!(endpoint.asked() > 1, "{result:?}");
+        } else {
+            assert_eq!(endpoint.asked(), 1, "scheduled={scheduled}: {result:?}");
+            assert!(result.failed.is_some(), "{result:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_an_account_to_a_check_already_asking_under_an_alias() {
+    for explicit in [false, true] {
+        refusal_during_check(explicit, false).await;
+        refusal_during_check(explicit, true).await;
+    }
+}
+
+async fn refusal_during_check(explicit: bool, router: bool) {
+    let wait = Arc::new(tokio::sync::Notify::new());
+    let endpoint = running(Endpoint {
+        only: None,
+        wait: Some(wait.clone()),
+        refuse_key_at: Some(1),
+        ..CARRIES
+    })
+    .await;
+    let protocol = if router {
+        "openrouter"
+    } else {
+        "openai-responses"
+    };
+    let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+    let provider = json!({"protocol":protocol, "base_url":endpoint.base_url});
+    let alias = if router {
+        json!({"protocol":"openai", "api":"chat_completions", "base_url":format!("{}/.", endpoint.base_url)})
+    } else {
+        provider.clone()
+    };
+    gateway
+        .save(json!({
+            "default_provider": "local",
+            "providers": {"local":provider, "alias":alias},
+            "default_model": KEY,
+            "models": {
+                KEY: {"provider_id":"local","model_id":"chat","aliases":[]},
+                "alias:second": {"provider_id":"alias","model_id":"second","aliases":[]}
+            },
+            "generation_presets": {}
+        }))
+        .await;
+    let state = &gateway.state;
+    state.model_checks.start();
+    let checking = async {
+        if explicit {
+            let result = check_model(state, "alias", "second", Vec::new())
+                .await
+                .unwrap();
+            assert!(result.failed.is_some(), "{result:?}");
+        } else {
+            before_use(state, &state.active_config(), "alias:second", None)
+                .await
+                .unwrap();
+        }
+    };
+    let refuse = async {
+        crate::test_support::observe_until(async || (endpoint.asked() > 0).then_some(()))
+            .await
+            .expect("the first question reached the server");
+        let failure = state
+            .active_provider()
+            .complete(swage_core::CompletionRequest {
+                model: Some("chat".into()),
+                messages: vec![],
+                max_tokens: None,
+                effort: None,
+                temperature: None,
+                metadata: None,
+                tool_definitions: vec![],
+                stop_sequences: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(failure.is_key_failure(), "{failure}");
+        wait.notify_one();
+    };
+    tokio::join!(checking, refuse);
+    state.model_checks.drained().await;
+    assert_eq!(
+        endpoint.asked(),
+        2,
+        "no later question may follow the refusal, explicit={explicit}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_follows_the_key_that_was_told_the_output_limit() {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|| async {
+        (StatusCode::BAD_REQUEST, axum::Json(json!({"error": {
+            "type":"invalid_request_error",
+            "message":"max_tokens: 128000 > 2048, which is the maximum allowed number of output tokens for chat"
+        }})))
+    });
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "anthropic", json!({})).await;
+    let mut env = crate::test_support::ProcessEnvGuard::lock().await;
+    const SOURCE: &str = "SWAGE_TEST_OUTPUT_LIMIT_KEY";
+    env.set_var(SOURCE, "first");
+    gateway.set_provider("base_url", &url).await;
+    gateway.set_provider("api_key_env", SOURCE).await;
+    let state = &gateway.state;
+    let config = state.active_config();
+    let adapter = async || {
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(KEY))
+                .unwrap();
+        crate::startup::unretried_provider_with_keys(
+            state,
+            &config,
+            route,
+            &crate::provider_keys::ProviderKeys::for_call(state),
+            std::convert::identity,
+        )
+        .await
+        .unwrap()
+    };
+    let first = adapter().await;
+    let previous = first.output_limit("chat");
+    let _ = first
+        .complete(swage_core::CompletionRequest {
+            model: Some("chat".into()),
+            messages: vec![],
+            max_tokens: None,
+            effort: None,
+            temperature: None,
+            metadata: None,
+            tool_definitions: vec![],
+            stop_sequences: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(adapter().await.output_limit("chat"), Some(2048));
+    env.set_var(SOURCE, "second");
+    assert_eq!(adapter().await.output_limit("chat"), previous);
+    server.abort();
 }

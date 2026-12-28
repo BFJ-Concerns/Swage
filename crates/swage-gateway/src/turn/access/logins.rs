@@ -35,14 +35,21 @@ pub(in crate::turn) struct TurnLogins {
     /// Whose programs ask: a delegated turn learns its session only once its
     /// first call is made.
     run: Mutex<Option<RunningIn>>,
-    /// The fetches refused since a command's result last said so.
-    refused: Mutex<Vec<LackedResource>>,
-    /// What the person allowed once to each call now running, by the id the
-    /// call's programs ask with.
+    /// The fetches refused that no command's result has told of yet.
+    refused: Mutex<Vec<RefusedFetch>>,
+    /// Each call now running, by the id its programs ask with, with what the
+    /// person allowed it once.
     allowed_once: Mutex<HashMap<Uuid, (Vec<Taken>, CancellationToken)>>,
     /// The one-time codes the turn was given, masked for as long as something
     /// of it can print one.
     codes: Mutex<Vec<HeldSecretValue>>,
+}
+
+struct RefusedFetch {
+    /// The call whose program asked. A Python program outlives the calls that
+    /// run in it, and names none.
+    call: Option<Uuid>,
+    lacked: LackedResource,
 }
 
 /// One reading of the logins that can be used, or why they could not be read.
@@ -159,38 +166,42 @@ pub(crate) struct Fetched {
     observed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// The logins the person allowed once to one call. A program that has
-/// [`Self::environment`] can fetch them until this is dropped, and none of the
-/// turn's other programs can.
+/// The logins of one call while it runs: those the person allowed it once,
+/// which a program that has [`Self::environment`] can fetch until this is
+/// dropped and none of the turn's other programs can, and those its programs
+/// were refused.
 pub(crate) struct LoginsOfOneCall<'a> {
     access: &'a TurnAccess,
-    /// The id the call's programs ask with, once a login was allowed.
-    call: Option<Uuid>,
+    /// The id the call's programs ask with.
+    call: Uuid,
 }
 
 impl<'a> LoginsOfOneCall<'a> {
-    pub(super) fn none(access: &'a TurnAccess) -> Self {
-        Self { access, call: None }
+    pub(super) fn begin(access: &'a TurnAccess) -> Self {
+        let call = Uuid::new_v4();
+        lock(&access.logins.allowed_once).insert(call, Default::default());
+        Self { access, call }
     }
 
     pub(super) fn add(&mut self, login: Taken) {
-        let call = *self.call.get_or_insert_with(Uuid::new_v4);
         let mut grants = lock(&self.access.logins.allowed_once);
-        let (allowed, _) = grants.entry(call).or_default();
+        let (allowed, _) = grants.entry(self.call).or_default();
         allowed.push(login);
     }
 
+    pub(crate) fn id(&self) -> Uuid {
+        self.call
+    }
+
     /// What the call's programs show that they are its own with.
-    pub(crate) fn environment(&self) -> Option<(String, String)> {
-        self.call.map(|call| (CALL_ENV.into(), call.to_string()))
+    pub(crate) fn environment(&self) -> (String, String) {
+        (CALL_ENV.into(), self.call.to_string())
     }
 }
 
 impl Drop for LoginsOfOneCall<'_> {
     fn drop(&mut self) {
-        if let Some(call) = self.call
-            && let Some((_, ended)) = lock(&self.access.logins.allowed_once).remove(&call)
-        {
+        if let Some((_, ended)) = lock(&self.access.logins.allowed_once).remove(&self.call) {
             ended.cancel();
         }
     }
@@ -229,6 +240,20 @@ fn still_had(had: &[Taken], logins: &StoredLogins) -> Vec<Resource> {
         })
         .map(|had| had.resource.clone())
         .collect()
+}
+
+/// Whether `output` names the login `name`, and not one whose name goes on from
+/// it.
+fn names(output: &str, name: &str) -> bool {
+    output.match_indices(name).any(|(at, _)| {
+        let mut after = output[at + name.len()..].chars();
+        match after.next() {
+            Some('-' | '_') => false,
+            Some('.' | '@') => !after.next().is_some_and(char::is_alphanumeric),
+            Some(next) => !next.is_alphanumeric(),
+            None => true,
+        }
+    })
 }
 
 /// An error's own words, without the kind the gateway files it under.
@@ -400,6 +425,7 @@ impl TurnAccess {
                 Standing::CannotHave,
                 Some(RefusedBecause::NotFound),
                 fetch.run,
+                asked.call,
             )
             .await?;
             return Err(format!(
@@ -427,8 +453,14 @@ impl TurnAccess {
                     name: name.into(),
                     id: None,
                 });
-                self.refuse_a_fetch(&named, Standing::CannotHave, Some(none.because()), run)
-                    .await?;
+                self.refuse_a_fetch(
+                    &named,
+                    Standing::CannotHave,
+                    Some(none.because()),
+                    run,
+                    asked.call,
+                )
+                .await?;
                 return Err(format!("{}: {named}", none.says(name)));
             }
         };
@@ -453,6 +485,7 @@ impl TurnAccess {
                 Standing::CannotHave,
                 Some(RefusedBecause::NotOffered),
                 run,
+                asked.call,
             )
             .await?;
             return Err(format!(
@@ -476,7 +509,8 @@ impl TurnAccess {
                 .await;
             }
             Standing::MustAsk | Standing::CannotHave => {
-                self.refuse_a_fetch(&wanted, standing, None, run).await?;
+                self.refuse_a_fetch(&wanted, standing, None, run, asked.call)
+                    .await?;
                 let why = if standing == Standing::MustAsk {
                     "waits for the person's yes"
                 } else {
@@ -652,29 +686,37 @@ impl TurnAccess {
         standing: Standing,
         because: Option<RefusedBecause>,
         run: RunningIn,
+        call: Option<Uuid>,
     ) -> Result<(), String> {
         let refused = Decision::Refused(because);
         self.write_record(Some(login), standing, &refused, &run.asking())
             .await?;
-        lock(&self.logins.refused).push(lacked(login, standing, because));
+        lock(&self.logins.refused).push(RefusedFetch {
+            call,
+            lacked: lacked(login, standing, because),
+        });
         Ok(())
     }
 
-    /// Say in `result` which logins a program of the command that produced it
-    /// asked for and was not given. The program names each login it was
-    /// refused, which tells one command's from another's running beside it.
-    pub(crate) async fn explain_logins(&self, tool: &dyn Tool, result: &mut Value) {
+    /// Say in `result` which logins a program of `call`, which produced it,
+    /// asked for and was not given. One refused to a program that names no
+    /// call, or whose call ended before it asked, is told where the output
+    /// names that login: the program that asks says which it was refused.
+    pub(crate) async fn explain_logins(&self, call: Uuid, tool: &dyn Tool, result: &mut Value) {
         // A Python program's own error can hold what a program it ran said.
         let output = ["output", "traceback"]
             .map(|field| result[field].as_str().unwrap_or_default())
             .join("\n");
         let mut lacks: Vec<LackedResource> = Vec::new();
+        let running: Vec<Uuid> = lock(&self.logins.allowed_once).keys().copied().collect();
         lock(&self.logins.refused).retain(|refused| {
-            let said = output.contains(&refused.name);
-            if said && !lacks.contains(refused) {
-                lacks.push(refused.clone());
+            let told = refused.call == Some(call)
+                || (!refused.call.is_some_and(|other| running.contains(&other))
+                    && names(&output, &refused.lacked.name));
+            if told && !lacks.contains(&refused.lacked) {
+                lacks.push(refused.lacked.clone());
             }
-            !said
+            !told
         });
         if lacks.is_empty() {
             return;
@@ -769,6 +811,7 @@ mod tests {
             .unwrap();
         let turn = TurnAccess {
             place: None,
+            delegated_session: Default::default(),
             state,
             config: swage_config::ResolvedConfig {
                 permission_preset: PermissionPreset::TakesWhatItNeeds,
@@ -884,7 +927,7 @@ mod tests {
         for once in [false, true] {
             let (store, listener) = swage_sandbox::SocketManager::create("store").unwrap();
             let (turn, login) = turn_with_login(store.path(), once).await;
-            let mut grant = LoginsOfOneCall::none(&turn);
+            let mut grant = LoginsOfOneCall::begin(&turn);
             if once {
                 grant.add(Taken::new(
                     resource(&login),
@@ -892,7 +935,7 @@ mod tests {
                     Some(login.times_marked),
                 ));
             }
-            let call = grant.environment().map(|(_, id)| id.parse().unwrap());
+            let call = Some(grant.id());
             let (program, mut unlock) = waiting(&turn, &listener, call).await;
             if once {
                 drop(grant);

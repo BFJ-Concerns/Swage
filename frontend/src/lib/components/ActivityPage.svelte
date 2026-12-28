@@ -15,11 +15,13 @@
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
   import { conversationPath, type ModelCallsAddress } from "../router";
-  import { momentWords, scheduleName, scriptRunning, scriptTrouble } from "../schedule-words";
+  import { momentWords, scheduleName, scriptRunning, scriptTrouble, undeliveredWords } from "../schedule-words";
+  import { workedRun } from "../session-origin-label";
   import { runningWork, type RunningWork } from "../running-work";
   import { relativeTime } from "../utils/relative-time";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
+  import type { SessionWorkflowWorker } from "../protocol/SessionWorkflowWorker";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
   import type { Schedule } from "../protocol/Schedule";
   import type { OperatorWorkflowRunSummary } from "../protocol/OperatorWorkflowRunSummary";
@@ -66,7 +68,11 @@
     .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at)));
   const activeRuns = $derived(runs.filter((run) => run.state === "running"));
   const work = $derived(runningWork(running, activeRuns));
-  const parkedRuns = $derived(runs.filter((run) => run.state === "parked"));
+  // A run stopped on a question goes nowhere until somebody answers it, so it
+  // waits on the person and not among those a time or an event will wake.
+  const askingRuns = $derived(runs.filter((run) => run.questions.length > 0));
+  const parkedRuns = $derived(runs.filter((run) => run.state === "parked" && run.questions.length === 0));
+  const waitingCount = $derived((overview?.approvals.length ?? 0) + askingRuns.length);
   const scripts = $derived((overview?.schedules.schedules ?? []).filter(scriptRunning));
   const runningCount = $derived(running.length + activeRuns.length + scripts.length);
   const sessionsById = $derived(new Map(overview?.sessions.map((session) => [session.id, session])));
@@ -186,6 +192,19 @@
     return session.message_preview ? messagePreview(session.message_preview) : "No messages yet";
   }
 
+  // What started something is told apart by how it opened, as the session
+  // list names it: its latest message is often about the very work it started.
+  function parentTitle(session: OperatorSessionSummary | undefined, id: string): string {
+    if (session?.workflow_worker?.label) return session.workflow_worker.label;
+    const words = session?.opening_message ?? session?.message_preview;
+    return words ? messagePreview(words) : `Session ${id}`;
+  }
+
+  // The session that asked a question, where it is still stored.
+  function askingSession(approval: ApprovalSummary): OperatorSessionSummary | undefined {
+    return sessionsById.get(approvalSessionId(approval) ?? "");
+  }
+
   /** When a run started, to the second, so that of two the first is plain. */
   function startWords(iso: string): string {
     const at = new Date(iso);
@@ -243,18 +262,10 @@
       (name) => `The script for the schedule “${name}” is failing.`,
       "schedules have a script that is failing.",
     );
-    const uncertain = ({ undelivered }: Schedule) =>
-      undelivered?.deliveries.every(({ status }) => status === "uncertain") ?? false;
-    tellOfSchedules(
-      schedules.filter((schedule) => schedule.undelivered && !uncertain(schedule)),
-      (name) => `What the schedule “${name}” last sent did not arrive.`,
-      "schedules last sent something that did not arrive.",
-    );
-    tellOfSchedules(
-      schedules.filter(uncertain),
-      (name) => `What the schedule “${name}” last sent may not have arrived.`,
-      "schedules last sent something that may not have arrived.",
-    );
+    for (const schedule of schedules) {
+      const words = undeliveredWords(schedule, `the schedule “${scheduleName(schedule, 80)}”`);
+      if (words) found.push({ words, href: "/schedules", link: "Schedules" });
+    }
     return found;
   });
 
@@ -314,21 +325,17 @@
 </script>
 
 {#snippet parentSession(sessionId: string, words: string)}
-  {@const parent = sessionsById.get(sessionId)}
-  <a href={conversationPath(sessionId)} onclick={follow}>
-    {words}
-    {parent && (parent.message_preview || parent.workflow_worker?.label) ? sessionTitle(parent) : `Session ${sessionId}`}
-  </a>
+  <a href={conversationPath(sessionId)} onclick={follow}>{words} {parentTitle(sessionsById.get(sessionId), sessionId)}</a>
+{/snippet}
+
+{#snippet partOf(worker: SessionWorkflowWorker)}
+  <a href={runPath(worker.run_id)} onclick={follow}>Part of {workedRun(worker)}</a>
 {/snippet}
 
 {#snippet provenance(session: OperatorSessionSummary)}
   {@const worker = session.workflow_worker}
   {@const origin = worker ? null : startedBy(session)}
-  {#if worker}
-    <a href={runPath(worker.run_id)} onclick={follow}>
-      Part of {worker.run_name}{worker.run_given ? `: ${worker.run_given}` : ""}
-    </a>
-  {/if}
+  {#if worker}{@render partOf(worker)}{/if}
   {#if origin}<span>{origin}</span>{/if}
   {#if session.parent_session_id && session.parent_session_id !== session.id}
     {@render parentSession(
@@ -338,16 +345,42 @@
   {/if}
 {/snippet}
 
-{#snippet cancelButton(runId: string)}
+{#snippet cancelButton(runId: string, describedBy = `activity-run-${runId}`)}
   <button
     type="button"
     class="btn small"
-    aria-describedby="activity-run-{runId}"
+    aria-describedby={describedBy}
     disabled={actionBusy(`cancel-${runId}`)}
     onclick={() => runAction(`cancel-${runId}`, () => cancelRun(runId))}
   >
     <Icon name="stop" /><span>Cancel run</span>
   </button>
+{/snippet}
+
+{#snippet askingRow(run: OperatorWorkflowRunSummary)}
+  {@const id = `activity-asking-${run.id}`}
+  <li class="question">
+    <div class="row-text" {id}>
+      <a class="row-title" href={runPath(run.id)} onclick={follow}>{run.name}</a>
+      {#if run.given}<p class="row-given" title={run.given}>{run.given}</p>{/if}
+      <p class="row-meta">
+        <span>Workflow run</span>
+        <span>Started <time datetime={run.started_at}>{startWords(run.started_at)}</time></span>
+        {#if run.parent_session_id}{@render parentSession(run.parent_session_id, "From")}{/if}
+      </p>
+    </div>
+    {#each run.questions as question, index (index)}
+      <p class="question-prompt">
+        {question.stage ? `${question.stage}: ` : ""}{question.asks ? messagePreview(question.asks) : "It asks for a decision."}
+      </p>
+    {/each}
+    <div class="actions">
+      <a class="btn small primary" href={runPath(run.id)} aria-describedby={id} onclick={follow}>
+        {run.questions.length > 1 ? "Answer the questions" : "Answer the question"}
+      </a>
+      {@render cancelButton(run.id, id)}
+    </div>
+  </li>
 {/snippet}
 
 {#snippet workflowRow(run: OperatorWorkflowRunSummary, within: RunningWork[], held: boolean)}
@@ -359,7 +392,7 @@
         <p class="row-meta">
           <span>Workflow run</span>
           <span>Started <time datetime={run.started_at}>{startWords(run.started_at)}</time></span>
-          {#if run.agent_id}<span>{run.agent_id}</span>{/if}
+          {#if run.agent_display_name}<span>{run.agent_display_name}</span>{/if}
           {#if run.parent_session_id}{@render parentSession(run.parent_session_id, "From")}{/if}
           {#if run.parent_run_id && !held}
             <a href={runPath(run.parent_run_id)} onclick={follow}>Parent run</a>
@@ -384,7 +417,7 @@
         <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
         <p class="row-meta">
           <span>{session.topic_name}</span>
-          <span>{session.agent_id}</span>
+          <span>{session.agent_display_name}</span>
           {#if !held}{@render provenance(session)}{/if}
         </p>
         {#if stopErrors[session.id]}
@@ -470,7 +503,7 @@
       {#if overview.gateway.shutdown_requested}
         <p class="notice warning" role="status"><span>The gateway is shutting down.</span></p>
       {/if}
-      {#each troubles as trouble (trouble.words)}
+      {#each troubles as trouble}
         <p class="notice warning">
           <span>{trouble.words}</span>
           <a href={trouble.href} onclick={follow}>{trouble.link}</a>
@@ -478,16 +511,18 @@
       {/each}
 
       <section class="group" aria-labelledby="activity-waiting">
-        <h2 id="activity-waiting">Waiting on you{#if overview.approvals.length > 0}<span class="tag">{overview.approvals.length}</span>{/if}</h2>
-        {#if overview.approvals.length === 0}
+        <h2 id="activity-waiting">Waiting on you{#if waitingCount > 0}<span class="tag">{waitingCount}</span>{/if}</h2>
+        {#if waitingCount === 0}
           <p class="quiet">Nothing is waiting on you.</p>
         {:else}
           <ul class="ruled-list">
             {#each overview.approvals as approval (approval.id)}
               {@const sessionId = approvalSessionId(approval)}
+              {@const asking = askingSession(approval)}
               <li class="question">
                 <p class="question-head">
-                  <span class="by">asked by {approval.agent_id}</span>
+                  <span class="by">asked by {asking?.agent_display_name ?? approval.agent_id}</span>
+                  {#if asking?.workflow_worker}{@render partOf(asking.workflow_worker)}{/if}
                   {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open session</a>{/if}
                 </p>
                 <p class="question-prompt">{approval.prompt}</p>
@@ -507,6 +542,9 @@
                   onDeny={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
                 />
               </li>
+            {/each}
+            {#each askingRuns as run (run.id)}
+              {@render askingRow(run)}
             {/each}
           </ul>
         {/if}
@@ -569,7 +607,7 @@
                   <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
                   <p class="row-meta">
                     <span>{session.topic_name}</span>
-                    <span>{session.agent_id}</span>
+                    <span>{session.agent_display_name}</span>
                     {@render provenance(session)}
                     {#if session.has_active_connection}<span>Open in a window</span>{/if}
                   </p>
@@ -635,7 +673,7 @@
     font-size: var(--font-body-sm);
   }
 
-  a:not(.place-row) {
+  a:not(.place-row, .btn) {
     color: var(--accent-text);
     text-decoration: underline;
     text-underline-offset: 0.15em;

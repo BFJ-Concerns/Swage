@@ -58,6 +58,7 @@ impl LiveTurn {
             AgentEvent::ProviderRoundSettled { .. }
                 | AgentEvent::ProviderRetryStarted { .. }
                 | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::ProviderFailure(_)
                 | AgentEvent::Error { .. }
         ) {
             self.flush_words();
@@ -99,6 +100,11 @@ impl LiveTurn {
                 parent_call_id: None,
                 summary: display_summary,
                 began_ms_ago: None,
+            },
+            AgentEvent::ToolProgress { call_id, message } => ServerEvent::ToolProgress {
+                call_id,
+                message,
+                parent_call_id: None,
             },
             AgentEvent::ToolEnd {
                 admitted_as,

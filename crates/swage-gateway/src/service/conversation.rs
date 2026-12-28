@@ -1,3 +1,5 @@
+mod search;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -379,6 +381,7 @@ impl TurnAccounts {
         let ids: Vec<_> = turns.iter().map(|turn| turn.id).collect();
         let mut loaded = storage.loaded_skills(&ids).await?;
         for turn in turns {
+            tokio::task::consume_budget().await;
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
                 if let Some(names) = loaded.remove(&turn_id)
@@ -1237,11 +1240,19 @@ impl ConversationService {
             .await?
             .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
 
-        let mut branches = Vec::new();
-        for branch in self.storage.list_branches_by_session(session_id).await? {
-            branches.push(self.branch_response(branch).await?);
+        let registry = self.storage.registered_secret_values();
+        let rows = self.storage.list_branches_by_session(session_id).await?;
+        loop {
+            let secrets = registry.current();
+            let mut branches = Vec::with_capacity(rows.len());
+            for branch in &rows {
+                branches.push(self.branch_response(branch.clone()).await?);
+            }
+            // An earlier preview may already have cut through a new value.
+            if registry.current() == secrets {
+                return Ok(ConversationBranchListResponse { branches });
+            }
         }
-        Ok(ConversationBranchListResponse { branches })
     }
 
     /// Abandon a branch: the thread keeps its history and lineage and takes
@@ -1316,7 +1327,11 @@ impl ConversationService {
             .storage
             .get_message(branch.branched_from_message_id)
             .await?
-            .map(|message| message_preview(&message.content));
+            .map(|message| {
+                self.storage
+                    .registered_secret_values()
+                    .with_current(|secrets| message_preview(message.content, secrets))
+            });
         Ok(ConversationBranchResponse {
             child_thread_id: branch.child_thread_id,
             parent_thread_id: branch.parent_thread_id,
@@ -1348,6 +1363,11 @@ impl ConversationService {
             .thread_snapshot(thread.session_id, thread.id)
             .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
+        let mut views = Vec::with_capacity(messages.len());
+        for message in messages {
+            tokio::task::consume_budget().await;
+            views.push(accounts.view(message)?);
+        }
         let branch = match self.storage.get_branch(thread.id).await? {
             Some(branch) => Some(self.branch_response(branch).await?),
             None => None,
@@ -1362,10 +1382,7 @@ impl ConversationService {
             session_id: thread.session_id,
             agent_id: thread.agent_id,
             state: thread.state.to_string(),
-            messages: messages
-                .into_iter()
-                .map(|message| accounts.view(message))
-                .collect::<Result<Vec<_>, _>>()?,
+            messages: views,
             branch,
         })
     }
@@ -1387,7 +1404,23 @@ impl ConversationService {
             })
             .await?;
         activities.sort_by_key(|activity| std::cmp::Reverse(activity.last_activity));
-        Ok(activities.into_iter().map(conversation_summary).collect())
+        let mut agent_names = HashMap::new();
+        let mut summaries = Vec::with_capacity(activities.len());
+        for activity in activities {
+            let agent_id = &activity.session.agent_id;
+            if !agent_names.contains_key(agent_id) {
+                let name = crate::workflow::session_agent_display_name(
+                    self.storage.as_ref(),
+                    agent_id,
+                    topic_id,
+                )
+                .await?;
+                agent_names.insert(agent_id.clone(), name);
+            }
+            let agent_display_name = agent_names[agent_id].clone();
+            summaries.push(conversation_summary(activity, agent_display_name));
+        }
+        Ok(summaries)
     }
 
     /// A new session opens with its topic's default surfaces; the rule is
@@ -1447,11 +1480,15 @@ impl ConversationService {
     }
 }
 
-fn conversation_summary(activity: SessionActivity) -> ConversationSummary {
+fn conversation_summary(
+    activity: SessionActivity,
+    agent_display_name: String,
+) -> ConversationSummary {
     let session = activity.session;
     ConversationSummary {
         id: session.id,
         agent_id: session.agent_id,
+        agent_display_name,
         selected_model_id: session.selected_model_id,
         unmatched_model_choice: session.unmatched_model_choice,
         created_at: session.created_at,
@@ -1502,7 +1539,8 @@ fn tool_call_record_to_view(record: swage_storage::model::ToolCallRecord) -> Too
 }
 
 /// The opening of a message, on one line, for telling branches apart.
-fn message_preview(content: &str) -> String {
+fn message_preview(mut content: String, secrets: &[String]) -> String {
+    swage_core::secret_masking::mask_record_text(&mut content, secrets);
     let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.chars().count() <= BRANCH_PREVIEW_CHARS {
         return single_line;
@@ -2792,6 +2830,30 @@ mod branch_tests {
         assert!(
             matches!(refused, Err(GatewayError::ValidationError(message)) if message.contains("abandoned"))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn branch_previews_mask_before_flattening_or_cutting_the_message() {
+        let (service, storage, session) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let text = format!("Public hidden\nphrase {} private-ending", "x".repeat(44));
+        let first = say(&storage, root, Role::User, &text, 0).await;
+        let child = branch_at(&service, session, first).await;
+        service
+            .storage
+            .registered_secret_values()
+            .replace(vec!["hidden\nphrase".into(), "private-ending".into()]);
+        let list = service.list_branches(session).await.unwrap();
+        let thread = service.get_thread_detail(child).await.unwrap();
+        for branch in [&list.branches[0], thread.branch.as_ref().unwrap()] {
+            let preview = branch.branched_from_preview.as_deref().unwrap();
+            assert!(preview.starts_with("Public "));
+            assert!(!preview.contains("hidden") && !preview.contains("priv"));
+        }
     }
 
     async fn branch_at(service: &ConversationService, session_id: Uuid, message: Uuid) -> Uuid {

@@ -5,7 +5,12 @@ export type ConversationSummary = { id: string,
 /**
  * The agent definition the session runs under.
  */
-agent_id: string, selected_model_id?: string | null,
+agent_id: string,
+/**
+ * What the agent is called, a workflow's worker with no agent of its
+ * own included.
+ */
+agent_display_name: string, selected_model_id?: string | null,
 /**
  * A previous release's model choice that could not be matched.
  */

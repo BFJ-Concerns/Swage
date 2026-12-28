@@ -7,6 +7,7 @@ import * as topicsApi from "../api/topics";
 import type { Topic } from "../types";
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettingsRequest";
+import { ApiError } from "../api/error";
 import { WAYS_OF_RUNNING } from "../ways-of-running";
 import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
 
@@ -633,4 +634,85 @@ it.each(["remove", "reset"])("keeps the original list when another window change
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
     waits_for_yes: edit === "reset" ? null : [], list_baseline: { waits_for_yes: original },
   });
+});
+
+function hostsControl(): HTMLTextAreaElement {
+  return document.querySelector<HTMLTextAreaElement>('[aria-label$=", one to a line"][placeholder="*.example.org"]')!;
+}
+
+function proxiedReading(hosts: string[]): SecuritySettingsResponse {
+  return {
+    available_tools: [], scope: { kind: "install" },
+    effective: { waits_for_yes: [], local_sockets: [], egress_hosts: hosts, browser_hosts: [], environment_passthrough: [], permission_preset: "workspace", ask_before_changes: false, questions_skipped: false, sandbox_enabled: true, sandbox_network: "proxy", access_gate: "token", require_approval: [] },
+    overrides: { egress_hosts: hosts, sandbox_network: "proxy" }, relaxed: [],
+  };
+}
+
+it("says beside the button that a save was refused, and lists nothing typed as in force", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(proxiedReading(["held.test"]));
+  vi.mocked(api.saveInstallSecuritySettings).mockRejectedValue(new ApiError(400, "validation_error", "invalid settings: config.toml line 3 is unfinished"));
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  hostsControl().value = "held.test\ntyped.test";
+  hostsControl().dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  const refusal = document.querySelector('form [role="alert"]')!;
+  expect(refusal.textContent).toContain("Not saved");
+  expect(refusal.textContent).toContain("config.toml line 3 is unfinished");
+  expect(document.body.textContent!.split("config.toml line 3 is unfinished")).toHaveLength(2);
+  const inForce = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(inForce).toContain("held.test");
+  expect(inForce).not.toContain("typed.test");
+  expect(hostsControl().value).toContain("typed.test");
+});
+
+it("shows what is running after a save that got no answer, and keeps what was typed", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValueOnce(proxiedReading(["held.test"]))
+    .mockResolvedValue(proxiedReading(["held.test", "typed.test"]));
+  vi.mocked(api.saveInstallSecuritySettings).mockRejectedValue(new TypeError("Failed to fetch"));
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  hostsControl().value = "held.test\ntyped.test";
+  hostsControl().dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(document.querySelector('form [role="alert"]')!.textContent).toContain("may not have been saved");
+  expect(document.querySelector('[aria-label="Effective security checks"]')!.textContent).toContain("typed.test");
+  expect(hostsControl().value).toContain("typed.test");
+});
+
+it("says a save was made though the rest of Settings could not be read after it", async () => {
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(proxiedReading(["held.test"]));
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(proxiedReading(["held.test", "typed.test"]));
+  const onSaved = vi.fn().mockRejectedValue(new ApiError(400, "validation_error", "config.toml line 3 is unfinished"));
+  component = mount(SecuritySettingsPanel, { target: document.body, props: { onSaved } });
+  await settle();
+  hostsControl().value = "held.test\ntyped.test";
+  hostsControl().dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(onSaved).toHaveBeenCalledOnce();
+  expect(document.querySelector('form [role="alert"]')).toBeNull();
+  expect(document.body.textContent).toContain("Saved.");
+  expect(document.body.textContent).toContain("could not be read again");
+  expect(document.querySelector<HTMLFieldSetElement>("form fieldset")!.disabled).toBe(false);
+});
+
+it("tells what is running from what a hand edit put in the file", async () => {
+  const reading = proxiedReading(["running.test"]);
+  reading.overrides.egress_hosts = ["written.test"];
+  reading.after_restart = { ...reading.effective, egress_hosts: ["written.test"], sandbox_enabled: false };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const inForce = document.querySelector('[aria-label="Effective security checks"]')!.textContent!;
+  expect(inForce).toContain("running.test");
+  expect(inForce).not.toContain("written.test");
+  const later = [...document.querySelectorAll('[aria-label="Checks after a restart"] li')].map((line) => line.textContent);
+  expect(later).toHaveLength(2);
+  expect(later.join(" ")).toMatch(/Off \(now On\).*written\.test \(now running\.test\)/);
+  expect(document.querySelector("form")!.textContent).toContain("what config.toml holds, not what is running now");
+  expect(hostsControl().value).toBe("written.test");
 });

@@ -8,11 +8,12 @@
 use std::time::Instant;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use swage_protocol::client::browser_page::{
     BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse, BrowserPageSummary,
-    BrowserPageViewQuery, CloseBrowserPageRequest, OpenBrowserPageRequest,
+    BrowserPageViewQuery, CloseBrowserPageRequest, CloseBrowserPageResponse,
+    OpenBrowserPageRequest,
 };
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::question::QuestionSubject;
@@ -118,7 +119,7 @@ pub async fn use_browser_page(
     let page = browser(&state).await?.person_page(id).await?;
     // A client going away cannot take back an input Chromium has.
     // Finish accounting for what was typed and which buttons are down.
-    to_its_end(async move { Ok(Json(page.act(request.inputs).await?)) }).await
+    to_its_end(async move { Ok(Json(page.act(request.inputs, request.window).await?)) }).await
 }
 
 /// `POST /api/browser-pages/{id}/close` — the person is done with a page. An
@@ -127,17 +128,18 @@ pub async fn close_browser_page(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Json(request): Json<CloseBrowserPageRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<CloseBrowserPageResponse>, ApiError> {
     to_its_end(async move {
-        let closed = browser(&state)
-            .await?
-            .close_person_page(id, request.finished)
-            .await?;
+        let browser = browser(&state).await?;
+        let _settling = browser.settling_page(id, &state.browser_runtime).await?;
+        let closed = browser.close_person_page(id, request.finished).await?;
         settle_closed(&state, &closed).await;
         if closed.ending == Ending::NotReturned {
             return Err(ApiError::new(ErrorCode::NotFound, NOT_RETURNED));
         }
-        Ok(StatusCode::NO_CONTENT)
+        Ok(Json(CloseBrowserPageResponse {
+            agent_pictures_withheld: closed.agent_pictures_withheld,
+        }))
     })
     .await
 }
@@ -156,6 +158,42 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
     for closed in browser.close_unseen_pages(now).await {
         settle_closed(state, &closed).await;
     }
+    // A browser that stopped can no longer return its pages. A view may
+    // already have noticed that, or the person may never have opened one.
+    if state
+        .approval_channels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return;
+    }
+    let pending = pending_sign_ins(state).await;
+    // Look up the current host after the questions. Settings may have
+    // replaced the whole browser while the sweep was running.
+    let Some(browser) = state.browser_runtime.host().await else {
+        return;
+    };
+    for (session_id, question) in pending {
+        let present = match sign_in_page(&question) {
+            // Check for a concurrent close after observing the empty slot.
+            Some(id) => {
+                browser.has_sign_in_page(session_id, id).await
+                    || state.browser_runtime.is_settling(id)
+            }
+            None => false,
+        };
+        if !present
+            && let Err(error) = crate::approval_scope::leave_unanswered(
+                state,
+                &question,
+                "the browser stopped before the page was handed back",
+            )
+            .await
+        {
+            warn!(%error, "the agent could not be told that the browser stopped");
+        }
+    }
 }
 
 /// Record a closed page and tell the agent that waits for it. The page is
@@ -163,7 +201,7 @@ pub async fn close_unseen_pages(state: &AppState, now: Instant) {
 async fn settle_closed(state: &AppState, closed: &ClosedPage) {
     record_closed(state.storage.as_ref(), closed).await;
     if let Some(session_id) = closed.session_id {
-        answer_the_agent(state, session_id, closed.ending).await;
+        answer_the_agent(state, session_id, closed.page_id, closed.ending).await;
     }
 }
 
@@ -171,20 +209,36 @@ async fn settle_closed(state: &AppState, closed: &ClosedPage) {
 /// its page, where one is waiting. The page is closed whatever comes of this,
 /// so a question that cannot be answered here is left on the conversation,
 /// where the person can still answer it.
-async fn answer_the_agent(state: &AppState, session_id: Uuid, ending: Ending) {
-    let pending = match state.storage.list_all_pending().await {
-        Ok(pending) => pending,
-        Err(error) => {
-            warn!(%error, "the waiting questions could not be read");
-            return;
+async fn answer_the_agent(state: &AppState, session_id: Uuid, page_id: Uuid, ending: Ending) {
+    for (asker, question) in pending_sign_ins(state).await {
+        if asker != session_id || sign_in_page(&question) != Some(page_id) {
+            continue;
         }
-    };
-    let asked = pending.into_iter().filter(|question| {
-        matches!(question.subject, QuestionSubject::SignIn { session_id: asker, .. } if asker == session_id)
-    });
-    for question in asked {
         if let Err(error) = crate::approval_scope::end_sign_in(state, &question, ending).await {
             warn!(%error, "the agent could not be told that the person is done with its page");
+        }
+    }
+}
+
+/// Reply controls keep the tool's context under their own plugin details.
+fn sign_in_page(question: &swage_storage::ApprovalRequest) -> Option<Uuid> {
+    let context = question.context.as_ref()?;
+    let detail = context.get("tool_question").unwrap_or(context);
+    detail.get("browser_page_id")?.as_str()?.parse().ok()
+}
+
+async fn pending_sign_ins(state: &AppState) -> Vec<(Uuid, swage_storage::ApprovalRequest)> {
+    match state.storage.list_all_pending().await {
+        Ok(pending) => pending
+            .into_iter()
+            .filter_map(|question| match question.subject {
+                QuestionSubject::SignIn { session_id, .. } => Some((session_id, question)),
+                _ => None,
+            })
+            .collect(),
+        Err(error) => {
+            warn!(%error, "the waiting questions could not be read");
+            Vec::new()
         }
     }
 }

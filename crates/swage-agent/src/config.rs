@@ -39,6 +39,12 @@ pub struct AgentConfig {
     pub working_directory: PathBuf,
     /// Gateway-governed allowed path roots for tool execution.
     pub allowed_paths: Vec<PathBuf>,
+    /// Those of `allowed_paths` held only for as long as the person leaves
+    /// them attached. A call's context carries none of them: what runs the
+    /// call asks which still stand, so one taken away during the turn is
+    /// closed to the next call.
+    #[serde(default)]
+    pub withdrawable_paths: Vec<PathBuf>,
     /// Writable runtime storage for tool-output artefacts, separate from workspaces.
     pub tool_output_directory: Option<PathBuf>,
     /// Optional generation controls loaded from the selected global preset.
@@ -176,6 +182,7 @@ impl AgentConfig {
             working_directory_source: None,
             working_directory: PathBuf::new(),
             allowed_paths: Vec::new(),
+            withdrawable_paths: Vec::new(),
             tool_output_directory: None,
             max_tokens: None,
             temperature: None,
@@ -232,6 +239,16 @@ impl AgentConfig {
         self.allowed_paths = allowed_paths;
         self.working_directory_source = Some(source);
         self
+    }
+
+    /// The allowed paths a call's context carries whatever happens during the
+    /// turn: all but those that can be taken away.
+    pub fn standing_paths(&self) -> Vec<PathBuf> {
+        self.allowed_paths
+            .iter()
+            .filter(|path| !self.withdrawable_paths.contains(path))
+            .cloned()
+            .collect()
     }
 
     /// Validate the configuration.

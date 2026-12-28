@@ -19,25 +19,28 @@
 //! adapter settles the rest.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use swage_config::{
-    CapabilitySource, Checked, CheckedCapabilities, ModelEndpointConfig, OpenAiApi, Protocol,
-    ProviderEndpointConfig, ResolvedConfig, Sourced, model_listing::ListingEndpoint,
+    CapabilitySource, Checked, CheckedCapabilities, ModelConnection, ModelEndpointConfig,
+    OpenAiApi, Protocol, ProviderAccount, ProviderEndpointConfig, ResolvedConfig, Sourced,
 };
 use swage_core::ProviderError;
 use swage_protocol::client::settings::ModelCheckResponse;
 use swage_provider::attribution::{MadeFor, ModelCallPurpose, made_for};
+use swage_provider::live_work::{LiveWork, SharedCall};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use super::asking::{
-    ApiAnswered, Examination, Greeted, Miss, Questions, Subject, Wording, which_api,
+    ApiAnswered, Examination, Miss, Questions, Requests, Subject, Wording, which_api,
 };
 use super::{CheckFindings, Kept, store_findings};
 use crate::error::ApiError;
+use crate::model_connection::HeldByConnection;
+use crate::provider_keys::ProviderKeys;
 use crate::state::AppState;
 
 /// How long after a question's requests failed it is asked again.
@@ -66,8 +69,11 @@ pub struct ModelChecks {
     under_way: TaskTracker,
     /// Held by a check that started by itself, so that they run singly.
     by_itself: tokio::sync::Mutex<()>,
-    models: Mutex<HashMap<(String, String), HeldModel>>,
+    // Two entries may reach one connection but publish to different rows.
+    models: HeldByConnection<ProviderChecks>,
 }
+
+type ProviderChecks = Arc<Mutex<HashMap<String, HeldModel>>>;
 
 /// What is held of one model on one endpoint while the gateway runs.
 #[derive(Clone, Default)]
@@ -76,20 +82,65 @@ struct HeldModel {
     asking_api: Arc<tokio::sync::Mutex<()>>,
     /// Held while the model is checked.
     checking: Arc<tokio::sync::Mutex<()>>,
-    /// A check waiting for a quiet gateway. A failed key cancels it.
-    queued: Option<CancellationToken>,
+    /// The task owns the check and its callers' work. The catalogue
+    /// can join or cancel it only while the task is alive.
+    queued: Weak<Queued>,
+    checks: Vec<Weak<CheckWork>>,
     api: Option<ApiAttempt>,
+}
+
+/// Each check can be stopped by a refusal elsewhere on the account.
+/// Only the check sees that refusal. The work of its callers remains
+/// independent unless their own shared request meets a refusal.
+struct CheckWork {
+    own: LiveWork,
+    shared: SharedCall,
+}
+
+impl HeldModel {
+    fn watch(&mut self, target: &Target, caller: &LiveWork) -> Arc<CheckWork> {
+        let own = LiveWork::default().for_account(target.connection.account.clone());
+        let shared = SharedCall::new(&own);
+        shared.include(caller);
+        let check = Arc::new(CheckWork { own, shared });
+        self.checks.retain(|entry| entry.strong_count() > 0);
+        self.checks.push(Arc::downgrade(&check));
+        check
+    }
+}
+
+/// A check waiting for a quiet gateway or already asking questions.
+/// The record names the sessions known when the check starts. The work
+/// a request serves can still grow while that request is being prepared.
+struct Queued {
+    stop: CancellationToken,
+    work: Arc<CheckWork>,
+    sessions: Mutex<Vec<Uuid>>,
+}
+
+impl Queued {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, Vec<Uuid>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ask_for(&self, sessions: Vec<Uuid>) {
+        let mut asking = self.sessions();
+        for session in sessions {
+            if !asking.contains(&session) {
+                asking.push(session);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ApiAttempt {
     answer: Result<Option<OpenAiApi>, ProviderError>,
     asked: Instant,
-    key_generation: u64,
 }
 
 impl ApiAttempt {
-    fn new(answered: &Result<ApiAnswered, Miss>, key_generation: u64) -> Self {
+    fn new(answered: &Result<ApiAnswered, Miss>) -> Self {
         Self {
             answer: match answered {
                 Ok(answered) => Ok(Some(answered.api)),
@@ -97,54 +148,49 @@ impl ApiAttempt {
                 Err(_) => Ok(None),
             },
             asked: Instant::now(),
-            key_generation,
         }
     }
 
-    fn still_holds(&self, state: &AppState) -> bool {
-        matches!(self.answer, Ok(Some(_)))
-            || (self.asked.elapsed() < API_FAILURE_STANDS
-                && self.key_generation == state.provider_key_changes())
+    fn still_holds(&self) -> bool {
+        matches!(self.answer, Ok(Some(_))) || self.asked.elapsed() < API_FAILURE_STANDS
     }
 }
 
-fn endpoint_id(provider: &str, endpoint: &ProviderEndpointConfig) -> String {
-    serde_json::to_string(&(provider, ListingEndpoint::of(endpoint)))
-        .expect("a provider's endpoint serialises as JSON")
-}
-
-/// The checks sharing an adapter's endpoint and key. A failed key makes
-/// every pending greeting on this endpoint redundant, across model rows.
+/// A refusal concerns every waiting check on the account that sent the key.
 #[derive(Clone)]
 pub(crate) struct PendingChecks {
     checks: Arc<ModelChecks>,
-    endpoint: String,
+    account: ProviderAccount,
 }
 
 impl PendingChecks {
-    pub(crate) fn new(
-        checks: &Arc<ModelChecks>,
-        provider: &str,
-        endpoint: &ProviderEndpointConfig,
-    ) -> Self {
+    pub(crate) fn new(checks: &Arc<ModelChecks>, account: ProviderAccount) -> Self {
         Self {
             checks: Arc::clone(checks),
-            endpoint: endpoint_id(provider, endpoint),
+            account,
         }
+    }
+
+    pub(crate) fn work(&self) -> LiveWork {
+        LiveWork::current()
+            .unwrap_or_default()
+            .for_account(self.account.clone())
     }
 
     pub(crate) fn failed(&self, error: &ProviderError) {
         if error.is_key_failure() {
-            let models = self
-                .checks
-                .models
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for ((endpoint, _), model) in models.iter() {
-                if *endpoint == self.endpoint
-                    && let Some(queued) = &model.queued
+            for entries in self.checks.models.on_account(&self.account) {
+                for model in entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .values()
                 {
-                    queued.cancel();
+                    for check in model.checks.iter().filter_map(Weak::upgrade) {
+                        check.own.refused(error);
+                    }
+                    if let Some(queued) = model.queued.upgrade() {
+                        queued.stop.cancel();
+                    }
                 }
             }
         }
@@ -173,7 +219,7 @@ impl ModelChecks {
     /// `model` spoken to in the API it was found to answer since its
     /// configuration was read. What is found is held at once, and saved a
     /// moment later.
-    fn with_api_found(&self, model: Target) -> Target {
+    fn with_api_found(&self, model: Target, config: &ResolvedConfig) -> Target {
         if !model.endpoint.asks_which_api() || model.known_api().is_some() {
             return model;
         }
@@ -182,7 +228,7 @@ impl ModelChecks {
                 .as_ref()
                 .and_then(|a| a.answer.as_ref().ok().copied().flatten())
         }) {
-            Some(api) => model.with_api(api),
+            Some(api) => model.with_api(api, config),
             None => model,
         }
     }
@@ -190,33 +236,49 @@ impl ModelChecks {
     fn cancelled(&self, target: &Target) -> bool {
         self.held(target, |held| {
             held.queued
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
+                .upgrade()
+                .is_some_and(|queued| queued.stop.is_cancelled())
         })
     }
 
     fn held<T>(&self, model: &Target, change: impl FnOnce(&mut HeldModel) -> T) -> T {
-        let mut models = self.models.lock().unwrap_or_else(PoisonError::into_inner);
-        change(models.entry(model.held_as()).or_default())
+        let entries = self.models.of(model.connection.clone());
+        let mut models = entries.lock().unwrap_or_else(PoisonError::into_inner);
+        change(models.entry(model.model.provider_id.clone()).or_default())
     }
 }
 
 /// One model on the provider endpoint it is asked at.
 #[derive(Clone)]
-struct Target {
+pub(super) struct Target {
+    pub(super) connection: ModelConnection,
+    keys: ProviderKeys,
     endpoint: ProviderEndpointConfig,
     model: ModelEndpointConfig,
 }
 
 impl Target {
     /// The model `key` of `config`, where it is one that can be asked.
-    fn of(config: &ResolvedConfig, key: &str) -> Option<Self> {
-        let route =
-            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))?;
-        can_be_asked(&route.endpoint.protocol).then(|| Self {
+    async fn of(
+        config: &ResolvedConfig,
+        key: &str,
+        keys: ProviderKeys,
+    ) -> Result<Option<Self>, ProviderError> {
+        let Some(route) =
+            swage_config::resolve_provider_route(&config.models, &config.providers, Some(key))
+        else {
+            return Ok(None);
+        };
+        if !can_be_asked(&route.endpoint.protocol) {
+            return Ok(None);
+        }
+        let connection = keys.connection(route.endpoint, route.model).await?;
+        Ok(Some(Self {
+            keys,
+            connection,
             endpoint: route.endpoint.clone(),
             model: route.model.clone(),
-        })
+        }))
     }
 
     /// The same model as `config` has it now: with its own row's settings,
@@ -228,7 +290,20 @@ impl Target {
         if !super::same_target(endpoint, &self.endpoint) {
             return None;
         }
-        Some(Self::named(config, provider_id, model_id, endpoint))
+        let model = Self::named(
+            config,
+            provider_id,
+            model_id,
+            endpoint,
+            &self.connection.account,
+        );
+        let connection = ModelConnection::of(endpoint, &model, self.connection.account.key.clone());
+        Some(Self {
+            model,
+            connection,
+            keys: self.keys.clone(),
+            endpoint: endpoint.clone(),
+        })
     }
 
     fn named(
@@ -236,7 +311,8 @@ impl Target {
         provider_id: &str,
         model_id: &str,
         endpoint: &ProviderEndpointConfig,
-    ) -> Self {
+        account: &ProviderAccount,
+    ) -> ModelEndpointConfig {
         let row = config
             .models
             .every_row()
@@ -247,42 +323,68 @@ impl Target {
             .cloned()
             .unwrap_or_default();
         let listings = &config.models.listings;
-        let (checked, served_api) = listings.found_of(provider_id, endpoint, model_id);
-        Self {
-            endpoint: endpoint.clone(),
-            model: ModelEndpointConfig {
-                provider_id: provider_id.to_owned(),
-                model_id: model_id.to_owned(),
-                listed: listings
-                    .for_provider(provider_id, endpoint)
-                    .and_then(|listing| listing.models.get(model_id))
-                    .map(|model| model.listed.clone())
-                    .unwrap_or_default(),
-                checked,
-                served_api,
-                ..row
-            },
+        let (checked, served_api) = findings(config, provider_id, model_id, endpoint, account);
+        ModelEndpointConfig {
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+            listed: listings
+                .for_provider(provider_id, endpoint)
+                .and_then(|listing| listing.models.get(model_id))
+                .map(|model| model.listed.clone())
+                .unwrap_or_default(),
+            checked,
+            served_api,
+            ..row
         }
     }
 
-    fn held_as(&self) -> (String, String) {
-        (
-            endpoint_id(&self.model.provider_id, &self.endpoint),
-            self.model.model_id.clone(),
-        )
+    pub(super) async fn saved(
+        config: &ResolvedConfig,
+        provider_id: &str,
+        model_id: &str,
+        keys: ProviderKeys,
+    ) -> Result<Option<Self>, ProviderError> {
+        let Some(endpoint) = config.providers.entries.get(provider_id) else {
+            return Ok(None);
+        };
+        let identity = ModelEndpointConfig {
+            model_id: model_id.to_owned(),
+            ..Default::default()
+        };
+        let connection = keys.connection(endpoint, &identity).await?;
+        let model = Self::named(config, provider_id, model_id, endpoint, &connection.account);
+        let connection = ModelConnection::of(endpoint, &model, connection.account.key);
+        Ok(Some(Self {
+            model,
+            connection,
+            keys,
+            endpoint: endpoint.clone(),
+        }))
     }
 
     /// The API the model is known to answer: `None` where it has yet to be
     /// asked, or did not answer.
     fn known_api(&self) -> Option<OpenAiApi> {
-        self.model
-            .served_api
-            .filter(|api| api.source == CapabilitySource::Check)
-            .map(|api| api.value)
+        known_api(&self.model)
     }
 
-    fn with_api(mut self, api: OpenAiApi) -> Self {
-        serve_over(&mut self.model, api);
+    fn with_api(mut self, api: OpenAiApi, config: &ResolvedConfig) -> Self {
+        self.connection = self.connection.over(Some(api).into());
+        self.model.served_api = Some(Sourced {
+            value: api,
+            source: CapabilitySource::Check,
+        });
+        // The row may have been projected for the other API before discovery.
+        let mut selected = self.endpoint.clone();
+        selected.api = Some(api);
+        self.model.checked = findings(
+            config,
+            &self.model.provider_id,
+            &self.model.model_id,
+            &selected,
+            &self.connection.account,
+        )
+        .0;
         self
     }
 
@@ -331,12 +433,33 @@ impl Target {
     }
 }
 
-fn serve_over(model: &mut ModelEndpointConfig, api: OpenAiApi) {
-    model.served_api = Some(Sourced {
-        value: api,
-        source: CapabilitySource::Check,
-    });
-    model.checked = std::mem::take(&mut model.checked).holding_over(Some(api));
+/// A key replaced in place can leave the previous account's API and
+/// answers in the running catalogue until the next sweep.
+fn findings(
+    config: &ResolvedConfig,
+    provider_id: &str,
+    model_id: &str,
+    endpoint: &ProviderEndpointConfig,
+    account: &ProviderAccount,
+) -> (CheckedCapabilities, Option<Sourced<OpenAiApi>>) {
+    let listings = &config.models.listings;
+    if listings
+        .checks
+        .get(provider_id)
+        .is_some_and(|held| held.key != account.key)
+    {
+        (CheckedCapabilities::default(), endpoint.settled_api(None))
+    } else {
+        listings.found_of(provider_id, endpoint, model_id)
+    }
+}
+
+/// The API a check found `model` to answer.
+fn known_api(model: &ModelEndpointConfig) -> Option<OpenAiApi> {
+    model
+        .served_api
+        .filter(|api| api.source == CapabilitySource::Check)
+        .map(|api| api.value)
 }
 
 /// Whether Swage itself sends a model on `protocol` its requests.
@@ -359,8 +482,30 @@ pub(crate) async fn before_use(
     if !state.model_checks.started.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let Some(target) = Target::of(config, key) else {
-        return Ok(None);
+    let keys = ProviderKeys::for_call(state);
+    let mut revised = keys.without_stale_findings(config, key).await;
+    let current = revised.as_deref().unwrap_or(config);
+    let target = match Target::of(current, key, keys).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return Ok(None),
+        // Without its key a model cannot be asked anything. Only a request
+        // that waits for the answer fails here: any other goes on to the
+        // adapter, which says why it sent nothing and has that recorded.
+        Err(error) => {
+            let waits_for_the_api = swage_config::resolve_provider_route(
+                &current.models,
+                &current.providers,
+                Some(key),
+            )
+            .is_some_and(|route| {
+                route.endpoint.asks_which_api() && known_api(route.model).is_none()
+            });
+            return if waits_for_the_api {
+                Err(error)
+            } else {
+                Ok(revised)
+            };
+        }
     };
     let sessions = match sessions {
         Some(sessions) => sessions,
@@ -389,31 +534,40 @@ pub(crate) async fn before_use(
             causes
         }
     };
-    let served = if target.endpoint.asks_which_api() && target.known_api().is_none() {
+    // A lookup and the questions it leaves for later serve the same work.
+    let work = LiveWork::current().unwrap_or_default();
+    if target.endpoint.asks_which_api() && target.known_api().is_none() {
         // A task of its own, so that a turn stopped meanwhile leaves the
         // answer to the next.
         let asked = {
-            let (state, config, target) = (state.clone(), config.clone(), target.clone());
+            let (state, config, target) = (state.clone(), current.clone(), target.clone());
             let tracker = state.model_checks.under_way.clone();
             let sessions = sessions.clone();
-            tracker.spawn(async move { api_for_use(&state, &config, &target, sessions).await })
+            let check = state
+                .model_checks
+                .held(&target, |held| held.watch(&target, &work));
+            tracker.spawn(async move {
+                check
+                    .shared
+                    .within(api_for_use(&state, &config, &target, sessions))
+                    .await
+            })
         };
-        asked.await.ok().transpose()?.flatten().map(|api| {
-            let mut config = config.clone();
-            for model in config.models.entries.values_mut() {
+        if let Some(api) = asked.await.ok().transpose()?.flatten() {
+            let served = target.clone().with_api(api, current);
+            let current = revised.get_or_insert_with(|| Box::new(config.clone()));
+            for model in current.models.entries.values_mut() {
                 if model.provider_id == target.model.provider_id
                     && model.model_id == target.model.model_id
                 {
-                    serve_over(model, api);
+                    model.served_api = served.model.served_api;
+                    model.checked = served.model.checked.clone();
                 }
             }
-            Box::new(config)
-        })
-    } else {
-        None
-    };
-    queue(state, target, sessions);
-    Ok(served)
+        }
+    }
+    queue(state, target, sessions, &work);
+    Ok(revised)
 }
 
 /// Which API the model answers, asked once however many callers want it.
@@ -426,29 +580,28 @@ async fn api_for_use(
     let checks = &state.model_checks;
     let asking = checks.held(target, |held| Arc::clone(&held.asking_api));
     let _asking = asking.lock().await;
-    if let Some(attempt) = checks.held(target, |held| held.api.clone())
-        && attempt.still_holds(state)
-    {
-        return attempt.answer;
-    }
     // Found by an earlier run, or since the caller read its configuration.
     let saved = target.as_saved(&state.active_config());
     if let Some(api) = saved.as_ref().and_then(Target::known_api) {
         return Ok(Some(api));
     }
-    let generation = state.provider_key_changes();
-    let sent = AtomicU32::new(0);
+    if let Some(attempt) = checks.held(target, |held| held.api.clone())
+        && attempt.still_holds()
+    {
+        return attempt.answer;
+    }
+    let sent = Requests::default();
     let answered = tokio::select! {
         () = checks.stopping.cancelled() => return Ok(None),
         answered = made_for(
             MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions.iter().copied()),
             async {
                 let wording = Wording::chosen(state, config, sessions.first().copied()).await?;
-                which_api(state, config, &target.endpoint, &target.model, wording, &sent).await
+                which_api(state, &target.keys, config, &target.endpoint, &target.model, wording, &sent).await
             },
         ) => answered,
     };
-    let attempt = ApiAttempt::new(&answered, generation);
+    let attempt = ApiAttempt::new(&answered);
     checks.held(target, |held| held.api = Some(attempt.clone()));
     let failed_before = saved
         .and_then(|saved| saved.model.checked.api)
@@ -503,8 +656,7 @@ async fn keep_for(
         state,
         CheckFindings {
             provider_id: &target.model.provider_id,
-            checked_on: &target.endpoint,
-            model_id: &target.model.model_id,
+            connection: &target.connection,
             upstream,
             found,
         },
@@ -513,22 +665,23 @@ async fn keep_for(
 }
 
 /// Have what is still open about a model found out once no turn is running.
-fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
+fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>, work: &LiveWork) {
     let checks = &state.model_checks;
     if !checks.started.load(Ordering::Acquire) {
         return;
     }
     // Findings are kept for the saved provider, so nothing is asked of one
     // only a project's configuration names: it would be asked at every use.
-    let Some(target) = target.as_saved(&state.active_config()) else {
+    let config = state.active_config();
+    let Some(target) = target.as_saved(&config) else {
         return;
     };
-    let target = checks.with_api_found(target);
+    let target = checks.with_api_found(target, &config);
     let api_open = target.endpoint.asks_which_api() && target.known_api().is_none();
     let to_ask = if api_open {
         // Neither API having answered a moment ago, no question would be.
         !checks.held(&target, |held| {
-            held.api.as_ref().is_some_and(|a| a.still_holds(state))
+            held.api.as_ref().is_some_and(ApiAttempt::still_holds)
         })
     } else {
         target.questions(false).any()
@@ -537,11 +690,18 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
         return;
     }
     let Some(queued) = checks.held(&target, |held| {
-        if held.queued.is_some() {
+        if let Some(waiting) = held.queued.upgrade() {
+            waiting.work.shared.include(work);
+            waiting.ask_for(sessions);
             return None;
         }
-        let queued = CancellationToken::new();
-        held.queued = Some(queued.clone());
+        let queued = Arc::new(Queued {
+            stop: CancellationToken::new(),
+            work: held.watch(&target, work),
+            sessions: Mutex::default(),
+        });
+        queued.ask_for(sessions);
+        held.queued = Arc::downgrade(&queued);
         Some(queued)
     }) else {
         return;
@@ -556,14 +716,21 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
                 when_quiet(&state).await;
                 guard
             };
-            let _singly = queued.run_until_cancelled(wait).await?;
-            Some(check(&state, &target, false, sessions).await)
+            let _singly = queued.stop.run_until_cancelled(wait).await?;
+            let sessions = queued.sessions().clone();
+            Some(
+                queued
+                    .work
+                    .shared
+                    .within(check(&state, &target, false, sessions))
+                    .await,
+            )
         };
         let outcome = tokio::select! {
             () = checks.stopping.cancelled() => None,
             outcome = checked => outcome,
         };
-        checks.held(&target, |held| held.queued = None);
+        drop(queued);
         if let Some(Err(error)) = outcome {
             tracing::warn!(
                 provider = target.model.provider_id,
@@ -588,12 +755,14 @@ async fn when_quiet(state: &AppState) {
     }
 }
 
-/// Have checked each model a save switched on, added, or made the default
-/// or the model for light work, where it is a few of them.
-pub(crate) fn queue_newly_chosen(
+/// Have checked, for the work of `sessions` where an agent saved, each model
+/// the save switched on, added, or made the default or the model for light
+/// work, where it is a few of them.
+pub(crate) async fn queue_newly_chosen(
     state: &AppState,
     before: &ResolvedConfig,
     after: &ResolvedConfig,
+    sessions: &[Uuid],
 ) {
     let was_offered = |key: &str| {
         before
@@ -623,8 +792,16 @@ pub(crate) fn queue_newly_chosen(
             chosen.push(after);
         }
     }
-    for target in chosen.into_iter().filter_map(|key| Target::of(after, key)) {
-        queue(state, target, Vec::new());
+    if !state.model_checks.started.load(Ordering::Acquire) {
+        return;
+    }
+    let work = LiveWork::current().unwrap_or_default();
+    for key in chosen {
+        match Target::of(after, key, ProviderKeys::for_call(state)).await {
+            Ok(Some(target)) => queue(state, target, sessions.to_vec(), &work),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%key,%error,"could not read the key for a model check"),
+        }
     }
 }
 
@@ -656,9 +833,33 @@ pub async fn check_model(
                 .to_owned(),
         ));
     }
-    let target = Target::named(&config, provider_id, model_id, endpoint);
+    let target = match Target::saved(
+        &config,
+        provider_id,
+        model_id,
+        ProviderKeys::for_call(state),
+    )
+    .await
+    {
+        Ok(Some(target)) => target,
+        Ok(None) => return Err(ApiError::not_found_str("provider", provider_id)),
+        Err(error) => {
+            let mut words = error.to_string();
+            crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut words).await;
+            return Ok(ModelCheckResponse {
+                failed: Some(words),
+                through: None,
+                requests: 0,
+                failures: Vec::new(),
+            });
+        }
+    };
     let state = state.clone();
     let tracker = state.model_checks.under_way.clone();
+    let work = LiveWork::current().unwrap_or_default();
+    let requested = state
+        .model_checks
+        .held(&target, |held| held.watch(&target, &work));
     tracker
         .spawn(async move {
             let stopping = state.model_checks.stopping.clone();
@@ -666,7 +867,7 @@ pub async fn check_model(
                 () = stopping.cancelled() => {
                     Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
                 }
-                checked = check(&state, &target, true, sessions) => checked,
+                checked = requested.shared.within(check(&state, &target, true, sessions)) => checked,
             }
         })
         .await
@@ -689,6 +890,7 @@ async fn check(
             failed: None,
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     }
     let config = state.active_config();
@@ -697,155 +899,138 @@ async fn check(
             failed: Some("the provider changed before its model was checked".to_owned()),
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     };
-    let sent = AtomicU32::new(0);
-    let examined = made_for(
+    let sent = Requests::default();
+    let target = if all {
+        target
+    } else {
+        checks.with_api_found(target, &config)
+    };
+    let mut examined = Examined::new(target, all);
+    let result = made_for(
         MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions.iter().copied()),
         async {
             let wording = Wording::chosen(state, &config, sessions.first().copied()).await?;
-            Box::pin(examine(state, &config, &target, all, wording, &sent)).await
+            Box::pin(examine(state, &config, &mut examined, all, wording, &sent)).await
         },
     )
     .await;
-    let requests = sent.load(Ordering::Relaxed);
-    let (failed, through) = match examined {
-        Ok(Examined {
-            target,
-            upstream,
-            found,
-        }) => {
-            if keep_for(state, &target, upstream.as_deref(), found).await? == Kept::Superseded {
-                (
-                    Some("the provider changed during the check. Check the model again".into()),
-                    None,
-                )
-            } else {
-                (None, upstream)
-            }
-        }
-        Err(miss) => {
-            let questions = target.questions(all);
-            let found = CheckedCapabilities {
-                asked_over: target.spoken_to_in(),
-                ..questions.all_failed()
-            };
-            if questions.any() {
-                keep_for(state, &target, None, found).await?;
-            }
-            let mut words = miss.words();
-            crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut words).await;
-            (Some(words), None)
-        }
+    let mut made = sent.made();
+    for words in &mut made.failures {
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), words).await;
+    }
+    let Examined {
+        target,
+        upstream,
+        found,
+        ..
+    } = examined;
+    let kept = keep_for(state, &target, upstream.as_deref(), found).await?;
+    let failed = if kept == Kept::Superseded {
+        Some("the provider changed during the check. Check the model again".into())
+    } else if let Err(miss) = result {
+        let mut words = miss.words();
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut words).await;
+        Some(words)
+    } else {
+        None
     };
     Ok(ModelCheckResponse {
         failed,
-        through,
-        requests,
+        through: upstream,
+        requests: made.sent,
+        failures: made.failures,
     })
 }
 
+/// Keep the answers beside the connection they came from even if the
+/// next request fails. Only questions still unanswered are left failed.
 struct Examined {
     target: Target,
     upstream: Option<String>,
+    questions: Questions,
     found: CheckedCapabilities,
+}
+
+impl Examined {
+    fn new(target: Target, all: bool) -> Self {
+        let questions = target.questions(all);
+        let mut found = questions.all_failed();
+        if questions.any() {
+            found.asked_over = target.spoken_to_in();
+        }
+        Self {
+            target,
+            questions,
+            upstream: None,
+            found,
+        }
+    }
 }
 
 async fn examine(
     state: &AppState,
     config: &ResolvedConfig,
-    target: &Target,
+    examined: &mut Examined,
     all: bool,
     wording: Wording,
-    sent: &AtomicU32,
-) -> Result<Examined, Miss> {
+    sent: &Requests,
+) -> Result<(), Miss> {
     let checks = &state.model_checks;
-    let mut target = if all {
-        target.clone()
-    } else {
-        checks.with_api_found(target.clone())
-    };
+    let target = &examined.target;
     let mut greeted = None;
     if target.endpoint.asks_which_api() && (all || target.known_api().is_none()) {
-        let asking = checks.held(&target, |held| Arc::clone(&held.asking_api));
+        let asking = checks.held(target, |held| Arc::clone(&held.asking_api));
         let _asking = asking.lock().await;
-        if !all
-            && let Some(attempt) = checks.held(&target, |held| held.api.clone())
-            && attempt.still_holds(state)
-            && let Err(error) = attempt.answer
-        {
-            return Err(Miss::Key(error));
-        }
-        let generation = state.provider_key_changes();
-        let answered = which_api(
-            state,
-            config,
-            &target.endpoint,
-            &target.model,
-            wording,
-            sent,
-        )
-        .await;
-        checks.held(&target, |held| {
-            held.api = Some(ApiAttempt::new(&answered, generation))
-        });
-        keep(state, &target, None, api_finding(&answered)).await;
-        let answered = answered?;
-        target = target.with_api(answered.api);
-        greeted = Some(answered.greeted);
+        let previous = checks.held(target, |held| held.api.clone());
+        let api = if !all && let Some(attempt) = previous.filter(ApiAttempt::still_holds) {
+            let Some(api) = attempt.answer.map_err(Miss::Key)? else {
+                return Ok(());
+            };
+            api
+        } else {
+            let answered = which_api(
+                state,
+                &target.keys,
+                config,
+                &target.endpoint,
+                &target.model,
+                wording,
+                sent,
+            )
+            .await;
+            checks.held(target, |held| held.api = Some(ApiAttempt::new(&answered)));
+            keep(state, target, None, api_finding(&answered)).await;
+            let answered = answered?;
+            greeted = Some(answered.greeted);
+            answered.api
+        };
+        *examined = Examined::new(target.clone().with_api(api, config), all);
     }
-    let questions = target.questions(all);
-    let over = target.spoken_to_in();
+    let target = &examined.target;
+    if !examined.questions.any() {
+        examined.upstream = greeted.and_then(|greeted| greeted.upstream);
+        return Ok(());
+    }
     let subject = Subject::new(
         state,
+        &target.keys,
         config,
         &target.endpoint,
         &target.model,
-        over,
+        target.spoken_to_in(),
         wording,
         sent,
     );
-    if !questions.any() {
-        return Ok(Examined {
-            target,
-            upstream: greeted.and_then(|greeted: Greeted| greeted.upstream),
-            found: CheckedCapabilities::default(),
-        });
-    }
     let greeted = match greeted {
         Some(greeted) => greeted,
         None => subject.greet().await?,
     };
-    let upstream = greeted.upstream.clone();
-    let found = Examination::new(subject, greeted)
+    examined.upstream = greeted.upstream.clone();
+    Examination::new(subject, greeted)
         .await?
-        .answer(questions)
-        .await?;
-    Ok(Examined {
-        target,
-        upstream,
-        found: CheckedCapabilities {
-            asked_over: over,
-            ..found
-        },
-    })
-}
-
-#[cfg(test)]
-pub(super) mod tests {
-    use super::*;
-
-    pub(in crate::settings::model_check) struct Asked(Target);
-
-    pub(in crate::settings::model_check) fn target(config: &ResolvedConfig, key: &str) -> Asked {
-        Asked(Target::of(config, key).unwrap())
-    }
-
-    pub(in crate::settings::model_check) async fn api_for_use(
-        state: &AppState,
-        config: &ResolvedConfig,
-        asked: &Asked,
-    ) -> Result<Option<OpenAiApi>, ProviderError> {
-        super::api_for_use(state, config, &asked.0, Vec::new()).await
-    }
+        .answer(examined.questions, &mut examined.found)
+        .await
 }

@@ -12,7 +12,7 @@ import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListRespons
 import type { SendRunAgainRequest } from "../protocol/SendRunAgainRequest";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
 import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
-import { gatewayRequestInit } from "../protocol/client";
+import { gatewayRequestInit, SECRET_VERSION_HEADER, SEPARATE_LOGIN_HEADER } from "../protocol/client";
 import { ApiError } from "./error";
 
 let baseUrl = "";
@@ -125,13 +125,13 @@ export async function rejectPendingAction(
 
 /** Add without answering a question, including one arriving during an unlock. */
 export async function createSeparateLogin(body: CreateSecretRequest): Promise<void> {
-  await request("/api/secrets", "POST", body, { "X-Swage-Separate-Login": "1" });
+  await request("/api/secrets", "POST", body, { [SEPARATE_LOGIN_HEADER]: "1" });
 }
 
 /** The generated changeSecret call cannot send the version the edit was based on. */
 export async function changeLogin(current: SecretResponse, body: ChangeSecretRequest): Promise<SecretResponse> {
   const response = await request(`/api/secrets/${encodeURIComponent(current.id)}/details`, "PUT", body, {
-    "X-Swage-Secret-Version": current.updated_at,
+    [SECRET_VERSION_HEADER]: current.updated_at,
   });
   return response.json() as Promise<SecretResponse>;
 }
@@ -154,8 +154,7 @@ export async function stopScheduleScript(scheduleId: string): Promise<void> {
 }
 
 /** Send again what a run could not send: to the one destination at a position, or to each marked as next. */
-export async function sendScheduleRunAgain(scheduleId: string, runId: string, destination?: number): Promise<void> {
-  const body: SendRunAgainRequest = { destination };
+export async function sendScheduleRunAgain(scheduleId: string, runId: string, body: SendRunAgainRequest): Promise<void> {
   await request(`/api/schedules/${scheduleId}/runs/${runId}/send`, "POST", body);
 }
 

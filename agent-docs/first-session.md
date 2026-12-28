@@ -24,10 +24,13 @@ curl -X POST http://127.0.0.1:3000/api/turns \
 ```
 
 `POST /api/turns` needs `conversation_id` and `message`; `thread_id`, `model`,
-`attachments` and `output_schema` are optional. It answers `202` with a
-`turn_id`; poll `GET /api/turns/{turn_id}` until `state` is none of `queued`,
-`pending`, `processing`, `awaiting_approval` and `delegating`. The turn runs
-unattended. To read the reply as it streams, see [Stream a conversation's
+`attachments`, `output_schema`, `compaction_focus` (what a summary of earlier
+messages should keep to) and `retry_of` (the failed turn whose request this
+sends again, with the same `message` and `attachments`) are optional. It
+answers `202` with a `turn_id`; poll `GET /api/turns/{turn_id}` until `state`
+is none of `queued`, `pending`, `processing`, `awaiting_approval` and
+`delegating`. The turn runs unattended. To read the reply as it streams, see
+[Stream a conversation's
 events](interfaces-and-tooling.md#stream-a-conversations-events).
 
 The web UI opens on **Sessions** with a new session ready to write: a
@@ -42,22 +45,26 @@ files. The session can remain even if the import skips every file. **New
 topic…** in the **Topic** list, and **New topic** under **Topics** in
 Settings, create a topic (`POST /api/topics`) without starting a session.
 
-`GET /api/sessions` lists recent sessions across scopes by their latest
-user or assistant message. It excludes `memory_curation` sessions without
-an `attended_session_id`. Each preview shows the latest user or assistant message (tool and
-system messages never replace the preview). Automated sessions are grouped
-beneath their source (`entries[].automated` under a `conversation`,
-`schedule` or `workflow_run` source). `?topic_id=`
-narrows the list to a topic; `?archived=` (boolean) lists the sessions the
-inactivity sweep has hidden (`[sessions] archive_after_days`, default 7;
-a turn on an archived session unarchives it). An archived conversation
-stays in the default list, as the `source` of its entry, while an automated
-session it heads is not archived.
-Every session records its
-origin (`SessionOrigin`: `direct`, `schedule_run`, `workflow_worker`,
-`delegation`, `memory_curation`).
-Selecting an entry resumes it (`/conversations/{id}`, or
-`/conversations/{id}/surfaces/{surface_id}` with a surface open).
+`GET /api/sessions` lists recent sessions across scopes by their latest user
+or assistant message. It excludes `memory_curation` sessions without an
+`attended_session_id`. Each preview shows the latest user or assistant message
+(tool and system messages never replace the preview). Automated sessions are
+grouped beneath their source (`entries[].automated` under a `conversation`,
+`schedule` or `workflow_run` source). A session carries `agent_display_name`,
+and a workflow's worker also `workflow_worker`: its run's `run_id`, `run_name`
+and `run_given`, and the `label` the run gave its current or last work.
+`?topic_id=` narrows the list to a
+topic; `?archived=` (boolean) lists the sessions the inactivity sweep has
+hidden (`[sessions] archive_after_days`, default 7; a turn on an archived
+session unarchives it). An archived conversation stays in the default list, as
+the `source` of its entry, while an automated session it heads is not
+archived. Every session records its origin (`SessionOrigin`: `direct`,
+`schedule_run`, `workflow_worker`, `delegation`, `memory_curation`). Selecting
+an entry whose source is a `conversation`, or an automated session in a group,
+opens it (`/conversations/{id}`, or
+`/conversations/{id}/surfaces/{surface_id}` with a surface open). A
+`workflow_run` source opens `/workflow-runs/{id}`, and a `schedule` source
+only opens or folds its group.
 
 ## Topics
 
@@ -84,20 +91,20 @@ Renaming a topic preserves its slug and data directory.
 Deleting a session removes the folders that are its own
 (`removal/folders.rs`): that scratch directory, and the `delegation-<id>`
 directory a delegated session's tool output went to. Both deletes read them
-before the rows go and remove them after, and answer with
-`folders_removed` and `folders_kept`, each kept folder with its reason. A
-folder stays where a topic's attachment is inside it or holds it, where a
-remaining session's worker placement names a place in it, where a remembered
-answer not scoped to a deleted session allows a location in it, where a link
-stands in its place, or where something is mounted in it, which on Linux is
-read from `/proc/self/mountinfo` so that a folder bound from the same
-filesystem counts. A link
-inside a removed folder is unlinked and never followed. A helper without a workspace or placement
-works in its own recorded output directory across calls. Deleting a topic
-lists remaining work folders (including schedule scripts) under
-`scratch/topics/<slug>/sessions` and the topic's own directory
-`topics/<slug>` in `folders_kept`. Its settings, agents and memory stay
-there. New topics skip slugs already on disk.
+before the rows go and remove them after, and answer with `folders_removed`
+and `folders_kept`, each kept folder with its reason. A folder stays where one
+of these is inside it or holds it: a topic's attachment, a place a remaining
+session's worker placement names, or a location a remembered answer allows,
+unless that answer is scoped to a deleted session. It also stays where a link
+stands in its place, where something is mounted in it (read from
+`/proc/self/mountinfo`, so a folder bound from the same filesystem counts),
+and where Swage could not check, read or remove it. A link inside a removed
+folder is unlinked and never followed. A helper without a workspace or
+placement works in its own recorded output directory across calls. Deleting a
+topic lists remaining work folders (including schedule scripts) under
+`scratch/topics/<slug>/sessions` and the topic's own directory `topics/<slug>`
+in `folders_kept`. Its settings, agents and memory stay there. New topics skip
+slugs already on disk.
 
 Each deleted session is announced with `session_updated` once its row is
 gone, for a topic's deletion as for a session's own. A page open on one reads
@@ -153,19 +160,24 @@ writes; `[]` also means read only). A topic's first attachment
 becomes its default; set `set_as_default: true` to make a later one the
 default in its place.
 
-Attaching a folder trusts it: the file tools can work in it from the
-agent's next call, a running turn included, and its workspace guidance
-applies from the next turn. An untrusted attachment grants no file access
-and contributes no `AGENTS.md`. Revoking trust applies from the next turn: a
-turn already running keeps the folder for its file tools until it ends,
-while its sandboxed commands lose it at once. A read-only attachment still
-blocks writes where it governs the path. A deeper trusted writable attachment can grant writes inside
-its own root. The nearest attachment decides for a delegated worker's `cwd` too, at every further
-hand-over (`TrustedWorkspacePolicy::nearest_attachment_allows_write`). Revocation keeps the access mode and attachment. Detach
-clears active references to it. Later turns use the remaining default
-attachment if eligible, or session scratch
-if none is eligible. A running turn whose working attachment is revoked or
-detached has its next sandboxed command refused.
+Attaching a folder trusts it: the file tools can work in it from the agent's
+next call, a running turn included, and its workspace guidance applies from
+the next turn. An untrusted attachment grants no file access and contributes
+no `AGENTS.md`. Revocation takes effect for file tools and sandboxed commands
+at their next call, including in a running turn. A read-only attachment still
+blocks writes where it governs the path: by the file tools under every
+preset, and by a command only while the turn is sandboxed (not under `unrestricted`, nor with
+`sandbox.enabled` false). A deeper trusted writable attachment can grant
+writes inside its own root. The nearest attachment decides for a delegated
+worker's `cwd` too, at every further hand-over
+(`TrustedWorkspacePolicy::nearest_attachment_allows_write`). Revocation keeps
+the access mode and attachment. Detach clears active references to it. Later
+turns use the remaining default attachment if eligible, or session scratch if
+none is eligible. Revoking or detaching the working attachment removes its
+grant. A trusted parent folder or a separate answer can still cover the
+working directory. With read access alone, sandboxed commands can continue
+there but cannot write there. Without read access the next sandboxed command
+is refused. File tools need fresh permission for paths no grant covers.
 
 ## Start a conversation with a chosen agent
 

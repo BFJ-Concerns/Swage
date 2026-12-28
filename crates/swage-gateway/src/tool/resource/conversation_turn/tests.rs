@@ -197,6 +197,15 @@ async fn an_agent_cannot_send_or_run_a_control_in_its_own_work() {
                 "id": conversation, "message_id": message_id, "plugin": "any", "control": "any",
             }, "body": {"revision": 0}}),
         ] {
+            let refused = super::super::tests::put_to_the_person(
+                &state,
+                session_id,
+                "conversation_turn",
+                call.clone(),
+            )
+            .await
+            .expect_err("nobody is asked to allow it");
+            assert!(refused.contains("belongs to your own work"), "{refused}");
             let error = tool
                 .execute(call.clone(), &context)
                 .await

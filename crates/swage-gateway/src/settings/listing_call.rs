@@ -6,9 +6,10 @@ use std::sync::Arc;
 use reqwest::header::HeaderValue;
 use swage_outbound_tls::ConnectFailure;
 use swage_provider::CallWrapper;
-use swage_provider::call_wrapper::{SendError, stopped_in};
+use swage_provider::call_wrapper::{ConnectionStage, SendError, stopped_in};
 
 use crate::error::ApiError;
+use crate::provider_standing::ListingOutcome;
 
 /// The longest a model listing may take, from its first request to its
 /// last reply read to the end: every page, and for a wrapped listing the
@@ -26,6 +27,19 @@ pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
     )
 }
 
+/// How long a listing waits for its connection, apart from its reply, so that
+/// a server that is slow to list its models is not taken for one that is not
+/// there.
+const CONNECTING_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A listing asked of an endpoint that could not be connected to.
+pub(super) fn unreachable(message: impl Into<String>) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderUnreachable,
+        message,
+    )
+}
+
 /// A listing `endpoint` would not give because it did not take the request
 /// as authorised (`status`), whether it refuses the key it was sent or was
 /// sent none and wants one. It is told apart from every other failure,
@@ -39,6 +53,55 @@ pub(super) fn key_refused(endpoint: &str, status: impl std::fmt::Display) -> Api
              wants one and was sent none ({status})"
         ),
     )
+}
+
+/// A listing `endpoint` keeps from the key it was sent, which may still run
+/// its models.
+pub(super) fn listing_withheld(endpoint: &str, reason: &str) -> ApiError {
+    listing_failure(format!(
+        "{endpoint} does not let this key list its models ({reason}). The key may still \
+         run them: add the ones you use by their ids"
+    ))
+}
+
+/// The failure of a call that what stands around it stopped, which says
+/// nothing of whether any other call would be.
+fn call_stopped(provider_id: &str, reason: String) -> swage_core::ProviderError {
+    swage_core::ProviderError::CallStopped {
+        provider: provider_id.to_owned(),
+        reason,
+        sent: false,
+    }
+}
+
+/// What a listing's `outcome` says of sending the provider a message.
+/// `agent_address` says that an agent set the provider's address, whose every
+/// call is stopped where the address is not public
+/// ([`swage_provider::endpoint_reach`]).
+pub(super) fn outcome<T>(listing: &Result<T, ApiError>, agent_address: bool) -> ListingOutcome {
+    use swage_core::{GatewayError, ProviderError};
+    use swage_protocol::client::error::ErrorCode;
+
+    let error = match listing {
+        Ok(_) => return ListingOutcome::Read,
+        Err(error) => error,
+    };
+    match error.cause() {
+        Some(GatewayError::Provider(ProviderError::HttpError { status: 403, .. })) => {
+            return ListingOutcome::Forbidden;
+        }
+        Some(GatewayError::Provider(ProviderError::CallStopped { .. })) if !agent_address => {
+            return ListingOutcome::Failed;
+        }
+        _ => {}
+    }
+    match error.code() {
+        ErrorCode::ProviderRefusedKey => ListingOutcome::KeyRefused,
+        ErrorCode::ProviderKeyUnavailable => ListingOutcome::KeyUnread,
+        // Swage would not send the request, or could not deliver it.
+        ErrorCode::ValidationError | ErrorCode::ProviderUnreachable => ListingOutcome::NotReached,
+        _ => ListingOutcome::Failed,
+    }
 }
 
 /// Where a listing goes and what stands around it.
@@ -112,7 +175,11 @@ impl ListingCall {
         follows: impl Fn() -> reqwest::redirect::Policy,
     ) -> Result<reqwest::Client, ApiError> {
         swage_provider::http::build_client_for(url.as_str(), |builder| {
-            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder, follows())
+            swage_provider::http::under_wrapper(
+                self.wrapper.as_ref(),
+                builder.connect_timeout(CONNECTING_TIME_LIMIT),
+                follows(),
+            )
         })
         .map_err(|reason| {
             ApiError::validation(format!(
@@ -145,7 +212,8 @@ impl ListingCall {
             .await
             .map_err(|_| listing_failure(self.out_of_time()))?
             .map_err(|error| match error {
-                SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason)),
+                SendError::Stopped(stopped) => ApiError::validation(self.stopped(&stopped.reason))
+                    .caused_by(call_stopped(&self.provider_id, stopped.reason)),
                 SendError::ReplyStopped(stopped) => listing_failure(self.stopped(&stopped.reason)),
                 SendError::Redirect { status, .. } => listing_failure(format!(
                     "model discovery at {} returned a redirect (HTTP {status})",
@@ -158,13 +226,21 @@ impl ListingCall {
                 SendError::Withdrawn { sent: false, .. } => ApiError::validation(format!(
                     "model discovery at {} was withdrawn before it was sent",
                     self.endpoint
-                )),
+                ))
+                .caused_by(call_stopped(&self.provider_id, "withdrawn".to_owned())),
                 failure @ SendError::AfterRedirect(_) => listing_failure(format!(
                     "model discovery at {} failed: {}",
                     self.endpoint,
                     swage_core::ProviderError::from(failure)
                 )),
                 SendError::Transport(error) => self.failed(error),
+                SendError::Connection(error) if error.stage == ConnectionStage::Opening => {
+                    unreachable(format!(
+                        "model discovery at {} failed: {}",
+                        self.endpoint,
+                        error.without_url()
+                    ))
+                }
                 SendError::Connection(error) => listing_failure(format!(
                     "model discovery at {} failed: {}",
                     self.endpoint,
@@ -242,14 +318,81 @@ impl ListingCall {
         }
     }
 
+    /// Check every page before decoding it. Google may omit models on
+    /// an empty page, so an error envelope would otherwise pass as empty.
+    pub(super) async fn page<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        keyed: bool,
+    ) -> Result<T, ApiError> {
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(self.failed_status(response, keyed).await);
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|error| self.unreadable(error))?;
+        if let Some(error) = swage_provider::http::reply_error(&body) {
+            if swage_provider::http::identifies_key_failure(error) {
+                return Err(key_refused(
+                    &self.endpoint,
+                    "the provider reported an authentication error",
+                ));
+            }
+            if error["code"] == 403
+                || error["code"] == "403"
+                || error["status"] == "PERMISSION_DENIED"
+            {
+                return Err(self.forbidden(keyed, "permission denied"));
+            }
+            return Err(listing_failure(format!(
+                "model discovery at {} returned an error instead of a list of models",
+                self.endpoint
+            )));
+        }
+        serde_json::from_value(body).map_err(|_| {
+            listing_failure(format!(
+                "model discovery at {} answered with an unreadable listing",
+                self.endpoint
+            ))
+        })
+    }
+
+    fn forbidden(&self, keyed: bool, reason: &str) -> ApiError {
+        if keyed {
+            listing_withheld(&self.endpoint, reason)
+        } else {
+            key_refused(&self.endpoint, reason)
+        }
+        .caused_by(swage_core::ProviderError::HttpError {
+            status: 403,
+            body: String::new(),
+        })
+    }
+
     /// A reply with a failure status. Its body is read so that what stands
     /// around the call reads it whole, and may stop the call there, and
     /// where the status alone does not say whether the key is what the
     /// endpoint refused ([`swage_provider::http::key_refused`]). None of it is
-    /// repeated in the error.
-    pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
+    /// repeated in the error. `keyed` says whether a key was sent: one that is
+    /// forbidden the listing may still run models, and an endpoint that forbids
+    /// it to a request with no key asks for one.
+    pub(super) async fn failed_status(&self, response: reqwest::Response, keyed: bool) -> ApiError {
         let status = response.status();
-        let said = if status == reqwest::StatusCode::BAD_REQUEST
+        // Also inspect a JSON error returned by a proxy under another
+        // status, without waiting for an unrelated server failure body.
+        let json = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        let said = if (json && status != reqwest::StatusCode::UNAUTHORIZED)
+            || matches!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::FORBIDDEN
+            )
             || swage_provider::http::reply_is_wrapped(&response)
         {
             match swage_provider::http::failure_text(response, &self.address).await {
@@ -259,8 +402,11 @@ impl ListingCall {
         } else {
             String::new()
         };
-        if swage_provider::http::key_refused(status.as_u16(), &said, true) {
+        if swage_provider::http::key_refused(status.as_u16(), &said) {
             return key_refused(&self.endpoint, format_args!("HTTP {status}"));
+        }
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return self.forbidden(keyed, &format!("HTTP {status}"));
         }
         listing_failure(format!(
             "model discovery at {} returned HTTP {status}",
@@ -271,14 +417,20 @@ impl ListingCall {
     /// A request that got no reply: no connection to the endpoint could be
     /// made, which way being said, or one that was made failed.
     fn failed(&self, error: reqwest::Error) -> ApiError {
-        let why = match ConnectFailure::beneath(&error) {
-            Some(why) => why.to_string(),
-            None => error.without_url().to_string(),
+        let failed = |why: &dyn std::fmt::Display| {
+            format!("model discovery at {} failed: {why}", self.endpoint)
         };
-        listing_failure(format!(
-            "model discovery at {} failed: {why}",
-            self.endpoint
-        ))
+        if let Some(why) = ConnectFailure::beneath(&error) {
+            return unreachable(failed(why));
+        }
+        // The connection was given up on, which no connector put in words.
+        if error.is_connect() {
+            return unreachable(failed(&format_args!(
+                "it did not answer within {} seconds",
+                CONNECTING_TIME_LIMIT.as_secs()
+            )));
+        }
+        listing_failure(failed(&error.without_url()))
     }
 
     fn stopped(&self, reason: &str) -> String {
@@ -405,7 +557,7 @@ mod tests {
             .client(&failing, reqwest::redirect::Policy::default)
             .unwrap();
         let response = call.send(client.get(failing)).await.unwrap();
-        let error = call.failed_status(response).await;
+        let error = call.failed_status(response, true).await;
         assert!(
             error.to_string().contains("was stopped: PROBE-BODY-STOP"),
             "{error}"
@@ -480,6 +632,51 @@ mod tests {
         }
     }
 
+    /// Stops every call it is asked about.
+    #[derive(Debug)]
+    struct Stops;
+
+    #[async_trait]
+    impl CallWrapper for Stops {
+        async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            Err(CallStopped {
+                provider: call.provider,
+                reason: "no listings".to_owned(),
+            })
+        }
+    }
+
+    /// A plugin may stop a listing and let messages go. An address an agent
+    /// set is refused for both alike.
+    #[tokio::test]
+    async fn a_stopped_listing_tells_against_the_provider_only_where_its_address_is_refused() {
+        use swage_config::EndpointChosenBy::{Agent, Person};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url =
+            reqwest::Url::parse(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
+        let app = axum::Router::new().fallback(|| async { "{\"data\":[]}" });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (chosen_by, wrapper) in [
+            (Person, Some(Arc::new(Stops) as Arc<dyn CallWrapper>)),
+            (Agent, None),
+        ] {
+            let around = swage_provider::endpoint_reach::around_calls(chosen_by, wrapper);
+            let call = ListingCall::new("hosted", &url, url.as_str(), around);
+            let client = call
+                .client(&url, reqwest::redirect::Policy::default)
+                .unwrap();
+            let listing = call.send(client.get(url.clone())).await;
+            let said = outcome(&listing, chosen_by == Agent);
+            assert_eq!(
+                matches!(said, ListingOutcome::NotReached),
+                chosen_by == Agent
+            );
+        }
+        server.abort();
+    }
+
     /// Lets every request go once its time has passed.
     #[derive(Debug)]
     struct Busy(std::time::Duration);
@@ -515,7 +712,12 @@ mod tests {
             .client(&url, reqwest::redirect::Policy::default)
             .unwrap();
         let started = std::time::Instant::now();
-        let error = call.send(client.get(url)).await.unwrap_err().to_string();
+        let listing = call.send(client.get(url)).await;
+        assert!(
+            matches!(outcome(&listing, false), ListingOutcome::Failed),
+            "a slow listing says nothing of whether messages are answered"
+        );
+        let error = listing.unwrap_err().to_string();
         assert!(
             error.contains("gave no listing within 0.25 seconds"),
             "{error}"
@@ -749,7 +951,7 @@ mod tests {
         let response = call.send(client.get(url)).await.unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            call.failed_status(response),
+            call.failed_status(response, true),
         )
         .await
         .expect("listing failure settles before the body ends");
@@ -835,7 +1037,7 @@ mod tests {
                     .client(&url, reqwest::redirect::Policy::default)
                     .unwrap();
                 let response = call.send(client.get(url)).await.unwrap();
-                let error = call.failed_status(response).await;
+                let error = call.failed_status(response, true).await;
                 let seen = seen.lock().unwrap().join("");
                 assert!(
                     seen.contains("no listing at /"),

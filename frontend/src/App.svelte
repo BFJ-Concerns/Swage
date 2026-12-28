@@ -303,12 +303,15 @@
     // record says that a message sent before a reconnect did not arrive.
     const turnEnded = event.type === "turn_complete" || event.type === "output_schema_failed" ||
       event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted";
+    // An error can also end a send the gateway never said it held, and
+    // nothing further need come of that one.
+    const endedNow = endedUnheld(conversationId).some((id) => !endedBefore.has(id));
     // A reply to one member of a batch says nothing about a neighbour
     // refused while this page was away. Check every send still unsettled.
-    if (turnEnded && streamingStore.adriftSends(conversationId).length > 0) {
+    if ((turnEnded || (endedNow && event.type === "error")) && streamingStore.adriftSends(conversationId).length > 0) {
       lookForWhatIsKept(conversationId);
     }
-    if (recordedEnding && endedUnheld(conversationId).some((id) => !endedBefore.has(id))) {
+    if (recordedEnding && endedNow) {
       // The gateway may never have stored the message this turn was for, so
       // no record of its ending need come: the message is looked for instead.
       recoveringTurns.delete(conversationId);
@@ -753,7 +756,7 @@
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
     // The library's address names the session it adds to, open here or not.
-    // Where it is not open, the library stays in view and the new draft
+    // The library stays in view even if the session was open. The new draft
     // does not, so the person is told where their words went.
     const namedByLibrary = currentRoute.library && currentRoute.librarySessionId === id;
     if (rescuing.has(id) || rescueFailed.includes(id)) return;
@@ -771,7 +774,7 @@
         rescueFailed = [...rescueFailed, id];
         return;
       }
-      if (!inViewHere && rescuedCount > 0) {
+      if ((!inViewHere || namedByLibrary) && rescuedCount > 0) {
         rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];
       }
       // A tab may have handed over more sends while IndexedDB was busy.

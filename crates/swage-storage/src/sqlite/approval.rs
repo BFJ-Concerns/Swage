@@ -425,17 +425,18 @@ pub(super) fn every_remembered_answer(
 }
 
 /// Write what the remembered answer `id` allows, which names the same thing
-/// as before under another name.
+/// as before under another name, unless another answer kept for the same place
+/// allows exactly that. Says whether it was written.
 pub(super) fn store_answers_subject(
     conn: &rusqlite::Connection,
     id: Uuid,
     subject: &QuestionSubject,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE remembered_answers SET subject = ?2 WHERE id = ?1",
+) -> rusqlite::Result<bool> {
+    let written = conn.execute(
+        "UPDATE OR IGNORE remembered_answers SET subject = ?2 WHERE id = ?1",
         params![id.to_string(), to_json_text(subject)?],
     )?;
-    Ok(())
+    Ok(written > 0)
 }
 
 /// Delete a remembered answer and record that it was forgotten, in the

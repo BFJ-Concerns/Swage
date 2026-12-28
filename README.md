@@ -18,9 +18,9 @@ a Svelte 5 web UI and an Electron desktop shell.
 > - **Upgrades keep your data between releases, not between builds.**
 >   Releases that share a 0.x number form a line. Upgrading to a later
 >   release of the same line, or into the next line, keeps a data root's
->   stored data and configuration; from further back, upgrade through a
->   release of each line in between. A data root made by 0.0.1 is not
->   carried. A build of main between releases may refuse a data root an
+>   stored data and configuration. From further back it may open too; where
+>   it does not, the refusal names the releases it opens from. A data root
+>   made by 0.0.1 is not carried. A build of main between releases may refuse a data root an
 >   earlier build made, and leaves it as it was. A release's notes name
 >   anything it could not carry and any setting it no longer accepts. APIs
 >   change without deprecation periods.
@@ -57,7 +57,7 @@ a Svelte 5 web UI and an Electron desktop shell.
 | **Providers** | Anthropic, OpenAI Chat Completions and Responses, Google, OpenRouter and plugin adapters; the installed Codex, Antigravity and Claude Code programs, each on its own sign-in; retries; interactive turns honour the selected model's provider; per-model reasoning effort, and how far a model's earlier reasoning is sent back to it |
 | **Tools** | File read/write/edit/search, shell, URL fetch, web search¹, a Chromium browser¹, Python execution¹, memory, a knowledge base with citations, schedules, workflows, and agent-built *surfaces* |
 | **Safety** | Per-tool permissions with interactive approvals, grants that narrow as work is delegated, per-turn bubblewrap sandboxing with Landlock on supported kernels, and credential leak detection with redaction |
-| **Workflows** | A JavaScript workflow engine (V8, one isolate per run) whose runs are journalled: a run interrupted by a crash or restart replays and carries on. Token budgets per provider route, durable parking on long timers, and runs that pause on a decision until an agent answers it |
+| **Workflows** | A JavaScript workflow engine (V8, one isolate per run) whose runs are journalled: a run interrupted by a crash or restart replays and carries on. Token budgets per provider route, durable parking on long timers, and runs that pause on a decision until you or an agent answers it |
 | **Automation** | Schedules that start or continue sessions and can run a script first or alone, external channels (Telegram¹), delivery targets, and remote *devices* that dial in and execute tools on other machines |
 | **Context** | Scriptable context assembly, compaction, and recovery for sessions that keep failing: separate readers diagnose what went wrong and the session continues from their notes |
 | **Interfaces** | Web UI, desktop shell and CLI; a wire contract defined once in Rust and projected to TypeScript, JSON Schema and OpenAPI |
@@ -98,24 +98,12 @@ recipes run this step automatically. The manifest pins an archive only for
 `x86_64-unknown-linux-gnu`. To try compiling V8 for another target, see
 [Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source).
 
-The `PATH` change applies to this terminal only. In each new terminal,
-repeat the `export PATH` command from the repository root. Examples using
+The `PATH` change applies to this terminal only. In each new terminal, repeat
+the `export PATH` command from the repository root. Examples using
 `./target/debug/swage` also assume the repository root. To keep a release
-build with the web UI in it in `~/.local/bin`, run `just install`; see
-[Install a build](docs/interfaces-and-tooling.md#install-a-build).
-
-Testing the source build needs the [just command runner](https://just.systems/)
-and, for the default Rust runner, [cargo-nextest](https://nexte.st/docs/installation/).
-From the repository root, run:
-
-```bash
-just test
-# or, without cargo-nextest:
-SWAGE_TEST_RUNNER=cargo just test
-```
-
-See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
-for the desktop and browser prerequisites.
+build with the web UI in it in `~/.local/bin`, run `just install`, which needs
+the [just command runner](https://just.systems/); see [Install a
+build](docs/interfaces-and-tooling.md#install-a-build).
 
 Start the gateway; it can run before a provider is configured. To try
 Swage without touching a real installation, start it with `SWAGE_HOME`
@@ -139,17 +127,17 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    offers an OpenAI-style API. Swage finds out which of OpenAI's APIs each
    model answers. For an OpenAI-family proxy, fill in its **Base URL**,
    including its API prefix such as `/v1`; other protocols use different paths
-   (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)).
-   For **OpenAI compatible**, enter a provider name and URL, then choose
-   **Connect** to open its fields.
+   (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)). For
+   **OpenAI compatible**, enter a provider name and URL, then choose **Add
+   this provider** to open its fields.
 2. The provider you added is open, with its **Base URL** first and its
    **API key** below. Paste the provider key into **API key** and wait for
    the saved notice: the field then says the key is stored, under a name
-   taken from the provider such as “OpenAI API key”. Settings stores an
-   encrypted governed secret and writes `api_key_secret_ref`; no key export
-   is needed. If the provider refuses the key, the field says so, and a new
-   key goes in the same field. On a later visit each provider is a closed
-   heading that opens when you choose it.
+   taken from the provider such as “OpenAI API key”. Swage stores the key
+   encrypted, and you need no environment variable for it. If the provider
+   refuses the key, the field says so, and a new key goes in the same field.
+   On a later visit each provider is a closed heading that opens when you
+   choose it.
 3. Once the provider is saved, Swage reads its model listing and offers
    every chat model it names, each on a row that opens with a switch: on,
    the model is offered wherever a model is chosen. Until you choose a
@@ -205,15 +193,18 @@ another destination, or `--foreground` to keep it attached:
 The CLI finds the running gateway through a metadata file: under
 `$SWAGE_HOME/run/` when `SWAGE_HOME` is set, otherwise under
 `$XDG_RUNTIME_DIR/swage/`, falling back to `~/.swage/run/`. Run `stop` with
-the same environment you started with. When
-the gateway is the main process of a systemd service, `gateway restart`
-restarts that service and waits for the new process to answer its health
-endpoint. Before stopping the gateway, a restart checks that the next
-start points to the directory the running gateway holds, recognises the
-store and can read any provider placement file. Keep the path and service
-configuration stable while systemd starts the replacement. A service
-restart refuses `--host`, `--port`, `--foreground` and
-`--log-file`, which belong in the service's own configuration. It waits
+the same environment you started with. When the gateway is the main process of
+a systemd service, `gateway restart` restarts that service and waits for the
+new process to answer its health endpoint. Before stopping the gateway, a
+restart checks that the next start points to the directory the running gateway
+holds, recognises the store and can read any provider placement file. Keep the
+path and service configuration stable while systemd starts the replacement.
+The unit's `ExecStart` must run the gateway directly, and the restart is
+refused for a unit that sets another start or stop command or changes which
+files the service sees ([Restarting a systemd
+service](docs/interfaces-and-tooling.md#restarting-a-systemd-service) lists
+the settings). A service restart refuses `--host`, `--port`, `--foreground`
+and `--log-file`, which belong in the service's own configuration. It waits
 longer while the restarted gateway carries its store forward.
 
 When the store was made by an earlier release this build carries forward
@@ -271,7 +262,9 @@ You can select **Ask me before it changes anything** with any of the four.
 The `require_approval` list starts empty. Tools you add to it wait for your
 yes unless you choose **No limits** or skip questions. Work nobody attends
 leaves its questions with you. If you set up a request judge, it decides
-requests for locations outside the agent's grants in unattended work.
+requests for locations outside the agent's grants in unattended work (see
+[Requests beyond the
+grants](docs/agents-and-permissions.md#requests-beyond-the-grants)).
 [Agents and permissions](docs/agents-and-permissions.md#permission-presets)
 covers the presets, what the sandbox confines, and how approvals work.
 
@@ -290,17 +283,10 @@ These register or work only when their prerequisite is present:
 ### Voice
 
 Speech transcription and synthesis are optional. They need a provider with
-OpenAI's audio API, such as OpenAI or OpenRouter, plus a model for each, set in
-`config.toml` or under **Settings → Voice**. It need not be the provider of
-your default model. Where more than one of your providers could serve voice,
-name the one to use:
-
-```toml
-[voice]
-provider = "openai"
-transcription_model = "whisper-1"
-speech_model = "tts-1"
-```
+OpenAI's audio API, such as OpenAI or OpenRouter, plus a model for each, set
+in `config.toml` or under **Settings → Voice**. It need not be the provider of
+your default model. See [Voice
+configuration](docs/agents-and-permissions.md#voice-configuration).
 
 ### Where things live
 
@@ -310,6 +296,13 @@ uses `$XDG_RUNTIME_DIR/swage/metadata.json`. See [Lifecycle](#lifecycle) for the
 order. The data root contains:
 
 - `config.toml` — providers, models, sandboxing and platform settings.
+- `provider-calls.toml` and `service.json` — which plugins stand around
+  provider calls, and the address saved for the gateway to listen on, where
+  you have set them.
+- `gateway-token` — the token paired clients hold.
+- `secrets/managed-secret.key` — the key to the secrets kept in `swage.db`,
+  your provider keys among them. Back it up with the database: neither is of
+  use without the other.
 - `AGENTS.md` and `instructions/*.md` — operator guidance read into every
   turn, layered after the built-in orientation. Workspaces may carry their own
   `AGENTS.md`.
@@ -320,14 +313,14 @@ order. The data root contains:
   agent overlays, memory and knowledge base.
 - `scratch/` — working directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
-  knowledge base and workflow runs. A store already in this build's form
-  opens as it is, whichever build made it. A store made by a release this
-  build upgrades from, as `CHANGELOG.md` lists them, opens with all its
-  data, converted to this build's form where it needs to be. A conversion
-  that fails or is cut off leaves the store as it was, so the next start
-  tries again. Any other store is refused and left untouched, and the refusal
-  says which release the store comes from, as far as this build knows, and
-  what to do. One gateway, or one start, holds a data root at a time.
+  knowledge base and workflow runs. A store already in this build's form opens
+  as it is, whichever build made it. A store made by a release this build
+  upgrades from opens with all its data, converted to this build's form where
+  it needs to be. A conversion that fails or is cut off leaves the store as it
+  was, so the next start tries again. Any other store is refused and left
+  untouched, and the refusal says which release the store comes from, as far
+  as this build knows, which releases this build opens, and what to do. One
+  gateway, or one start, holds a data root at a time.
 
 Configuration cascades Global → Topic → Agent; the more specific level
 extends or shadows the more general one.
@@ -335,7 +328,9 @@ extends or shadows the more general one.
 ### Network binding
 
 The gateway listens on `127.0.0.1:3000` by default. Set `[server] host` and
-`port` in `config.toml`, or pass `--host`/`--port` to `gateway start`:
+`port` in `config.toml`, or pass `--host`/`--port` to `gateway start`. An
+address saved with `swage gateway set-defaults` comes before `config.toml`,
+and one on the command line before both:
 
 ```bash
 ./target/debug/swage gateway start --host 192.0.2.10 --port 3000

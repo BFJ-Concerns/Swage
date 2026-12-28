@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
+use swage_agent::context::TurnExecutionContext;
 use swage_agent::event::SchemaValidationError;
 use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
@@ -57,6 +58,7 @@ use uuid::Uuid;
 use self::process::Launcher;
 use self::program::{CallUsage, Failure, Heard, Program, Task, Worker};
 use self::requests::TakenUp;
+use crate::completion_record::turn_cost::{self, Part};
 use crate::state::AppState;
 
 /// How a request handed to a program is named among a turn's attempts, where
@@ -129,6 +131,9 @@ impl ProgramTurn {
             Failure::NotStarted(why) => format!(
                 "{name} could not be started on the computer Swage runs on: {why}. Check that it is installed there"
             ),
+            Failure::NotReady(why) => {
+                format!("Swage could not set {name} up for this turn: {why}")
+            }
             Failure::SignedOut => format!(
                 "{name} is not signed in on the computer Swage runs on. {}, then send the message again",
                 sign_in()
@@ -192,11 +197,20 @@ impl ProgramTurn {
     /// Have the program stop what of the turn still goes on. The turn has
     /// ended, so what was done meanwhile is in its record alone.
     async fn leave(&self, state: &AppState, worker: &dyn Worker) {
-        for (kind, item) in worker.leave().await.into_iter().filter_map(kept_as) {
-            if let Err(error) = note(state, self, &kind, item).await {
-                tracing::warn!(%error, "failed to record what a program did as its turn ended");
+        let (told, mut late) = mpsc::unbounded_channel();
+        let recording = async {
+            let mut calls = CallsOf::the(self);
+            while let Some(heard) = late.recv().await {
+                let heard = calls.keep(state, heard).await;
+                let Some((kind, item)) = heard.and_then(kept_as) else {
+                    continue;
+                };
+                if let Err(error) = note(state, self, &kind, item).await {
+                    tracing::warn!(%error, "failed to record what a program did as its turn ended");
+                }
             }
-        }
+        };
+        tokio::join!(worker.leave(told), recording);
     }
 
     /// The program's own conversation that holds this thread as it stands:
@@ -434,8 +448,10 @@ pub(crate) async fn run_turn(
     turn.stop();
     // What was cut off is in the turn's record before its ending settles it.
     if let Some(worker) = &worker {
+        let mut calls = CallsOf::the(&request);
         for heard in worker.rest().await {
-            if let Err(error) = record_work(&state, &request, reply.round, heard).await {
+            let recorded = record_work(&state, &request, &mut calls, reply.round, heard);
+            if let Err(error) = recorded.await {
                 tracing::warn!(%error, "failed to record what a program did as its turn ended");
             }
         }
@@ -702,11 +718,12 @@ async fn run_model<'a>(
 
     // Before the turn reads as completed: what is still going is stopped with
     // it.
+    let mut calls = CallsOf::the(request);
     for heard in worker.rest().await {
         if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
             work.own_calls.insert(call.id.clone());
         }
-        record_work(state, request, reply.round, heard).await?;
+        record_work(state, request, &mut calls, reply.round, heard).await?;
     }
     let settled = turn.settle_own_calls().await;
     in_the_record(state, request, "tool_call", settled).await?;
@@ -823,14 +840,12 @@ struct Round {
     contributed: bool,
     reasoning: String,
     /// Whether anything has come of the round: the prompt taken up, words, an
-    /// action, a call of the model or of a tool.
+    /// action, a finished call of the model or a call of a tool.
     began: bool,
     /// What the model calls took together, by those that said.
     usage: Option<CallUsage>,
     /// Whether a call was made that did not say what it took.
     unreported: bool,
-    /// What the call in hand is known to have taken so far.
-    in_hand: Option<CallUsage>,
     /// What the program did itself in it, by its own ids.
     own_calls: HashSet<String>,
 }
@@ -1068,10 +1083,6 @@ impl Work<'_> {
                 }
             }
         }
-        // A call cut off took what it had been counted at.
-        if let Some(usage) = now.in_hand.take() {
-            now.count(self.state, request, usage).await;
-        }
         let calls = taken_up.calls.load(Ordering::Relaxed);
         // The program tells of no call of the session's tools.
         if calls > 0 && !now.contributed {
@@ -1211,17 +1222,22 @@ impl Round {
                 self.credit(request);
                 self.reasoning.push_str(&text);
             }
-            Heard::Counting(usage) => self.in_hand = Some(usage),
-            Heard::ModelCall(usage) => {
-                self.credit(request);
-                self.in_hand = None;
-                match usage {
-                    Some(usage) => self.count(state, request, usage).await,
-                    None => {
-                        self.unreported = true;
-                        record_cache_use(state, request, None, self.model.as_ref()).await;
-                    }
+            Heard::ModelCall { usage, finished } => {
+                // One cut short brought nothing the turn has not heard.
+                if finished {
+                    self.credit(request);
                 }
+                match usage {
+                    Some(usage) => {
+                        self.usage = Some(self.usage.unwrap_or_default().and(usage));
+                    }
+                    None => self.unreported = true,
+                }
+                let mut calls = CallsOf::the(request);
+                if let Some(model) = &self.model {
+                    calls.serving.clone_from(&model.model_id);
+                }
+                calls.keep(state, heard).await;
             }
             heard => {
                 if let Heard::Did { item, .. } = &heard {
@@ -1232,7 +1248,8 @@ impl Round {
                     self.credit(request);
                     self.own_calls.insert(call.id.clone());
                 }
-                record_work(state, request, self.number, heard).await?;
+                let calls = &mut CallsOf::the(request);
+                record_work(state, request, calls, self.number, heard).await?;
             }
         }
         Ok(())
@@ -1261,22 +1278,20 @@ impl Round {
     fn whole_usage(&self) -> Option<CallUsage> {
         self.usage.filter(|_| !self.unreported)
     }
-
-    /// Take in what one call of the model took.
-    async fn count(&mut self, state: &AppState, request: &ProgramTurn, usage: CallUsage) {
-        self.usage = Some(self.usage.unwrap_or_default().and(usage));
-        record_cache_use(state, request, Some(usage), self.model.as_ref()).await;
-    }
 }
 
 /// Record and show what the program did itself in `round`, where `heard` is
-/// of that.
+/// of that, and record what it says of its model `calls`.
 async fn record_work(
     state: &AppState,
     request: &ProgramTurn,
+    calls: &mut CallsOf,
     round: usize,
     heard: Heard,
 ) -> Result<(), AgentError> {
+    let Some(heard) = calls.keep(state, heard).await else {
+        return Ok(());
+    };
     match heard {
         Heard::Began(call) => {
             let recorded = request.turn.began_itself(&call, round).await;
@@ -1362,7 +1377,7 @@ async fn lacks(
 /// Write one entry of the turn's audit record.
 async fn record_audit(
     storage: &Arc<dyn Storage>,
-    execution: &swage_agent::context::TurnExecutionContext,
+    execution: &TurnExecutionContext,
     event_kind: &str,
     summary: &str,
     metadata: Value,
@@ -1381,39 +1396,85 @@ async fn record_audit(
         .map(drop)
 }
 
-/// Record the prompt cache's part in one model call the program made, from
-/// the use it reported, if it reported any. The program sends its requests itself, so the call
-/// is judged by its own report alone, and has no `completion` event for its
-/// record to name.
-async fn record_cache_use(
-    state: &AppState,
-    request: &ProgramTurn,
-    usage: Option<CallUsage>,
-    serving: Option<&TurnServingModel>,
-) {
-    let reported = usage.unwrap_or_default().reported();
-    let observation = swage_storage::PromptCacheObservation {
-        call_id: Uuid::new_v4(),
-        observed_at: chrono::Utc::now(),
-        provider_id: request.provider_id.clone(),
-        model: serving.map_or_else(|| request.model.clone(), |model| model.model_id.clone()),
-        session_id: Some(request.turn.execution().session_id),
-        turn_id: Some(request.turn_id()),
-        input_tokens: usage.map(|usage| usage.input),
-        cache_read_tokens: reported.cache_read_input_tokens,
-        cache_write_tokens: reported.cache_write_input_tokens,
-        cache_write_long_tokens: reported.cache_write_long_input_tokens,
-        verdict: crate::prompt_cache::Judgement::alone(&reported).verdict,
-        changed_at: None,
-        wait_ms: None,
-        expected_tokens: None,
-        stated_lifetime_seconds: None,
-    };
-    if let Err(error) = state
-        .storage
-        .record_prompt_cache_observation(observation)
-        .await
-    {
-        tracing::warn!(%error, "failed to record a program's use of its prompt cache");
+/// The turn whose model calls a program tells of, and what they are recorded
+/// under. A call can be told of once the turn itself has gone.
+#[derive(Clone)]
+struct CallsOf {
+    execution: TurnExecutionContext,
+    provider_id: String,
+    /// The model that serves the reply: the one the turn asked for, until the
+    /// program names another.
+    serving: String,
+}
+
+impl CallsOf {
+    fn the(request: &ProgramTurn) -> Self {
+        Self {
+            execution: *request.turn.execution(),
+            provider_id: request.provider_id.clone(),
+            serving: request.model.clone(),
+        }
+    }
+
+    /// Record what `heard` says of the program's model calls, and give back
+    /// anything else.
+    async fn keep(&mut self, state: &AppState, heard: Heard) -> Option<Heard> {
+        match heard {
+            Heard::Model { model, .. } => self.serving = model,
+            Heard::ModelCall { usage, finished } => {
+                let model = self.serving.clone();
+                self.record(state, model, usage, Part::Program, finished)
+                    .await;
+            }
+            // An agent can run on another model than the turn's, so where the
+            // program names none for it, its model is not known and has no
+            // price.
+            Heard::AgentCall { model, usage } => {
+                self.record(state, model.unwrap_or_default(), usage, Part::Beside, true)
+                    .await;
+                turn_cost::correct(self.execution.turn_id).await;
+            }
+            Heard::AgentCutOff => {
+                turn_cost::call_untold(self.execution.turn_id);
+                turn_cost::correct(self.execution.turn_id).await;
+            }
+            heard => return Some(heard),
+        }
+        None
+    }
+
+    /// Record one model call the program made, in the turn's cost and the
+    /// record of prompt-cache use, from the use it reported, if it reported
+    /// any: all of it where the call `finished`. The program sends its
+    /// requests itself, so the call is judged by its own report alone, and
+    /// has no `completion` event for its record to name.
+    async fn record(
+        &self,
+        state: &AppState,
+        model: String,
+        usage: Option<CallUsage>,
+        part: Part,
+        finished: bool,
+    ) {
+        let reported = usage.unwrap_or_default().reported();
+        let observation = swage_storage::PromptCacheObservation {
+            call_id: Uuid::new_v4(),
+            observed_at: chrono::Utc::now(),
+            provider_id: self.provider_id.clone(),
+            model,
+            session_id: Some(self.execution.session_id),
+            turn_id: Some(self.execution.turn_id),
+            input_tokens: usage.map(|usage| usage.input),
+            cache_read_tokens: reported.cache_read_input_tokens,
+            cache_write_tokens: reported.cache_write_input_tokens,
+            cache_write_long_tokens: reported.cache_write_long_input_tokens,
+            output_tokens: usage.map(|usage| usage.output),
+            verdict: crate::prompt_cache::Judgement::alone(&reported).verdict,
+            changed_at: None,
+            wait_ms: None,
+            expected_tokens: None,
+            stated_lifetime_seconds: None,
+        };
+        crate::model_calls::record_program_call(state, observation, part, finished).await;
     }
 }

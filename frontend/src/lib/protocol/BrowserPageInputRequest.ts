@@ -5,4 +5,10 @@ import type { BrowserPageInput } from "./BrowserPageInput";
  * Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The
  * first that cannot be done ends them, and the answer says how far they got.
  */
-export type BrowserPageInputRequest = { inputs: Array<BrowserPageInput>, };
+export type BrowserPageInputRequest = { inputs: Array<BrowserPageInput>,
+/**
+ * The `window` of the view these were done on. They reach that one alone:
+ * where it has closed, nothing that was meant for it is done to what is
+ * beneath. Without it they are for whatever is on top as they arrive.
+ */
+window?: string | null, };

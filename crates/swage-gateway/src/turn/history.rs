@@ -349,7 +349,14 @@ async fn rebuild_thread_history(
                 // is dropped unless it answers a recorded call. The frame
                 // carries what the role cannot.
                 let text = if message.delivered {
-                    frame.wrap(&message.content)
+                    match message.workflow_run_id.map(|id| id.to_string()) {
+                        // A person is told of a run by what it is about and
+                        // follows a link to it; an agent reaches it by its id.
+                        Some(run) if !message.content.contains(&run) => {
+                            frame.wrap(&format!("{}\n\nRun id: {run}", message.content))
+                        }
+                        _ => frame.wrap(&message.content),
+                    }
                 } else {
                     message.content
                 };

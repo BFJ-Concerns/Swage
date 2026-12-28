@@ -15,7 +15,8 @@
   interface Props {
     picture: BrowserPagePicture | null;
     title: string;
-    onInput: (...inputs: BrowserPageInput[]) => void;
+    /** Resolves to what the page did not take, once that is known. */
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
   let { picture, title, onInput }: Props = $props();
@@ -45,7 +46,7 @@
     const tell = () => {
       const width = Math.round(measured.clientWidth);
       const height = Math.round(measured.clientHeight);
-      if (width > 0 && height > 0) onInput({ kind: "resize", width, height, scale: window.devicePixelRatio || 1 });
+      if (width > 0 && height > 0) void onInput({ kind: "resize", width, height, scale: window.devicePixelRatio || 1 });
     };
     const observer = new ResizeObserver(() => {
       clearTimeout(settled);
@@ -73,7 +74,7 @@
 
   function point(event: MouseEvent, ...phases: ("down" | "move" | "up")[]): void {
     const where = at(event);
-    if (where) onInput(...phases.map((phase) => ({ kind: "pointer" as const, phase, ...where })));
+    if (where) void onInput(...phases.map((phase) => ({ kind: "pointer" as const, phase, ...where })));
   }
 
   function turnWheel(event: WheelEvent): void {
@@ -84,7 +85,7 @@
     const pixels = event.deltaMode === WheelEvent.DOM_DELTA_LINE
       ? LINE_HEIGHT
       : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? picture!.height : 1;
-    onInput({ kind: "scroll", ...where, across: event.deltaX * pixels, down: event.deltaY * pixels });
+    void onInput({ kind: "scroll", ...where, across: event.deltaX * pixels, down: event.deltaY * pixels });
   }
 
   function pointerDown(event: PointerEvent): void {
@@ -130,7 +131,7 @@
     const shown = drawn?.getBoundingClientRect();
     if (!where || !shown || !picture) return;
     const scale = picture.width / shown.width;
-    onInput({
+    void onInput({
       kind: "scroll", ...where,
       across: (touch.lastX - event.clientX) * scale,
       down: (touch.lastY - event.clientY) * scale,
@@ -177,14 +178,24 @@
     const input = keyInput(event);
     if (!input) return;
     event.preventDefault();
-    onInput(input);
+    void type(input);
+  }
+
+  /**
+   * The keyboard is given back where the page did not take what was typed.
+   * What the person's fingers were still to type was for where the cursor was,
+   * and they are to see the page before they go on.
+   */
+  async function type(input: BrowserPageInput): Promise<void> {
+    const left = await onInput(input);
+    if (left.length > 0) typing = false;
   }
 
   function paste(event: ClipboardEvent): void {
     const text = typing ? event.clipboardData?.getData("text/plain") : "";
     if (!text) return;
     event.preventDefault();
-    onInput({ kind: "text", text });
+    void type({ kind: "text", text });
   }
 </script>
 

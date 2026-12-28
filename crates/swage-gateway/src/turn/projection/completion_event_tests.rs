@@ -155,13 +155,18 @@ async fn provider_retry_events_name_the_requested_turn_model() {
             "retry status must name the request model"
         );
     }
-    let live_failure = events
+    let (live_failure, failure) = events
         .iter()
         .find_map(|event| match event {
-            ServerEvent::Error { message, .. } => Some(message.as_str()),
+            ServerEvent::TurnFailed {
+                message,
+                provider_failure: Some(failure),
+                ..
+            } => Some((message.as_str(), failure)),
             _ => None,
         })
         .unwrap();
+    assert_eq!(failure.model, requested_model);
     assert!(live_failure.contains(&requested_model));
     let conversation =
         crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone())
@@ -169,6 +174,10 @@ async fn provider_retry_events_name_the_requested_turn_model() {
             .await
             .unwrap();
     assert_eq!(conversation.messages.len(), 1);
+    assert_eq!(
+        conversation.messages[0].provider_failure.as_ref(),
+        Some(failure)
+    );
     assert_eq!(
         conversation.messages[0].failure_message.as_deref(),
         Some(live_failure)
@@ -745,7 +754,7 @@ async fn a_turn_read_as_failed_already_carries_its_reason() {
     .unwrap();
     let shown = std::iter::from_fn(|| rx.try_recv().ok())
         .find_map(|event| match event {
-            ServerEvent::Error { code, message } if code == "agent_error" => Some(message),
+            ServerEvent::TurnFailed { code, message, .. } if code == "agent_error" => Some(message),
             _ => None,
         })
         .expect("the person is told why the turn failed");
@@ -915,8 +924,8 @@ async fn turn_complete_omits_usage_when_not_subscribed() {
     }
 }
 
-#[test]
-fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
+#[tokio::test]
+async fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
     use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
     use swage_protocol::client::runtime_settings::CachedInput;
     use swage_protocol::provider::TokenUsage;
@@ -967,7 +976,8 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
         Some(1_000_000),
         Some(500_000),
         CachedInput::default(),
-    );
+    )
+    .await;
     // 1M input at 1_000_000 + 500k output at 2_000_000 = 2_000_000 microcents
     assert_eq!(cost, Some(2_000_000));
 
@@ -976,6 +986,9 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
         serde_json::json!({"usage": {"input_tokens": 20}}),
         serde_json::json!({"usage": {"output_tokens": 0}}),
         serde_json::json!({"model_id": "unpriced"}),
+        // Cut short after it had reported this much.
+        serde_json::json!({"outcome": "failed"}),
+        serde_json::json!({"outcome": "interrupted"}),
     ] {
         let mut second = report_json["provider_attempts"][0].clone();
         second
@@ -992,14 +1005,15 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
                 Some(1_000_000),
                 Some(500_000),
                 CachedInput::default()
-            ),
+            )
+            .await,
             None
         );
     }
 }
 
-#[test]
-fn absent_cache_counts_do_not_establish_a_turn_price() {
+#[tokio::test]
+async fn absent_cache_counts_do_not_establish_a_turn_price() {
     let mut pricing = swage_config::PricingConfig::default();
     pricing.models.insert(
         "model".into(),
@@ -1010,7 +1024,7 @@ fn absent_cache_counts_do_not_establish_a_turn_price() {
             ..Default::default()
         },
     );
-    let cost = |report| {
+    let cost = async |report: serde_json::Value| {
         super::compute_turn_cost(
             uuid::Uuid::new_v4(),
             &report,
@@ -1020,8 +1034,9 @@ fn absent_cache_counts_do_not_establish_a_turn_price() {
             Some(0),
             Default::default(),
         )
+        .await
     };
-    assert_eq!(cost(serde_json::json!({})), None);
+    assert_eq!(cost(serde_json::json!({})).await, None);
     let attempt = |usage| {
         serde_json::json!({"provider_attempts": [{
             "model_id":"model",
@@ -1030,13 +1045,13 @@ fn absent_cache_counts_do_not_establish_a_turn_price() {
         }]})
     };
     let usage = swage_core::TokenUsage::new(100, 0);
-    assert_eq!(cost(attempt(usage.clone())), None);
+    assert_eq!(cost(attempt(usage.clone())).await, None);
     assert_eq!(
-        cost(attempt(usage.clone().with_cache(Some(0), Some(10), None))),
+        cost(attempt(usage.clone().with_cache(Some(0), Some(10), None))).await,
         None
     );
     assert_eq!(
-        cost(attempt(usage.with_cache(Some(0), Some(10), Some(0)))),
+        cost(attempt(usage.with_cache(Some(0), Some(10), Some(0)))).await,
         Some(1000)
     );
 }

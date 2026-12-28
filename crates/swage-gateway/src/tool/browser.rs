@@ -31,6 +31,7 @@ mod act_definition;
 mod audit;
 pub(crate) mod hand_over_definition;
 pub(crate) mod message_box_definition;
+pub(crate) mod result_definition;
 
 pub(crate) use audit::store_browser_audit;
 use audit::{BrowserAudit, finish_audit};
@@ -135,13 +136,12 @@ impl Tool for BrowserNavigateTool {
 /// put.
 async fn reach_site(
     tool_name: &str,
-    url: &str,
+    parsed: &reqwest::Url,
     reported_url: &str,
     reported_host: Option<&str>,
     browser: &BrowserTurn,
     ctx: &dyn ToolContext,
 ) -> Result<SiteReach, ToolError> {
-    let parsed = crate::browser::parse_browser_url(url)?;
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
         return Ok(SiteReach::Decided);
     };
@@ -291,7 +291,8 @@ pub(crate) async fn decide_site(
     url: &str,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    match reach_site(tool_name, url, url, None, browser, ctx).await? {
+    let parsed = crate::browser::parse_browser_url(url)?;
+    match reach_site(tool_name, &parsed, url, None, browser, ctx).await? {
         SiteReach::Decided => Ok(()),
         SiteReach::Ask(question) => {
             let (access, _) = turn_access(ctx).expect("a question is a turn's");
@@ -339,9 +340,16 @@ async fn with_site_decisions<T>(
         tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
     let decisions = async {
         while let Some(request) = requests.recv().await {
+            let target = match crate::browser::parse_browser_url(&request.url) {
+                Ok(url) => url,
+                Err(error) => {
+                    request.answer(Err(refusal_reason(error)));
+                    continue;
+                }
+            };
             let question = match reach_site(
                 tool_name,
-                &request.url,
+                &target,
                 &request.reported_url,
                 Some(&request.reported_host),
                 browser,
@@ -359,6 +367,13 @@ async fn with_site_decisions<T>(
                 }
                 Ok(SiteReach::Ask(question)) => question,
             };
+            // A yes only grants permission for the site. Keep the check
+            // immediately before the request goes out too, since the
+            // address can change while the question is open.
+            if let Err(error) = crate::browser::check_destination(&target, tool_name).await {
+                request.answer(Err(refusal_reason(error)));
+                continue;
+            }
             let Some(person) = ctx.questions() else {
                 request.answer(Err(QuestionError::Unavailable.to_string()));
                 continue;
@@ -684,7 +699,7 @@ impl Tool for BrowserHandOverTool {
                 page.site,
                 hand_over_definition::BEFORE_HANDING_BACK
             ),
-            context: None,
+            context: Some(json!({"browser_page_id": page.id})),
             timeout_secs: None,
             timeout_policy: None,
             hook_name: None,
@@ -916,6 +931,7 @@ mod tests {
             refs: Default::default(),
             registered_values: Default::default(),
             message_box: None,
+            pictures_withheld: false,
         };
         let shot = observation_json(
             observation(),
@@ -1318,7 +1334,7 @@ mod tests {
         );
         let browser = fixture.tool.browser.as_deref().unwrap();
         let (request, answered) =
-            crate::browser::SiteRequest::for_tests("https://news.example/today", "news.example");
+            crate::browser::SiteRequest::for_tests("https://1.1.1.1/today", "1.1.1.1");
         with_site_decisions(browser, "browser_navigate", &ctx, false, async |sites| {
             let SiteDecisions::Ask { asker, .. } = sites else {
                 panic!("a turn's call asks about sites");
@@ -1549,6 +1565,7 @@ mod tests {
             refs: Default::default(),
             registered_values: browser.registered_values(),
             message_box: None,
+            pictures_withheld: false,
         };
         let absolute = tool_output_artifact_path(&ctx, "snapshot.txt").absolute;
         let artifact = write_full_snapshot(&ctx, browser, &observation)

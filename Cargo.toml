@@ -30,7 +30,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.98"
 license = "AGPL-3.0-or-later"
@@ -133,6 +133,7 @@ unused_must_use = "deny" # a #[must_use] value (often a Result or future) was di
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1"
+toml_edit = "0.25"
 
 # Error handling
 thiserror = "2.0.19"
@@ -154,6 +155,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.10"
 base64 = "0.23"
 sha2 = "0.11"
+hmac = "0.13"
 aes-gcm-siv = "0.12"
 
 # Observability

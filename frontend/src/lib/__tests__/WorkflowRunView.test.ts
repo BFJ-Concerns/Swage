@@ -762,12 +762,15 @@ describe("a run's decisions", () => {
     const closed = document.querySelector(".decision")!;
     expect(closed.textContent).toContain("The run ended before this was answered.");
     expect(closed.querySelector("select")).toBeNull();
-    expect(closed.textContent).not.toContain("Never sent");
+    expect(closed.querySelector(".question")?.textContent).not.toContain("Never sent");
+    expect(closed.querySelector('[role="status"]')?.textContent).toContain("was not sent");
     expect(closed.querySelector(".finding .answered")).toBeNull();
   });
 
   it("answers a question a script posted as an event by echoing its nonce", async () => {
-    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    const fetch = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ event: { seq: 2 }, wake_provisioned: true }), { status: 200 },
+    ));
     vi.stubGlobal("fetch", fetch);
     const parked = detail({ ...run(null), state: "parked" });
     parked.journal = [asked("verify-1")];
@@ -793,6 +796,87 @@ describe("a run's decisions", () => {
     const record = document.querySelector(".decision")!;
     expect(record.querySelector(".answered")?.textContent?.replace(/\s+/g, " ")).toContain("Answered land by agent lead at");
     expect(record.querySelector(".note")?.textContent).toContain("tests are green");
+  });
+
+  function write(text: string) {
+    const note = document.querySelector<HTMLTextAreaElement>(".decision textarea")!;
+    note.value = text;
+    flushSync(() => note.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function answeredByAnAgent(): WorkflowRunDetailResponse {
+    const answered = parkedOnHold();
+    answered.holds = [{
+      ...answered.holds[0], state: "answered", verdict: "postpone",
+      answered_by: { surface: "agent", agent_id: "lead" }, answered_at: "2026-09-02T10:06:00Z",
+    }];
+    return answered;
+  }
+
+  function told(): string {
+    return document.querySelector('.decision [role="status"]')?.textContent?.replace(/\s+/g, " ") ?? "";
+  }
+
+  it("keeps a half-written note and says it was not sent when somebody else answers first", () => {
+    const updates = show(parkedOnHold());
+    write("wait for the changelog");
+    flushSync(() => { updates.set(answeredByAnAgent()); });
+
+    expect(document.querySelector(".decision .answered")?.textContent).toContain("Answered postpone");
+    expect(told()).toContain("was not sent");
+    expect(told()).toContain("wait for the changelog");
+
+    flushSync(() => document.querySelector<HTMLButtonElement>('.decision [role="status"] button')!.click());
+    expect(told()).toBe("");
+    expect(document.querySelector(".decision")?.textContent).not.toContain("wait for the changelog");
+  });
+
+  it("keeps a half-written note when the run ends without an answer", () => {
+    const updates = show(parkedOnHold());
+    write("wait for the changelog");
+    const ended = detail({ ...run(emptyAccount({ ending: "cancelled" })), state: "cancelled" });
+    ended.holds = [{ ...parkedOnHold().holds[0], state: "closed" }];
+    flushSync(() => { updates.set(ended); });
+    expect(told()).toContain("was not sent");
+    expect(told()).toContain("wait for the changelog");
+  });
+
+  it("says nothing of the kind where nothing was written", () => {
+    const updates = show(parkedOnHold());
+    flushSync(() => { updates.set(answeredByAnAgent()); });
+    expect(told()).toBe("");
+  });
+
+  it("tells a person whose press came too late that it did not count", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ code: "conflict", message: "This question was already answered." }),
+      { status: 409, headers: { "Content-Type": "application/json" } },
+    )));
+    const updates = show(parkedOnHold());
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(document.querySelector('.decision [role="alert"]')).not.toBeNull());
+    flushSync(() => { updates.set(answeredByAnAgent()); });
+    expect(told()).toContain("Your answer, approve, did not count");
+  });
+
+  it.each([
+    { mine: 2, counted: true },
+    { mine: 3, counted: false },
+  ])("says whether the event it sent is the one the script took (event $mine)", async ({ mine, counted }) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ event: { seq: mine }, wake_provisioned: true }), { status: 200 },
+    )));
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("verify-1")];
+    const updates = show(parked);
+    flushSync(() => verdictButton("land").click());
+    await vi.waitFor(() => expect(told()).toContain("Sent land"));
+
+    const read = detail({ ...run(null), state: "running" });
+    read.journal = [asked("verify-1"), taken("verify-1", "park")];
+    flushSync(() => { updates.set(read); });
+    if (counted) expect(told()).toBe("");
+    else expect(told()).toContain("Your answer, land, did not count");
   });
 
   it("takes no answer for an event question once the run has ended, or from another poster", () => {

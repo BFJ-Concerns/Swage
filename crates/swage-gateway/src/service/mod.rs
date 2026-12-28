@@ -163,7 +163,7 @@ mod tests {
         ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         drop(request);
-        let mut drain = Box::pin(state.drain_workspace_changes());
+        let mut drain = Box::pin(state.drain_committed_changes());
         let stayed_pending = futures::poll!(drain.as_mut()).is_pending();
         release_tx.send(()).unwrap();
         holder.await.unwrap().unwrap();

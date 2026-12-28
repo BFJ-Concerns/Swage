@@ -128,7 +128,7 @@ impl ToolLink {
         Self::open(task.tools.to_vec(), task.asks.clone())
             .await
             .map_err(|error| {
-                Failure::NotStarted(format!(
+                Failure::NotReady(format!(
                     "the session's tools could not be served to it: {error}"
                 ))
             })

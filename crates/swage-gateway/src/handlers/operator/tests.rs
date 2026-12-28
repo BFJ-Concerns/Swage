@@ -366,7 +366,12 @@ async fn the_model_calls_route_lists_a_sessions_calls_and_those_of_no_session() 
         ("c4", None, "schedule_check"),
     ] {
         storage
-            .record_model_call(completion(id, session, purpose), call(purpose), Vec::new())
+            .record_model_call(
+                completion(id, session, purpose),
+                call(purpose),
+                None,
+                Vec::new(),
+            )
             .await
             .unwrap();
     }

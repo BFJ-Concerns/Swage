@@ -257,6 +257,24 @@ pub(crate) async fn of_caller(
     }
 }
 
+/// The sessions whose work asks for what a configuration change by `caller`
+/// has the gateway do later; none for a change of the person's.
+pub(crate) async fn requesting_change(
+    state: &AppState,
+    caller: &crate::config_change::ConfigChangeCaller<'_>,
+) -> Vec<Uuid> {
+    let Some(AskedIn { session_id, asker }) = caller.asked_in() else {
+        return Vec::new();
+    };
+    match of_request(state, session_id, asker).await {
+        Ok(behind) => behind.requested().to_vec(),
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "could not read what led to a settings change");
+            vec![session_id]
+        }
+    }
+}
+
 /// The work `session_id` is doing now ([`of_session`]), asked for by `asker`.
 /// Where what asked is not known, everything behind the session stands for it.
 pub(crate) async fn of_request(
@@ -693,23 +711,31 @@ async fn write(
     behind: &Behind,
     metadata: serde_json::Value,
 ) -> Result<(), GatewayError> {
-    state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id,
-            entity_kind: entity_kind.to_owned(),
-            entity_id: entity_id.to_string(),
-            event_kind: EVENT_KIND.to_owned(),
-            summary: format!(
-                "Started by the work of {} session{}",
-                behind.sessions.len(),
-                if behind.sessions.len() == 1 { "" } else { "s" }
-            ),
-            metadata,
-        })
-        .await?;
+    let event = record(session_id, entity_kind, entity_id, behind, metadata);
+    state.storage.create_audit_event(event).await?;
     Ok(())
+}
+
+fn record(
+    session_id: Option<Uuid>,
+    entity_kind: &str,
+    entity_id: Uuid,
+    behind: &Behind,
+    metadata: serde_json::Value,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id,
+        entity_kind: entity_kind.to_owned(),
+        entity_id: entity_id.to_string(),
+        event_kind: EVENT_KIND.to_owned(),
+        summary: format!(
+            "Started by the work of {} session{}",
+            behind.sessions.len(),
+            if behind.sessions.len() == 1 { "" } else { "s" }
+        ),
+        metadata,
+    }
 }
 
 /// What a run keeps of the session that dispatches it: the work behind it,
@@ -811,23 +837,33 @@ impl AskedIn {
     }
 }
 
-/// Keep, for an agent calling from `asked_in`, its work with a schedule it
-/// is making, changing or setting going again. Before the change, so that no
-/// firing of it finds the record missing. What can be read of who set it
-/// going earlier is kept with it.
-pub(crate) async fn keep_with_schedule(
+/// The record that keeps, for an agent calling from `asked_in`, its work with
+/// a schedule it is making, changing or setting going again. A change to a
+/// schedule is written with it, in one transaction: no firing of the schedule
+/// finds it missing, and a change that is refused, or whose caller goes away
+/// first, leaves none. What can be read of who set the schedule going earlier
+/// is kept with it.
+pub(crate) async fn for_schedule(
     state: &AppState,
     schedule_id: Uuid,
     asked_in: Option<AskedIn>,
-) -> Result<(), GatewayError> {
+) -> Result<Option<NewAuditEvent>, GatewayError> {
     let Some(AskedIn { session_id, asker }) = asked_in else {
-        return Ok(());
+        return Ok(None);
     };
     let mut behind = of_request(state, session_id, asker).await?;
     if let Some(schedule) = state.storage.get_schedule(schedule_id).await? {
         behind.add(of_schedule(state, &schedule).await?);
     }
-    keep(state, None, "schedule", schedule_id, &behind).await
+    let metadata = serde_json::to_value(&behind)
+        .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    Ok(Some(record(
+        None,
+        "schedule",
+        schedule_id,
+        &behind,
+        metadata,
+    )))
 }
 
 /// Keep with a run a test wrote straight to the store what starting it from

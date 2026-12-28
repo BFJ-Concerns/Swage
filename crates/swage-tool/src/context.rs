@@ -11,12 +11,17 @@ pub use swage_protocol::device::{SerializableToolContext, ToolOutputLocation, Us
 /// directory is read as tool output.
 pub const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
 
-/// What a running call has done so far, as the tool tells it. A call a Stop
-/// or a shutdown cuts short returns nothing, so its caller settles it with
-/// this account beside the cancellation: the conversation then says what the
-/// call had already done. A tool reports in words a person and a model read,
-/// and reports again as it does more; the latest report stands. Clones share
-/// one account.
+/// The least time between two reports a caller shows of one call.
+pub const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What a running call has done so far, as the tool tells it. The caller
+/// shows each report against the call while it runs
+/// ([`each_report`](Self::each_report)). A call a Stop or a shutdown cuts
+/// short returns nothing, so its caller settles it with the latest report
+/// beside the cancellation: the conversation then says what the call had
+/// already done. A tool reports in words a person and a model read, and
+/// reports again as it does more; the latest report stands. Clones share one
+/// account.
 ///
 /// A call that runs calls of its own on the session's behalf (a program, a
 /// plugin) registers each one with [`nested_call`](Self::nested_call). A
@@ -26,7 +31,7 @@ pub const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
 /// turn has ended.
 #[derive(Clone, Debug, Default)]
 pub struct CallProgress {
-    account: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    account: std::sync::Arc<tokio::sync::watch::Sender<Option<String>>>,
     nested: std::sync::Arc<std::sync::Mutex<Vec<NestedCallWatch>>>,
     /// Set when the caller's turn is ending on its own (such as a question
     /// timeout) and will settle every open call in that ending's write, so
@@ -61,18 +66,37 @@ impl NestedCallProgress {
 impl CallProgress {
     /// Replace the account of what the call has done so far.
     pub fn report(&self, account: impl Into<String>) {
-        *self
-            .account
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(account.into());
+        self.account.send_replace(Some(account.into()));
+    }
+
+    /// Hand `show` each report made from now on, for as long as this is
+    /// polled beside the call. Reports closer together than
+    /// [`REPORT_INTERVAL`] are shown as the latest of them, so a tool may
+    /// report as often as it likes.
+    pub fn each_report(
+        &self,
+        mut show: impl FnMut(String),
+    ) -> impl Future<Output = std::convert::Infallible> {
+        // Subscribed here rather than at the first poll, which a caller that
+        // polls the call first would reach after the call's first report.
+        let account = std::sync::Arc::clone(&self.account);
+        let mut reports = account.subscribe();
+        async move {
+            loop {
+                // `account` keeps the sender open, so the wait never fails.
+                let _ = reports.changed().await;
+                let report = reports.borrow_and_update().clone();
+                if let Some(report) = report {
+                    show(report);
+                }
+                tokio::time::sleep(REPORT_INTERVAL).await;
+            }
+        }
     }
 
     /// The latest account the call reported, if it reported one.
     pub fn account(&self) -> Option<String> {
-        self.account
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.account.borrow().clone()
     }
 
     /// Register a call of `tool_name` this call runs on the session's
@@ -219,7 +243,8 @@ pub trait ToolContext: Send + Sync {
     fn mark_execution_started(&self) {}
 
     /// Where the running call reports what it has done so far, for a
-    /// caller that settles the call if it is cut short before it returns.
+    /// caller that shows it as the call runs, and settles the call with it
+    /// if it is cut short before it returns.
     /// Absent where nothing would read the report.
     fn call_progress(&self) -> Option<&CallProgress> {
         None
@@ -496,6 +521,30 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_in_quick_succession_are_shown_as_the_latest_of_them() {
+        let progress = CallProgress::default();
+        let mut shown = Vec::new();
+        {
+            let reports = progress.each_report(|report| shown.push(report));
+            // Made before the reports are first awaited, and still shown.
+            progress.report("starting");
+            let work = async {
+                tokio::time::sleep(REPORT_INTERVAL / 4).await;
+                for page in 1..=3 {
+                    progress.report(format!("page {page}"));
+                    tokio::time::sleep(REPORT_INTERVAL / 100).await;
+                }
+                tokio::time::sleep(REPORT_INTERVAL * 2).await;
+            };
+            tokio::select! {
+                () = work => {}
+                never = reports => match never {},
+            }
+        }
+        assert_eq!(shown, ["starting", "page 3"]);
+    }
 
     fn make_mock() -> MockToolContext {
         MockToolContext {

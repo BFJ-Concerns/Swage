@@ -172,6 +172,8 @@ export type ToolCallView = Omit<
   // When a call still running began, by this page's clock: its time so far
   // is counted from here, wherever the page was when the call started.
   started_at_ms?: number;
+  // What a call still running last said it has done so far.
+  progress?: string;
 };
 
 export type MessageView = Omit<
@@ -266,6 +268,7 @@ const serverEventKinds = {
   tool_arguments: true,
   tool_preparation_ended: true,
   tool_start: true,
+  tool_progress: true,
   tool_end: true,
   surface_updated: true,
   library_updated: true,

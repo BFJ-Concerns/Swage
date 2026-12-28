@@ -15,9 +15,10 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { acceptBundleRenames, bundleToolNames, rulesUnderDraftNames, type BundleOrigins } from "../bundle-renames";
+  import { BundleRules, bundleToolNames } from "../bundle-rules";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
+  import { listed } from "../utils/listed";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -75,8 +76,8 @@
   // goes with it as the reading its edits are measured against.
   let settings = $state<SettingsResponse | null>(null);
   let saved = $state<SettingsResponse | null>(null);
-  // A refused rename can outlive the Tools tab.
-  const bundleNames: BundleOrigins = new Map();
+  // Which bundle each tool rule was written for. It outlives the Tools tab.
+  const bundleRules = new BundleRules(() => untrack(() => bundleToolNames(choices)));
   let savedRequest = $state("");
   let isPersisting = $state(false);
   let failedSave = $state<{ draft: string; message: string } | null>(null);
@@ -103,6 +104,8 @@
   type Group = keyof typeof rowLabels;
   type Conflict = { group: Group; id: string };
   let conflicts = $state<Conflict[]>([]);
+  // Models nothing here changed, kept for a provider removed elsewhere.
+  let modelsToRestore = $state<string[]>([]);
   const edits = $state<RowEdits>({
     efforts: {}, manualModels: {}, bundleNames: {},
     bundleHeld: name => conflicts.some(row => row.group === "bundles" && row.id === name),
@@ -210,6 +213,7 @@
     if (editsPending && !isPersisting && !saveFailed) void persist();
   });
 
+  let ruleChanges = $state<string[]>([]);
   let status = $state("");
   let saveSucceeded = $state(false);
   $effect(() => {
@@ -255,6 +259,7 @@
       const loaded = await fetchSettings();
       saved = structuredClone(loaded);
       settings = loaded;
+      bundleRules.adopt(loaded.tools, Object.keys(loaded.tools.bundles));
       savedRequest = requestKey(saveRequest(loaded, loaded));
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not load settings.";
@@ -328,12 +333,18 @@
     }
     const waiting = Object.entries(current.models)
       .map(([id, model]) => [id, model.generation_preset] as const)
-      .filter(([, binding]) => binding && current.generation_presets[binding] && presetRefused(binding, presetWithSavedMetadata(binding, current.generation_presets[binding], last), last) && !held(binding));
+      .filter(([id, binding]) => binding && last.models[id]?.generation_preset !== binding && presetWaits(binding, current, last));
     for (const [id, binding] of waiting) presetRefusals.push(`Model ${id} takes preset ${binding} once that preset saves.`);
     if (presetRefusals.length > 0) found.generation_presets = presetRefusals.join(" ");
     const search = current.tools.search;
     if (search != null && !search.base_url.trim()) found["tools.search"] = "Search changes wait until the base URL is filled.";
     return found;
+  }
+
+  // Whether what the page shows of a preset is not yet what a save sends.
+  function presetWaits(id: string, current: SettingsResponse, last: SettingsResponse): boolean {
+    const preset = current.generation_presets[id];
+    return Boolean(preset) && (id in metadataDrafts || presetRefused(id, preset, last));
   }
 
   function presetsForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["generation_presets"] {
@@ -349,9 +360,10 @@
     return presets;
   }
 
-  // A model bound to a preset the save withholds is sent with the binding it
-  // was last saved with, until the replacement saves. Deleting that saved
-  // preset clears its binding in the same request.
+  // A model newly bound to a preset the save withholds is sent with the
+  // binding it was last saved with, until that preset saves as it is shown:
+  // a saved preset of the same name holds other parameters. Deleting the
+  // preset it was saved with clears its binding in the same request.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
     // A name another model has is refused where it is typed: the model is
@@ -360,7 +372,9 @@
     for (const [id, edited] of Object.entries(current.models)) {
       const model = refusedNames.has(id) ? { ...edited, aliases: last.models[id]?.aliases ?? [] } : edited;
       const binding = model.generation_preset;
-      if (!binding || presets[binding]) {
+      const ready = !binding || (presets[binding]
+        && (last.models[id]?.generation_preset === binding || !presetWaits(binding, current, last)));
+      if (ready) {
         models[id] = model;
         continue;
       }
@@ -556,16 +570,17 @@
 
   // A removal (including the old name in a rename) takes the whole
   // bundle. Keep the original reading for the gateway's conflict check
-  // if someone changed its members or took the new name meanwhile.
-  function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): SettingsResponse {
+  // if someone changed its members or took its new name meanwhile.
+  function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, sentRules?: BundleRules): SettingsResponse {
     const original = read.tools.bundles;
     const edited = draft.tools.bundles;
     const current = live.tools.bundles;
     const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
     const conflicts = removed.filter(name => requestKey(current[name]) !== requestKey(original[name]));
-    if (removed.length) {
-      conflicts.push(...Object.keys(edited).filter(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name)));
-    }
+    // A bundle started here under a name taken since is no part of a
+    // removal: the person is asked which of the two to keep.
+    conflicts.push(...Object.keys(edited).filter(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name)
+      && removed.includes(bundleRules.savedName(name, sentRules) ?? "")));
     deferredBundles = conflicts.length ? current : null;
     if (!conflicts.length) return live;
     const bundles = { ...current };
@@ -580,28 +595,22 @@
   // and count it as already saved, even if no more refreshes arrive.
   $effect.pre(() => {
     if (!deferredBundles || !settings || !saved) return;
-    const read = saved.tools.bundles;
-    const edited = settings.tools.bundles;
-    if (Object.keys(read).some(name => !Object.hasOwn(edited, name))) return;
-    settings.tools.bundles = adoptFields(edited, read, deferredBundles, "tools.bundles") as typeof read;
-    saved.tools.bundles = deferredBundles;
+    const read = saved;
+    const draft = settings;
+    if (Object.keys(read.tools.bundles).some(name => !Object.hasOwn(draft.tools.bundles, name))) return;
+    const live = { ...read, tools: { ...read.tools, bundles: deferredBundles } };
+    untrack(() => keepRowDrafts(draft, read, live, () => adoptRuntime(draft, read, live)));
+    saved = live;
     deferredBundles = null;
     const previous = JSON.parse(savedRequest) as SettingsPayload;
-    Object.assign(previous, runtimeSettingsForSave(saved, saved, {}));
+    Object.assign(previous, runtimeSettingsForSave(live, live, {}));
     savedRequest = requestKey(previous);
   });
 
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
   function adoptRuntime(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, baseline = runtimeSections(read)): void {
-    const current = runtimeSections(live);
-    if (bundleNames.size) {
-      const names = bundleToolNames(choices);
-      const rules = (reading: SettingsResponse) => rulesUnderDraftNames(bundleNames, names, reading.tools);
-      baseline.tools = { ...baseline.tools, ...rules(read) };
-      current.tools = { ...current.tools, ...rules(live) };
-    }
-    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, current, ""));
+    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, runtimeSections(live), ""));
   }
 
   // Leave out each runtime section nothing here changed, and send each of
@@ -627,7 +636,7 @@
 
   // Keep the draft in its own editor. Never turn an edit into a creation
   // or a creation into an overwrite just because the reading changed.
-  function keepRowDrafts(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, adopt: () => void): void {
+  function keepRowDrafts(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, adopt: () => void, sentRules?: BundleRules): void {
     // A model's editor lives inside its provider. Keep that editor
     // available when both rows disappeared together.
     const editingModel = (id: string) => !!edits.efforts[id] || untakenField?.dataset.model === id;
@@ -637,6 +646,7 @@
       .map(([, model]) => model.provider_id));
     const held: Conflict[] = [];
     const restore: (() => void)[] = [];
+    const lost: string[] = [];
     for (const group of Object.keys(rowLabels) as Group[]) {
       const before = rowsOf(read, group);
       const current = rowsOf(live, group);
@@ -648,15 +658,29 @@
             || (group === "models" && editingModel(id))
             || (group === "bundles" && editingBundle === id)
             || (group === "generation_presets" && (id in metadataDrafts || untakenField?.dataset.preset === id));
-          if (!typing && requestKey(value) === requestKey(before[id])) continue;
+          if (!typing && [before[id], current[id]].some(row => requestKey(row) === requestKey(value))) continue;
         }
         held.push({ group, id });
         restore.push(() => { rowsOf(draft, group)[id] = value; });
       }
     }
+    // A provider held after its removal keeps the models that went with
+    // it, so restoring it brings them back. Its listing brings back its own.
+    for (const [id, model] of Object.entries(draft.models)) {
+      const parent = model.provider_id;
+      if (Object.hasOwn(live.models, id) || model.from_listing || live.providers[parent]
+        || !held.some(row => row.group === "providers" && row.id === parent)
+        || held.some(row => row.group === "models" && row.id === id)) continue;
+      if (Object.hasOwn(read.models, id)) lost.push(id);
+      restore.push(() => { draft.models[id] = model; });
+    }
+    modelsToRestore = [...new Set([...modelsToRestore, ...lost])].filter(id => draft.models[id]);
     conflicts = held;
     adopt();
     for (const putBack of restore) putBack();
+    const heldBundles = new Set(held.filter(row => row.group === "bundles").map(row => row.id));
+    bundleRules.adopt(live.tools, Object.keys(draft.tools.bundles), heldBundles, sentRules);
+    Object.assign(draft.tools, bundleRules.lists());
   }
 
   function takeSavedRow(page: SettingsResponse, last: SettingsResponse, { group, id }: Conflict): void {
@@ -666,7 +690,7 @@
     else delete target[id];
 
     // A reference picked from the draft must not start using different
-    // parameters or tools just because another row took the same name.
+    // parameters just because another row took the same name.
     if (group === "generation_presets") {
       for (const [key, model] of Object.entries(page.models)) {
         if (model.generation_preset === id) {
@@ -674,16 +698,37 @@
         }
       }
     }
-    if (group === "bundles") {
-      for (const list of ["allow", "deny"] as const) {
-        const rules = page.tools[list];
-        const index = last.tools[list].indexOf(id);
-        if (rules.includes(id) === (index >= 0)) continue;
-        const kept = rules.filter(name => name !== id);
-        if (index >= 0) kept.splice(index, 0, id);
-        page.tools[list] = kept;
-      }
+  }
+
+  // Put the saved rows back with everything that hangs on them. A provider
+  // brings its models, so none is left to a provider that took its name. A
+  // choice of model goes back too where it names a model put back, or was
+  // cleared only because the page removed one. Returns the models put back.
+  function putBack(page: SettingsResponse, last: SettingsResponse, rows: Conflict[]): Set<string> {
+    const providers = new Set(rows.filter(row => row.group === "providers").map(row => row.id));
+    const models = new Set(rows.filter(row => row.group === "models").map(row => row.id));
+    const ofProvider = (model?: { provider_id: string }) => !!model && providers.has(model.provider_id);
+    for (const id of [...Object.keys(page.models), ...Object.keys(last.models)]) {
+      if (ofProvider(page.models[id]) || ofProvider(last.models[id])) models.add(id);
     }
+    const undone = (chosen?: string | null, was?: string | null) => chosen ? models.has(chosen)
+      : !!was && models.has(was) && !page.models[was];
+    if (providers.has(page.default_provider) || undone(page.default_model, last.default_model)) {
+      page.default_provider = last.default_provider;
+      page.default_model = last.default_model;
+      page.default_model_automatic = last.default_model_automatic;
+    }
+    if (undone(page.light_model, last.light_model)) page.light_model = last.light_model;
+    for (const row of rows) if (row.group !== "models") takeSavedRow(page, last, row);
+    for (const id of models) takeSavedRow(page, last, { group: "models", id });
+    return models;
+  }
+
+  // The rules as they stand without the bundles waiting for a choice.
+  function rulesToSend(): BundleRules {
+    const rules = bundleRules.clone();
+    for (const row of conflicts) if (row.group === "bundles") rules.discard(row.id);
+    return rules;
   }
 
   // Use the gateway's actual rows for both the request and the copy we
@@ -695,23 +740,11 @@
       generation_presets: { ...current.generation_presets },
       tools: { ...current.tools, bundles: { ...current.tools.bundles } },
     };
-    for (const row of conflicts) takeSavedRow(page, last, row);
-    // Adding a model to a held provider must not attach it to another
-    // provider of the same name, or change the default before it saves.
-    const waiting = (id: string) => heldProviders.has(id) || (!!keysAwaitingReview[id] && !last.providers[id]);
-    for (const id of new Set([...Object.keys(current.models), ...Object.keys(last.models)])) {
-      if (waiting(current.models[id]?.provider_id) || waiting(last.models[id]?.provider_id)) {
-        takeSavedRow(page, last, { group: "models", id });
-      }
-    }
-    const heldModel = (id: string) => waiting(current.models[id]?.provider_id)
-      || conflicts.some(row => row.group === "models" && row.id === id);
-    if (waiting(current.default_provider) || heldModel(current.default_model)) {
-      page.default_provider = last.default_provider;
-      page.default_model = last.default_model;
-      page.default_model_automatic = last.default_model_automatic;
-    }
-    if (current.light_model && heldModel(current.light_model)) page.light_model = last.light_model;
+    // A new provider whose key waits for the person is held as a row
+    // taken elsewhere is: nothing of it saves before they answer.
+    const unanswered = Object.keys(keysAwaitingReview).filter(id => !last.providers[id]);
+    putBack(page, last, [...conflicts, ...unanswered.map(id => ({ group: "providers" as const, id }))]);
+    if (conflicts.some(row => row.group === "bundles")) Object.assign(page.tools, rulesToSend().lists());
     return page;
   }
 
@@ -726,6 +759,7 @@
   function settleDraft(row: Conflict, keep: boolean): void {
     if (!settings || !saved) return;
     const { group, id } = row;
+    if (keep && group === "bundles") bundleRules.keep(id);
     if (keep && group === "providers") {
       const draft = settings.providers[id];
       const current = saved.providers[id];
@@ -740,38 +774,73 @@
       }
     }
     if (!keep) {
-      const draft = settings;
-      const discardingModel = (key: string) => group === "models" ? key === id
-        : group === "providers" && draft.models[key]?.provider_id === id;
-      if (discardingModel(settings.default_model) || (group === "providers" && settings.default_provider === id)) {
-        settings.default_provider = saved.default_provider;
-        settings.default_model = saved.default_model;
-        settings.default_model_automatic = saved.default_model_automatic;
-      }
-      if (settings.light_model && discardingModel(settings.light_model)) settings.light_model = saved.light_model;
-      takeSavedRow(settings, saved, row);
+      const models = putBack(settings, saved, [row]);
       if (group === "generation_presets") delete metadataDrafts[id];
-      if (group === "models") delete edits.efforts[id];
+      for (const key of models) delete edits.efforts[key];
       if (group === "providers") {
         delete baseUrlDrafts[id];
         delete keysAwaitingReview[id];
         delete edits.manualModels[id];
-        // Model changes made under this draft must not follow its name
-        // onto a different provider when the draft is discarded.
-        const children = new Set([...Object.keys(settings.models), ...Object.keys(saved.models)]);
-        for (const key of children) {
-          if (!discardingModel(key) && saved.models[key]?.provider_id !== id) continue;
-          delete edits.efforts[key];
-          takeSavedRow(settings, saved, { group: "models", id: key });
-          conflicts = conflicts.filter(other => other.group !== "models" || other.id !== key);
-        }
+        conflicts = conflicts.filter(other => other.group !== "models" || !models.has(other.id));
       }
       if (group === "bundles") {
-        bundleNames.delete(id);
+        bundleRules.discard(id);
+        Object.assign(settings.tools, bundleRules.lists());
         delete edits.bundleNames[id];
       }
     }
+    if (group === "providers") {
+      const { models } = settings;
+      modelsToRestore = modelsToRestore.filter(key => models[key] && models[key].provider_id !== id);
+    }
     conflicts = conflicts.filter(other => other.group !== group || other.id !== id);
+  }
+
+  // A few names in full, and the rest as a number.
+  function someOf(names: string[]): string {
+    return names.length > 6 ? `${names.slice(0, 5).join(", ")} and ${names.length - 5} more` : listed(names);
+  }
+
+  function addressWords(provider: Providers[string], typed?: string): string {
+    return typed?.trim() || provider.base_url || "its service’s usual address";
+  }
+
+  function presetWords(preset: GenerationPresetConfig): string {
+    const parts: string[] = [];
+    if (nullableNumber(preset.max_tokens) != null) parts.push(`max tokens ${preset.max_tokens}`);
+    if (nullableNumber(preset.temperature) != null) parts.push(`temperature ${preset.temperature}`);
+    if (preset.stop_sequences?.length) parts.push(`stop sequences ${preset.stop_sequences.map(text => JSON.stringify(text)).join(", ")}`);
+    if (preset.metadata !== undefined) parts.push(`metadata ${JSON.stringify(preset.metadata)}`);
+    return listed(parts) || "no parameter";
+  }
+
+  // What saving the draft would overwrite, or what restoring it brings back.
+  function consequence({ group, id }: Conflict): string {
+    if (!settings || !saved) return "";
+    if (group === "providers") {
+      const draft = settings.providers[id];
+      const current = saved.providers[id];
+      if (!draft) return "";
+      if (current) {
+        const models = Object.keys(saved.models).filter(key => saved?.models[key].provider_id === id).sort();
+        const theirs = addressWords(current);
+        const mine = addressWords(draft, baseUrlDrafts[id]);
+        return `The saved provider uses ${theirs}. Replacing it ${mine === theirs ? "keeps that address and overwrites its other settings" : `puts ${mine} in its place`}`
+          + (models.length ? `, for its ${models.length === 1 ? "model" : "models"} ${someOf(models)} too.` : ".");
+      }
+      const models = modelsToRestore.filter(key => settings?.models[key]?.provider_id === id).sort();
+      return `Restoring it saves ${addressWords(draft, baseUrlDrafts[id])} again${models.length ? `, with ${models.length === 1 ? "its model" : "its models"} ${someOf(models)}` : ""}. Models from its listing come back once Swage reads the listing.`;
+    }
+    if (group === "generation_presets") {
+      const current = saved.generation_presets[id];
+      return current ? `The saved preset has ${presetWords(current)}, which yours would replace for every model that uses it.` : "";
+    }
+    if (group === "models") {
+      const current = saved.models[id];
+      return current ? `The saved one is ${current.model_id} on provider “${current.provider_id}”, which yours would replace.` : "";
+    }
+    const current = saved.tools.bundles[id];
+    return current ? `The saved bundle holds ${current.length ? someOf(current) : "no tools"}, which yours would replace.` : "";
   }
 
   // Clean up edits when a local removal also takes its children.
@@ -798,6 +867,15 @@
     const baseline = saved;
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
+      const lost = unanswered;
+      unanswered = null;
+      if (lost && readsAsSent(lost.request, baseline, live)) {
+        takeAnswer(lost, live);
+        readings += 1;
+        failedSave = null;
+        void onSettingsSaved?.();
+        return;
+      }
       const draft = settings;
       live = keepBundleReading(draft, baseline, live);
       keepTypedText(() => keepRowDrafts(draft, baseline, live, () => {
@@ -808,6 +886,7 @@
         draft.restart_required = live.restart_required;
         draft.listed_model_counts = live.listed_model_counts;
         draft.agent_set_addresses = live.agent_set_addresses;
+        draft.provider_problems = live.provider_problems;
       }));
       saved = live;
       readings += 1;
@@ -826,6 +905,76 @@
     });
   });
 
+  // A save as it went out, against which its answer is read.
+  interface SentSave {
+    request: SettingsPayload;
+    copy: SettingsResponse;
+    runtime: Record<string, object>;
+    rules: BundleRules;
+  }
+  // The save whose answer never came, which the gateway may have taken. The
+  // next reading tells.
+  let unanswered: SentSave | null = null;
+
+  // Whether everything the save changed now stands as it was sent.
+  function readsAsSent(request: SettingsPayload, last: SettingsResponse, live: SettingsResponse): boolean {
+    const before: Partial<SettingsPayload> = saveRequest(last, last);
+    const after: Partial<SettingsPayload> = saveRequest(live, live);
+    return (Object.keys(request) as (keyof SettingsPayload)[]).every(section => {
+      if (requestKey(request[section]) === requestKey(before[section])) return true;
+      // Replay only the Tools edits we sent. Another window may have
+      // changed an unrelated bundle since this save reached the gateway.
+      if (section === "tools" && request.tools && before.tools && after.tools) {
+        // Creating a bundle claims its whole membership. Replaying just
+        // the additions would accept extra tools under the same name.
+        for (const [name, tools] of Object.entries(request.tools.bundles)) {
+          if (Object.hasOwn(before.tools.bundles, name)) continue;
+          const sent = new Set(tools);
+          if (!Object.hasOwn(after.tools.bundles, name)
+            || after.tools.bundles[name].some(tool => !sent.has(tool))) return false;
+        }
+        return requestKey(adoptFields(request.tools, before.tools, after.tools, "tools")) === requestKey(after.tools);
+      }
+      if (section !== "providers") return requestKey(request[section]) === requestKey(after[section]);
+      // A pasted key comes back only as the reference it was stored under.
+      const unkeyed = (rows: SettingsPayload["providers"]) => Object.fromEntries(Object.entries(rows).map(([id, row]) =>
+        [id, request.providers[id]?.api_key ? { ...row, api_key: undefined, api_key_secret_ref: undefined, api_key_env: undefined } : row]));
+      return requestKey(unkeyed(request.providers)) === requestKey(unkeyed(after.providers ?? {}))
+        && Object.entries(request.providers).every(([id, row]) => !row.api_key || (!!live.providers[id]?.key_updated_at
+          && live.providers[id].key_updated_at !== last.providers[id]?.key_updated_at));
+    });
+  }
+
+  // Count what a save sent as saved, and keep what was typed since.
+  function takeAnswer({ request, copy, runtime, rules }: SentSave, response: SettingsResponse): void {
+    if (!settings) return;
+    const draft = settings;
+    const answer = keepBundleReading(draft, copy, response, rules);
+    const stored: SettingsPayload = structuredClone(request);
+    for (const [id, sent] of Object.entries(request.providers)) {
+      if (sent.api_key?.trim() && answer.providers[id]) {
+        providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
+      }
+    }
+    const read = { ...copy, models: request.models, generation_presets: request.generation_presets };
+    keepTypedText(() => keepRowDrafts(draft, read, answer, () => {
+      draft.providers = adoptProviders(draft.providers, copy.providers, answer.providers);
+      adoptCatalogue(draft, request, answer);
+      adoptRuntime(draft, copy, answer, runtime);
+      draft.restart_required = answer.restart_required;
+      draft.listed_model_counts = answer.listed_model_counts;
+      draft.agent_set_addresses = answer.agent_set_addresses;
+      draft.provider_problems = answer.provider_problems;
+      draft.can_restart = answer.can_restart;
+    }, rules));
+    stored.providers = providersForSave(answer, answer);
+    adoptCatalogue(stored, request, answer);
+    Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
+    saved = answer;
+    savedRequest = requestKey(stored);
+    unanswered = null;
+  }
+
   async function persist(): Promise<boolean> {
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
@@ -835,7 +984,7 @@
     // person types, and a record sharing that object would change with it:
     // what was typed while the save was out would then look like what was
     // sent, and the answer would be put over it.
-    const sentNames = new Map(bundleNames);
+    const sentRules = rulesToSend();
     const sentCopy = $state.snapshot(sendable(settings, saved)) as SettingsResponse;
     const sentProviders = sentCopy.providers;
     // A withheld edit is still pending when this save comes back.
@@ -848,9 +997,10 @@
       }
     }
     const sentRuntime = runtimeSections(sentCopy);
-    for (const [section, sent] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {
-      sentRuntime[section] = { ...sentRuntime[section], ...sent };
+    for (const [section, fields] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {
+      sentRuntime[section] = { ...sentRuntime[section], ...fields };
     }
+    const sent: SentSave = { request, copy: sentCopy, runtime: sentRuntime, rules: sentRules };
     const sentDraft = requestKey(request);
     const archiveDelay = request.sessions?.archive_after_days;
     const archiveDelayChanged = archiveDelay !== saved.sessions.archive_after_days;
@@ -860,8 +1010,10 @@
     status = "";
     saveSucceeded = false;
     try {
+      const changed = withoutUnchangedSettings(request, saved);
       const response = await saveSettings({
-        ...withoutUnchangedSettings(request, saved),
+        ...changed,
+        ...(changed.tools ? { renamed_bundles: sentRules.renames() } : {}),
         model_baseline: {
           key_updates: Object.fromEntries(Object.entries(saved.providers).flatMap(([id, row]) =>
             row.key_updated_at ? [[id, row.key_updated_at]] : [])),
@@ -874,30 +1026,15 @@
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
       });
-      const answer = keepBundleReading(settings, sentCopy, response);
-      const stored: SettingsPayload = structuredClone(request);
-      for (const [id, sent] of Object.entries(request.providers)) {
-        if (sent.api_key?.trim() && answer.providers[id]) {
-          providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
-        }
+      takeAnswer(sent, response);
+      if (response.rules_renamed?.length) {
+        const moves = Object.entries(sentRules.renames()).map(([from, to]) => `“${from}” to “${to}”`);
+        const renamed = moves.length ? `Renamed ${moves.join(", ")}. ` : "";
+        ruleChanges.push(`${renamed}Updated the tool rules of ${response.rules_renamed.join(", ")}.`);
       }
-      const draft = settings;
-      const read = { ...sentCopy, models: request.models, generation_presets: request.generation_presets };
-      keepTypedText(() => keepRowDrafts(draft, read, answer, () => {
-        draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
-        adoptCatalogue(draft, request, answer);
-        acceptBundleRenames(bundleNames, sentNames, sentCopy.tools, draft.tools);
-        adoptRuntime(draft, sentCopy, answer, sentRuntime);
-        draft.restart_required = answer.restart_required;
-        draft.listed_model_counts = answer.listed_model_counts;
-        draft.agent_set_addresses = answer.agent_set_addresses;
-        draft.can_restart = answer.can_restart;
-      }));
-      stored.providers = providersForSave(answer, answer);
-      adoptCatalogue(stored, request, answer);
-      Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
-      saved = answer;
-      savedRequest = requestKey(stored);
+      if (response.rules_taking_hold?.length) {
+        ruleChanges.push(`A deny rule already named this bundle and now withholds its tools: ${response.rules_taking_hold.join(", ")}.`);
+      }
       await onSettingsSaved?.();
       status = archiveDelayChanged
         ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
@@ -905,6 +1042,7 @@
       saveSucceeded = true;
       return true;
     } catch (err) {
+      if (!(err instanceof ApiError && err.status < 500)) unanswered = sent;
       if (err instanceof ApiError && err.is("conflict")) {
         readSettingsRevision = settingsRevision - 1;
         refreshAttempts += 1;
@@ -1066,10 +1204,12 @@
           {@const renaming = row.group === "bundles" && edits.bundleNames[row.id] !== undefined && edits.bundleNames[row.id].trim() !== row.id}
           {@const editingEffort = row.group === "models" && edits.efforts[row.id]}
           {@const needsProvider = parent && (heldProviders.has(parent) || !saved?.providers[parent])}
-          {@const withModels = row.group === "providers" && !taken && Object.values(settings.models).some(model => model.provider_id === row.id)}
+          {@const withModels = row.group === "providers" && !taken && Object.entries(settings.models).some(([id, model]) => model.provider_id === row.id && !modelsToRestore.includes(id))}
+          {@const effect = consequence(row)}
           <div class="notice warning draft-conflict" role="alert">
             <span>{label} “{row.id}” was {taken ? "added" : "removed"} elsewhere.
               Your draft is still here and won’t save until you choose.
+              {#if effect}{effect}{/if}
               {#if needsProvider}Save provider “{parent}” first.{/if}
               {#if editingEffort}Apply or cancel the effort control in Providers first.{/if}
               {#if renaming}Check the new name in Tools before saving.{/if}</span>
@@ -1132,6 +1272,13 @@
     <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}><span>{status}</span></div>
   {/if}
 
+  {#if ruleChanges.length}
+    <div class="notice" role="status">
+      <ul>{#each ruleChanges as change}<li>{change}</li>{/each}</ul>
+      <button type="button" class="btn small" onclick={() => ruleChanges = []}>Dismiss rule changes</button>
+    </div>
+  {/if}
+
   <div class="settings-content">
     {#if settings && (loginsShown || unsavedLogins)}
       <div hidden={!loginsShown}>
@@ -1168,7 +1315,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {bundleNames} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedTools={saved?.tools} {saveFailed} {bundleRules} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

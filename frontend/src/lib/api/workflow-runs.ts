@@ -50,17 +50,22 @@ export const DECISION_NEEDED = "decision.needed";
 /** The kind of event that answers one, naming the question by its nonce. */
 export const DECISION_ANSWER = "decision.answer";
 
-/** Answer a decision a run asked for as an event and is waiting on. */
+/**
+ * Answer a decision a run asked for as an event and is waiting on. Returns
+ * which of the run's events the answer is: the script takes the first that
+ * answers it, which may be another's.
+ */
 export async function answerWorkflowRunDecision(
   runId: string,
   nonce: string,
   verdict: string,
   note = "",
   dispositions: WorkflowDecisionEventPayload["dispositions"] = [],
-): Promise<void> {
+): Promise<string> {
   const payload: WorkflowDecisionEventPayload = { nonce, verdict };
   const sent = sentNote(note);
   if (sent !== undefined) payload.note = sent;
   if (dispositions?.length) payload.dispositions = dispositions;
-  await generated.postWorkflowRunEvent(runId, { kind: DECISION_ANSWER, payload });
+  const { event } = await generated.postWorkflowRunEvent(runId, { kind: DECISION_ANSWER, payload });
+  return String(event.seq);
 }

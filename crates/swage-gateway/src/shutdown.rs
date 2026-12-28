@@ -647,7 +647,7 @@ async fn resume_delegating_parent(
                     .iter()
                     .flat_map(|source| source.delivery_targets.iter().cloned())
                     .collect(),
-                Some(swage_storage::QueuedTurnOptions::carried_on(&sources))
+                Some(crate::resumption::carried_by(storage, parent.id, &sources).await?)
                     .filter(swage_storage::QueuedTurnOptions::continues_work),
             ),
             None => (

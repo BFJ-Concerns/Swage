@@ -1191,16 +1191,36 @@ async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
             .unwrap()
             .into_iter()
             .filter(|event| event.metadata["call_id"] == nested_call_id)
-            .count()
+            .collect::<Vec<_>>()
     };
     tokio::time::timeout(Duration::from_secs(10), async {
-        while nested_rewrites().await == 0 {
+        while nested_rewrites().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("the nested call's rewrite is recorded");
-    assert_eq!(nested_rewrites().await, 1, "the rewrite is recorded once");
+    let rewrites = nested_rewrites().await;
+    assert_eq!(rewrites.len(), 1, "the rewrite is recorded once");
+    // The turn's own record names the plugin beside what it changed.
+    let turn = rewrites[0].metadata["turn_id"].as_str().unwrap();
+    let (status, context) = http(&router, "GET", &format!("/api/turns/{turn}/context")).await;
+    assert_eq!(status, StatusCode::OK);
+    let change = context["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["call_id"] == nested_call_id)
+        .expect("the nested call's change is in the turn's record");
+    assert_eq!(
+        change["by"],
+        json!({ "kind": "plugin", "name": rewrites[0].entity_id })
+    );
+    assert_eq!(change["changed"], "tool_call");
+    assert_eq!(
+        change["after"],
+        json!({ "arguments": { "command": "echo rewritten" } })
+    );
 
     // History and transcript downloads must use today's secrets, even for
     // an invocation recorded before its arguments were sensitive.

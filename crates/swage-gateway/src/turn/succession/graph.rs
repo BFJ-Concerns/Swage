@@ -27,7 +27,7 @@ use super::{
     DiagnosisProviders, SessionSummaryInstructions, SuccessionSite, Summariser, diagnosis_models,
     diagnosis_stage_provider, recent_degradation, succeed_over_threshold, summary_text,
 };
-use crate::plugin::slot::{ServingTurn, slot_for_plugin, slot_variant};
+use crate::plugin::slot::{ServingTurn, slot_for_draw, slot_variant};
 use crate::state::AppState;
 use crate::turn_graph::{
     ActiveGraph,
@@ -118,7 +118,7 @@ async fn attributed_succession(
     };
     summariser.use_provider(turn.state, &provider);
     summariser.serve_turn(&serving);
-    let summariser_name = summariser.describe();
+    let summariser_name = summariser.served_as();
     let mut shadows = Vec::new();
     let mut degradation = None;
     if let Some(thread_id) = turn.diagnosis_thread {
@@ -321,6 +321,7 @@ impl SummaryVisit {
         call: StepInvocation<'_>,
         implementation: Option<&str>,
         fallback: Option<&str>,
+        location: Option<&str>,
         input: &Value,
         result: Result<Value, StepFailure>,
     ) {
@@ -328,11 +329,13 @@ impl SummaryVisit {
             &self.state,
             call,
             StepRecord {
+                source: None,
                 session_id: self.session_id,
                 turn_id: self.turn_id,
                 site: self.site.as_str(),
                 implementation,
                 fallback,
+                location,
                 input: Some(input),
                 failures: self.failures.as_deref(),
                 cancellation: self.serving.cancellation(),
@@ -390,6 +393,7 @@ impl SummaryExecutor<'_> {
         let visit = self.visit;
         let mut implementation = None;
         let mut fallback = None;
+        let mut location = None;
         let secrets = crate::turn_graph::steps::StepSecrets::mask(&visit.state, input);
         let given = secrets.masked().clone();
         let input = given.clone();
@@ -405,15 +409,11 @@ impl SummaryExecutor<'_> {
                     Some(visit.topic_id),
                 )
                 .await;
-                fallback = draw.refusal;
-                match slot_for_plugin(
-                    &visit.state,
-                    &draw.name,
-                    &visit.context,
-                    Some(visit.topic_id),
-                ) {
+                fallback.clone_from(&draw.refusal);
+                match slot_for_draw(&visit.state, &draw, &visit.context, Some(visit.topic_id)) {
                     Ok(mut slot) => {
                         implementation = Some(format!("plugin {}", slot.plugin));
+                        location = slot.stands_at().map(str::to_owned);
                         slot.use_provider(&visit.state, &visit.provider);
                         slot.serve_turn(&visit.serving);
                         slot.transform_summary(
@@ -464,6 +464,7 @@ impl SummaryExecutor<'_> {
                 call,
                 implementation.as_deref(),
                 fallback.as_deref(),
+                location.as_deref(),
                 &given,
                 result.as_ref().map(account).map_err(Clone::clone),
             )
@@ -541,6 +542,7 @@ impl SlotExecutor for SummaryExecutor<'_> {
                 call,
                 Some(&visit.summariser.describe()),
                 visit.fallback.as_deref(),
+                None,
                 &given,
                 result
                     .as_ref()

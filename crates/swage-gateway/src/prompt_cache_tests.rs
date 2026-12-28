@@ -757,6 +757,7 @@ fn observation(
         cache_read_tokens: Some(800),
         cache_write_tokens: Some(200),
         cache_write_long_tokens: Some(200),
+        output_tokens: Some(50),
         verdict,
         changed_at: changed_at.map(str::to_owned),
         wait_ms: wait_seconds.map(|seconds| seconds * 1000),

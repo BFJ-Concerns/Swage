@@ -8,7 +8,7 @@ use swage_protocol::client::schedule::RunDeliveryStatus;
 
 use crate::model::{DeliveryRecord, NewDeliveryRecord, NewScheduleDeliveries, ScheduleDelivery};
 use crate::sqlite::SqliteStorage;
-use crate::store::DeliveryStore;
+use crate::store::{ChannelDeliverySummary, DeliveryStore};
 
 fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     s.parse::<Uuid>().map_err(|error| {
@@ -309,6 +309,34 @@ impl DeliveryStore for SqliteStorage {
                 )?;
             }
             tx.commit()
+        })
+        .await
+    }
+
+    async fn channel_delivery_summaries(
+        &self,
+    ) -> Result<Vec<ChannelDeliverySummary>, StorageError> {
+        self.with_conn(|conn| {
+            // With a single MAX, SQLite takes the conversation from the row
+            // that supplied that time. The status page never needs the bodies.
+            let mut stmt = conn.prepare(
+                "SELECT json_extract(target_json, '$.integration'), status, COUNT(*),
+                        MAX(delivered_at), json_extract(target_json, '$.conversation')
+                 FROM delivery_records
+                 WHERE json_extract(target_json, '$.kind') = 'channel'
+                   AND (status = 'sent' OR (status = 'uncertain' AND run_id IS NULL))
+                 GROUP BY 1, 2",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(ChannelDeliverySummary {
+                    integration: row.get(0)?,
+                    status: row.get(1)?,
+                    count: row.get::<_, i64>(2)? as usize,
+                    latest: parse_dt(&row.get::<_, String>(3)?)?,
+                    conversation: row.get(4)?,
+                })
+            })?;
+            rows.collect()
         })
         .await
     }

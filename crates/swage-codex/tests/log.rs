@@ -40,13 +40,20 @@ async fn a_key_codex_prints_is_not_in_the_log() {
         .with_writer(move || writer.clone())
         .init();
     let folder = tempfile::tempdir().unwrap();
+    // The token has changed on disk and the program prints it before
+    // anyone has told the gateway about the renewal.
+    std::fs::write(
+        folder.path().join("auth.json"),
+        r#"{"tokens":{"access_token":"renewed-key-8Jz7"}}"#,
+    )
+    .unwrap();
     let program = folder.path().join("codex");
     let fake = env!("CARGO_BIN_EXE_fake-app-server");
     swage_sandbox::fixtures::write_executable(
         &program,
         &format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 1.0.0' && exit\n\
-             echo 'refused stored-key-4Rt9' >&2\n\
+             echo 'refused stored-key-4Rt9 and renewed-key-8Jz7' >&2\n\
              echo 'not a frame, stored-key-4Rt9'\n\
              exec '{fake}' \"$@\"\n"
         ),
@@ -75,4 +82,5 @@ async fn a_key_codex_prints_is_not_in_the_log() {
     let log = log.text();
     told.unwrap_or_else(|_| panic!("both lines are told of: {log}"));
     assert!(!log.contains("stored-key-4Rt9"), "{log}");
+    assert!(!log.contains("renewed-key-8Jz7"), "{log}");
 }

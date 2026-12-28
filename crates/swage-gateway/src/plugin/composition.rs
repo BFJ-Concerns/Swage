@@ -119,7 +119,7 @@ pub(super) async fn compose(
                 .map(|output| (output, work))
                 .map_err(|error| {
                     slot.note_failure("the context_program slot", &error);
-                    format!("{}: {error}", slot.plugin)
+                    format!("{}: {error}", slot.shown())
                 }),
             Some(request) = receiver.recv() => {
                 let result = (|| {

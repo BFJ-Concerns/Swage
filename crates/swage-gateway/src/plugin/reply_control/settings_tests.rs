@@ -734,10 +734,70 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     assert_eq!(status, StatusCode::OK, "{merged}");
     assert_eq!(merged["values"], json!({"writer":"base","note":"new note"}));
     let mut clear = section(1, Value::Null);
-    clear["baseline"] = first;
+    clear["baseline"] = first.clone();
     assert_eq!(request("PUT", key, clear).await.0, StatusCode::CONFLICT);
     state.plugins.load().await.unwrap();
     assert_eq!(request("GET", key, Value::Null).await.1, merged);
+
+    let agent_save = |baseline: &Value, values: Value| {
+        json!({
+            "action": "save", "plugin": "editor", "section": "writing", "key": "fast-route",
+            "revision": baseline["revision"], "baseline": baseline, "values": values
+        })
+    };
+    dispatch(agent_save(&first, Value::Null)).await.unwrap_err();
+    assert_eq!(request("GET", key, Value::Null).await.1, merged);
+    let edited = dispatch(agent_save(&first, json!({"writer": ""})))
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(edited["values"], json!({"writer": "", "note": "new note"}));
+    dispatch(agent_save(&edited, json!({"note": "agent.md"})))
+        .await
+        .expect_err("no secrets in settings");
+
+    // A new field initially follows the shared default. Saving either
+    // layer pins the new field even if every effective value stays put.
+    let manifest = source.join("plugin.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str(
+        r#"
+        [provides.settings_sections.fields.width]
+        label = "Width"
+        default = 80
+    "#,
+    );
+    std::fs::write(&manifest, &text).unwrap();
+    state.plugins.install(&source, &[], None).await.unwrap();
+    for path in [writing, key] {
+        let reading = request("GET", path, Value::Null).await.1;
+        assert_eq!(reading["values"]["width"], 80);
+        let count = fixture.storage.list_audit_events().await.unwrap().len();
+        for _ in 0..2 {
+            let mut pin = section(2, json!({}));
+            pin["baseline"] = reading.clone();
+            assert_eq!(
+                request("PUT", path, pin).await,
+                (StatusCode::OK, reading.clone())
+            );
+        }
+        assert_eq!(
+            fixture.storage.list_audit_events().await.unwrap().len(),
+            count + 1
+        );
+    }
+    std::fs::write(&manifest, text.replace("default = 80", "default = 100")).unwrap();
+    state.plugins.install(&source, &[], None).await.unwrap();
+    state.plugins.load().await.unwrap();
+    let mut shared = request("GET", writing, Value::Null).await.1;
+    assert_eq!(shared["values"]["width"], 80);
+    shared["values"]["width"] = json!(120);
+    assert_eq!(request("PUT", writing, shared).await.0, StatusCode::OK);
+    state.plugins.load().await.unwrap();
+    assert_eq!(
+        request("GET", key, Value::Null).await.1["values"]["width"],
+        80
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

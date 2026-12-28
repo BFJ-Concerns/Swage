@@ -109,8 +109,9 @@ export async function fetchProviderWrappers(): Promise<ProviderWrapperSettings> 
 export async function saveProviderWrappers(
   wrappers: ProviderWrapperChoice[],
   replaces: ProviderWrapperChoice[],
+  replace_unreadable?: string,
 ): Promise<ProviderWrapperSettings> {
-  return generated.saveProviderWrappers({ wrappers, replaces });
+  return generated.saveProviderWrappers({ wrappers, replaces, replace_unreadable });
 }
 
 // Security checks per scope (C69): what sessions in the install or in one

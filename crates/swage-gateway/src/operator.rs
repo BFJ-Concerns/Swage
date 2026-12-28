@@ -1,12 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
-use uuid::Uuid;
-
-use swage_core::{
-    GatewayError,
-    secret_masking::{mask_answer, mask_record_text},
-};
+use swage_core::GatewayError;
 use swage_protocol::{
     client::workflow::{WorkflowJournalEntryStatus, WorkflowRunTerminalAccount},
     hosting::OperatorSessionEnding,
@@ -20,16 +14,17 @@ use crate::{
     presence::snapshot_presence,
     schedule::list_schedules,
     state::AppState,
+    workflow::{ListedNames, RunName, question_line},
 };
 
 pub use swage_protocol::hosting::{
     OperatorDeviceSummary, OperatorGatewaySummary, OperatorOverviewResponse,
-    OperatorSessionSummary, OperatorWorkflowRunSummary, OperatorWorkflowWorker,
+    OperatorSessionSummary, OperatorWorkflowQuestion, OperatorWorkflowRunSummary,
 };
 
 pub async fn operator_overview(state: &AppState) -> Result<OperatorOverviewResponse, GatewayError> {
     let presence = snapshot_presence(state).await;
-    let channels = list_channel_statuses(state).await;
+    let channels = list_channel_statuses(state).await?;
     let approvals = list_pending_approvals(state).await?;
     let schedules = list_schedules(state).await?;
     let devices = list_devices(state).await;
@@ -112,78 +107,6 @@ fn classify_gateway_health(
     }
 }
 
-/// A run some listed session works for, as its workers' rows tell of it.
-struct WorkedRun {
-    name: String,
-    given: Option<String>,
-    /// What the run calls each piece of work, by the turn that does it.
-    labels: HashMap<Uuid, String>,
-}
-
-fn run_name(script_name: Option<String>) -> String {
-    script_name.unwrap_or_else(|| "Inline workflow".into())
-}
-
-/// The most of a run's input a list shows: enough to tell two runs apart.
-const RUN_GIVEN_CHARS: usize = 200;
-
-/// What a run was started with, as a person would say it in a line: a lone
-/// value by itself, several each after its name, and one with parts of its
-/// own as JSON.
-fn run_given(state: &AppState, args: &Value) -> Option<String> {
-    fn plain(value: &Value) -> Option<String> {
-        let text = match value {
-            Value::Null => return None,
-            Value::Object(fields) if fields.is_empty() => return None,
-            Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
-            Value::Array(items)
-                if !items
-                    .iter()
-                    .any(|item| item.is_null() || item.is_array() || item.is_object()) =>
-            {
-                items
-                    .iter()
-                    .filter_map(plain)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-            value => value.to_string(),
-        };
-        (!text.is_empty()).then_some(text)
-    }
-
-    // A stored secret is recognised only as it was stored, so it is masked
-    // in what was given, before that is laid out in a line.
-    let secrets = state.storage.registered_secret_values().current();
-    let mut args = args.clone();
-    mask_answer(&mut args, &secrets, &Default::default());
-    let mut given = match &args {
-        Value::Object(fields) => {
-            let named: Vec<(&String, String)> = fields
-                .iter()
-                .filter_map(|(name, value)| Some((name, plain(value)?)))
-                .collect();
-            match &named[..] {
-                [] => return None,
-                [(_, only)] => only.clone(),
-                several => several
-                    .iter()
-                    .map(|(name, value)| format!("{name}: {value}"))
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            }
-        }
-        value => plain(value)?,
-    };
-    // One the layout itself brought together, before the line is cut within it.
-    mask_record_text(&mut given, &secrets);
-    if let Some((end, _)) = given.char_indices().nth(RUN_GIVEN_CHARS) {
-        given.truncate(end);
-        given.push('…');
-    }
-    Some(given)
-}
-
 async fn list_operator_sessions(
     state: &AppState,
 ) -> Result<Vec<OperatorSessionSummary>, GatewayError> {
@@ -214,7 +137,8 @@ async fn list_operator_sessions(
     }
     let mut sessions = Vec::with_capacity(activities.len());
     let mut worker_endings = HashMap::new();
-    let mut worked_runs: HashMap<Uuid, WorkedRun> = HashMap::new();
+    let mut accounted_runs = HashSet::new();
+    let mut names = ListedNames::new(state);
 
     for activity in activities {
         let session = activity.session;
@@ -235,7 +159,7 @@ async fn list_operator_sessions(
                 continue;
             }
             if let SessionOrigin::WorkflowWorker { run_id } = origin
-                && !worked_runs.contains_key(&run_id)
+                && accounted_runs.insert(run_id)
                 && let Some(run) = state.storage.get_workflow_run(run_id).await?
             {
                 let journal = crate::workflow::journal_with_live_workers(
@@ -246,20 +170,6 @@ async fn list_operator_sessions(
                 )
                 .await
                 .map_err(GatewayError::ConfigError)?;
-                worked_runs.insert(
-                    run_id,
-                    WorkedRun {
-                        given: run_given(state, &run.args),
-                        name: run_name(run.script_name),
-                        labels: journal
-                            .iter()
-                            .filter_map(|entry| {
-                                let turn_id = entry.agent_call.as_ref()?.turn_id?;
-                                Some((turn_id, entry.label.clone()?))
-                            })
-                            .collect(),
-                    },
-                );
                 if let Some(account) = run.terminal_account {
                     let account: WorkflowRunTerminalAccount = serde_json::from_value(account)
                         .map_err(|error| {
@@ -327,6 +237,7 @@ async fn list_operator_sessions(
                 created_at: session.created_at,
                 last_activity: session.updated_at,
                 message_preview: activity.latest_message,
+                opening_message: activity.opening_message,
                 has_interrupted_turn: matches!(ending, Some(OperatorSessionEnding::Interrupted)),
                 has_active_connection: active_connections.contains(&session.id),
                 has_running_turn,
@@ -336,6 +247,7 @@ async fn list_operator_sessions(
                         .is_some_and(|turn| turn.state == TurnState::AwaitingApproval),
                 ending,
                 agent_id: session.agent_id.clone(),
+                agent_display_name: names.agent(&session.agent_id, session.topic_id).await?,
                 parent_session_id: crate::session_lineage::parent_session(state, &origin).await?,
                 activity: if has_running_turn {
                     current_turn
@@ -347,15 +259,9 @@ async fn list_operator_sessions(
                 },
                 workflow_worker: match origin {
                     SessionOrigin::WorkflowWorker { run_id } => {
-                        worked_runs.get(&run_id).map(|run| OperatorWorkflowWorker {
-                            run_id,
-                            run_name: run.name.clone(),
-                            run_given: run.given.clone(),
-                            label: current_turn
-                                .as_ref()
-                                .and_then(|turn| run.labels.get(&turn.id))
-                                .cloned(),
-                        })
+                        names
+                            .worker(run_id, current_turn.as_ref().map(|turn| turn.id))
+                            .await?
                     }
                     _ => None,
                 },
@@ -386,6 +292,7 @@ async fn list_operator_runs(
     state: &AppState,
 ) -> Result<Vec<OperatorWorkflowRunSummary>, GatewayError> {
     let mut runs = Vec::new();
+    let mut names = ListedNames::new(state);
     for topic in state.topic_store.list_scopes().await? {
         for run in state.storage.list_workflow_runs(topic.id).await? {
             if !matches!(run.state.as_str(), "running" | "parked") {
@@ -401,11 +308,27 @@ async fn list_operator_runs(
             } else {
                 run.dispatch_bound_agent_ids.last().cloned()
             };
+            let agent_display_name = match &agent_id {
+                Some(agent_id) => Some(names.agent(agent_id, topic.id).await?),
+                None => None,
+            };
+            let questions = state
+                .storage
+                .open_workflow_questions(run.id)
+                .await?
+                .iter()
+                .map(|question| OperatorWorkflowQuestion {
+                    stage: question.stage.clone(),
+                    asks: question_line(state, question),
+                })
+                .collect();
+            let RunName { name, given } = RunName::of(state, &run);
             runs.push(OperatorWorkflowRunSummary {
                 id: run.id,
                 started_at: run.created_at,
-                given: run_given(state, &run.args),
-                name: run_name(run.script_name),
+                given,
+                name,
+                questions,
                 activity: if run.state == "parked" {
                     "Waiting"
                 } else {
@@ -414,6 +337,7 @@ async fn list_operator_runs(
                 .into(),
                 state: run.state,
                 agent_id,
+                agent_display_name,
                 parent_session_id,
                 parent_run_id: run.parent_run_id,
             });

@@ -27,6 +27,10 @@
     saveLabel: string;
     save: (draft: LoginDraft, initial: LoginDraft) => Promise<void>;
     onEdited?: (id: string, edited: boolean) => void;
+    /** What was typed in this form before it was last closed, to go on from. */
+    resumed?: LoginDraft | null;
+    /** Told what is typed so far, or null once nothing differs from `start`. */
+    onDraft?: (draft: LoginDraft | null) => void;
     /** What the other button does, and what it says. */
     leaveLabel?: string;
     leave?: () => void | Promise<void>;
@@ -36,13 +40,14 @@
 
   let {
     start, agents, askedBy = null, schedules = [], valueWanted = true, compact = false,
-    saveLabel, save, onEdited, leaveLabel = "Cancel", leave, takesFocus = true,
+    saveLabel, save, onEdited, resumed = null, onDraft, leaveLabel = "Cancel", leave, takesFocus = true,
   }: Props = $props();
 
   const id = $props.id();
   // The list behind the form may refresh before the person saves.
   const initial = untrack(() => $state.snapshot(start));
-  let draft = $state({ ...initial, agents: [...initial.agents] });
+  const opening = untrack(() => $state.snapshot(resumed)) ?? initial;
+  let draft = $state({ ...opening, agents: [...opening.agents] });
   let busy = $state(false);
   let error = $state<string | null>(null);
   const edited = $derived((Object.keys(initial) as (keyof LoginDraft)[]).some((key) =>
@@ -54,6 +59,10 @@
     const report = onEdited;
     report(id, true);
     return () => report(id, false);
+  });
+  $effect(() => {
+    const typed = edited ? $state.snapshot(draft) : null;
+    untrack(() => onDraft?.(typed));
   });
 
   const kind = $derived(LOGIN_KINDS[draft.kind] ?? { label: draft.kind, value: "Value" });

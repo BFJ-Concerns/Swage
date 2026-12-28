@@ -584,8 +584,9 @@
       {#if !topic.isGeneral}
         <section class="settings-group">
           <h2>Delete this topic</h2>
-          <p class="settings-group-lead">Deleting this topic stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders (unless used elsewhere). Attached folders and surfaces saved to the library are kept.</p>
+          <p class="settings-group-lead">Deleting this topic stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders (unless used elsewhere). Attached folders are kept.</p>
           {#if pendingDelete}
+            <p>Library entries saved from this topic stay in the Library, but you will no longer be able to open their saved text here. New copies will have empty modules. Copy any text you need before deleting this topic.</p>
             <p>The topic’s settings, agents and memory stay in <code>topics/{topic.slug}</code> under the Swage data folder. Files from schedules and earlier work can stay in <code>scratch/topics/{topic.slug}/sessions</code>. Swage will list the folders it keeps. A new topic with this name starts fresh.</p>
             <div class="row-actions">
               <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
@@ -792,7 +793,7 @@
                 <div class="record-text">
                   <strong>{session.message_preview ? messagePreview(session.message_preview) : "No messages yet"}</strong>
                   <span class="record-meta">
-                    {session.agent_id} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class:outcome={sessionInTrouble(session.latest_turn_state)}>{outcome}</span>{/if}
+                    {session.agent_display_name} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class:outcome={sessionInTrouble(session.latest_turn_state)}>{outcome}</span>{/if}
                   </span>
                 </div>
                 {#if onNavigate}

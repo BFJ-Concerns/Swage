@@ -19,4 +19,10 @@ through?: string | null,
  * How many requests were sent. Each is among the recorded model calls
  * with its cost.
  */
-requests: number, };
+requests: number,
+/**
+ * Why each request that failed did, in the order they were sent. A
+ * refusal can itself be an answer, as from an
+ * endpoint whose model takes no tools.
+ */
+failures?: Array<string>, };

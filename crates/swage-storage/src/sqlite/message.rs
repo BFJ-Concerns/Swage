@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
+use std::collections::HashSet;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -11,7 +12,7 @@ use crate::model::{
     QueuedMessageRefusal, VetoedMessage,
 };
 use crate::sqlite::SqliteStorage;
-use crate::store::MessageStore;
+use crate::store::{MessageStore, RecordedText};
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -200,6 +201,82 @@ pub(super) fn thread_messages(
     ))?;
     let rows = stmt.query_map(params![thread_id.to_string()], row_to_message)?;
     rows.collect()
+}
+
+/// How long one look through recorded text keeps the store's connection from
+/// the turns that write to it.
+const LONGEST_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Where a search reads, a table at a time in the order its rows lie on
+/// disk: a store not yet in memory is read several times slower thread by
+/// thread. Each row gives its place, what it belongs to and its text.
+#[derive(Clone, Copy)]
+enum Searched {
+    Messages,
+    SubmittedInputs,
+    ToolResults,
+}
+
+impl Searched {
+    // Keep nulls in the cursor. Filtering in SQL can leave a single
+    // rows.next() reading every turn before we can release the connection.
+    fn rows(self) -> &'static str {
+        match self {
+            Self::Messages => {
+                "SELECT rowid, thread_id, content FROM messages
+                 WHERE rowid > ?1 ORDER BY rowid"
+            }
+            Self::SubmittedInputs => {
+                "SELECT rowid, thread_id, inbound_audit ->> '$.submitted_inputs' FROM turns
+                 WHERE rowid > ?1 ORDER BY rowid"
+            }
+            Self::ToolResults => {
+                "SELECT rowid, turn_id, result FROM tool_calls
+                 WHERE rowid > ?1 ORDER BY rowid"
+            }
+        }
+    }
+
+    fn holds(
+        self,
+        text: &str,
+        wanted: &(dyn for<'a> Fn(RecordedText<'a>) -> bool + Send + Sync),
+    ) -> rusqlite::Result<bool> {
+        Ok(match self {
+            Self::Messages => wanted(RecordedText::Message(text)),
+            Self::ToolResults => wanted(RecordedText::ToolResult(text)),
+            Self::SubmittedInputs => serde_json::from_str::<Vec<Option<String>>>(text)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?
+                .iter()
+                .flatten()
+                .any(|text| wanted(RecordedText::Message(text))),
+        })
+    }
+}
+
+/// The threads found so far, and the turns of each. Neither is looked in
+/// again, so words found everywhere cost no more than words found nowhere.
+#[derive(Default)]
+struct FoundThreads {
+    threads: HashSet<String>,
+    turns: HashSet<String>,
+}
+
+impl FoundThreads {
+    fn add(&mut self, conn: &rusqlite::Connection, thread_id: String) -> rusqlite::Result<()> {
+        let mut turns = conn.prepare_cached("SELECT id FROM turns WHERE thread_id = ?1")?;
+        for turn in turns.query_map([&thread_id], |row| row.get(0))? {
+            self.turns.insert(turn?);
+        }
+        self.threads.insert(thread_id);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -585,6 +662,66 @@ impl MessageStore for SqliteStorage {
             })
         })
         .await
+    }
+
+    async fn threads_holding(
+        &self,
+        wanted: &(dyn for<'a> Fn(RecordedText<'a>) -> bool + Send + Sync),
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let mut found = FoundThreads::default();
+        for searched in [
+            Searched::Messages,
+            Searched::SubmittedInputs,
+            Searched::ToolResults,
+        ] {
+            let mut read_to = 0_i64;
+            let mut finished = false;
+            while !finished {
+                finished = self
+                    .with_conn(|conn| {
+                        let until = std::time::Instant::now() + LONGEST_LOOK;
+                        let mut statement = conn.prepare_cached(searched.rows())?;
+                        let mut rows = statement.query([read_to])?;
+                        while let Some(row) = rows.next()? {
+                            read_to = row.get(0)?;
+                            let owner = row.get_ref(1)?.as_str()?;
+                            let of_turn = matches!(searched, Searched::ToolResults);
+                            let known = if of_turn {
+                                &found.turns
+                            } else {
+                                &found.threads
+                            };
+                            if !known.contains(owner)
+                                && let Some(text) = row.get_ref(2)?.as_str_or_null()?
+                                && searched.holds(text, wanted)?
+                            {
+                                let thread = if of_turn {
+                                    conn.prepare_cached(
+                                        "SELECT thread_id FROM turns WHERE id = ?1",
+                                    )?
+                                    .query_row([owner], |row| row.get(0))?
+                                } else {
+                                    owner.to_owned()
+                                };
+                                found.add(conn, thread)?;
+                            }
+                            if std::time::Instant::now() >= until {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .await?;
+                // An uncontested connection lock can be ready every time.
+                // Let Stop drop this future before taking the next slice.
+                tokio::task::yield_now().await;
+            }
+        }
+        found
+            .threads
+            .iter()
+            .map(|id| parse_uuid(id).map_err(|error| StorageError::QueryFailed(error.to_string())))
+            .collect()
     }
 
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
@@ -1288,5 +1425,104 @@ mod tests {
             .unwrap();
         assert_eq!(position.prior_assistant_replies, 1);
         assert_eq!(position.prior_compacted_turns, 1);
+    }
+
+    // --- threads_holding ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_can_be_stopped_between_rows_without_a_waiting_writer() {
+        let (storage, _, thread) = make_thread().await;
+        const ROWS: usize = 8;
+        for position in 0..ROWS {
+            message_in(
+                &storage,
+                thread,
+                None,
+                Role::User,
+                "a parcel",
+                position as i32,
+            )
+            .await;
+        }
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let started = tokio::sync::Notify::new();
+        let slow_read = |_: RecordedText<'_>| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            started.notify_one();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            false
+        };
+        tokio::select! {
+            biased;
+            _ = storage.threads_holding(&slow_read) => panic!("read to completion before Stop"),
+            _ = started.notified() => {}
+        }
+        assert!(seen.into_inner() < ROWS, "Stop waited for the entire scan");
+        assert_eq!(
+            storage.list_messages_by_thread(thread).await.unwrap().len(),
+            ROWS
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_threads_holding_words_are_those_that_show_them() {
+        let (storage, session_id, spoken) = make_thread().await;
+        let mut threads = vec![spoken];
+        for _ in 0..3 {
+            let thread = crate::store::ThreadStore::create(
+                &storage,
+                crate::model::NewThread {
+                    session_id,
+                    agent_id: "test-agent".into(),
+                },
+            )
+            .await
+            .unwrap();
+            threads.push(thread.id);
+        }
+        message_in(&storage, spoken, None, Role::User, "a brass parcel", 0).await;
+        let returned = turn_on(&storage, threads[2], crate::model::TurnState::Completed).await;
+        let rewritten = turn_on(&storage, threads[3], crate::model::TurnState::Completed).await;
+        storage
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO tool_calls (id, turn_id, call_id, tool, arguments, agent_id,
+                                             result, model_result, position, created_at)
+                     VALUES ('c', ?1, 'c', 'look', 'argued', 'a', 'tin parcel', 'replayed', 0, 'now')",
+                    [returned.to_string()],
+                )?;
+                conn.execute(
+                    "UPDATE turns SET inbound_audit = ?2 WHERE id = ?1",
+                    [
+                        rewritten.to_string(),
+                        r#"{"canonical_input":"canonical","modified_by_hooks":[],
+                            "submitted_inputs":[null,"copper \"parcel\""]}"#
+                            .into(),
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+
+        for (words, holding) in [
+            ("brass", vec![threads[0]]),
+            ("parcel", vec![threads[0], threads[2], threads[3]]),
+            ("tin", vec![threads[2]]),
+            ("copper \"", vec![threads[3]]),
+            ("argued", vec![]),
+            ("replayed", vec![]),
+            ("canonical", vec![]),
+        ] {
+            let found = storage
+                .threads_holding(&|text| match text {
+                    RecordedText::Message(text) | RecordedText::ToolResult(text) => {
+                        text.contains(words)
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(found.len(), holding.len(), "{words}");
+            assert!(holding.iter().all(|id| found.contains(id)), "{words}");
+        }
     }
 }

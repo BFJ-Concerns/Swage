@@ -315,6 +315,149 @@ pub(super) async fn changes_by(state: &AppState, tool: &str) -> Vec<swage_storag
         .collect()
 }
 
+const UNFINISHED: &str = "[[wrappers]]\nplugin = ";
+
+async fn replace_unreadable_wrappers(
+    tool: &dyn Tool,
+    context: &GatewayToolContext,
+    path: &std::path::Path,
+) -> Value {
+    std::fs::write(path, UNFINISHED).unwrap();
+    let read = tool
+        .execute(json!({"operation": "get_provider_wrappers"}), context)
+        .await
+        .unwrap();
+    json!({
+        "operation": "save_provider_wrappers",
+        "body": {"replaces": [], "wrappers": [], "replace_unreadable": read["unreadable_revision"]}
+    })
+}
+
+#[tokio::test]
+async fn stopped_settings_call_after_wrapper_write_is_recorded_before_shutdown() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let request = replace_unreadable_wrappers(tool.as_ref(), &context, &path).await;
+    let (written, resume) = crate::settings::config_write_pause::before_write(path.clone());
+    let mut save = tool.execute(request, &context);
+    tokio::select! {
+        result = &mut save => panic!("save did not pause: {result:?}"),
+        reached = written => reached.unwrap(),
+    }
+    drop(save);
+    let mut events = state.broadcast.subscribe();
+    let mut drain = Box::pin(state.drain_committed_changes());
+    tokio::select! {
+        biased;
+        () = &mut drain => panic!("shutdown left a written change unrecorded"),
+        () = tokio::task::yield_now() => {}
+    }
+    resume.send(()).unwrap();
+    drain.await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+    ));
+    let changes = changes_by(&state, "settings").await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, Some(session_id));
+}
+
+#[tokio::test]
+async fn stopped_settings_call_waiting_for_the_wrapper_lock_writes_nothing() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let request = replace_unreadable_wrappers(tool.as_ref(), &context, &path).await;
+    let lock = state.config_updates.lock().await;
+    let mut save = tool.execute(request, &context);
+    tokio::select! {
+        biased;
+        result = &mut save => panic!("save did not wait: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(save);
+    drop(lock);
+    let _settled = state.config_updates.lock().await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), UNFINISHED);
+    assert!(changes_by(&state, "settings").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_settings_call_waiting_to_check_tools_writes_nothing() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = state.config_root.join("config.toml");
+    let original = std::fs::read(&path).unwrap();
+    let installs = state.plugins.hold_installs().await;
+    let (checking, resume) = crate::settings::config_write_pause::before_write(path.clone());
+    let mut save = tool.execute(
+        json!({
+            "operation": "change_settings",
+            "body": {"change": {"tools": {"bundles": {"reading": ["file_read"]}}}}
+        }),
+        &context,
+    );
+    tokio::select! {
+        result = &mut save => panic!("save did not wait: {result:?}"),
+        reached = checking => reached.unwrap(),
+    }
+    resume.send(()).unwrap();
+    tokio::select! {
+        biased;
+        result = &mut save => panic!("save did not wait for installation: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(save);
+    drop(installs);
+    state.drain_committed_changes().await;
+    assert!(
+        !state
+            .active_config()
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .contains_key("reading")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(changes_by(&state, "settings").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_can_replace_only_the_unreadable_wrapper_file_it_read() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let path = swage_config::ProviderCallPlacement::path(&state.config_root);
+    let unfinished = "[[wrappers]]\n# private work in progress\nplugin = ";
+    std::fs::write(&path, unfinished).unwrap();
+    let mut save = json!({
+        "operation": "save_provider_wrappers",
+        "body": {"replaces": [], "wrappers": []}
+    });
+    tool.execute(save.clone(), &context).await.unwrap_err();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), unfinished);
+    let read = tool
+        .execute(json!({"operation": "get_provider_wrappers"}), &context)
+        .await
+        .unwrap();
+    assert!(read["problem"].is_string());
+    assert!(!read.to_string().contains("private work"));
+    save["body"]["replace_unreadable"] = read["unreadable_revision"].clone();
+    let saved = tool.execute(save, &context).await.unwrap();
+    assert!(saved["problem"].is_null());
+    assert_eq!(saved["saved"], json!([]));
+    let changes = changes_by(&state, "settings").await;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].session_id, Some(session_id));
+    assert!(!changes[0].metadata.to_string().contains("private work"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
     let (state, session_id, _home) = configured_state().await;
@@ -579,6 +722,76 @@ async fn an_agent_changes_what_a_programs_turns_are_billed_to_on_the_persons_yes
     }
     // Cleared, it is off again.
     assert!(tool.changes_limits(&change(json!({"program_setup": null}))));
+}
+
+/// A provider's program, and the folder it keeps its sign-in in, are the
+/// person's to clear as they are to set.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cannot_clear_the_program_or_folder_of_a_provider() {
+    let (state, session_id, home) = configured_state().await;
+    let folder = home.path().join("codex-home");
+    crate::settings::apply_settings_change(
+        &state,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+        crate::settings::ChangeMadeBy::Person,
+        json!({"providers": {
+            "program": {"protocol": "claude-subscription", "command": "/opt/claude"},
+            "codex": {"protocol": "codex", "command": "/opt/codex", "state_dir": folder},
+            "plain": {"protocol": "antigravity"},
+        }})
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .await
+    .expect("the person's choices");
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let change = |change: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": {"providers": change}}}),
+            &context,
+        )
+    };
+    // The page has a field for the one command and for none of the rest.
+    for (cleared, says, set_in) in [
+        (
+            json!({"program": {"command": null}}),
+            "`command`",
+            "Providers page",
+        ),
+        (
+            json!({"program": {"command": "/opt/other"}}),
+            "`command`",
+            "Providers page",
+        ),
+        (
+            json!({"codex": {"command": null}}),
+            "`command`",
+            "config.toml",
+        ),
+        (
+            json!({"codex": {"state_dir": null}}),
+            "`state_dir`",
+            "config.toml",
+        ),
+    ] {
+        let error = change(cleared).await.expect_err("refused").to_string();
+        assert!(error.contains(says) && error.contains(set_in), "{error}");
+    }
+    let held = state.active_config();
+    let entries = &held.providers.entries;
+    assert_eq!(entries["program"].command.as_deref(), Some("/opt/claude"));
+    assert_eq!(entries["codex"].command.as_deref(), Some("/opt/codex"));
+    assert_eq!(
+        entries["codex"].state_dir.as_deref(),
+        Some(folder.as_path())
+    );
+
+    // There is nothing of the person's in one that names none.
+    change(json!({"plain": {"command": null}}))
+        .await
+        .expect("a change that takes nothing away");
 }
 
 /// How the person's browsers draw Swage is held by the gateway, so an
@@ -1775,4 +1988,56 @@ pub(super) async fn sqlite_state() -> (AppState, Uuid, tempfile::TempDir) {
         home.path().to_path_buf(),
     );
     (state, session_id, home)
+}
+
+/// What becomes of `call` in a session that reviews calls, before anybody
+/// has answered: what the person would be told beneath the question, or the
+/// refusal where they are asked nothing.
+pub(super) async fn put_to_the_person(
+    state: &AppState,
+    session_id: Uuid,
+    kind: &str,
+    call: Value,
+) -> Result<Option<String>, String> {
+    let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+    let strategy = crate::tool_executor::GatewayExecutionStrategy::new(
+        None,
+        ws_tx,
+        None,
+        Arc::clone(&state.secret_manager),
+        Arc::clone(&state.storage) as Arc<dyn Storage>,
+        Some(state.clone()),
+    );
+    let tools = crate::tool::ToolDispatcher::allow_all([resource_tool(kind)]);
+    let dispatcher = crate::tool::ToolDispatcher::new(
+        Arc::clone(tools.registry()),
+        swage_tool::permission::PermissionConfig {
+            allow: vec![kind.into()],
+            ..Default::default()
+        },
+        Arc::default(),
+        Default::default(),
+        Arc::default(),
+        false,
+    )
+    .with_call_policy(swage_tool::session_policy::TurnCallPolicy {
+        session: SessionPolicy {
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: false,
+            sandbox_enabled: true,
+            skip_questions: false,
+            allow_unanswered_unattended: false,
+        },
+        attendance: swage_tool::session_policy::TurnAttendance::Attended,
+        sandboxed: false,
+    })
+    .with_execution_strategy(Arc::new(strategy));
+    let context = context(state, session_id).with_call_admission(Default::default());
+    match dispatcher.dispatch(kind, call, &context, "gateway").await {
+        Err(ToolError::RequiresApproval { call }) => Ok(dispatcher
+            .approval_note(kind, &call.arguments, &context)
+            .await),
+        Err(refused) => Err(refused.to_string()),
+        Ok(done) => panic!("nobody was asked: {:?}", done.result),
+    }
 }

@@ -34,6 +34,7 @@
 
   let { topicId, models = {}, choices = null, choicesProblem, readChoices }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
+  let listedTopic = $state<string | null>(null);
   let selectedName = $state("");
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -84,7 +85,7 @@
   $effect(() => {
     const generation = ++loadGeneration;
     loading = true;
-    plugins = [];
+    listedTopic = null;
     refreshError = null;
     error = null;
     void listPlugins(topicId)
@@ -113,6 +114,7 @@
 
   /** Show a list read from the gateway, keeping the selection on a plugin it holds. */
   function show(loaded: PluginSummary[]) {
+    listedTopic = topicId;
     plugins = loaded;
     if (!loaded.some((plugin) => plugin.name === selectedName)) {
       selectedName = loaded[0]?.name ?? "";
@@ -334,9 +336,11 @@
 
   {#if loading}
     <p class="catalogue-state" role="status">Loading plugins…</p>
-  {:else if plugins.length === 0}
+  {/if}
+  {#if plugins.length === 0 && !loading && !error}
     <p class="catalogue-state">No plugins installed.</p>
-  {:else}
+  {/if}
+  {#if plugins.length > 0}
     <div class="catalogue">
       <div class="catalogue-list" role="list" aria-label="Installed plugins">
         {#each plugins as plugin (plugin.name)}
@@ -363,7 +367,7 @@
           </header>
 
           {#if selected.provides.web_actions?.length}
-            {@render controls(selected.name, selected.provides.web_actions, !!topicId)}
+            {@render controls(selected.name, selected.provides.web_actions, !!topicId && listedTopic === topicId)}
           {/if}
           {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">

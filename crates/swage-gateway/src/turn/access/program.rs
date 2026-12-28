@@ -178,27 +178,13 @@ impl<'a> ProgramAction<'a> {
         let now = self.reach_now().await?;
         let access = self.reach.access();
         let account = access.now().await;
-        let own = &self.turn.config().allowed_paths;
         let mut needs = Vec::new();
         for (path, resource) in wanted {
-            // The policy shows whatever no place hides, which a command
-            // needs. Reading a file by itself is the run's where it was
-            // given the file.
-            let given = match resource.item {
-                ResourceItem::Folder {
-                    access: LocationAccess::Read,
-                    ..
-                } => {
-                    // The conversation's own folders were not all given to
-                    // the run that handed on the work.
-                    access.handed_on().is_none() && own.iter().any(|root| path.starts_with(root))
-                        || account.standing(resource) == Standing::Has
-                }
-                _ => true,
-            };
             let opened_by_the_review =
                 reviewed == Reviewed::Next && self.opens_on_a_yes(&account, path, resource);
-            if (given && open(&now, path)) || opened_by_the_review {
+            if (self.is_given(&now, &account, path, resource) && open(&now, path))
+                || opened_by_the_review
+            {
                 continue;
             }
             if kept_read_only(&now, &account, path) {
@@ -250,6 +236,33 @@ impl<'a> ProgramAction<'a> {
         Ok(Ok(()))
     }
 
+    /// Whether the run was given `path` to read, as the record stands now. The
+    /// policy shows whatever no place hides, which a command needs. Reading a
+    /// file by itself is the run's where it was given the file.
+    fn is_given(
+        &self,
+        now: &SandboxConfig,
+        account: &RunAccess,
+        path: &Path,
+        resource: &Resource,
+    ) -> bool {
+        let ResourceItem::Folder {
+            access: LocationAccess::Read,
+            ..
+        } = resource.item
+        else {
+            return true;
+        };
+        // The conversation's own folders were not all given to the run that
+        // handed on the work, and the person can have taken one away since the
+        // turn began.
+        let own = self.reach.access().handed_on().is_none()
+            && (self.turn.config().allowed_paths.iter()).any(|root| path.starts_with(root))
+            && (now.write_paths.iter().chain(&now.read_only_paths))
+                .any(|granted| path.starts_with(granted));
+        own || account.standing(resource) == Standing::Has
+    }
+
     /// Whether `path` is in one of the session's own folders and shut only
     /// because the session asks before changes, so that the person's yes to
     /// the action is what opens it.
@@ -280,10 +293,11 @@ impl<'a> ProgramAction<'a> {
         };
         let account = self.reach.access().now().await;
         paths.iter().all(|path| {
-            open(&now, path)
-                || path_text(path).is_some_and(|text| {
-                    self.opens_on_a_yes(&account, path, &Resource::folder(text, access))
-                })
+            path_text(path).is_some_and(|text| {
+                let resource = Resource::folder(text, access);
+                self.is_given(&now, &account, path, &resource) && open(&now, path)
+                    || self.opens_on_a_yes(&account, path, &resource)
+            })
         })
     }
 

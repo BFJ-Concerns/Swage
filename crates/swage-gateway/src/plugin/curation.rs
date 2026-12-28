@@ -93,7 +93,7 @@ impl PluginSlot {
         let function = TurnSlot::Curator.as_str();
         let inner = match self.invocation_host("slot", function) {
             Ok(host) => host,
-            Err(error) => return PluginCuration::NoTurn(format!("{}: {error}", self.plugin)),
+            Err(error) => return PluginCuration::NoTurn(format!("{}: {error}", self.shown())),
         };
         let host = Arc::new(CuratorHost {
             inner,
@@ -107,13 +107,13 @@ impl PluginSlot {
         let answered = answer
             .map_err(|error| {
                 self.note_failure(function, &error);
-                format!("{}: {error}", self.plugin)
+                format!("{}: {error}", self.shown())
             })
             .and_then(|value| {
                 serde_json::from_value::<CuratorOutput>(value).map_err(|error| {
                     format!(
                         "{}: the curator slot's answer is not a curation pass: {error}",
-                        self.plugin
+                        self.shown()
                     )
                 })
             });
@@ -122,7 +122,7 @@ impl PluginSlot {
             (Err(reason), true) => PluginCuration::FailedAfterTurn(reason),
             (Ok(_), false) => PluginCuration::NoTurn(format!(
                 "{}: the curator slot answered without running the pass's turn",
-                self.plugin
+                self.shown()
             )),
             (Err(reason), false) => PluginCuration::NoTurn(reason),
         }
