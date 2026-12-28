@@ -971,7 +971,8 @@ copy_message = "AGFzbQEAAAA="
                 "label": "Copy message",
                 "installation_choice": "Swage’s built-in control",
                 "topic_choice": null
-            }]
+            }],
+            "reply_controls": []
         })
     );
     assert!(fixture.plugin_events().await.is_empty());
@@ -1003,7 +1004,28 @@ forced_variant = "greeter"
 "#,
     )
     .unwrap();
+    // The topic chosen on the page is answered for whatever the install
+    // enables: for the whole installation the plugin serves there, and with
+    // enablement left alone a plugin not yet on anywhere does not.
     let mut body = body;
+    body["shown_topic_id"] = json!(fixture.topic);
+    let (_, for_install) = fixture
+        .request("POST", "/api/plugins/package/controls", body.clone())
+        .await;
+    assert_eq!(
+        for_install["web_actions"][0]["topic_choice"],
+        "plugin greeter"
+    );
+    body["enable"] = json!({"scope":"unchanged"});
+    let (_, unchanged) = fixture
+        .request("POST", "/api/plugins/package/controls", body.clone())
+        .await;
+    assert_eq!(
+        unchanged["web_actions"][0]["topic_choice"],
+        "plugin greeter, which is switched off in this topic. \
+         Swage’s built-in control serves until that plugin can"
+    );
+    body.as_object_mut().unwrap().remove("shown_topic_id");
     body["enable"] = json!({"scope":"topic","topic_id":fixture.topic});
     let (status, scoped) = fixture
         .request("POST", "/api/plugins/package/controls", body.clone())
@@ -1065,56 +1087,362 @@ fn offer_controls(dir: &std::path::Path, variant_of: &str, actions: &[&str]) {
     std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
 }
 
+impl Fixture {
+    /// What the Plugins page shows of the package at `dir` before an
+    /// install, with `topic` chosen on the page.
+    async fn preview(&self, dir: &std::path::Path, topic: Option<Uuid>) -> Value {
+        let (status, preview) = self
+            .request(
+                "POST",
+                "/api/plugins/package/controls",
+                json!({"source_path": dir, "shown_topic_id": topic}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        preview
+    }
+
+    /// Install the package at `dir` as the page does once `shown` has been
+    /// on screen.
+    async fn install_shown(
+        &self,
+        dir: &std::path::Path,
+        topic: Option<Uuid>,
+        shown: &Value,
+    ) -> (StatusCode, Value) {
+        self.request(
+            "POST",
+            "/api/plugins",
+            json!({"source_path": dir, "shown_topic_id": topic, "shown": shown}),
+        )
+        .await
+    }
+
+    /// Settings of the topic's own, as the person writes them.
+    async fn topic_settings(&self, settings: &str) {
+        let topic = self
+            .state
+            .topic_store
+            .get(self.topic)
+            .await
+            .unwrap()
+            .unwrap();
+        let dir = topic.location().data_dir(self.root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), settings).unwrap();
+    }
+
+    async fn installed_names(&self) -> Vec<String> {
+        let listed = self.state.plugins.list().await.unwrap();
+        listed
+            .plugins
+            .into_iter()
+            .map(|plugin| plugin.name)
+            .collect()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_that_changed_since_its_controls_were_shown_is_not_installed_unseen() {
     let fixture = fixture().await;
     let dir = fixture.package();
     offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
-    let (_, preview) = fixture
-        .request(
-            "POST",
-            "/api/plugins/package/controls",
-            json!({"source_path": dir}),
-        )
-        .await;
-    let shown: Vec<_> = preview["web_actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|action| action["name"].clone())
-        .collect();
-    assert_eq!(shown, ["copy_message"]);
+    let shown = fixture.preview(&dir, None).await;
+    assert_eq!(shown["web_actions"].as_array().unwrap().len(), 1);
 
     // The package gains a control between the look and the install.
     offer_controls(&dir, OFFERS_BOTH, &["copy_message", "download_transcript"]);
-    let install = json!({"source_path": dir, "shown_web_actions": shown});
-    let (status, refused) = fixture.request("POST", "/api/plugins", install).await;
+    let (status, refused) = fixture.install_shown(&dir, None, &shown).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     let message = refused["message"].as_str().unwrap_or_default();
     assert!(message.contains("Download transcript"), "{refused}");
     assert!(!message.contains("Copy message"), "{refused}");
-    let listed = fixture.state.plugins.list().await.unwrap();
-    assert!(listed.plugins.is_empty(), "nothing is installed unseen");
+    assert!(fixture.installed_names().await.is_empty());
     assert!(fixture.plugin_events().await.is_empty());
 
     // Having seen both, the person installs what is there.
-    let seen = json!({
-        "source_path": dir,
-        "shown_web_actions": ["copy_message", "download_transcript"],
-    });
-    let (status, installed) = fixture.request("POST", "/api/plugins", seen).await;
+    let seen = fixture.preview(&dir, None).await;
+    let (status, installed) = fixture.install_shown(&dir, None, &seen).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
 
     // One that loses a control it was shown with is held back the same way.
     offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
-    let stale = json!({
-        "source_path": dir,
-        "shown_web_actions": ["copy_message", "download_transcript"],
-    });
-    let (status, refused) = fixture.request("POST", "/api/plugins", stale).await;
+    let (status, refused) = fixture.install_shown(&dir, None, &seen).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     let listed = fixture.state.plugins.list().await.unwrap();
     assert_eq!(listed.plugins[0].revision, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_comes_to_serve_a_control_under_another_name_is_not_installed_unseen() {
+    let fixture = fixture().await;
+    fixture
+        .topic_settings(
+            r#"
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "pinned"
+"#,
+        )
+        .await;
+    let dir = fixture.package();
+    offer_controls(&dir, OFFERS_COPY, &["copy_message"]);
+    let topic = Some(fixture.topic);
+    let shown = fixture.preview(&dir, topic).await;
+    assert_eq!(
+        shown["web_actions"][0]["topic_choice"],
+        "plugin pinned, which is not installed. \
+         Swage’s built-in control serves until that plugin can",
+        "the person is shown a package that takes nothing over"
+    );
+
+    // The directory comes to hold the plugin the topic's settings name. It
+    // offers the same control, and would now serve it.
+    let manifest = std::fs::read_to_string(dir.join("plugin.toml")).unwrap();
+    assert!(manifest.contains(r#"name = "greeter""#));
+    std::fs::write(
+        dir.join("plugin.toml"),
+        manifest.replace(r#"name = "greeter""#, r#"name = "pinned""#),
+    )
+    .unwrap();
+    let (status, refused) = fixture.install_shown(&dir, topic, &shown).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.contains("plugin pinned"), "{refused}");
+    assert!(message.contains("plugin greeter"), "{refused}");
+    assert!(fixture.installed_names().await.is_empty());
+
+    // Shown what is there now, the person can agree to it.
+    let seen = fixture.preview(&dir, topic).await;
+    assert_eq!(seen["web_actions"][0]["topic_choice"], "plugin pinned");
+    let (status, installed) = fixture.install_shown(&dir, topic, &seen).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(fixture.installed_names().await, ["pinned"]);
+}
+
+/// A package named `name` that puts a **Clip** button under a reply:
+/// shared with any other package that does, or its own.
+fn clip_package(root: &std::path::Path, name: &str, shared: bool) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let variant_of = if shared {
+        "variant_of = [\"reply_controls.clip\"]"
+    } else {
+        ""
+    };
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "{name}"
+version = "1"
+description = "Clips a reply."
+script = "plugin.js"
+{variant_of}
+[[provides.reply_controls]]
+name = "clip"
+label = "Clip"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.js"),
+        r#"swage.provide.replyControl("clip", () => ({ message: "Clipped" }));"#,
+    )
+    .unwrap();
+    dir
+}
+
+impl Fixture {
+    /// The buttons a conversation newly opened in the topic is given under
+    /// a reply, by label.
+    async fn buttons_in_a_new_conversation(&self) -> Vec<String> {
+        let session = self
+            .storage
+            .create_session(swage_storage::fixtures::new_session(self.topic))
+            .await
+            .unwrap();
+        let uri = format!("/api/conversations/{}/reply-controls", session.id);
+        let (status, offers) = self.request("GET", &uri, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{offers}");
+        offers["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|offer| offer["control"]["label"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// What the list says of `plugin`'s **Clip** button, for the
+    /// installation and for the topic.
+    async fn clip_account(&self, plugin: &str) -> (Value, Value) {
+        let url = format!("/api/plugins?topic_id={}", self.topic);
+        let (_, listed) = self.request("GET", &url, Value::Null).await;
+        let plugin = listed["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|listed| listed["name"] == plugin)
+            .unwrap_or_else(|| panic!("{plugin} is listed"));
+        let button = &plugin["provides"]["reply_controls"][0];
+        assert_eq!(button["label"], "Clip");
+        (
+            button["installation_choice"].clone(),
+            button["topic_choice"].clone(),
+        )
+    }
+
+    async fn switch(&self, plugin: &str, topic: Option<Uuid>, enabled: bool) -> Value {
+        let (status, summary) = self
+            .request(
+                "PUT",
+                &format!("/api/plugins/{plugin}/enablement"),
+                json!({"topic_id": topic, "enabled": enabled}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        summary
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_two_packages_share_is_accounted_for_as_a_conversation_gets_it() {
+    let fixture = fixture().await;
+    let topic = Some(fixture.topic);
+    let alpha = clip_package(fixture.root.path(), "alpha", true);
+    let beta = clip_package(fixture.root.path(), "beta", true);
+
+    // Alone, the package's button is its own to serve.
+    let shown = fixture.preview(&alpha, topic).await;
+    assert_eq!(
+        shown["reply_controls"],
+        json!([{
+            "name": "clip",
+            "label": "Clip",
+            "text_label": null,
+            "installation_choice": "plugin alpha",
+            "topic_choice": "plugin alpha",
+        }])
+    );
+    let (status, installed) = fixture.install_shown(&alpha, topic, &shown).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+
+    // A second package with the same button competes for it, and the
+    // person is shown that before it is installed.
+    let draw = "a draw for each conversation between plugin alpha, plugin beta";
+    let shown = fixture.preview(&beta, topic).await;
+    assert_eq!(shown["reply_controls"][0]["installation_choice"], draw);
+    assert_eq!(shown["reply_controls"][0]["topic_choice"], draw);
+    let (status, installed) = fixture.install_shown(&beta, topic, &shown).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    for plugin in ["alpha", "beta"] {
+        assert_eq!(
+            fixture.clip_account(plugin).await,
+            (json!(draw), json!(draw)),
+            "each package's entry gives the one account of the shared button"
+        );
+    }
+    assert_eq!(fixture.buttons_in_a_new_conversation().await, ["Clip"]);
+
+    // A package shown keeping its button to itself, which then comes to
+    // share it, would compete for the button the two already serve. The
+    // person has not seen that, so it is not installed.
+    let gamma = clip_package(fixture.root.path(), "gamma", false);
+    let shown = fixture.preview(&gamma, topic).await;
+    assert_eq!(shown["reply_controls"][0]["topic_choice"], "plugin gamma");
+    clip_package(fixture.root.path(), "gamma", true);
+    let (status, refused) = fixture.install_shown(&gamma, topic, &shown).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("Clip"));
+    assert_eq!(fixture.installed_names().await, ["alpha", "beta"]);
+
+    // The topic's settings name one of them.
+    fixture
+        .topic_settings(
+            r#"
+[experimentation.locations."reply_controls.clip"]
+forced_variant = "beta"
+"#,
+        )
+        .await;
+    assert_eq!(
+        fixture.clip_account("alpha").await,
+        (json!(draw), json!("plugin beta"))
+    );
+    assert_eq!(fixture.buttons_in_a_new_conversation().await, ["Clip"]);
+
+    // Switched off there, the plugin named serves nothing, and nothing
+    // stands in for it: the account says so, and a conversation has no
+    // button.
+    let waiting = "plugin beta, which is switched off in this topic. \
+                   No button is shown until that plugin can serve";
+    let switched = fixture.switch("beta", topic, false).await;
+    assert_eq!(
+        switched["provides"]["reply_controls"][0]["topic_choice"],
+        waiting
+    );
+    assert_eq!(fixture.clip_account("alpha").await.1, waiting);
+    assert!(fixture.buttons_in_a_new_conversation().await.is_empty());
+
+    // With no choice to be made in the topic, the first by name serves.
+    fixture
+        .topic_settings(
+            r#"
+[experimentation.locations."reply_controls.clip"]
+enabled = false
+"#,
+        )
+        .await;
+    assert_eq!(fixture.clip_account("beta").await.1, "plugin alpha");
+    fixture.switch("beta", topic, true).await;
+    assert_eq!(
+        fixture.clip_account("beta").await.1,
+        "plugin alpha, as the first by name of those that offer this button in this topic: \
+         plugin alpha, plugin beta"
+    );
+    assert_eq!(fixture.buttons_in_a_new_conversation().await, ["Clip"]);
+
+    // Both off in the topic, there is no button, and the account says why.
+    fixture.switch("alpha", topic, false).await;
+    fixture.switch("beta", topic, false).await;
+    assert_eq!(
+        fixture.clip_account("alpha").await.1,
+        "no button, as no plugin switched on in this topic offers this one"
+    );
+    assert!(fixture.buttons_in_a_new_conversation().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_of_a_packages_own_is_accounted_for_beside_one_of_the_same_name() {
+    let fixture = fixture().await;
+    let topic = Some(fixture.topic);
+    for name in ["mine", "yours"] {
+        let dir = clip_package(fixture.root.path(), name, false);
+        let shown = fixture.preview(&dir, topic).await;
+        assert_eq!(
+            shown["reply_controls"][0]["topic_choice"],
+            format!("plugin {name}")
+        );
+        let (status, installed) = fixture.install_shown(&dir, topic, &shown).await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+    }
+    // Neither stands in for the other: a conversation has both.
+    assert_eq!(
+        fixture.buttons_in_a_new_conversation().await,
+        ["Clip", "Clip"]
+    );
+    assert_eq!(fixture.clip_account("mine").await.1, "plugin mine");
+
+    fixture.switch("mine", None, false).await;
+    assert_eq!(
+        fixture.clip_account("mine").await,
+        (
+            json!("no button, as plugin mine is switched off for this installation"),
+            json!("no button, as plugin mine is switched off in this topic")
+        )
+    );
+    assert_eq!(fixture.clip_account("yours").await.1, "plugin yours");
+    assert_eq!(fixture.buttons_in_a_new_conversation().await, ["Clip"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

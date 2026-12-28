@@ -4246,16 +4246,26 @@ enabled for the install alone (`enable_shipped`: a `plugin_enabled` event, no
 revision, no `plugin_installed`); a saved decision stands. A failure is logged
 and the next start tries again.
 
-`POST /api/plugins/package/controls` with `{source_path, enable?}` previews
-the reply controls and web actions a package offers without installing it, and
-`GET /api/plugins?topic_id=…` adds each one's `topic_choice` beside its
-`installation_choice`. Both are sentences from `web_action::Standings::account`,
-which also says where the plugin a setting names cannot serve (switched off,
-not installed, not loading, no longer offering the control) and that the
-built-in serves until it can; a preview and the tool's questions give them as
-they would stand after the change (`web_action::Prospect`). An install that
-carries `shown_web_actions` is refused with a conflict where the copy taken
-for the install offers other web actions than those named
+`POST /api/plugins/package/controls` with
+`{source_path, enable?, shown_topic_id?}` previews the reply controls and web
+actions a package offers without installing it
+(`installation::preview`), and `GET /api/plugins?topic_id=…` adds each one's
+`topic_choice` beside its `installation_choice`. Both are sentences from
+`control_account::Standings::account`, which follows the selection in
+`plugin/function.rs` for each kind. For a web action it says where the plugin
+a setting names cannot serve (switched off, not installed, not loading, no
+longer offering the control) and that the built-in serves until it can. For a
+reply control it says whose button a conversation gets: the declaring
+package's own, or among packages that share the location the pinned one, a
+draw, or the first by name where experimentation is off there, and that no
+button is shown where the one chosen cannot serve. A preview and the tool's
+questions give the sentences as they would stand after the change
+(`control_account::Prospect`). A preview answers for the topic in
+`shown_topic_id`, or else the one `enable` names. The tool's questions answer
+for the topic a change is made in, or else under the installation's settings
+with the calling conversation's topic beside them. An install that carries
+`shown`, the preview as it was returned, is refused with a conflict where the
+copy taken for the install would be previewed differently
 (`installation::install_as_shown`).
 
 A web action whose chosen plugin cannot serve the session's scope is selected
@@ -4338,11 +4348,13 @@ raises no `RequiresLocationApproval`: a place granted after the install's
 question would let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, browser controls offered and what serves each in the
-requested scope once the change is made, secrets and target scope beneath an
-install, enable or disable question. A removal's note names the plugin, what
-is cleared and what serves each browser control afterwards, a grant's the
-plugin and the secret; a revocation has none.
+tools, hooks, placements, browser controls and reply controls offered and
+what serves each once the change is made, secrets and target scope beneath an
+install or enable question. A disable's note and a removal's name the plugin,
+what stops or is cleared and what serves each of those controls afterwards, a
+grant's the plugin and the secret; a revocation has none. Each control is
+accounted for in the topic a change is made in, or else under the
+installation's settings with the calling conversation's topic beside them.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway
 tool's note reads `AppState`. The script's `swage.callTool` runs through the

@@ -5608,13 +5608,22 @@
           },
           "description": "Where the install enables the plugin, in the same act. Absent: the\nwhole install."
         },
-        "shown_web_actions": {
-          "description": "The names of the browser controls the person was shown that this\npackage offers to replace. Given, the install is refused where the\npackage at the path now offers a different set, so that no control\nchanges hands that they did not see. Absent: nothing is compared.",
-          "items": {
-            "type": "string"
-          },
+        "shown": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginControlPreview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The preview the person was shown, as it was returned. Given, the\ninstall is refused where the package it takes would now be previewed\ndifferently, so that no control changes hands in a way they did not\nsee. Absent: nothing is compared."
+        },
+        "shown_topic_id": {
+          "description": "The topic chosen on the page. A preview says who serves each control\nthere as well as for the installation, whatever `enable` is.",
+          "format": "uuid",
           "type": [
-            "array",
+            "string",
             "null"
           ]
         },
@@ -8323,10 +8332,16 @@
       "type": "string"
     },
     "PluginControlPreview": {
-      "description": "Browser controls offered by a package on disk, before installation.",
+      "description": "The controls of the page a package on disk offers, before installation:\neach with who serves it once the package is installed and enabled as\nasked.",
       "properties": {
         "name": {
           "type": "string"
+        },
+        "reply_controls": {
+          "items": {
+            "$ref": "#/$defs/ProvidedReplyControl"
+          },
+          "type": "array"
         },
         "web_actions": {
           "items": {
@@ -8337,7 +8352,8 @@
       },
       "required": [
         "name",
-        "web_actions"
+        "web_actions",
+        "reply_controls"
       ],
       "type": "object"
     },
@@ -8503,7 +8519,7 @@
         "reply_controls": {
           "default": [],
           "items": {
-            "$ref": "#/$defs/PluginReplyControl"
+            "$ref": "#/$defs/ProvidedReplyControl"
           },
           "type": "array"
         },
@@ -9071,6 +9087,43 @@
       "required": [
         "point",
         "mode"
+      ],
+      "type": "object"
+    },
+    "ProvidedReplyControl": {
+      "description": "A button the package puts under an assistant reply, with who serves it.\nWhere several packages share one button, a conversation gets it from one\nof them.",
+      "properties": {
+        "installation_choice": {
+          "description": "Who serves the button under installation settings, before topic and\nagent overrides.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "text_label": {
+          "description": "When present, the button comes with a text field of this label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic_choice": {
+          "description": "Who serves it in the requested topic, before agent overrides.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "label"
       ],
       "type": "object"
     },

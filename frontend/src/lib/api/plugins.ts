@@ -1,4 +1,5 @@
 import type { OfferedReplyControl } from "../protocol/OfferedReplyControl";
+import type { PluginControlPreview } from "../protocol/PluginControlPreview";
 import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import type { PluginListResponse } from "../protocol/PluginListResponse";
@@ -23,16 +24,17 @@ export async function readPluginListing(): Promise<PluginListResponse> {
 /**
  * Install the package at `sourcePath` (a directory on the gateway's host
  * holding `plugin.toml`) and enable it where `enable` says; an installed
- * name takes a new revision. `shown` names the browser controls the person
- * was shown that the package offers to replace: the gateway refuses the
- * install where the package now offers others.
+ * name takes a new revision. `shown` is the preview the person was shown,
+ * made with `topicId` chosen on the page: the gateway refuses the install
+ * where the package would now be previewed differently.
  */
 export async function installPlugin(
   sourcePath: string,
   enable: PluginInstallEnablement,
-  shown: string[],
+  topicId: string | null,
+  shown: PluginControlPreview,
 ): Promise<PluginSummary> {
-  return generated.installPlugin({ source_path: sourcePath, enable, shown_web_actions: shown });
+  return generated.installPlugin({ source_path: sourcePath, enable, shown_topic_id: topicId, shown });
 }
 
 /** Enable or disable a plugin for the install (`topicId` null) or one topic. */

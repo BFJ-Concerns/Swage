@@ -1238,4 +1238,158 @@ forced_variant = "built_in"
         ),
         "{question}"
     );
+
+    // A change to the whole installation is asked about with the topic the
+    // conversation is in beside it, where the topic's own settings and the
+    // agent's make the answer another.
+    let install = json!({"action":"install","source_path":source,"scope":"install"});
+    let disable = json!({"action":"disable","plugin":"writer","scope":"install"});
+    for (request, in_topic) in [
+        (
+            remove,
+            "plugin writer, which is not installed. \
+             Swage’s built-in control serves until that plugin can",
+        ),
+        (install, "plugin writer"),
+        (
+            disable,
+            "plugin writer, which is switched off in this topic. \
+             Swage’s built-in control serves until that plugin can",
+        ),
+    ] {
+        let question = dispatcher.approval_prompt(NAME, None, &request, &ctx).await;
+        assert!(
+            question.contains(&format!(
+                "• Download transcript — installation setting: Swage’s built-in control\n  \
+                 In this conversation’s topic: {in_topic}\n  \
+                 For agent {agent}: Swage’s built-in control"
+            )),
+            "{request}: {question}"
+        );
+    }
+}
+
+/// A package named `name` that puts a **Clip** button under a reply, which
+/// it shares with any other package that does.
+fn clip_package(root: &std::path::Path, name: &str) -> PathBuf {
+    let dir = root.join("packages").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "{name}"
+version = "1"
+description = "Clips a reply."
+script = "plugin.js"
+variant_of = ["reply_controls.clip"]
+[[provides.reply_controls]]
+name = "clip"
+label = "Clip"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("plugin.js"),
+        r#"swage.provide.replyControl("clip", () => ({ message: "Clipped" }));"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buttons_under_a_reply_are_disclosed_in_the_listing_and_before_a_change() {
+    let fixture = fixture().await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let base = fixture.context(fixture.in_topic);
+    let ctx = GatewayToolContext::new(&base, tx, fixture.storage.clone())
+        .with_app_state(Some(fixture.state.clone()));
+    let dispatcher = fixture.reviewed();
+    let heading = "Buttons this plugin puts under a reply, and who serves each afterwards:";
+
+    let install = |name: &str| {
+        let source = clip_package(fixture.root.path(), name);
+        json!({"action":"install","source_path":source,"scope":"install"})
+    };
+    let question = dispatcher
+        .approval_prompt(NAME, None, &install("clipper"), &ctx)
+        .await;
+    assert!(
+        question.contains(&format!(
+            "{heading}\n• Clip — installation setting: plugin clipper\n  \
+             In this conversation’s topic: plugin clipper"
+        )),
+        "{question}"
+    );
+    fixture
+        .call(fixture.in_topic, install("clipper"))
+        .await
+        .unwrap();
+
+    // A second package with the same button competes for it, and the
+    // question says so before it is installed.
+    let draw = "a draw for each conversation between plugin clipper, plugin rival";
+    let question = dispatcher
+        .approval_prompt(NAME, None, &install("rival"), &ctx)
+        .await;
+    assert!(
+        question.contains(&format!("• Clip — installation setting: {draw}")),
+        "{question}"
+    );
+    fixture
+        .call(fixture.in_topic, install("rival"))
+        .await
+        .unwrap();
+
+    // The listing gives the same account as the Plugins page does.
+    let listed = fixture
+        .call(fixture.in_topic, json!({"action":"list"}))
+        .await
+        .unwrap();
+    let page = super::installation::list_for_topic(&fixture.state, Some(fixture.topic))
+        .await
+        .unwrap();
+    for (plugin, on_page) in listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&page.plugins)
+    {
+        let button = &on_page.provides.reply_controls[0];
+        assert_eq!(
+            plugin["reply_controls"],
+            json!([{
+                "name": "clip",
+                "button": "Clip",
+                "served_for_install_by": button.installation_choice,
+                "served_in_this_topic_by": button.topic_choice,
+            }]),
+            "{listed}"
+        );
+        assert_eq!(button.topic_choice.as_deref(), Some(draw));
+    }
+
+    // Removing one, or switching it off, leaves the button to the other.
+    for request in [
+        json!({"action":"remove","plugin":"clipper"}),
+        json!({"action":"disable","plugin":"clipper","scope":"install"}),
+    ] {
+        let question = dispatcher.approval_prompt(NAME, None, &request, &ctx).await;
+        assert!(
+            question.contains(&format!(
+                "{heading}\n• Clip — installation setting: plugin rival\n  \
+                 In this conversation’s topic: plugin rival"
+            )),
+            "{request}: {question}"
+        );
+    }
+    let in_topic = json!({"action":"disable","plugin":"clipper"});
+    let question = dispatcher
+        .approval_prompt(NAME, None, &in_topic, &ctx)
+        .await;
+    assert!(
+        question.contains("• Clip — topic setting: plugin rival"),
+        "{question}"
+    );
 }

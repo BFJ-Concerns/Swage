@@ -18,6 +18,7 @@ mod completion;
 mod composition;
 #[cfg(test)]
 pub(crate) mod context_contract;
+pub(crate) mod control_account;
 pub(crate) mod conversation_position;
 pub(crate) mod curation;
 pub(crate) mod function;
@@ -242,7 +243,13 @@ impl InstalledPlugin {
             provides: manifest
                 .map(|manifest| PluginProvides {
                     web_actions: web_action::offers(manifest),
-                    reply_controls: manifest.provides.reply_controls.clone(),
+                    reply_controls: manifest
+                        .provides
+                        .reply_controls
+                        .iter()
+                        .cloned()
+                        .map(Into::into)
+                        .collect(),
                     settings_sections: manifest.provides.settings_sections.clone(),
                     tools: manifest
                         .provides

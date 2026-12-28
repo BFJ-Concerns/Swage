@@ -4087,24 +4087,43 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-When you choose a package directory, Settings → Plugins shows which browser
-controls the package offers to replace. It reads the package with
-`POST /api/plugins/package/controls` and a body of `{"source_path": "…"}`.
-The package is read again when it is installed, so the page sends the names
-it showed as `shown_web_actions` with `POST /api/plugins`. If the package
-now offers a different set, the install is refused with a conflict that
-names the difference, nothing is installed, and the page lists what the
-package offers now for you to install again.
-The response gives the plugin's `name` and its `web_actions`. Installed
-plugins show the same information in `provides.web_actions`. Each entry
-gives the action's name, its label and the installation's choice. To see
-the topic's choice too, pass `topic_id` to `GET /api/plugins` or include
-the topic in the preview's `enable` field as you would for installation.
-If Swage cannot read the topic settings, `topic_choice` is null. A choice
-that names a plugin which is switched off there, not installed or no longer
-offers the control says so, and that Swage's built-in control serves until
-the plugin can. Before an install, the choices are given as they would stand
-once the package is installed and enabled as you asked.
+When you choose a package directory, Settings → Plugins shows the controls of
+the page the package touches before anything is installed: the browser
+controls it offers to replace, and the buttons it puts under a reply. Each
+comes with who will serve it once the package is installed and enabled as
+you asked, under the installation's settings and, where a topic is selected
+in Settings, in that topic. The topic is answered for whichever way you
+choose to enable the plugin.
+
+A button under a reply has nothing of Swage's behind it. A button that only
+one package provides is that package's own. Where several packages share
+one, a conversation gets it from one of them: the plugin your settings
+name, or one drawn for the conversation, or the first by name where no
+choice is to be made there. If the plugin named is switched off there, not
+installed or no longer offers the button, no button is shown until it can
+serve, and the page says so.
+
+The page reads the package with `POST /api/plugins/package/controls` and a
+body of `{"source_path": "…", "enable": …, "shown_topic_id": "…"}`. The
+response gives the plugin's `name`, its `web_actions` and its
+`reply_controls`. Installed plugins show the same information in
+`provides.web_actions` and `provides.reply_controls`. Each entry gives the
+control's name, its label, the installation's choice and the topic's. To
+see the topic's choice for installed plugins, pass `topic_id` to
+`GET /api/plugins`. If Swage cannot read the topic settings, `topic_choice`
+is null. A choice that names a plugin which is switched off there, not
+installed or no longer offers the control says so, and that Swage's built-in
+control serves a browser control until the plugin can.
+
+The package is read again when it is installed, so the page sends the
+preview it showed as `shown`, and the topic it was made for as
+`shown_topic_id`, with `POST /api/plugins`. If the package taken for the
+install would now be previewed differently, the install is refused with a
+conflict that names the difference, nothing is installed, and the page shows
+what the install would change now for you to install again. That covers a
+package that offers other controls, one that has come to serve a control
+under another name or by sharing a button it kept to itself, and settings or
+other plugins that changed meanwhile.
 Enabling a plugin makes it eligible. An agent can have its own settings,
 and a conversation keeps a choice it has already made.
 
@@ -4146,7 +4165,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 
 | Action | Arguments | Does |
 |---|---|---|
-| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
+| `list` | none | Each installed plugin: version, revision, whether it loads, where it is enabled, its grants, the tools, steps, hooks and settings sections it provides, the browser controls it can replace and the buttons it puts under a reply with what serves each for the install and in the conversation's topic, the secrets it asks for with the `id` of the stored secret granted to each, and its placements with their outcomes (`inactive` where the plugin is enabled nowhere) |
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
@@ -4179,10 +4198,14 @@ for an install or enablement names what the call would bring in, read from the
 package or the installed plugin at that moment: the plugin's name, version and
 description, whether it is new or replaces a serving revision, how it runs,
 its grants, tools and hooks, the steps and hooks it places in the turn, the
-browser controls it can replace and what serves each in that scope afterwards, the
-secrets it asks for, and the scope it would be enabled for. A disable question
-names the scope, and says so where topics that enable the plugin themselves
-keep it. A question about a grant names the plugin and the secret. A person
+browser controls it can replace and the buttons it puts under a reply with
+what serves each afterwards, the secrets it asks for, and the scope it would
+be enabled for. A disable question names the scope, says so where topics that
+enable the plugin themselves keep it, and lists the same controls with what
+serves each once the plugin is off there, as a removal's question does. A
+change to one topic is answered for that topic. Any other is answered under
+the installation's settings, with the topic the conversation is in beside
+them. A question about a grant names the plugin and the secret. A person
 who rejects the call leaves nothing changed. The tool is outside the
 `configuration` bundle, so an agent granted that bundle does not receive it.
 

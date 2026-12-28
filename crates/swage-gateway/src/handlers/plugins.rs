@@ -56,7 +56,10 @@ pub async fn save_provider_wrappers(
         .map(Json)
 }
 
-/// Read only the package on disk. No code runs and no selection is made.
+/// `POST /api/plugins/preview-controls` — the controls of the page the
+/// package on disk declares, each with who serves it once the package is
+/// installed, for the installation and in the topic chosen on the page. Only
+/// the package is read: no code runs and no selection is made.
 pub async fn preview_plugin_controls(
     State(state): State<AppState>,
     Json(request): Json<InstallPluginRequest>,
@@ -80,26 +83,17 @@ pub async fn preview_plugin_controls(
             }
             other => ApiError::validation(other.to_string()),
         })?;
-    let mut web_actions = crate::plugin::web_action::offers(&package.manifest);
-    let topic_id = match request.enable {
-        swage_protocol::client::plugin::PluginInstallEnablement::Topic { topic_id } => {
-            Some(topic_id)
-        }
-        _ => None,
-    };
     // What is shown is how each control stands once this package is
     // installed and enabled as asked, which is what the person agrees to.
-    let prospect = crate::plugin::web_action::Prospect::Install {
-        manifest: &package.manifest,
-        enable: &request.enable,
-    };
-    crate::plugin::web_action::ControlSettings::read_with(&state, topic_id, None, Some(prospect))
-        .await
-        .describe(&mut web_actions);
-    Ok(Json(PluginControlPreview {
-        name: package.manifest.name,
-        web_actions,
-    }))
+    Ok(Json(
+        installation::preview(
+            &state,
+            &package.manifest,
+            &request.enable,
+            request.shown_topic_id,
+        )
+        .await,
+    ))
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as
@@ -113,7 +107,10 @@ pub async fn install_plugin(
         &state,
         std::path::Path::new(request.source_path.trim()),
         request.enable,
-        request.shown_web_actions.as_deref(),
+        request.shown.as_ref().map(|preview| installation::Shown {
+            topic_id: request.shown_topic_id,
+            preview,
+        }),
     )
     .await
     .map(Json)
