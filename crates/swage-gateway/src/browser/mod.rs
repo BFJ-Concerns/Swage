@@ -2039,30 +2039,23 @@ impl BrowserTurn {
         navigation.observe_commits();
         navigation.receipt.answered_window_open =
             answering.and_then(|open| boxes.window_still_open(open));
-        let window = navigation.receipt.answered_window_open.map(|still_open| {
+        let (mut observation, mut audit) = observed.map_err(|error| {
+            if answering.is_some() {
+                after_box_answer(error, navigation.receipt.answered_window_open)
+            } else {
+                error
+            }
+        })?;
+        audit.answered_window_open = navigation.receipt.answered_window_open;
+        if let Some(still_open) = audit.answered_window_open {
             use message_box_definition::{
                 WHEN_CLOSED, WHEN_OPEN, WINDOW_CLOSED, WINDOW_STILL_OPEN,
             };
-            if still_open {
+            let (state, caveat) = if still_open {
                 (WINDOW_STILL_OPEN, WHEN_OPEN)
             } else {
                 (WINDOW_CLOSED, WHEN_CLOSED)
-            }
-        });
-        let (mut observation, mut audit) = observed.map_err(|mut error| {
-            if answering.is_none() {
-                return error;
-            }
-            // Leave room for the recovery route and the masked refusal.
-            if let Some((state, _)) = window
-                && let Some(message) = browser_error_message(&mut error)
-            {
-                *message = short_detail(&format!("{state} {message}"));
-            }
-            error.after_execution()
-        })?;
-        audit.answered_window_open = navigation.receipt.answered_window_open;
-        if let Some((state, caveat)) = window {
+            };
             let prefix = if observation.message_box.is_none() {
                 message_box_definition::MAIN_PAGE
             } else {
@@ -2935,6 +2928,21 @@ fn unknown_box_site(tool_name: &str) -> ToolError {
         name: tool_name.to_owned(),
         message: "the site that opened the message box could not be identified".into(),
     })
+}
+
+/// Keep the recovery steps within the model's error budget.
+fn after_box_answer(mut error: ToolError, window_open: Option<bool>) -> ToolError {
+    if let Some(still_open) = window_open
+        && let Some(message) = browser_error_message(&mut error)
+    {
+        let state = if still_open {
+            message_box_definition::ERROR_WINDOW_STILL_OPEN
+        } else {
+            message_box_definition::ERROR_WINDOW_CLOSED
+        };
+        *message = short_detail(&format!("{state} {message}"));
+    }
+    error.after_execution()
 }
 
 fn cannot_answer(mut error: ToolError) -> ToolError {
@@ -4856,6 +4864,41 @@ pub(crate) mod tests {
             assert!(shown.contains("Open its browser"), "{shown}");
             assert!(shown.contains("Close without finishing"), "{shown}");
             assert!(shown.contains("browser_navigate"), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_controls_survive_reporting_the_answered_window() {
+        for open in [true, false] {
+            let shown = |error| {
+                swage_agent::agent::format_tool_error_for_model(&super::after_box_answer(
+                    error,
+                    Some(open),
+                ))
+            };
+            let timeout = shown(super::browser_error("browser_snapshot", "failed")(
+                super::CdpError::Timeout,
+            ));
+            for control in [
+                "Open its browser",
+                "Close without finishing",
+                "browser_navigate",
+            ] {
+                assert!(timeout.contains(control), "{timeout}");
+            }
+            let url = url::Url::parse("http://127.0.0.1/").unwrap();
+            let refusal = super::check_destination(&url, "browser_navigate")
+                .await
+                .unwrap_err();
+            let private = shown(super::cannot_answer(refusal));
+            for control in [
+                "browser_hand_over",
+                "allow_hosts",
+                "[tools.browser]",
+                "config.toml",
+            ] {
+                assert!(private.contains(control), "{private}");
+            }
         }
     }
 
